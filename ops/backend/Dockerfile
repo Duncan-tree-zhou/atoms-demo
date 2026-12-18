@@ -64,9 +64,13 @@ RUN cd /app/backend \
 # Non-root runtime user for the image default (migrator). Compose overrides
 # backend/worker to root with restricted capability sets; persistent data is
 # mounted at /opt/atoms-demo/data (root:root on the host per runtime.md).
+# Application code is read-only, but /app/templates keeps owner-write so
+# shutil.copytree produces writable session app/ trees after the workspace is
+# chowned to the session uid.
 RUN groupadd --gid 10001 atoms \
  && useradd --uid 10001 --gid 10001 --home-dir /home/atoms --create-home --shell /bin/bash atoms \
- && chmod -R a-w /app
+ && chmod -R a-w /app \
+ && if [ -d /app/templates ]; then chmod -R u+w /app/templates; fi
 
 USER 10001:10001
 WORKDIR /app
