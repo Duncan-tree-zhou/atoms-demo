@@ -27,4 +27,5 @@ Each folder under `bots/` contains that bot's `SOUL.md`, usable as the Orca bot'
 - Every code PR needs CI green and an independent adversarial review with zero unresolved `P0`/`P1` findings.
 - One issue, one branch, one worktree, one PR. Shared files and the shared machine are serialized; see the concurrency rules in the workflow.
 - Secrets never enter this repository. Alibaba Cloud credentials stay in the local CLI profile; runtime secrets stay in the server-side `.env`.
+- Bot souls stay short (≤ 1,000 characters) and reference the detailed docs; keep the details in this repository.
 - The Product Owner keeps the feature set deliberately small and protects the core experience. New user-facing features require the owner's approval.

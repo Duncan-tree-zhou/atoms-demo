@@ -26,6 +26,7 @@ One role per concern. A cross-cutting change is split into frontend, backend, an
 6. **Deploy only reviewed, merged `main`.** Ops proves the demo actually runs; the PO verifies product acceptance on the deployed demo.
 7. **One shared machine.** Concurrency is scheduled, not hoped for. See `§5`.
 8. **Secrets stay in approved stores.** No credentials in issues, PRs, chat, logs, or the repo.
+9. **Short souls.** Each `bots/*/SOUL.md` stays under 1,000 characters and references the detailed docs here; put details in the repo, not in the soul.
 
 ## 3. GitHub labels
 
