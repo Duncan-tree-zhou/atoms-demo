@@ -1,0 +1,375 @@
+"""Tests for the worker supervisor and its internal HTTP API."""
+
+import json
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from pytest import MonkeyPatch
+
+from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
+from atoms_backend.worker.application import get_app as get_worker_app
+from atoms_backend.worker.supervisor import TurnSupervisor, WorkerTurnError
+
+FAKE_CHILD = Path(__file__).with_name("fake_harness_child.py")
+EXPECTED_ENV_KEYS = {
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "LC_ALL",
+    "DSH_HOME",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_API_KEY",
+}
+PLATFORM_INJECTED_ENV_KEYS = {"__CF_USER_TEXT_ENCODING"}
+
+
+@pytest.fixture
+def worker_settings(monkeypatch: MonkeyPatch) -> None:
+    """Configure non-secret internal settings and dirty parent secrets."""
+    monkeypatch.setattr(settings, "internal_api_base_url", "http://api.internal:8000")
+    monkeypatch.setattr(settings, "worker_token", "worker-env-token")
+    monkeypatch.setattr(settings, "internal_token", "internal-api-token")
+    monkeypatch.setattr(settings, "deepseek_model", "deepseek-v4-flash")
+    monkeypatch.setenv("ATOMS_BACKEND_DEEPSEEK_API_KEY", "real-key-should-not-leak")
+    monkeypatch.setenv("ATOMS_BACKEND_DB_PASS", "db-pass-should-not-leak")
+    monkeypatch.setenv("ATOMS_BACKEND_REDIS_PASS", "redis-pass-should-not-leak")
+
+
+def _make_service(tmp_path: Path) -> WorkspaceService:
+    """Create a workspace service in a temporary data directory."""
+    return WorkspaceService(
+        data_dir=tmp_path / "data",
+        template_dir=DEFAULT_TEMPLATE_DIR,
+    )
+
+
+def _supervisor(
+    service: WorkspaceService,
+    **kwargs: Any,
+) -> TurnSupervisor:
+    """Build a supervisor using the fake Harness child script."""
+    return TurnSupervisor(
+        service,
+        child_command=[sys.executable, str(FAKE_CHILD)],
+        **kwargs,
+    )
+
+
+def _read_meta(workspace: Path) -> dict[str, Any]:
+    """Read the metadata file written by the fake Harness child."""
+    result: dict[str, Any] = json.loads(
+        (workspace / "child-meta.json").read_text(encoding="utf-8"),
+    )
+    return result
+
+
+async def test_supervisor_streams_turn_and_scrubs_child_env(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """The supervisor runs the child with minimal env and workspace cwd."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "hello worker",
+        )
+    ]
+
+    assert frames == [
+        {"type": "delta", "text": "fake-"},
+        {"type": "delta", "text": "hello worker"},
+        {
+            "type": "result",
+            "outcome": "completed",
+            "final_text": "Fake final: hello worker",
+        },
+    ]
+    meta = _read_meta(workspace)
+    env = meta["env"]
+    assert set(env) - PLATFORM_INJECTED_ENV_KEYS == EXPECTED_ENV_KEYS
+    assert env["DSH_HOME"] == str(workspace / ".dsh-home")
+    assert env["HOME"] == str(workspace / ".dsh-home")
+    assert env["TMPDIR"] == str(workspace / ".dsh-home" / "tmp")
+    assert env["XDG_CACHE_HOME"] == str(workspace / ".dsh-home" / ".cache")
+    assert env["DEEPSEEK_BASE_URL"] == "http://api.internal:8000/internal/llm/v1"
+    assert env["DEEPSEEK_API_KEY"] == "worker-env-token"
+    assert meta["cwd"] == str(service.workspaces_root())
+    meta_text = json.dumps(meta)
+    for leaked in (
+        "real-key-should-not-leak",
+        "db-pass-should-not-leak",
+        "redis-pass-should-not-leak",
+        "internal-api-token",
+        "ATOMS_BACKEND_",
+    ):
+        assert leaked not in meta_text
+    assert supervisor.active_count() == 0
+    assert not supervisor.is_session_active(str(session_id))
+
+
+async def test_supervisor_cancels_running_child(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Cancelling an active turn writes the cancel command and ends cancelled."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    turn_id = str(uuid.uuid4())
+
+    stream = await supervisor.start_turn(str(session_id), turn_id, "fake-cancel")
+    iterator = stream.__aiter__()
+    first = await iterator.__anext__()
+    assert first["type"] == "delta"
+    assert await supervisor.cancel(turn_id) is True
+    rest = [frame async for frame in iterator]
+    assert rest[-1] == {"type": "result", "outcome": "cancelled"}
+    assert await supervisor.cancel(turn_id) is False
+    assert await supervisor.cancel(str(uuid.uuid4())) is False
+    assert supervisor.active_count() == 0
+
+
+async def test_supervisor_maps_child_error_result(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """A child error result is passed through with a contract error code."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-error",
+        )
+    ]
+    assert frames == [
+        {"type": "delta", "text": "fake-err "},
+        {
+            "type": "result",
+            "outcome": "error",
+            "code": "model_error",
+            "message": "Fake worker model error",
+        },
+    ]
+    assert supervisor.active_count() == 0
+
+
+async def test_supervisor_validates_and_enforces_limits(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """The supervisor validates ids, workspace existence, and concurrency."""
+    service = _make_service(tmp_path)
+    session_one = uuid.uuid4()
+    session_two = uuid.uuid4()
+    service.create_session_workspace(session_one)
+    service.create_session_workspace(session_two)
+    supervisor = _supervisor(service, max_concurrent_turns=1)
+
+    with pytest.raises(WorkerTurnError) as invalid:
+        await supervisor.start_turn("not-a-uuid", str(uuid.uuid4()), "hello")
+    assert invalid.value.status_code == 400
+    assert invalid.value.code == "invalid_request"
+
+    with pytest.raises(WorkerTurnError) as empty:
+        await supervisor.start_turn(str(session_one), str(uuid.uuid4()), "   ")
+    assert empty.value.status_code == 400
+
+    with pytest.raises(WorkerTurnError) as missing:
+        await supervisor.start_turn(
+            str(uuid.uuid4()),
+            str(uuid.uuid4()),
+            "hello",
+        )
+    assert missing.value.status_code == 404
+    assert missing.value.code == "workspace_not_found"
+
+    turn_id = str(uuid.uuid4())
+    stream = await supervisor.start_turn(
+        str(session_one),
+        turn_id,
+        "fake-cancel",
+    )
+    iterator = stream.__aiter__()
+    await iterator.__anext__()
+
+    with pytest.raises(WorkerTurnError) as duplicate:
+        await supervisor.start_turn(str(session_one), str(uuid.uuid4()), "hello")
+    assert duplicate.value.status_code == 409
+    assert duplicate.value.code == "turn_in_progress"
+
+    with pytest.raises(WorkerTurnError) as busy:
+        await supervisor.start_turn(str(session_two), str(uuid.uuid4()), "hello")
+    assert busy.value.status_code == 409
+    assert busy.value.code == "worker_busy"
+
+    await supervisor.cancel(turn_id)
+    rest = [frame async for frame in iterator]
+    assert rest[-1]["outcome"] == "cancelled"
+
+
+async def test_supervisor_timeout_terminates_child(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """A child exceeding the turn timeout yields a timeout error result."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service, turn_timeout_seconds=0.2)
+
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-hang",
+        )
+    ]
+    assert frames[0]["type"] == "delta"
+    assert frames[-1] == {
+        "type": "result",
+        "outcome": "error",
+        "code": "timeout",
+        "message": "The generation timed out.",
+    }
+    assert supervisor.active_count() == 0
+
+
+async def test_worker_http_api_auth_streaming_and_errors(  # noqa: PLR0915
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """The worker API gates requests, streams NDJSON, and maps errors."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    app = get_worker_app()
+    supervisor = _supervisor(service)
+    app.state.supervisor = supervisor
+    auth = {"Authorization": f"Bearer {settings.internal_token}"}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        health_unauth = await client.get("/internal/worker/health")
+        assert health_unauth.status_code == 401
+        assert health_unauth.json()["error"]["code"] == "unauthorized"
+        health = await client.get("/internal/worker/health", headers=auth)
+        assert health.status_code == 200
+        assert health.json() == {"status": "ok"}
+
+        payload = {
+            "session_id": str(session_id),
+            "turn_id": str(uuid.uuid4()),
+            "prompt": "hello api",
+        }
+        missing_auth = await client.post("/internal/worker/turns", json=payload)
+        assert missing_auth.status_code == 401
+        assert missing_auth.json()["error"]["code"] == "unauthorized"
+
+        wrong_auth = await client.post(
+            "/internal/worker/turns",
+            json=payload,
+            headers={"Authorization": "Bearer wrong"},
+        )
+        assert wrong_auth.status_code == 401
+
+        streamed = await client.post(
+            "/internal/worker/turns",
+            json=payload,
+            headers=auth,
+        )
+        assert streamed.status_code == 200
+        assert streamed.headers["content-type"].startswith(
+            "application/x-ndjson",
+        )
+        lines = [
+            json.loads(line) for line in streamed.text.splitlines() if line.strip()
+        ]
+        assert lines == [
+            {"type": "delta", "text": "fake-"},
+            {"type": "delta", "text": "hello api"},
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": "Fake final: hello api",
+            },
+        ]
+        meta = _read_meta(workspace)
+        assert set(meta["env"]) - PLATFORM_INJECTED_ENV_KEYS == EXPECTED_ENV_KEYS
+        assert "real-key-should-not-leak" not in json.dumps(meta)
+
+        bad_id = await client.post(
+            "/internal/worker/turns",
+            json={"session_id": "bad", "turn_id": "bad", "prompt": "x"},
+            headers=auth,
+        )
+        assert bad_id.status_code == 400
+        assert bad_id.json()["error"]["code"] == "invalid_request"
+
+        unknown = await client.post(
+            "/internal/worker/turns",
+            json={
+                "session_id": str(uuid.uuid4()),
+                "turn_id": str(uuid.uuid4()),
+                "prompt": "x",
+            },
+            headers=auth,
+        )
+        assert unknown.status_code == 404
+        assert unknown.json()["error"]["code"] == "workspace_not_found"
+
+        bad_cancel = await client.post(
+            "/internal/worker/turns/not-a-uuid/cancel",
+            headers=auth,
+        )
+        assert bad_cancel.status_code == 400
+        no_turn = await client.post(
+            f"/internal/worker/turns/{uuid.uuid4()}/cancel",
+            headers=auth,
+        )
+        assert no_turn.status_code == 200
+        assert no_turn.json() == {"cancelled": False}
+
+        cancel_session = uuid.uuid4()
+        service.create_session_workspace(cancel_session)
+        cancel_turn_id = str(uuid.uuid4())
+        stream = await supervisor.start_turn(
+            str(cancel_session),
+            cancel_turn_id,
+            "fake-cancel",
+        )
+        iterator = stream.__aiter__()
+        first = await iterator.__anext__()
+        assert first["type"] == "delta"
+        cancelled = await client.post(
+            f"/internal/worker/turns/{cancel_turn_id}/cancel",
+            headers=auth,
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json() == {"cancelled": True}
+        rest = [frame async for frame in iterator]
+        assert rest[-1]["outcome"] == "cancelled"
+        assert supervisor.active_count() == 0

@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -128,3 +129,20 @@ async def client(
         transport=ASGITransport(fastapi_app), base_url="http://test", timeout=2.0
     ) as ac:
         yield ac
+
+
+@pytest.fixture(autouse=True)
+def isolated_data_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    """
+    Point runtime data at a temporary directory for every test.
+
+    :param tmp_path: pytest temporary directory.
+    :param monkeypatch: pytest monkeypatch fixture.
+    :return: isolated data directory.
+    """
+    data_dir = tmp_path / "atoms-data"
+    monkeypatch.setattr(settings, "data_dir", data_dir)
+    return data_dir

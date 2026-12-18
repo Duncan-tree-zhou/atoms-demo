@@ -1,0 +1,221 @@
+"""Tests for the backend HTTP engine client against a fake worker API."""
+
+import json
+from collections.abc import AsyncIterator
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from httpx import ASGITransport, AsyncClient
+
+from atoms_backend.services.engine import (
+    EngineCancelled,
+    EngineCompleted,
+    EngineDelta,
+    EngineError,
+    EngineEvent,
+    TurnRequest,
+    WorkerTurnEngine,
+)
+
+INTERNAL_TOKEN = "internal-token-for-tests"  # noqa: S105
+
+
+def _script_lines(prompt: str) -> list[dict[str, object]]:
+    """Return the NDJSON frames the fake worker streams for a prompt."""
+    scripts: dict[str, list[dict[str, object]]] = {
+        "completed": [
+            {"type": "delta", "text": "Hel"},
+            {"type": "delta", "text": "lo"},
+            {"type": "result", "outcome": "completed", "final_text": "Hello final"},
+        ],
+        "cancelled": [
+            {"type": "delta", "text": "part"},
+            {"type": "result", "outcome": "cancelled"},
+        ],
+        "error": [
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "model_error",
+                "message": "Model failed.",
+            },
+        ],
+        "bad-code": [
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "not_a_code",
+                "message": "Odd.",
+            },
+        ],
+        "no-result": [{"type": "delta", "text": "only"}],
+    }
+    return scripts.get(prompt, [{"type": "weird"}])
+
+
+def _make_fake_worker() -> tuple[FastAPI, list[dict[str, object]]]:
+    """Create a fake worker app that records calls and streams NDJSON."""
+    app = FastAPI()
+    calls: list[dict[str, object]] = []
+
+    @app.post("/internal/worker/turns", response_model=None)
+    async def start_turn(request: Request) -> Response:
+        body = await request.json()
+        calls.append(
+            {
+                "path": request.url.path,
+                "auth": request.headers.get("authorization"),
+                "body": body,
+            },
+        )
+        if request.headers.get("authorization") != f"Bearer {INTERNAL_TOKEN}":
+            return JSONResponse(
+                status_code=401,
+                content={"error": {"code": "unauthorized"}},
+            )
+
+        async def stream() -> AsyncIterator[bytes]:
+            for line in _script_lines(body["prompt"]):
+                yield (json.dumps(line) + "\n").encode()
+
+        return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+    @app.post("/internal/worker/turns/{turn_id}/cancel")
+    async def cancel_turn(turn_id: str, request: Request) -> dict[str, bool]:
+        calls.append(
+            {
+                "path": request.url.path,
+                "auth": request.headers.get("authorization"),
+                "turn_id": turn_id,
+            },
+        )
+        return {"cancelled": True}
+
+    return app, calls
+
+
+async def _collect(engine: WorkerTurnEngine, request: TurnRequest) -> list[EngineEvent]:
+    """Collect all engine events for one turn."""
+    return [event async for event in engine.run_turn(request)]
+
+
+async def test_worker_engine_streams_completed_turn_and_auth_header() -> None:
+    """The engine sends the internal token and maps NDJSON to events."""
+    app, calls = _make_fake_worker()
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        engine = WorkerTurnEngine(
+            base_url="http://worker.test",
+            token=INTERNAL_TOKEN,
+            http_client=client,
+        )
+        events = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t1", prompt="completed"),
+        )
+        assert events == [
+            EngineDelta("Hel"),
+            EngineDelta("lo"),
+            EngineCompleted("Hello final"),
+        ]
+        assert calls[0]["path"] == "/internal/worker/turns"
+        assert calls[0]["auth"] == f"Bearer {INTERNAL_TOKEN}"
+        assert calls[0]["body"] == {
+            "session_id": "s1",
+            "turn_id": "t1",
+            "prompt": "completed",
+        }
+
+        cancelled = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t2", prompt="cancelled"),
+        )
+        assert cancelled == [EngineDelta("part"), EngineCancelled()]
+
+        errored = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t3", prompt="error"),
+        )
+        assert errored == [EngineError("model_error", "Model failed.")]
+
+        bad_code = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t4", prompt="bad-code"),
+        )
+        assert bad_code == [EngineError("internal_error", "Odd.")]
+
+        missing = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t5", prompt="no-result"),
+        )
+        assert missing[0] == EngineDelta("only")
+        assert isinstance(missing[1], EngineError)
+        assert missing[1].code == "internal_error"
+
+        unknown = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t6", prompt="weird"),
+        )
+        assert len(unknown) == 1
+        assert isinstance(unknown[0], EngineError)
+
+        await engine.cancel("t1")
+        assert calls[-1]["path"] == "/internal/worker/turns/t1/cancel"
+        assert calls[-1]["auth"] == f"Bearer {INTERNAL_TOKEN}"
+
+
+async def test_worker_engine_handles_non_200_and_transport_errors() -> None:
+    """Non-200 responses and transport failures map to internal_error."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/worker/turns":
+            return httpx.Response(
+                503,
+                content=b'{"error":{"code":"worker_busy","message":"Busy"}}',
+            )
+        raise httpx.ConnectError("worker down detail")
+
+    async with AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="http://worker.test",
+    ) as client:
+        engine = WorkerTurnEngine(
+            base_url="http://worker.test",
+            token=INTERNAL_TOKEN,
+            http_client=client,
+        )
+        rejected = await _collect(
+            engine,
+            TurnRequest(session_id="s", turn_id="t", prompt="x"),
+        )
+        assert len(rejected) == 1
+        assert isinstance(rejected[0], EngineError)
+        assert rejected[0].code == "internal_error"
+        assert "Busy" not in rejected[0].message
+
+        # Cancel swallows transport failures.
+        await engine.cancel("t")
+
+    async def failing_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("worker down detail")
+
+    async with AsyncClient(
+        transport=httpx.MockTransport(failing_handler),
+        base_url="http://worker.test",
+    ) as client:
+        engine = WorkerTurnEngine(
+            base_url="http://worker.test",
+            token=INTERNAL_TOKEN,
+            http_client=client,
+        )
+        failed = await _collect(
+            engine,
+            TurnRequest(session_id="s", turn_id="t", prompt="x"),
+        )
+        assert len(failed) == 1
+        assert isinstance(failed[0], EngineError)
+        assert failed[0].code == "internal_error"
+        assert "worker down detail" not in failed[0].message
