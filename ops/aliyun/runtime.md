@@ -91,7 +91,7 @@ Never store secrets under `data/`. Never mount `data/published` or `.env` into t
 
 ## Server `.env`
 
-The real file lives only at `/opt/atoms-demo/.env` (mode 600, root-owned). Variable names are documented in [`ops/.env.example`](../.env.example); the server fills in real values. Compose loads it with `--env-file /opt/atoms-demo/.env`; the backend API and migrator read it through `env_file`. The worker does not read `.env`.
+The real file lives only at `/opt/atoms-demo/.env` (mode 600, root-owned). Variable names are documented in [`ops/.env.example`](../.env.example); the server fills in real values. Compose loads it with `--env-file /opt/atoms-demo/.env`; the backend API reads it through `env_file` (path defaults to `/opt/atoms-demo/.env`, override with `ATOMS_DEMO_ENV_FILE` for a local full-stack run); the migrator gets only explicit DB settings; the worker does not read `.env`.
 
 Required server values: `ATOMS_DOMAIN`, `ATOMS_DEMO_DATA_DIR`, `ATOMS_BACKEND_DB_USER/PASS/BASE`, `ATOMS_BACKEND_REDIS_PASS`, `ATOMS_BACKEND_DEEPSEEK_API_KEY`, `ATOMS_BACKEND_DEEPSEEK_MODEL`, `ATOMS_BACKEND_PUBLIC_ORIGIN`, `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` (default `3`), `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS`, `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS`, `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES`, `ATOMS_BACKEND_TEMPLATE_DIR=/app/templates/site-starter`, and the two internal tokens: `ATOMS_BACKEND_INTERNAL_TOKEN` (backend↔worker API) and `ATOMS_BACKEND_WORKER_TOKEN` (worker→model gateway). Verified against DeepSeek `GET /models` on 2026-12-18: available model ids are `deepseek-flash` (cheap default) and `deepseek-v4-pro`.
 
@@ -100,13 +100,29 @@ Generate DB, Redis, internal, and worker tokens on the server with `openssl rand
 ### DeepSeek token transfer procedure (owner instruction)
 
 1. Locate the token locally without echoing it: in this machine's `~/.dsh/.credentials.yaml` the API key is under `refs.DEEPSEEK_API_KEY` (a `sk-...` value). Never `cat` the file or print the value.
-2. Build the server `.env` locally in a mode-600 temp file under the user's private temp directory (outside the repo), reading the token programmatically, then upload it with `workbench upload`:
+2. Build the server `.env` locally in a mode-600 temp file under the user's private temp directory (outside the repo), reading the token programmatically and writing it directly into the file (never to stdout), then upload it with `workbench upload`:
    ```bash
    umask 077
    TMP_ENV=$(mktemp /tmp/atoms-env.XXXXXX)
-   # write non-secret values + openssl-generated tokens, then append the token read
-   # from ~/.dsh/.credentials.yaml without printing it:
-   #   ruby -ryaml -e 'puts YAML.load_file(File.expand_path("~/.dsh/.credentials.yaml"))["refs"]["DEEPSEEK_API_KEY"]'
+   {
+     printf 'ATOMS_DOMAIN=atoms.treezh.com\n'
+     printf 'ATOMS_DEMO_DATA_DIR=/opt/atoms-demo/data\n'
+     printf 'ATOMS_BACKEND_DB_USER=atoms\n'
+     printf 'ATOMS_BACKEND_DB_BASE=atoms\n'
+     printf 'ATOMS_BACKEND_DB_PASS=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_REDIS_PASS=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_INTERNAL_TOKEN=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_WORKER_TOKEN=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_PUBLIC_ORIGIN=https://atoms.treezh.com\n'
+     printf 'ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-flash\n'
+     printf 'ATOMS_BACKEND_TEMPLATE_DIR=/app/templates/site-starter\n'
+   } > "$TMP_ENV"
+   # Append the real key directly from the local credentials file; no stdout.
+   ruby -ryaml -e '
+     key = YAML.load_file(File.expand_path("~/.dsh/.credentials.yaml"))["refs"]["DEEPSEEK_API_KEY"]
+     abort("missing DEEPSEEK_API_KEY") if key.nil? || key.empty?
+     File.open(ARGV[0], "a", 0600) { |f| f.puts "ATOMS_BACKEND_DEEPSEEK_API_KEY=#{key}" }
+   ' "$TMP_ENV"
    workbench upload "$TMP_ENV" /opt/atoms-demo/.env.incoming -i "$INSTANCE_ID" -r "$REGION_ID" --force
    rm -f "$TMP_ENV"
    workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
