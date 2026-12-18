@@ -2,6 +2,7 @@ from fastapi import FastAPI
 
 from atoms_backend.errors import register_exception_handlers
 from atoms_backend.services.engine import WorkerTurnEngine
+from atoms_backend.services.publish import PublishCoordinator, WorkerPublishClient
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
@@ -38,6 +39,14 @@ def get_app() -> FastAPI:
         hub=app.state.session_hub,
         workspace_service=app.state.workspace_service,
         get_engine=lambda: app.state.turn_engine,
+        get_session_factory=lambda: app.state.db_session_factory,
+    )
+    app.state.publish_client = WorkerPublishClient()
+    app.state.publish_coordinator = PublishCoordinator(
+        hub=app.state.session_hub,
+        workspace_service=app.state.workspace_service,
+        turn_coordinator=app.state.turn_coordinator,
+        get_publish_client=lambda: app.state.publish_client,
         get_session_factory=lambda: app.state.db_session_factory,
     )
 
