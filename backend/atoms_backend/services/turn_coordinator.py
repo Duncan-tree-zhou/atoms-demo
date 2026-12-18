@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,12 +25,23 @@ from atoms_backend.db.models.session_model import (
     TitleSource,
 )
 from atoms_backend.errors import ErrorCode
+from atoms_backend.services.activity_sanitize import (
+    ActivitySanitizer,
+    build_path_rules,
+    clean_secrets,
+    valid_step,
+)
 from atoms_backend.services.engine import (
     ALLOWED_ENGINE_ERROR_CODES,
+    EngineActivity,
     EngineCancelled,
     EngineCompleted,
     EngineDelta,
     EngineError,
+    EngineThinkingDelta,
+    EngineThinkingEnd,
+    EngineToolCall,
+    EngineToolResult,
     TurnEngine,
     TurnRequest,
 )
@@ -709,10 +721,11 @@ class TurnCoordinator:
             prompt=turn.prompt,
         )
         raw = _RawEngineResult()
+        sanitizer = self._activity_sanitizer(turn)
         try:
             async with asyncio.timeout(settings.turn_timeout_seconds):
                 async for event in engine.run_turn(request):
-                    await self._handle_engine_event(turn, raw, event)
+                    await self._handle_engine_event(turn, raw, event, sanitizer)
         except TimeoutError:
             raw.timed_out = True
             await self._safe_cancel(engine, turn.turn_id)
@@ -727,13 +740,38 @@ class TurnCoordinator:
             )
         return self._normalize_outcome(raw, turn)
 
+    def _activity_sanitizer(self, turn: ActiveTurn) -> ActivitySanitizer:
+        """Build defense-in-depth sanitizer for one turn's public activity frames."""
+        workspace_path: Path | None = None
+        with contextlib.suppress(Exception):
+            workspace_path = self._workspace.workspace_path(
+                uuid.UUID(turn.session_id),
+            )
+        return ActivitySanitizer(
+            secrets=clean_secrets(
+                (
+                    settings.deepseek_api_key,
+                    settings.worker_token,
+                    settings.internal_token,
+                    settings.db_pass,
+                    settings.redis_pass,
+                ),
+            ),
+            path_rules=build_path_rules(
+                workspace_path=workspace_path,
+                session_id=turn.session_id,
+                data_dir=self._workspace.data_dir,
+            ),
+        )
+
     async def _handle_engine_event(
         self,
         turn: ActiveTurn,
         raw: _RawEngineResult,
         event: object,
+        sanitizer: ActivitySanitizer,
     ) -> None:
-        """Broadcast deltas and record terminal engine signals."""
+        """Broadcast deltas/activity and record terminal engine signals."""
         if isinstance(event, EngineDelta):
             if event.text:
                 await self._hub.broadcast(
@@ -744,12 +782,133 @@ class TurnCoordinator:
                         "text": event.text,
                     },
                 )
-        elif isinstance(event, EngineCompleted):
+            return
+        if isinstance(
+            event,
+            (
+                EngineThinkingDelta,
+                EngineThinkingEnd,
+                EngineToolCall,
+                EngineToolResult,
+            ),
+        ):
+            await self._handle_activity_event(turn, event, sanitizer)
+            return
+        if isinstance(event, EngineCompleted):
             raw.completed = event
         elif isinstance(event, EngineCancelled):
             raw.cancelled = True
         elif isinstance(event, EngineError):
             raw.error = event
+
+    async def _handle_activity_event(
+        self,
+        turn: ActiveTurn,
+        event: EngineActivity,
+        sanitizer: ActivitySanitizer,
+    ) -> None:
+        """Broadcast one engine activity event as its frozen public frame(s)."""
+        if isinstance(event, EngineThinkingDelta):
+            await self._broadcast_thinking_delta(turn, event, sanitizer)
+        elif isinstance(event, EngineThinkingEnd):
+            if valid_step(event.step) is not None:
+                await self._hub.broadcast(
+                    turn.session_id,
+                    {
+                        "type": "thinking_end",
+                        "turn_id": turn.turn_id,
+                        "step": event.step,
+                    },
+                )
+        elif isinstance(event, EngineToolCall):
+            await self._broadcast_tool_call(turn, event, sanitizer)
+        elif isinstance(event, EngineToolResult):
+            await self._broadcast_tool_result(turn, event, sanitizer)
+
+    async def _broadcast_thinking_delta(
+        self,
+        turn: ActiveTurn,
+        event: EngineThinkingDelta,
+        sanitizer: ActivitySanitizer,
+    ) -> None:
+        """Broadcast bounded sanitized thinking delta frames in order."""
+        step = valid_step(event.step)
+        if step is None or not isinstance(event.text, str):
+            return
+        for text in sanitizer.thinking_frames(event.text):
+            await self._hub.broadcast(
+                turn.session_id,
+                {
+                    "type": "thinking_delta",
+                    "turn_id": turn.turn_id,
+                    "step": step,
+                    "text": text,
+                },
+            )
+
+    async def _broadcast_tool_call(
+        self,
+        turn: ActiveTurn,
+        event: EngineToolCall,
+        sanitizer: ActivitySanitizer,
+    ) -> None:
+        """Broadcast one sanitized bounded tool_call frame."""
+        step = valid_step(event.step)
+        if (
+            step is None
+            or not isinstance(event.call_id, str)
+            or not isinstance(event.name, str)
+            or not isinstance(event.arguments, str)
+        ):
+            return
+        call_id = sanitizer.call_id(event.call_id)
+        if not call_id:
+            return
+        name = sanitizer.tool_name(event.name) or "unknown"
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "tool_call",
+                "turn_id": turn.turn_id,
+                "step": step,
+                "call_id": call_id,
+                "name": name,
+                "arguments": sanitizer.tool_arguments(event.arguments),
+            },
+        )
+
+    async def _broadcast_tool_result(
+        self,
+        turn: ActiveTurn,
+        event: EngineToolResult,
+        sanitizer: ActivitySanitizer,
+    ) -> None:
+        """Broadcast one sanitized bounded tool_result frame."""
+        step = valid_step(event.step)
+        if (
+            step is None
+            or not isinstance(event.call_id, str)
+            or not isinstance(event.name, str)
+            or not isinstance(event.is_error, bool)
+            or not isinstance(event.summary, str)
+        ):
+            return
+        call_id = sanitizer.call_id(event.call_id)
+        if not call_id:
+            return
+        name = sanitizer.tool_name(event.name) or "unknown"
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "tool_result",
+                "turn_id": turn.turn_id,
+                "step": step,
+                "call_id": call_id,
+                "name": name,
+                "is_error": event.is_error,
+                "summary": sanitizer.tool_summary(event.summary),
+            },
+        )
 
     def _normalize_outcome(
         self,

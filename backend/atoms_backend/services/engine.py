@@ -1,13 +1,14 @@
 """Generation engine interface and the internal worker HTTP client engine."""
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
 
 from atoms_backend.errors import ErrorCode
+from atoms_backend.services.activity_sanitize import valid_step
 from atoms_backend.settings import settings
 
 ALLOWED_ENGINE_ERROR_CODES = frozenset(
@@ -32,6 +33,42 @@ class EngineDelta:
 
 
 @dataclass(slots=True)
+class EngineThinkingDelta:
+    """A transient streamed reasoning text chunk for one Harness step."""
+
+    step: int
+    text: str
+
+
+@dataclass(slots=True)
+class EngineThinkingEnd:
+    """Marks the end of a step's reasoning segment."""
+
+    step: int
+
+
+@dataclass(slots=True)
+class EngineToolCall:
+    """A transient tool dispatch for one Harness step."""
+
+    step: int
+    call_id: str
+    name: str
+    arguments: str
+
+
+@dataclass(slots=True)
+class EngineToolResult:
+    """A transient tool settlement paired by call_id with an earlier call."""
+
+    step: int
+    call_id: str
+    name: str
+    is_error: bool
+    summary: str
+
+
+@dataclass(slots=True)
 class EngineCompleted:
     """The turn completed with authoritative final assistant text."""
 
@@ -51,7 +88,20 @@ class EngineError:
     message: str
 
 
-EngineEvent = EngineDelta | EngineCompleted | EngineCancelled | EngineError
+EngineActivity = (
+    EngineThinkingDelta | EngineThinkingEnd | EngineToolCall | EngineToolResult
+)
+EngineEvent = (
+    EngineDelta | EngineActivity | EngineCompleted | EngineCancelled | EngineError
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SkippedLine:
+    """Marker for a malformed recognized activity line that is ignored."""
+
+
+_SKIPPED_LINE = _SkippedLine()
 
 
 class TurnEngine(Protocol):
@@ -153,6 +203,8 @@ class WorkerTurnEngine:
             if not line.strip():
                 continue
             event = self._parse_line(line)
+            if isinstance(event, _SkippedLine):
+                continue
             if event is None:
                 yield EngineError(
                     ErrorCode.INTERNAL_ERROR.value,
@@ -160,7 +212,7 @@ class WorkerTurnEngine:
                 )
                 return
             yield event
-            if not isinstance(event, EngineDelta):
+            if isinstance(event, (EngineCompleted, EngineCancelled, EngineError)):
                 return
         yield EngineError(
             ErrorCode.INTERNAL_ERROR.value,
@@ -183,8 +235,13 @@ class WorkerTurnEngine:
                 await client.aclose()
 
     @staticmethod
-    def _parse_line(line: str) -> EngineEvent | None:
-        """Parse one worker NDJSON line into an engine event."""
+    def _parse_line(line: str) -> EngineEvent | _SkippedLine | None:
+        """Parse one worker NDJSON line into an engine event.
+
+        Malformed recognized activity lines return ``_SKIPPED_LINE`` so they
+        are tolerated without failing the turn. Unknown frame types and
+        malformed delta/result lines still return ``None`` (invalid response).
+        """
         try:
             data = json.loads(line)
         except json.JSONDecodeError:
@@ -195,9 +252,97 @@ class WorkerTurnEngine:
         if frame_type == "delta":
             text = data.get("text")
             return EngineDelta(text) if isinstance(text, str) and text else None
-        if frame_type != "result":
-            return None
-        return WorkerTurnEngine._parse_result(data)
+        activity_parsers: dict[
+            str,
+            Callable[[dict[str, object]], EngineEvent | _SkippedLine],
+        ] = {
+            "thinking_delta": WorkerTurnEngine._parse_thinking_delta,
+            "thinking_end": WorkerTurnEngine._parse_thinking_end,
+            "tool_call": WorkerTurnEngine._parse_tool_call,
+            "tool_result": WorkerTurnEngine._parse_tool_result,
+        }
+        parser = (
+            activity_parsers.get(frame_type) if isinstance(frame_type, str) else None
+        )
+        if parser is not None:
+            return parser(data)
+        if frame_type == "result":
+            return WorkerTurnEngine._parse_result(data)
+        return None
+
+    @staticmethod
+    def _parse_thinking_delta(
+        data: dict[str, object],
+    ) -> EngineThinkingDelta | _SkippedLine:
+        """Parse one thinking_delta line strictly, skipping malformed lines."""
+        step = valid_step(data.get("step"))
+        text = data.get("text")
+        if step is None or not isinstance(text, str) or not text:
+            return _SKIPPED_LINE
+        return EngineThinkingDelta(step=step, text=text)
+
+    @staticmethod
+    def _parse_thinking_end(
+        data: dict[str, object],
+    ) -> EngineThinkingEnd | _SkippedLine:
+        """Parse one thinking_end line strictly, skipping malformed lines."""
+        step = valid_step(data.get("step"))
+        if step is None:
+            return _SKIPPED_LINE
+        return EngineThinkingEnd(step=step)
+
+    @staticmethod
+    def _parse_tool_call(
+        data: dict[str, object],
+    ) -> EngineToolCall | _SkippedLine:
+        """Parse one tool_call line strictly, skipping malformed lines."""
+        step = valid_step(data.get("step"))
+        call_id = data.get("call_id")
+        name = data.get("name")
+        arguments = data.get("arguments")
+        if (
+            step is None
+            or not isinstance(call_id, str)
+            or not call_id.strip()
+            or not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(arguments, str)
+        ):
+            return _SKIPPED_LINE
+        return EngineToolCall(
+            step=step,
+            call_id=call_id,
+            name=name,
+            arguments=arguments,
+        )
+
+    @staticmethod
+    def _parse_tool_result(
+        data: dict[str, object],
+    ) -> EngineToolResult | _SkippedLine:
+        """Parse one tool_result line strictly, skipping malformed lines."""
+        step = valid_step(data.get("step"))
+        call_id = data.get("call_id")
+        name = data.get("name")
+        is_error = data.get("is_error")
+        summary = data.get("summary")
+        if (
+            step is None
+            or not isinstance(call_id, str)
+            or not call_id.strip()
+            or not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(is_error, bool)
+            or not isinstance(summary, str)
+        ):
+            return _SKIPPED_LINE
+        return EngineToolResult(
+            step=step,
+            call_id=call_id,
+            name=name,
+            is_error=is_error,
+            summary=summary,
+        )
 
     @staticmethod
     def _parse_result(data: dict[str, object]) -> EngineEvent | None:

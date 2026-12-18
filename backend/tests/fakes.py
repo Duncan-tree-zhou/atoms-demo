@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import threading
 from collections.abc import AsyncIterator, Callable
 
@@ -11,7 +12,18 @@ from atoms_backend.services.engine import (
     EngineDelta,
     EngineError,
     EngineEvent,
+    EngineThinkingDelta,
+    EngineThinkingEnd,
+    EngineToolCall,
+    EngineToolResult,
     TurnRequest,
+)
+from atoms_backend.settings import settings
+
+ACTIVITY_BACKEND_SECRETS = (
+    "deepseek-secret-value-xyz",
+    "worker-token-secret-xyz",
+    "internal-token-secret-xyz",
 )
 
 
@@ -76,7 +88,7 @@ class FakeEngine:
         started = self._register_turn(request, release_event, cancel_event)
         started.set()
         async for event in self._select_script(
-            request.prompt,
+            request,
             release_event,
             cancel_event,
         ):
@@ -101,22 +113,28 @@ class FakeEngine:
 
     def _select_script(
         self,
-        prompt: str,
+        request: TurnRequest,
         release_event: asyncio.Event,
         cancel_event: asyncio.Event,
     ) -> AsyncIterator[EngineEvent]:
         """Select the script generator for a prompt."""
+        prompt = request.prompt
         exact: dict[str, Callable[[], AsyncIterator[EngineEvent]]] = {
             "hello": self._script_hello,
             "final-only": lambda: self._script_completed("Authoritative final"),
             "empty": self._script_empty,
             "whitespace": lambda: self._script_completed("   \n"),
             "slow": self._script_slow,
+            "activity": self._script_activity,
+            "activity-error": self._script_activity_error,
+            "activity-secret": lambda: self._script_activity_secret(request),
         }
         if prompt in exact:
             return exact[prompt]()
         if prompt.startswith("error:"):
             return self._script_error(prompt)
+        if prompt == "gate-activity":
+            return self._script_gate_activity(release_event, cancel_event)
         if prompt.startswith("gate-"):
             return self._script_gate(prompt, release_event, cancel_event)
         return self._script_default(prompt)
@@ -182,6 +200,96 @@ class FakeEngine:
         yield EngineDelta("slow ")
         await asyncio.sleep(30)
         yield EngineCompleted("late")
+
+    async def _script_activity(self) -> AsyncIterator[EngineEvent]:
+        """Emit ordered thinking/tool activity then final assistant text."""
+        yield EngineThinkingDelta(1, "plan ")
+        yield EngineThinkingDelta(1, "more")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(
+            1,
+            "toolu_1",
+            "read",
+            '{"file_path": "requirements.md"}',
+        )
+        yield EngineToolResult(
+            1,
+            "toolu_1",
+            "read",
+            False,
+            "requirements text",
+        )
+        yield EngineDelta("Answer ")
+        yield EngineCompleted("Answer text")
+
+    async def _script_activity_error(self) -> AsyncIterator[EngineEvent]:
+        """Emit activity then a terminal error outcome."""
+        yield EngineThinkingDelta(1, "hmm")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(1, "toolu_e", "bash", "{}")
+        yield EngineToolResult(1, "toolu_e", "bash", True, "boom")
+        yield EngineError("model_error", "Activity failed.")
+
+    async def _script_activity_secret(
+        self, request: TurnRequest
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit activity containing server secrets, paths, and long text."""
+        workspace_path = settings.data_dir / "workspaces" / request.session_id
+        secret_text = " ".join(ACTIVITY_BACKEND_SECRETS)
+        long_thinking = "T" * 3990 + " " + secret_text + " TAIL"
+        arguments = json.dumps(
+            {
+                "file_path": f"{workspace_path}/app/src/main.tsx",
+                "env": f"DEEPSEEK_API_KEY={ACTIVITY_BACKEND_SECRETS[0]}",
+                "secret": secret_text,
+                "pad": "A" * 4200,
+            },
+        )
+        summary = (
+            f"read {workspace_path}/app/src/main.tsx and "
+            f"/opt/atoms-demo/.env {secret_text} " + "B" * 1200
+        )
+        yield EngineThinkingDelta(1, long_thinking)
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(1, "toolu_secret", "read", arguments)
+        yield EngineToolResult(1, "toolu_secret", "read", True, summary)
+        yield EngineCompleted("Done")
+
+    async def _script_gate_activity(
+        self,
+        release_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit activity then block until released or cancelled."""
+        yield EngineDelta("working ")
+        yield EngineThinkingDelta(1, "thinking about it")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(1, "toolu_gate", "read", "{}")
+        yield EngineToolResult(1, "toolu_gate", "read", False, "ok")
+        if cancel_event.is_set():
+            yield EngineCancelled()
+            return
+        release_task = asyncio.create_task(release_event.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            await asyncio.wait(
+                {release_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (release_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                release_task,
+                cancel_task,
+                return_exceptions=True,
+            )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+        else:
+            yield EngineDelta("done")
+            yield EngineCompleted("Released: gate-activity")
 
     async def _script_default(self, prompt: str) -> AsyncIterator[EngineEvent]:
         """Echo the prompt in a completed outcome."""

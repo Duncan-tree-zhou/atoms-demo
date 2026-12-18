@@ -14,6 +14,10 @@ from atoms_backend.services.engine import (
     EngineDelta,
     EngineError,
     EngineEvent,
+    EngineThinkingDelta,
+    EngineThinkingEnd,
+    EngineToolCall,
+    EngineToolResult,
     TurnRequest,
     WorkerTurnEngine,
 )
@@ -50,6 +54,89 @@ def _script_lines(prompt: str) -> list[dict[str, object]]:
             },
         ],
         "no-result": [{"type": "delta", "text": "only"}],
+        "activity": [
+            {"type": "thinking_delta", "step": 1, "text": "plan "},
+            {"type": "thinking_delta", "step": 1, "text": "more"},
+            {"type": "thinking_end", "step": 1},
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "arguments": '{"file_path": "requirements.md"}',
+            },
+            {
+                "type": "tool_result",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "is_error": False,
+                "summary": "requirements text",
+            },
+            {"type": "delta", "text": "Answer"},
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": "Answer",
+            },
+        ],
+        "activity-malformed": [
+            {"type": "thinking_delta", "step": True, "text": "bool-step"},
+            {"type": "thinking_delta", "step": "1", "text": "string-step"},
+            {"type": "thinking_delta", "step": 1},
+            {"type": "thinking_delta", "step": 1, "text": ""},
+            {"type": "thinking_end", "step": False},
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "",
+                "name": "read",
+                "arguments": "{}",
+            },
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "",
+                "arguments": "{}",
+            },
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "arguments": 5,
+            },
+            {
+                "type": "tool_result",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "is_error": "false",
+                "summary": "bad",
+            },
+            {"type": "thinking_delta", "step": 2, "text": "ok"},
+            {"type": "thinking_end", "step": 2},
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": "Recovered",
+            },
+        ],
+        "activity-no-result": [
+            {"type": "thinking_delta", "step": 1, "text": "only"},
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "t1",
+                "name": "x",
+                "arguments": "{}",
+            },
+        ],
+        "activity-then-weird": [
+            {"type": "thinking_delta", "step": 1, "text": "plan"},
+            {"type": "weird"},
+        ],
     }
     return scripts.get(prompt, [{"type": "weird"}])
 
@@ -219,3 +306,66 @@ async def test_worker_engine_handles_non_200_and_transport_errors() -> None:
         assert isinstance(failed[0], EngineError)
         assert failed[0].code == "internal_error"
         assert "worker down detail" not in failed[0].message
+
+
+async def test_worker_engine_parses_activity_and_skips_malformed_lines() -> None:
+    """Engine parses activity lines, keeps streaming, and skips malformed ones."""
+    app, _calls = _make_fake_worker()
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        engine = WorkerTurnEngine(
+            base_url="http://worker.test",
+            token=INTERNAL_TOKEN,
+            http_client=client,
+        )
+        activity = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t1", prompt="activity"),
+        )
+        assert activity == [
+            EngineThinkingDelta(1, "plan "),
+            EngineThinkingDelta(1, "more"),
+            EngineThinkingEnd(1),
+            EngineToolCall(
+                1,
+                "toolu_1",
+                "read",
+                '{"file_path": "requirements.md"}',
+            ),
+            EngineToolResult(1, "toolu_1", "read", False, "requirements text"),
+            EngineDelta("Answer"),
+            EngineCompleted("Answer"),
+        ]
+
+        malformed = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t2", prompt="activity-malformed"),
+        )
+        assert malformed == [
+            EngineThinkingDelta(2, "ok"),
+            EngineThinkingEnd(2),
+            EngineCompleted("Recovered"),
+        ]
+
+        no_result = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t3", prompt="activity-no-result"),
+        )
+        assert no_result[0] == EngineThinkingDelta(1, "only")
+        assert no_result[1] == EngineToolCall(1, "t1", "x", "{}")
+        assert isinstance(no_result[2], EngineError)
+        assert no_result[2].code == "internal_error"
+        assert no_result[2].message == (
+            "The generation worker ended the turn without a result."
+        )
+
+        weird = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t4", prompt="activity-then-weird"),
+        )
+        assert weird[0] == EngineThinkingDelta(1, "plan")
+        assert len(weird) == 2
+        assert isinstance(weird[1], EngineError)
+        assert weird[1].code == "internal_error"
