@@ -4,6 +4,7 @@ A working demo of an Atoms-style AI app builder: React console + Python/FastAPI 
 
 ## Start here
 
+- [Agent guide (AGENTS.md)](AGENTS.md) — root agent guide: project conventions (公约) + simple project usage guide (攻略); the detailed docs below remain authoritative.
 - [Bot team workflow](docs/BOT_TEAM_WORKFLOW.md) — roles, labels, issue/PR lifecycle, shared-machine concurrency rules, review severity, QA, and deployment gates.
 - [Architecture baseline](docs/ARCHITECTURE.md) — frontend/backend stack, repository layout, DeepSeek integration, single-machine constraints.
 - [API contract](docs/API_CONTRACT.md) — contract-first interface between frontend and backend, owned by the Product Owner.
