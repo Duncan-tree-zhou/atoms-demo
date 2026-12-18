@@ -305,9 +305,15 @@ The internal API is intentionally not part of the public frontend contract.
   supervisor temporarily reclaims workspace ownership with `CHOWN` (top-down)
   to open the log, write `publish.json`, and copy `dist/` to staging, then
   hands it back to the session uid (bottom-up) before spawning/canceling/
-  returning. Handoff `chmod`s the workspace `0700` **before** chowning it to the
-  session uid (a capability-restricted root supervisor without `CAP_FOWNER`
-  cannot chmod a directory owned by the session uid); verify ordering with the
+  returning. Before handoff it validates `app/` while the supervisor still owns
+  the workspace (real directory containing `package.json`, `pnpm-lock.yaml`,
+  `index.html`), and after the build it reclaims the workspace before reading
+  `app/dist/` into staging; finalize/restore likewise reclaim before touching
+  `publish.json`, so the supervisor never traverses the session-owned `0700`
+  workspace without `CAP_DAC_OVERRIDE`. Handoff `chmod`s the workspace `0700`
+  **before** chowning it to the session uid (a capability-restricted root
+  supervisor without `CAP_FOWNER` cannot chmod a directory owned by the session
+  uid); verify ordering with the
   capability-model root tests. The worker still needs only
   `SETUID`/`SETGID`/`CHOWN`/`KILL`, not `DAC_OVERRIDE`. Staging copy, cleanup,
   and dist validation run off the event loop via worker threads (`asyncio.

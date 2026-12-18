@@ -54,6 +54,7 @@ PUBLISH_DIST_MAX_BYTES = 100 * 1024 * 1024
 PUBLISH_DIST_MAX_FILES = 2000
 PUBLISH_JSON_MAX_BYTES = 1024 * 1024
 PUBLISH_BACKUP_DIRNAME = ".publish-backups"
+APP_REQUIRED_FILENAMES = ("package.json", "pnpm-lock.yaml", "index.html")
 VERSION_PATTERN = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 LOG_TOKEN_BYTES = 3
 READ_CHUNK_SIZE = 65_536
@@ -364,6 +365,17 @@ class PublishSupervisor:
                     "Publish failed: the build was cancelled (see logs).",
                     log_name,
                 )
+            # Validate app/ while the supervisor still owns and can traverse
+            # the workspace: after handoff the 0700 session-owned workspace is
+            # unreadable to a root supervisor without CAP_DAC_OVERRIDE.
+            invalid_app = self._validate_app_dir(
+                workspace / APP_DIRNAME,
+                log_handle,
+                metadata.session_id,
+                log_name,
+            )
+            if invalid_app is not None:
+                return invalid_app
             await asyncio.to_thread(
                 handoff_workspace_to_session,
                 context,
@@ -407,13 +419,6 @@ class PublishSupervisor:
     ) -> dict[str, Any]:
         """Spawn the build script, wait for it, and stage a successful dist."""
         app_path = workspace / APP_DIRNAME
-        missing = self._validate_app_dir(
-            app_path,
-            log_handle,
-            metadata.session_id,
-        )
-        if missing is not None:
-            return missing
         try:
             process = await self._spawn_build(context, app_path, build_home)
         except _PublishSetupError as exc:
@@ -558,24 +563,33 @@ class PublishSupervisor:
         app_path: Path,
         log_handle: BinaryIO,
         session_id: str,
+        log_name: str,
     ) -> dict[str, Any] | None:
-        """Verify the session app directory exists before spawning the build."""
+        """Verify app/ and its starter files before the untrusted build spawns."""
         try:
             app_stat = app_path.lstat()
         except OSError:
             app_stat = None
-        if (
+        invalid = (
             app_stat is None
             or not stat.S_ISDIR(app_stat.st_mode)
             or app_path.is_symlink()
-        ):
+        )
+        if not invalid:
+            invalid = not all(
+                PublishSupervisor._is_real_file(app_path / name)
+                for name in APP_REQUIRED_FILENAMES
+            )
+        if invalid:
             with contextlib.suppress(OSError):
                 log_handle.write(b"app directory is missing or invalid\n")
                 log_handle.flush()
             return _failure(
                 session_id,
                 "build_error",
-                "Publish failed: the site app directory is missing (see logs).",
+                "Publish failed: the site app directory is missing or invalid "
+                "(see logs).",
+                log_name,
             )
         return None
 
