@@ -7,7 +7,6 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.publish_storage import (
-    PublishedSwap,
     PublishStorageError,
     cleanup_staging_path,
     commit_published_swap,
@@ -38,6 +36,9 @@ FINALIZE_TIMEOUT_SECONDS = 30.0
 CANCEL_TIMEOUT_SECONDS = 5.0
 ERROR_SUMMARY_MAX_LENGTH = 500
 SHUTDOWN_CANCEL_WAIT_SECONDS = 5.0
+RESTORE_TIMEOUT_SECONDS = 10.0
+FAILURE_PERSIST_ATTEMPTS = 3
+FAILURE_PERSIST_BACKOFF_SECONDS = 0.05
 VALID_VERSION_FORMAT = "%Y%m%dT%H%M%SZ"
 
 
@@ -70,12 +71,13 @@ class PublishMetadata:
 
 @dataclass(slots=True)
 class PublishBuildOutcome:
-    """Result of a worker build or finalize call."""
+    """Result of a worker build, finalize, or restore call."""
 
     succeeded: bool
     code: str | None = None
     message: str | None = None
     log_file: str | None = None
+    restored: bool | None = None
 
 
 @dataclass(slots=True)
@@ -249,6 +251,39 @@ class WorkerPublishClient:
                 await client.aclose()
         return self._parse_finalize_response(response)
 
+    async def restore(self, metadata: PublishMetadata) -> PublishBuildOutcome:
+        """Ask the worker to restore the previous publish.json snapshot."""
+        client, owns_client = self._make_client()
+        url = f"{self.base_url}/internal/worker/publish/{metadata.session_id}/restore"
+        try:
+            response = await client.post(
+                url,
+                json=metadata.finalize_payload(),
+                headers=self._headers(),
+                timeout=httpx.Timeout(
+                    connect=10.0,
+                    read=RESTORE_TIMEOUT_SECONDS,
+                    write=30.0,
+                    pool=10.0,
+                ),
+            )
+        except httpx.TimeoutException:
+            return PublishBuildOutcome(
+                succeeded=False,
+                code="restore_timeout",
+                message="Publish failed: the publish metadata restore timed out.",
+            )
+        except httpx.HTTPError:
+            return PublishBuildOutcome(
+                succeeded=False,
+                code="worker_unavailable",
+                message="Publish failed: the generation worker is unavailable.",
+            )
+        finally:
+            if owns_client:
+                await client.aclose()
+        return self._parse_restore_response(response)
+
     async def cancel(self, session_id: str) -> None:
         """Ask the worker to cancel an active build, ignoring transport errors."""
         if self._http_client is not None:
@@ -313,6 +348,40 @@ class WorkerPublishClient:
                 sanitize_publish_error(raw_message)
                 if isinstance(raw_message, str)
                 else "Publish failed: the publish metadata could not be saved."
+            )
+            return PublishBuildOutcome(
+                succeeded=False,
+                code="metadata_error",
+                message=message,
+            )
+        return self._invalid_worker_response()
+
+    def _parse_restore_response(
+        self,
+        response: httpx.Response,
+    ) -> PublishBuildOutcome:
+        """Map a worker restore HTTP response to a normalized outcome."""
+        if response.status_code != 200:
+            return PublishBuildOutcome(
+                succeeded=False,
+                code=self._response_error_code(response),
+                message="Publish failed: the publish metadata could not be restored.",
+            )
+        data = self._response_json(response)
+        if data is None:
+            return self._invalid_worker_response()
+        if data.get("outcome") == "ok":
+            restored = data.get("restored")
+            return PublishBuildOutcome(
+                succeeded=True,
+                restored=restored if isinstance(restored, bool) else False,
+            )
+        if data.get("outcome") == "failed":
+            raw_message = data.get("message")
+            message = (
+                sanitize_publish_error(raw_message)
+                if isinstance(raw_message, str)
+                else "Publish failed: the publish metadata could not be restored."
             )
             return PublishBuildOutcome(
                 succeeded=False,
@@ -643,6 +712,7 @@ class PublishCoordinator:
             raise _PublishFailureError(
                 "Publish failed: the built site is missing index.html (see logs).",
             ) from exc
+        previous = await self._load_previous_publication(session_id)
         try:
             swap = replace_published_from_staging(
                 staging_path=staging_path,
@@ -653,73 +723,119 @@ class PublishCoordinator:
             raise _PublishFailureError(
                 "Publish failed: the published site could not be updated.",
             ) from exc
+        finalize_started = False
         try:
-            session_json, previous = await self._persist_success(session_id, metadata)
+            session_json = await self._persist_success_for_swap(
+                session_id,
+                metadata,
+            )
+            finalize_started = True
+            outcome = await self._request_finalize(metadata)
+            if not outcome.succeeded:
+                await self._reconcile_finalize(metadata)
+                raise _PublishFailureError(
+                    sanitize_publish_error(
+                        outcome.message
+                        or "Publish failed: the publish metadata could not be saved.",
+                    ),
+                    previous_publication=previous,
+                )
+            commit_published_swap(swap)
+            cleanup_staging_path(staging_path)
+            return session_json
+        except asyncio.CancelledError:
+            if finalize_started:
+                await self._reconcile_finalize(metadata)
+            rollback_published_swap(swap)
+            cleanup_staging_path(staging_path)
+            await self._restore_publication_after_cancel(session_id, previous)
+            raise
         except _PublishFailureError:
             rollback_published_swap(swap)
             cleanup_staging_path(staging_path)
             raise
         except Exception as exc:
+            if finalize_started:
+                await self._reconcile_finalize(metadata)
             rollback_published_swap(swap)
             cleanup_staging_path(staging_path)
+            logger.error("Unexpected publish success finalization error")
+            raise _PublishFailureError(
+                "Publish failed: the publish result could not be saved.",
+                previous_publication=previous,
+            ) from exc
+
+    async def _load_previous_publication(
+        self,
+        session_id: str,
+    ) -> _PreviousPublication:
+        """Load previous session publication fields before swapping files."""
+        try:
+            async with self._db() as db:
+                session = await db.get(Session, uuid.UUID(session_id))
+                if session is None:
+                    raise _PublishFailureError(
+                        "Publish failed: the session is no longer available.",
+                    )
+                return _PreviousPublication(
+                    published_url=session.published_url,
+                    published_at=session.published_at,
+                )
+        except _PublishFailureError:
+            raise
+        except Exception as exc:
+            logger.error("Failed to load previous publish state")
+            raise _PublishFailureError(
+                "Publish failed: the publish result could not be saved.",
+            ) from exc
+
+    async def _persist_success_for_swap(
+        self,
+        session_id: str,
+        metadata: PublishMetadata,
+    ) -> dict[str, Any]:
+        """Persist success fields, mapping expected DB failures to contract."""
+        try:
+            return await self._persist_success(session_id, metadata)
+        except _PublishFailureError:
+            raise
+        except Exception as exc:
             logger.error("Failed to persist publish success")
             raise _PublishFailureError(
                 "Publish failed: the publish result could not be saved.",
             ) from exc
-        finalize_failure = await self._finalize_metadata(
-            session_id,
-            metadata,
-            swap,
-            staging_path,
-            previous,
-        )
-        if finalize_failure is not None:
-            raise finalize_failure
-        commit_published_swap(swap)
-        cleanup_staging_path(staging_path)
-        return session_json
 
-    async def _finalize_metadata(
-        self,
-        session_id: str,
-        metadata: PublishMetadata,
-        swap: PublishedSwap,
-        staging_path: Path,
-        previous: _PreviousPublication,
-    ) -> _PublishFailureError | None:
-        """Run the worker finalize handshake and roll back on failure/cancel."""
+    async def _request_finalize(self, metadata: PublishMetadata) -> PublishBuildOutcome:
+        """Call the worker finalize endpoint, mapping transport errors to failure."""
         client = self._get_publish_client()
         try:
-            outcome = await client.finalize(metadata)
+            return await client.finalize(metadata)
         except asyncio.CancelledError:
-            rollback_published_swap(swap)
-            cleanup_staging_path(staging_path)
-            await self._restore_publication_after_cancel(session_id, previous)
             raise
         except Exception:
             logger.error("Failed to finalize publish metadata")
-            outcome = PublishBuildOutcome(
+            return PublishBuildOutcome(
                 succeeded=False,
                 code="metadata_error",
                 message="Publish failed: the publish metadata could not be saved.",
             )
-        if outcome.succeeded:
-            return None
-        rollback_published_swap(swap)
-        cleanup_staging_path(staging_path)
-        return _PublishFailureError(
-            sanitize_publish_error(
-                outcome.message
-                or "Publish failed: the publish metadata could not be saved.",
-            ),
-            previous_publication=previous,
-        )
+
+    async def _reconcile_finalize(self, metadata: PublishMetadata) -> None:
+        """Restore worker publish.json after an ambiguous finalize outcome."""
+        client = self._get_publish_client()
+        try:
+            result = await client.restore(metadata)
+        except (asyncio.CancelledError, Exception):
+            logger.error("Failed to reconcile publish.json after ambiguous finalize")
+            return
+        if not result.succeeded:
+            logger.error("Publish metadata restore failed after ambiguous finalize")
 
     async def _persist_success(
         self,
         session_id: str,
         metadata: PublishMetadata,
-    ) -> tuple[dict[str, Any], _PreviousPublication]:
+    ) -> dict[str, Any]:
         """Update the session with successful publication fields."""
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(session_id))
@@ -727,24 +843,20 @@ class PublishCoordinator:
                 raise _PublishFailureError(
                     "Publish failed: the session is no longer available.",
                 )
-            previous = _PreviousPublication(
-                published_url=session.published_url,
-                published_at=session.published_at,
-            )
             session.status = SessionStatus.IDLE
             session.published_url = metadata.published_url
             session.published_at = parse_iso_utc(metadata.published_at)
             session.last_error = None
             session.updated_at = next_after(session.updated_at, utc_now())
             await db.commit()
-            return serialize_session(session), previous
+            return serialize_session(session)
 
     async def _restore_publication_after_cancel(
         self,
         session_id: str,
         previous: _PreviousPublication,
     ) -> None:
-        """Restore publication fields and keep publishing for shutdown reconcile."""
+        """Restore publication fields and keep publishing for reconcile."""
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
@@ -796,21 +908,12 @@ class PublishCoordinator:
     ) -> None:
         """Clean staging, persist failed status, and broadcast failure frames."""
         safe_message = sanitize_publish_error(message)
-        self._cleanup_staging_sync(session_id)
-        session_json: dict[str, Any] | None = None
-        try:
-            session_json = await self._persist_failure(
-                session_id,
-                safe_message,
-                previous_publication,
-            )
-        except Exception:
-            logger.error("Failed to persist publish failure")
-            session_json = await self._try_persist_failure(
-                session_id,
-                safe_message,
-                previous_publication,
-            )
+        await self._cleanup_staging_async(session_id)
+        session_json = await self._persist_failure_with_retry(
+            session_id,
+            safe_message,
+            previous_publication,
+        )
         if session_json is not None:
             await self._hub.broadcast(
                 session_id,
@@ -824,6 +927,32 @@ class PublishCoordinator:
                 "status": SessionStatus.FAILED.value,
             },
         )
+
+    async def _persist_failure_with_retry(
+        self,
+        session_id: str,
+        message: str,
+        previous_publication: _PreviousPublication | None,
+    ) -> dict[str, Any] | None:
+        """Persist failed status with a bounded retry for transient DB errors."""
+        for attempt in range(FAILURE_PERSIST_ATTEMPTS):
+            try:
+                return await self._persist_failure(
+                    session_id,
+                    message,
+                    previous_publication,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.error(
+                    "Failed to persist publish failure (attempt %d/%d)",
+                    attempt + 1,
+                    FAILURE_PERSIST_ATTEMPTS,
+                )
+                if attempt + 1 < FAILURE_PERSIST_ATTEMPTS:
+                    await asyncio.sleep(FAILURE_PERSIST_BACKOFF_SECONDS)
+        return None
 
     async def _persist_failure(
         self,
@@ -845,23 +974,6 @@ class PublishCoordinator:
             await db.commit()
             return serialize_session(session)
 
-    async def _try_persist_failure(
-        self,
-        session_id: str,
-        message: str,
-        previous_publication: _PreviousPublication | None,
-    ) -> dict[str, Any] | None:
-        """Best-effort failed status persistence after a DB error."""
-        try:
-            return await self._persist_failure(
-                session_id,
-                message,
-                previous_publication,
-            )
-        except Exception:
-            logger.error("Failed to persist failed publish status")
-            return None
-
     async def _backstop_failure(self, session_id: str, message: str) -> None:
         """Attempt a safe failed-status broadcast after an unexpected error."""
         try:
@@ -874,9 +986,24 @@ class PublishCoordinator:
         """Remove a session's staging snapshot synchronously."""
         cleanup_staging_path(self._workspace.staging_path(uuid.UUID(session_id)))
 
+    async def _cleanup_staging_async(self, session_id: str) -> None:
+        """Remove a session's staging snapshot off the event loop."""
+        try:
+            await asyncio.to_thread(self._cleanup_staging_sync, session_id)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                self._cleanup_staging_sync(session_id)
+            raise
+
+    async def _session_status(self, session_id: str) -> SessionStatus | None:
+        """Read a session's current status for cancellation handling."""
+        async with self._db() as db:
+            session = await db.get(Session, uuid.UUID(session_id))
+            return None if session is None else session.status
+
     async def _handle_cancelled(self, session_id: str) -> None:
-        """Cancel the worker build and clean staging after task cancellation."""
-        self._cleanup_staging_sync(session_id)
+        """Cancel the worker build and reconcile state after task cancellation."""
+        await self._cleanup_staging_async(session_id)
         client = self._get_publish_client()
         try:
             await asyncio.wait_for(
@@ -885,6 +1012,17 @@ class PublishCoordinator:
             )
         except (TimeoutError, asyncio.CancelledError, Exception):
             logger.warning("Could not cancel worker publish for session %s", session_id)
+        if self._shutting_down:
+            return
+        try:
+            async with self._turn_coordinator.session_order_lock(session_id):
+                if await self._session_status(session_id) == SessionStatus.PUBLISHING:
+                    await self._apply_failure_locked(
+                        session_id,
+                        "Publish failed: the publish was cancelled.",
+                    )
+        except Exception:
+            logger.error("Failed to record cancelled publish failure")
 
     async def shutdown(self) -> None:
         """Cancel active publish tasks, clean staging, and release the slot."""
@@ -897,7 +1035,7 @@ class PublishCoordinator:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if job is not None:
-            self._cleanup_staging_sync(job.session_id)
+            await self._cleanup_staging_async(job.session_id)
         self._active_job = None
 
     def reconcile_on_startup(self, reconciled_session_ids: list[str]) -> None:
