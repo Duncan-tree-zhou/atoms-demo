@@ -252,3 +252,91 @@ def test_queued_start_db_failure_fails_session_instead_of_sticking(
         assert recovered[1]["session"]["last_error"] is None
         assert any(frame["type"] == "assistant_message" for frame in recovered)
         assert get_session(client, target_session_id)["status"] == "idle"
+
+
+def test_queued_cancel_db_failure_falls_back_to_failed_status(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A queued-cancel DB error attempts safe failed persistence and broadcasts."""
+    prepare_test_database()
+    app, fake = make_ws_app()
+    with TestClient(app) as client, contextlib.ExitStack() as stack:
+        sessions = [create_ws_session(client) for _ in range(4)]
+        sockets = [
+            stack.enter_context(
+                client.websocket_connect(f"/api/sessions/{session['id']}/ws"),
+            )
+            for session in sessions
+        ]
+        for ws in sockets:
+            ws.receive_json()
+        for index in range(3):
+            sockets[index].send_json(
+                {"type": "user_message", "text": f"gate-f{index + 1}"},
+            )
+            recv_status(sockets[index], "generating")
+            assert fake.wait_started(f"gate-f{index + 1}")
+
+        target_session_id = sessions[3]["id"]
+        sockets[3].send_json({"type": "user_message", "text": "gate-cancel-target"})
+        recv_until(
+            sockets[3],
+            lambda frame: (
+                frame.get("type") == "status" and frame.get("status") == "queued"
+            ),
+        )
+        before_updated_at = _parse_ts(
+            get_session(client, target_session_id)["updated_at"],
+        )
+        coordinator = app.state.turn_coordinator
+        original_update = coordinator._update_session_status  # noqa: SLF001
+        remaining_failures = {"count": 1}
+
+        async def flaky_update(
+            session_id: str,
+            status: SessionStatus,
+            last_error: str | None,
+        ) -> dict[str, object] | None:
+            if (
+                session_id == target_session_id
+                and status == SessionStatus.IDLE
+                and remaining_failures["count"] > 0
+            ):
+                remaining_failures["count"] -= 1
+                raise RuntimeError("simulated queued-cancel DB failure")
+            return await original_update(session_id, status, last_error)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_update_session_status",
+            flaky_update,
+        )
+        sockets[3].send_json({"type": "cancel"})
+        frames = recv_status(sockets[3], "failed")
+        assert [frame["type"] for frame in frames] == [
+            "turn_finished",
+            "session",
+            "status",
+        ]
+        assert frames[0]["finish_reason"] == "cancelled"
+        assert frames[1]["session"]["status"] == "failed"
+        assert frames[1]["session"]["last_error"] == (
+            "The cancelled turn status could not be saved."
+        )
+        assert frames[2]["status"] == "failed"
+        stored = get_session(client, target_session_id)
+        assert stored["status"] == "failed"
+        assert stored["last_error"] == ("The cancelled turn status could not be saved.")
+        row = get_session_row(target_session_id)
+        assert row["status"] == "failed"
+        assert row["updated_at"] > before_updated_at
+
+        monkeypatch.setattr(
+            coordinator,
+            "_update_session_status",
+            original_update,
+        )
+        for index in range(3):
+            fake.release(f"gate-f{index + 1}")
+        for index in range(3):
+            recv_status(sockets[index], "idle")
