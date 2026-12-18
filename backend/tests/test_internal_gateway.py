@@ -212,6 +212,66 @@ async def test_gateway_upstream_failure_is_sanitized(
     assert REAL_KEY not in response.text
 
 
+async def test_gateway_strips_internal_token_and_only_sets_provider_key_header(
+    client: AsyncClient,
+    fastapi_app: FastAPI,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """X-Internal-Token is not forwarded and client headers are not rewritten."""
+    _configure_gateway(monkeypatch)
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"ok")
+
+    _install_upstream(fastapi_app, handler)
+    response = await client.post(
+        "/internal/llm/v1/messages",
+        content=b"{}",
+        headers={
+            "content-type": "application/json",
+            "x-internal-token": WORKER_TOKEN,
+            "x-custom-placeholder": "__REAL_KEY__",
+        },
+    )
+    assert response.status_code == 200
+    upstream = captured[0]
+    assert upstream.headers["x-api-key"] == REAL_KEY
+    assert "x-internal-token" not in upstream.headers
+    assert upstream.headers["x-custom-placeholder"] == "__REAL_KEY__"
+    assert WORKER_TOKEN not in upstream.headers.values()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        {b"x-api-key": "tökén-value".encode("latin-1")},
+        {b"x-internal-token": "tökén-value".encode("latin-1")},
+        {b"authorization": "Bearer tökén-value".encode("latin-1")},
+    ],
+)
+async def test_gateway_non_ascii_token_is_unauthorized_not_500(
+    client: AsyncClient,
+    fastapi_app: FastAPI,
+    monkeypatch: MonkeyPatch,
+    header: dict[bytes, bytes],
+) -> None:
+    """Malformed non-ASCII token headers fail closed with 401."""
+    _configure_gateway(monkeypatch)
+    _install_upstream(
+        fastapi_app,
+        lambda _request: httpx.Response(200, content=b"unexpected"),
+    )
+    response = await client.post(
+        "/internal/llm/v1/messages",
+        content=b"{}",
+        headers=header,
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+
+
 @pytest.mark.parametrize(
     ("base_url", "anthropic_override", "expected"),
     [

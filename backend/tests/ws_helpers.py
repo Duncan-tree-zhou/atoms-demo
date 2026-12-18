@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from atoms_backend.db.meta import meta
 from atoms_backend.db.models import load_all_models
@@ -22,10 +22,10 @@ from tests.fakes import FakeEngine
 
 def prepare_test_database() -> None:
     """Ensure the isolated test database exists, has tables, and is empty."""
-    asyncio.run(_prepare_test_database())
+    asyncio.run(prepare_test_database_async())
 
 
-async def _prepare_test_database() -> None:
+async def prepare_test_database_async() -> None:
     """Async implementation of test database preparation."""
     load_all_models()
     admin_url = str(settings.db_url.with_path("/postgres"))
@@ -147,5 +147,35 @@ async def _set_session_status(session_id: uuid.UUID, status: SessionStatus) -> N
                 .where(Session.id == session_id)
                 .values(status=status, updated_at=datetime.now(UTC)),
             )
+    finally:
+        await engine.dispose()
+
+
+def get_session_row(session_id: str) -> dict[str, Any]:
+    """Read raw session fields directly from the test database."""
+    return asyncio.run(_get_session_row(uuid.UUID(session_id)))
+
+
+async def get_session_row_async(session_id: str) -> dict[str, Any]:
+    """Async implementation of direct session inspection."""
+    return await _get_session_row(uuid.UUID(session_id))
+
+
+async def _get_session_row(session_id: uuid.UUID) -> dict[str, Any]:
+    """Query session row status/error/timestamps for assertions."""
+    engine = create_async_engine(str(settings.db_url))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as db:
+            session = await db.get(Session, session_id)
+            assert session is not None
+            return {
+                "status": session.status.value,
+                "last_error": session.last_error,
+                "title": session.title,
+                "title_source": session.title_source.value,
+                "created_at": session.created_at,
+                "updated_at": session.updated_at,
+            }
     finally:
         await engine.dispose()

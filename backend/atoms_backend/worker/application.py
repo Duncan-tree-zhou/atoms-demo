@@ -1,6 +1,5 @@
 """Internal HTTP API for the generation worker service."""
 
-import hmac
 import json
 from collections.abc import AsyncIterator
 
@@ -13,6 +12,7 @@ from atoms_backend.errors import (
     ErrorCode,
     register_exception_handlers,
 )
+from atoms_backend.internal_auth import tokens_match
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
     WorkspaceService,
@@ -43,9 +43,8 @@ def _extract_token(request: Request) -> str | None:
 
 def require_internal_token(request: Request) -> None:
     """Require the shared internal backend-to-worker token."""
-    expected = settings.internal_token
     provided = _extract_token(request)
-    if not expected or provided is None or not hmac.compare_digest(provided, expected):
+    if not tokens_match(provided, settings.internal_token):
         raise ApiError(
             401,
             ErrorCode.UNAUTHORIZED,

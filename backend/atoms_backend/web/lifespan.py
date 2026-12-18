@@ -43,6 +43,7 @@ async def lifespan_setup(
 
     app.middleware_stack = None
     _setup_db(app)
+    await app.state.turn_coordinator.reconcile_on_startup()
     init_redis(app)
     app.middleware_stack = app.build_middleware_stack()
 

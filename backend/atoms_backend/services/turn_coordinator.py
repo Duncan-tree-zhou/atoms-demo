@@ -21,6 +21,7 @@ from atoms_backend.db.models.session_model import (
     MessageRole,
     Session,
     SessionStatus,
+    TitleSource,
 )
 from atoms_backend.errors import ErrorCode
 from atoms_backend.services.engine import (
@@ -42,6 +43,12 @@ from atoms_backend.settings import settings
 from atoms_backend.time_utils import next_after, utc_now
 
 logger = logging.getLogger(__name__)
+
+NON_TERMINAL_STATUSES = (
+    SessionStatus.QUEUED,
+    SessionStatus.GENERATING,
+    SessionStatus.PUBLISHING,
+)
 
 
 def auto_title_for_message(text: str) -> str:
@@ -67,6 +74,12 @@ def sanitize_error_message(message: str | None) -> str:
     return single_line[:500]
 
 
+def _interruption_message(status: SessionStatus, reason: str) -> str:
+    """Build a short error summary for a reconciled non-terminal session."""
+    kind = "publish" if status == SessionStatus.PUBLISHING else "turn"
+    return f"The previous {kind} was interrupted by {reason}."
+
+
 @dataclass(slots=True)
 class ActiveTurn:
     """In-memory state for the single active turn of a session."""
@@ -76,6 +89,7 @@ class ActiveTurn:
     prompt: str
     state: str
     cancel_requested: bool = False
+    pending: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -100,7 +114,12 @@ class _RawEngineResult:
 
 
 class TurnCoordinator:
-    """Coordinate turn acceptance, FIFO queueing, execution, and broadcasting."""
+    """Coordinate turn acceptance, FIFO queueing, execution, and broadcasting.
+
+    Coordination uses per-session locks for ordering a session's frames and a
+    short global scheduling lock only for in-memory queue/counter state. No
+    lock is held across WebSocket network I/O; the hub only enqueues frames.
+    """
 
     def __init__(
         self,
@@ -114,11 +133,15 @@ class TurnCoordinator:
         self._workspace = workspace_service
         self._get_engine = get_engine
         self._get_session_factory = get_session_factory
-        self._lock = asyncio.Lock()
+        self._sched_lock = asyncio.Lock()
+        self._scheduler_lock = asyncio.Lock()
+        self._accept_lock = asyncio.Lock()
+        self._session_locks: dict[str, asyncio.Lock] = {}
         self._active: dict[str, ActiveTurn] = {}
         self._queue: deque[ActiveTurn] = deque()
         self._generating_count = 0
         self._tasks: set[asyncio.Task[None]] = set()
+        self._shutting_down = False
 
     @contextlib.asynccontextmanager
     async def _db(self) -> AsyncIterator[AsyncSession]:
@@ -130,6 +153,14 @@ class TurnCoordinator:
             except BaseException:
                 await session.rollback()
                 raise
+
+    def _session_lock(self, session_id: str) -> asyncio.Lock:
+        """Return the ordering lock for one session."""
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        return lock
 
     def _max_concurrent_turns(self) -> int:
         """Read the current global generation concurrency limit."""
@@ -152,106 +183,280 @@ class TurnCoordinator:
                 ErrorCode.INVALID_REQUEST.value,
                 "Message text must not be empty.",
             )
-        async with self._lock:
-            now = utc_now()
-            async with self._db() as db:
-                session = await db.get(Session, uuid.UUID(session_id))
-                if session is None:
-                    return (
-                        ErrorCode.SESSION_NOT_FOUND.value,
-                        "Session not found.",
-                    )
-                if session_id in self._active or session.status in {
-                    SessionStatus.QUEUED,
-                    SessionStatus.GENERATING,
-                }:
-                    return (
-                        ErrorCode.TURN_IN_PROGRESS.value,
-                        "A turn is already in progress for this session.",
-                    )
-                if session.status == SessionStatus.PUBLISHING:
-                    return (
-                        ErrorCode.PUBLISH_IN_PROGRESS.value,
-                        "A publish is in progress for this session.",
-                    )
+        session_lock = self._session_lock(session_id)
+        async with session_lock:
+            rejection = await self._accept_message_locked(
+                session_id,
+                text,
+                client_message_id,
+            )
+            if rejection is not None:
+                return rejection
+        await self._schedule_queued()
+        return None
 
-                user_message = await self._build_user_message(db, session, text, now)
-                db.add(user_message)
-                if session.title == DEFAULT_SESSION_TITLE:
-                    session.title = auto_title_for_message(text)
-                session.last_error = None
-                session.updated_at = next_after(session.updated_at, now)
-
-                turn = ActiveTurn(
-                    session_id=session_id,
-                    turn_id=str(uuid.uuid4()),
-                    prompt=text,
-                    state="queued",
+    async def _accept_message_locked(
+        self,
+        session_id: str,
+        text: str,
+        client_message_id: str | None,
+    ) -> tuple[str, str] | None:
+        """Validate, persist, reserve, and broadcast an accepted message."""
+        if session_id in self._active:
+            return (
+                ErrorCode.TURN_IN_PROGRESS.value,
+                "A turn is already in progress for this session.",
+            )
+        if self._shutting_down:
+            return (
+                ErrorCode.INTERNAL_ERROR.value,
+                "The server is shutting down.",
+            )
+        now = utc_now()
+        turn = ActiveTurn(
+            session_id=session_id,
+            turn_id=str(uuid.uuid4()),
+            prompt=text,
+            state="queued",
+            pending=True,
+        )
+        reserved_generating = False
+        queued_reserved = False
+        is_generating = False
+        async with self._accept_lock:
+            try:
+                async with self._db() as db:
+                    session = await db.get(Session, uuid.UUID(session_id))
+                    if session is None:
+                        return (
+                            ErrorCode.SESSION_NOT_FOUND.value,
+                            "Session not found.",
+                        )
+                    rejection = self._validate_session_accept(session)
+                    if rejection is not None:
+                        return rejection
+                    user_message = await self._build_user_message(
+                        db,
+                        session,
+                        text,
+                        now,
+                    )
+                    db.add(user_message)
+                    self._apply_title_and_clear_error(session, text, now)
+                    async with self._sched_lock:
+                        if self._shutting_down:
+                            return (
+                                ErrorCode.INTERNAL_ERROR.value,
+                                "The server is shutting down.",
+                            )
+                        is_generating = (
+                            self._generating_count < self._max_concurrent_turns()
+                        )
+                        if is_generating:
+                            self._generating_count += 1
+                            reserved_generating = True
+                            turn.state = "generating"
+                            session.status = SessionStatus.GENERATING
+                        else:
+                            self._queue.append(turn)
+                            queued_reserved = True
+                            turn.state = "queued"
+                            session.status = SessionStatus.QUEUED
+                    await db.commit()
+                    user_message_json = serialize_message(user_message)
+                    session_json = serialize_session(session)
+            except BaseException:
+                await self._release_accept_reservation(
+                    turn,
+                    reserved_generating=reserved_generating,
+                    queued_reserved=queued_reserved,
                 )
-                is_generating = self._generating_count < self._max_concurrent_turns()
-                if is_generating:
-                    turn.state = "generating"
-                    session.status = SessionStatus.GENERATING
-                else:
-                    session.status = SessionStatus.QUEUED
-                await db.commit()
-                user_message_json = serialize_message(user_message)
-                session_json = serialize_session(session)
+                raise
+            async with self._sched_lock:
+                turn.pending = False
+                self._active[session_id] = turn
+        await self._broadcast_accept(
+            session_id,
+            turn,
+            user_message_json,
+            session_json,
+            client_message_id,
+        )
+        if is_generating:
+            self._start_task(turn)
+        return None
 
-            if is_generating:
-                self._generating_count += 1
-            else:
-                self._queue.append(turn)
-            self._active[session_id] = turn
+    @staticmethod
+    def _validate_session_accept(session: Session) -> tuple[str, str] | None:
+        """Return a conflict rejection for the session status, if any."""
+        if session.status in {SessionStatus.QUEUED, SessionStatus.GENERATING}:
+            return (
+                ErrorCode.TURN_IN_PROGRESS.value,
+                "A turn is already in progress for this session.",
+            )
+        if session.status == SessionStatus.PUBLISHING:
+            return (
+                ErrorCode.PUBLISH_IN_PROGRESS.value,
+                "A publish is in progress for this session.",
+            )
+        return None
 
-            ack_frame: dict[str, object] = {
-                "type": "user_message",
-                "turn_id": turn.turn_id,
-                "message": user_message_json,
-            }
-            if client_message_id is not None:
-                ack_frame["client_message_id"] = client_message_id
-            await self._hub.broadcast(session_id, ack_frame)
-            await self._hub.broadcast(
-                session_id,
-                {"type": "session", "session": session_json},
-            )
-            await self._hub.broadcast(
-                session_id,
-                {
-                    "type": "status",
-                    "session_id": session_id,
-                    "status": turn.state,
-                },
-            )
-            if is_generating:
-                self._start_task_locked(turn)
-            return None
+    def _apply_title_and_clear_error(
+        self,
+        session: Session,
+        text: str,
+        now: datetime,
+    ) -> None:
+        """Apply once-only auto-title provenance and clear stale failures."""
+        if session.title_source == TitleSource.DEFAULT:
+            session.title = auto_title_for_message(text)
+            session.title_source = TitleSource.AUTO
+        session.last_error = None
+        session.updated_at = next_after(session.updated_at, now)
+
+    async def _release_accept_reservation(
+        self,
+        turn: ActiveTurn,
+        *,
+        reserved_generating: bool,
+        queued_reserved: bool,
+    ) -> None:
+        """Roll back an in-memory slot/queue reservation after a DB failure."""
+        async with self._sched_lock:
+            if reserved_generating:
+                self._generating_count = max(0, self._generating_count - 1)
+            if queued_reserved:
+                with contextlib.suppress(ValueError):
+                    self._queue.remove(turn)
+            turn.pending = False
+            if self._active.get(turn.session_id) is turn:
+                self._active.pop(turn.session_id, None)
+
+    async def _broadcast_accept(
+        self,
+        session_id: str,
+        turn: ActiveTurn,
+        user_message_json: dict[str, object],
+        session_json: dict[str, object],
+        client_message_id: str | None,
+    ) -> None:
+        """Broadcast accepted-message frames in contract order."""
+        ack_frame: dict[str, object] = {
+            "type": "user_message",
+            "turn_id": turn.turn_id,
+            "message": user_message_json,
+        }
+        if client_message_id is not None:
+            ack_frame["client_message_id"] = client_message_id
+        await self._hub.broadcast(session_id, ack_frame)
+        await self._hub.broadcast(
+            session_id,
+            {"type": "session", "session": session_json},
+        )
+        await self._hub.broadcast(
+            session_id,
+            {
+                "type": "status",
+                "session_id": session_id,
+                "status": turn.state,
+            },
+        )
 
     async def cancel(self, session_id: str) -> None:
         """Best-effort cancel this session's queued or generating turn."""
         engine: TurnEngine | None = None
         turn_id: str | None = None
-        async with self._lock:
+        session_lock = self._session_lock(session_id)
+        async with session_lock:
             turn = self._active.get(session_id)
-            if turn is None:
-                return
-            if turn.cancel_requested:
+            if turn is None or turn.cancel_requested:
                 return
             if turn.state == "queued":
-                self._remove_from_queue_locked(turn)
-                self._active.pop(session_id, None)
-                await self._finish_queued_cancel_locked(turn)
+                await self._cancel_queued_locked(session_id, turn)
                 return
-            turn.cancel_requested = True
+            async with self._sched_lock:
+                turn.cancel_requested = True
             engine = self._get_engine()
             turn_id = turn.turn_id
         if engine is not None and turn_id is not None:
             await self._safe_cancel(engine, turn_id)
 
+    async def _cancel_queued_locked(
+        self,
+        session_id: str,
+        turn: ActiveTurn,
+    ) -> None:
+        """Remove a queued turn before start and broadcast its cancellation."""
+        removed = False
+        async with self._sched_lock:
+            if (
+                self._active.get(session_id) is turn
+                and turn.state == "queued"
+                and not turn.pending
+            ):
+                self._active.pop(session_id, None)
+                with contextlib.suppress(ValueError):
+                    self._queue.remove(turn)
+                removed = True
+        if not removed:
+            return
+        await self._finish_queued_cancel_locked(turn)
+
+    async def _finish_queued_cancel_locked(self, turn: ActiveTurn) -> None:
+        """Persist and broadcast a queued turn cancelled before start."""
+        session_frame: dict[str, object] | None = None
+        db_failed = False
+        try:
+            session_frame = await self._update_session_status(
+                turn.session_id,
+                SessionStatus.IDLE,
+                None,
+            )
+        except Exception:
+            logger.error("Failed to persist queued turn cancellation")
+            db_failed = True
+            session_frame = await self._try_mark_session_failed(
+                turn.session_id,
+                "The cancelled turn status could not be saved.",
+            )
+        status_value = (
+            SessionStatus.FAILED.value if db_failed else SessionStatus.IDLE.value
+        )
+        await self._broadcast_cancelled(turn, session_frame, status_value)
+
+    async def _broadcast_cancelled(
+        self,
+        turn: ActiveTurn,
+        session_frame: dict[str, object] | None,
+        status_value: str,
+    ) -> None:
+        """Broadcast the cancelled outcome frames in contract order."""
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "turn_finished",
+                "turn_id": turn.turn_id,
+                "finish_reason": "cancelled",
+            },
+        )
+        if session_frame is not None:
+            await self._hub.broadcast(
+                turn.session_id,
+                {"type": "session", "session": session_frame},
+            )
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "status",
+                "session_id": turn.session_id,
+                "status": status_value,
+            },
+        )
+
     async def shutdown(self) -> None:
-        """Cancel any in-flight coordinator tasks during application shutdown."""
-        async with self._lock:
+        """Cancel active tasks and reconcile non-terminal statuses on shutdown."""
+        async with self._sched_lock:
+            self._shutting_down = True
             tasks = [
                 turn.task
                 for turn in self._active.values()
@@ -261,6 +466,96 @@ class TurnCoordinator:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self.reconcile_non_terminal(reason="a server shutdown")
+        async with self._sched_lock:
+            self._active.clear()
+            self._queue.clear()
+            self._generating_count = 0
+
+    async def reconcile_on_startup(self) -> list[str]:
+        """Reconcile sessions left non-terminal by a previous process."""
+        return await self.reconcile_non_terminal(reason="a server restart")
+
+    async def reconcile_non_terminal(self, *, reason: str) -> list[str]:
+        """Mark queued/generating/publishing sessions failed and broadcast."""
+        try:
+            updated = await self._mark_non_terminal_failed(reason)
+        except Exception:
+            logger.error("Failed to reconcile non-terminal session statuses")
+            return []
+        for session_id, session_json in updated:
+            await self._hub.broadcast(
+                session_id,
+                {"type": "session", "session": session_json},
+            )
+            await self._hub.broadcast(
+                session_id,
+                {
+                    "type": "status",
+                    "session_id": session_id,
+                    "status": SessionStatus.FAILED.value,
+                },
+            )
+        return [session_id for session_id, _ in updated]
+
+    async def _mark_non_terminal_failed(
+        self,
+        reason: str,
+    ) -> list[tuple[str, dict[str, object]]]:
+        """Persist failed status for all non-terminal sessions."""
+        async with self._db() as db:
+            rows = await db.execute(
+                select(Session).where(Session.status.in_(NON_TERMINAL_STATUSES)),
+            )
+            sessions = list(rows.scalars().fetchall())
+            if not sessions:
+                return []
+            now = utc_now()
+            messages: list[str] = []
+            for session in sessions:
+                messages.append(_interruption_message(session.status, reason))
+            for session, message in zip(sessions, messages, strict=True):
+                session.status = SessionStatus.FAILED
+                session.last_error = message
+                session.updated_at = next_after(session.updated_at, now)
+            await db.commit()
+            return [
+                (str(session.id), serialize_session(session)) for session in sessions
+            ]
+
+    async def _update_session_status(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        last_error: str | None,
+    ) -> dict[str, object] | None:
+        """Update and persist one session status, returning its snapshot."""
+        async with self._db() as db:
+            session = await db.get(Session, uuid.UUID(session_id))
+            if session is None:
+                return None
+            session.status = status
+            session.last_error = last_error
+            session.updated_at = next_after(session.updated_at, utc_now())
+            await db.commit()
+            return serialize_session(session)
+
+    async def _try_mark_session_failed(
+        self,
+        session_id: str,
+        message: str,
+    ) -> dict[str, object] | None:
+        """Best-effort safe failure status update after a persistence error."""
+        safe_message = sanitize_error_message(message)
+        try:
+            return await self._update_session_status(
+                session_id,
+                SessionStatus.FAILED,
+                safe_message,
+            )
+        except Exception:
+            logger.error("Failed to persist failed session status")
+            return None
 
     async def _build_user_message(
         self,
@@ -284,75 +579,27 @@ class TurnCoordinator:
             created_at=timestamp,
         )
 
-    def _start_task_locked(self, turn: ActiveTurn) -> None:
-        """Create the asyncio task for a generating turn (coordinator lock held)."""
+    def _start_task(self, turn: ActiveTurn) -> None:
+        """Create the asyncio task for a generating turn."""
         task = asyncio.create_task(self._run_turn(turn))
         turn.task = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _remove_from_queue_locked(self, turn: ActiveTurn) -> None:
-        """Remove a queued turn from the FIFO queue (coordinator lock held)."""
-        with contextlib.suppress(ValueError):
-            self._queue.remove(turn)
-
-    async def _finish_queued_cancel_locked(self, turn: ActiveTurn) -> None:
-        """Persist and broadcast a queued turn cancelled before start."""
-        session_frame: dict[str, object] | None = None
-        try:
-            async with self._db() as db:
-                session = await db.get(Session, uuid.UUID(turn.session_id))
-                if session is not None:
-                    session.status = SessionStatus.IDLE
-                    session.updated_at = next_after(session.updated_at, utc_now())
-                    await db.commit()
-                    session_frame = serialize_session(session)
-        except Exception:
-            logger.error("Failed to persist queued turn cancellation")
-        await self._broadcast_cancelled(turn, session_frame)
-
-    async def _broadcast_cancelled(
-        self,
-        turn: ActiveTurn,
-        session_frame: dict[str, object] | None,
-    ) -> None:
-        """Broadcast the cancelled outcome frames in contract order."""
-        await self._hub.broadcast(
-            turn.session_id,
-            {
-                "type": "turn_finished",
-                "turn_id": turn.turn_id,
-                "finish_reason": "cancelled",
-            },
-        )
-        if session_frame is not None:
-            await self._hub.broadcast(
-                turn.session_id,
-                {"type": "session", "session": session_frame},
-            )
-        await self._hub.broadcast(
-            turn.session_id,
-            {
-                "type": "status",
-                "session_id": turn.session_id,
-                "status": SessionStatus.IDLE.value,
-            },
-        )
-
     async def _run_turn(self, turn: ActiveTurn) -> None:
         """Execute one generating turn and finalize its outcome."""
-        outcome = TurnOutcome(kind="error", error_code="internal_error")
         try:
             await self._workspace_ready(turn)
         except Exception:
-            outcome = TurnOutcome(
-                kind="error",
-                error_code=ErrorCode.INTERNAL_ERROR.value,
-                error_message="Could not prepare the session workspace.",
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=ErrorCode.INTERNAL_ERROR.value,
+                    error_message="Could not prepare the session workspace.",
+                ),
             )
-            await self._finish_turn(turn, outcome)
             return
-
         outcome = await self._collect_outcome(turn)
         await self._finish_turn(turn, outcome)
 
@@ -458,15 +705,17 @@ class TurnCoordinator:
 
     async def _finish_turn(self, turn: ActiveTurn, outcome: TurnOutcome) -> None:
         """Persist and broadcast the outcome, then start the next queued turn."""
-        async with self._lock:
+        session_lock = self._session_lock(turn.session_id)
+        async with session_lock:
             frames = await self._persist_and_build_frames(turn, outcome)
             for frame in frames:
                 await self._hub.broadcast(turn.session_id, frame)
-            if turn.state == "generating":
-                self._generating_count = max(0, self._generating_count - 1)
-            if self._active.get(turn.session_id) is turn:
-                self._active.pop(turn.session_id, None)
-            await self._start_queued_locked()
+            async with self._sched_lock:
+                if turn.state == "generating":
+                    self._generating_count = max(0, self._generating_count - 1)
+                if self._active.get(turn.session_id) is turn:
+                    self._active.pop(turn.session_id, None)
+        await self._schedule_queued()
 
     async def _persist_and_build_frames(
         self,
@@ -482,7 +731,11 @@ class TurnCoordinator:
             return await self._persist_error(turn, outcome)
         except Exception:
             logger.error("Failed to persist turn outcome")
-            return [
+            session_json = await self._try_mark_session_failed(
+                turn.session_id,
+                "The turn result could not be saved.",
+            )
+            frames: list[dict[str, object]] = [
                 {
                     "type": "turn_finished",
                     "turn_id": turn.turn_id,
@@ -492,12 +745,17 @@ class TurnCoordinator:
                         "message": "The turn result could not be saved.",
                     },
                 },
+            ]
+            if session_json is not None:
+                frames.append({"type": "session", "session": session_json})
+            frames.append(
                 {
                     "type": "status",
                     "session_id": turn.session_id,
                     "status": SessionStatus.FAILED.value,
                 },
-            ]
+            )
+            return frames
 
     async def _persist_completed(
         self,
@@ -531,7 +789,15 @@ class TurnCoordinator:
             session.updated_at = next_after(session.updated_at, now)
             await db.commit()
             session_json = serialize_session(session)
+        return self._completed_frames(turn, assistant_json, session_json)
 
+    @staticmethod
+    def _completed_frames(
+        turn: ActiveTurn,
+        assistant_json: dict[str, object] | None,
+        session_json: dict[str, object],
+    ) -> list[dict[str, object]]:
+        """Build ordered completed-turn frames."""
         frames: list[dict[str, object]] = []
         if assistant_json is not None:
             frames.append(
@@ -615,48 +881,51 @@ class TurnCoordinator:
             },
         ]
 
-    async def _start_queued_locked(self) -> None:
+    async def _schedule_queued(self) -> None:
         """Start queued turns in FIFO order while generation slots are free."""
-        while self._generating_count < self._max_concurrent_turns() and self._queue:
-            turn = self._queue.popleft()
+        async with self._scheduler_lock:
+            while True:
+                turn = await self._reserve_next_queued_turn()
+                if turn is None:
+                    return
+                await self._start_queued_turn(turn)
+
+    async def _reserve_next_queued_turn(self) -> ActiveTurn | None:
+        """Reserve a generation slot for the next ready FIFO queued turn."""
+        async with self._sched_lock:
+            if self._shutting_down:
+                return None
+            if (
+                self._generating_count >= self._max_concurrent_turns()
+                or not self._queue
+            ):
+                return None
+            turn = self._queue[0]
+            if turn.pending:
+                return None
+            self._queue.popleft()
+            self._generating_count += 1
+            turn.state = "generating"
+            self._active[turn.session_id] = turn
+            return turn
+
+    async def _start_queued_turn(self, turn: ActiveTurn) -> None:
+        """Transition a reserved queued turn to generating and start it."""
+        session_lock = self._session_lock(turn.session_id)
+        async with session_lock:
+            session_json: dict[str, object] | None = None
             try:
-                async with self._db() as db:
-                    session = await db.get(Session, uuid.UUID(turn.session_id))
-                    if session is None:
-                        if self._active.get(turn.session_id) is turn:
-                            self._active.pop(turn.session_id, None)
-                        continue
-                    session.status = SessionStatus.GENERATING
-                    session.updated_at = next_after(session.updated_at, utc_now())
-                    await db.commit()
-                    session_json = serialize_session(session)
+                session_json = await self._update_session_status(
+                    turn.session_id,
+                    SessionStatus.GENERATING,
+                    None,
+                )
+                if session_json is None:
+                    raise RuntimeError("Session disappeared before queued start")
             except Exception:
                 logger.error("Failed to start queued turn")
-                if self._active.get(turn.session_id) is turn:
-                    self._active.pop(turn.session_id, None)
-                await self._hub.broadcast(
-                    turn.session_id,
-                    {
-                        "type": "turn_finished",
-                        "turn_id": turn.turn_id,
-                        "finish_reason": "error",
-                        "error": {
-                            "code": ErrorCode.INTERNAL_ERROR.value,
-                            "message": "The queued turn could not be started.",
-                        },
-                    },
-                )
-                await self._hub.broadcast(
-                    turn.session_id,
-                    {
-                        "type": "status",
-                        "session_id": turn.session_id,
-                        "status": SessionStatus.FAILED.value,
-                    },
-                )
-                continue
-            turn.state = "generating"
-            self._generating_count += 1
+                await self._fail_queued_start_locked(turn)
+                return
             await self._hub.broadcast(
                 turn.session_id,
                 {"type": "session", "session": session_json},
@@ -669,4 +938,41 @@ class TurnCoordinator:
                     "status": SessionStatus.GENERATING.value,
                 },
             )
-            self._start_task_locked(turn)
+            self._start_task(turn)
+
+    async def _fail_queued_start_locked(self, turn: ActiveTurn) -> None:
+        """Attempt safe failure persistence/broadcast for a queued start error."""
+        message = "The queued turn could not be started."
+        session_json = await self._try_mark_session_failed(
+            turn.session_id,
+            message,
+        )
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "turn_finished",
+                "turn_id": turn.turn_id,
+                "finish_reason": "error",
+                "error": {
+                    "code": ErrorCode.INTERNAL_ERROR.value,
+                    "message": message,
+                },
+            },
+        )
+        if session_json is not None:
+            await self._hub.broadcast(
+                turn.session_id,
+                {"type": "session", "session": session_json},
+            )
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "status",
+                "session_id": turn.session_id,
+                "status": SessionStatus.FAILED.value,
+            },
+        )
+        async with self._sched_lock:
+            self._generating_count = max(0, self._generating_count - 1)
+            if self._active.get(turn.session_id) is turn:
+                self._active.pop(turn.session_id, None)

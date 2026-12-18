@@ -93,6 +93,8 @@ services:
       ATOMS_BACKEND_WORKER_HOST: 0.0.0.0
       ATOMS_BACKEND_WORKER_PORT: 8001
       ATOMS_BACKEND_DATA_DIR: /data
+      # Non-root fallback is refused outside dev/local/test environments.
+      ATOMS_BACKEND_ENVIRONMENT: ${ATOMS_BACKEND_ENVIRONMENT:-dev}
       ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://api:8000
       ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:-change-me-local-internal-token}
       ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:-change-me-local-worker-token}

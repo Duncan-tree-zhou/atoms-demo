@@ -19,6 +19,7 @@ from atoms_backend.db.models.session_model import (
     Message,
     Session,
     SessionStatus,
+    TitleSource,
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.serialization import (
@@ -118,6 +119,7 @@ async def create_session(
     session = Session(
         id=session_id,
         title=title if title is not None else DEFAULT_SESSION_TITLE,
+        title_source=(TitleSource.CALLER if title is not None else TitleSource.DEFAULT),
         status=SessionStatus.IDLE,
         published_url=None,
         published_at=None,

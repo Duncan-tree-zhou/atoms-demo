@@ -20,6 +20,7 @@ from tests.ws_helpers import (
     create_ws_session,
     get_messages,
     get_session,
+    get_session_row,
     make_ws_app,
     poll_until,
     prepare_test_database,
@@ -276,6 +277,7 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
             assert frames[0]["message"]["content"] == message_text.strip()
             assert frames[1]["session"]["title"] == expected_title
             assert get_session(client, default_session["id"])["title"] == expected_title
+            assert get_session_row(default_session["id"])["title_source"] == "auto"
 
             ws.send_json({"type": "user_message", "text": "hello"})
             frames = recv_status(ws, "idle")
@@ -292,6 +294,41 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
             frames = recv_status(ws, "idle")
             assert frames[1]["session"]["title"] == "Caller Title"
             assert get_session(client, titled_session["id"])["title"] == "Caller Title"
+            assert get_session_row(titled_session["id"])["title_source"] == "caller"
+
+        # A caller title that literally equals the default label is still a
+        # caller title and must never be auto-overwritten.
+        literal_caller = create_ws_session(client, title="New session")
+        with client.websocket_connect(
+            f"/api/sessions/{literal_caller['id']}/ws",
+        ) as ws:
+            ws.receive_json()
+            for message in ("hello", "another message"):
+                ws.send_json({"type": "user_message", "text": message})
+                frames = recv_status(ws, "idle")
+                assert frames[1]["session"]["title"] == "New session"
+                assert get_session(client, literal_caller["id"])["title"] == (
+                    "New session"
+                )
+            assert get_session_row(literal_caller["id"])["title_source"] == "caller"
+
+        # A default session whose first message auto-titles to the same literal
+        # text must not auto-title a second time on a later message.
+        default_literal = create_ws_session(client)
+        with client.websocket_connect(
+            f"/api/sessions/{default_literal['id']}/ws",
+        ) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "New session"})
+            frames = recv_status(ws, "idle")
+            assert frames[1]["session"]["title"] == "New session"
+            ws.send_json({"type": "user_message", "text": "hello later"})
+            frames = recv_status(ws, "idle")
+            assert frames[1]["session"]["title"] == "New session"
+            assert get_session(client, default_literal["id"])["title"] == (
+                "New session"
+            )
+            assert get_session_row(default_literal["id"])["title_source"] == "auto"
 
 
 def test_ws_completed_empty_has_no_assistant_message() -> None:
@@ -534,15 +571,17 @@ def test_ws_global_max_three_fifo_queue() -> None:
         ]
         for ws in websockets:
             ws.receive_json()
-        for index in range(5):
+        for index in range(3):
             websockets[index].send_json(
                 {"type": "user_message", "text": f"gate-f{index + 1}"},
             )
-        for index in range(3):
             frames = recv_status(websockets[index], "generating")
             assert frames[1]["session"]["status"] == "generating"
             assert fake.wait_started(f"gate-f{index + 1}")
         for index in range(3, 5):
+            websockets[index].send_json(
+                {"type": "user_message", "text": f"gate-f{index + 1}"},
+            )
             frames = recv_until(
                 websockets[index],
                 lambda frame: (

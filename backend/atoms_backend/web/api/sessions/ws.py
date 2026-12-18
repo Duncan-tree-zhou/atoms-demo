@@ -1,5 +1,6 @@
 """WebSocket session chat endpoint."""
 
+import contextlib
 import json
 import logging
 from typing import Any
@@ -59,24 +60,19 @@ async def _deny_upgrade(
         await websocket.close(code=1008)
 
 
-async def _resolve_upgrade_session(
+class _SessionGoneError(Exception):
+    """Raised when a session disappears between upgrade check and ready."""
+
+
+async def _session_exists_for_upgrade(
     websocket: WebSocket,
     parsed_session_id: Any,
-) -> dict[str, Any] | None:
-    """Load the session for an upgrade or send the appropriate denial."""
+) -> bool:
+    """Check the session for an upgrade or send the appropriate denial."""
     factory = websocket.app.state.db_session_factory
     try:
         async with factory() as db_session:
             session = await db_session.get(Session, parsed_session_id)
-            if session is None:
-                await _deny_upgrade(
-                    websocket,
-                    404,
-                    ErrorCode.SESSION_NOT_FOUND,
-                    "Session not found.",
-                )
-                return None
-            return serialize_session(session)
     except Exception:
         logger.error("Failed to load session for WebSocket upgrade")
         await _deny_upgrade(
@@ -85,7 +81,54 @@ async def _resolve_upgrade_session(
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         )
-        return None
+        return False
+    if session is None:
+        await _deny_upgrade(
+            websocket,
+            404,
+            ErrorCode.SESSION_NOT_FOUND,
+            "Session not found.",
+        )
+        return False
+    return True
+
+
+async def _close_socket(websocket: WebSocket, code: int) -> None:
+    """Best-effort WebSocket close."""
+    with contextlib.suppress(Exception):
+        await websocket.close(code=code)
+
+
+async def _register_connection(
+    websocket: WebSocket,
+    canonical_id: str,
+    parsed_session_id: Any,
+    hub: SessionHub,
+    factory: Any,
+) -> bool:
+    """Attach the connection and load its fresh ready snapshot in order."""
+
+    async def ready_provider() -> dict[str, Any]:
+        async with factory() as db_session:
+            session = await db_session.get(Session, parsed_session_id)
+            if session is None:
+                raise _SessionGoneError
+            return {"type": "ready", "session": serialize_session(session)}
+
+    try:
+        await hub.connect(
+            canonical_id,
+            websocket,
+            ready_provider=ready_provider,
+        )
+    except _SessionGoneError:
+        await _close_socket(websocket, 1008)
+        return False
+    except Exception:
+        logger.error("Failed to register WebSocket session")
+        await _close_socket(websocket, 1011)
+        return False
+    return True
 
 
 async def _send_error(
@@ -217,21 +260,20 @@ async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         )
         return
     canonical_id = str(parsed)
-    ready_session = await _resolve_upgrade_session(websocket, parsed)
-    if ready_session is None:
+    if not await _session_exists_for_upgrade(websocket, parsed):
         return
 
     await websocket.accept()
     app_state = websocket.app.state
     hub: SessionHub = app_state.session_hub
     coordinator: TurnCoordinator = app_state.turn_coordinator
-    try:
-        await hub.connect(
-            canonical_id,
-            websocket,
-            {"type": "ready", "session": ready_session},
-        )
-    except Exception:
+    if not await _register_connection(
+        websocket,
+        canonical_id,
+        parsed,
+        hub,
+        app_state.db_session_factory,
+    ):
         return
 
     try:

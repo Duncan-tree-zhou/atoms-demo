@@ -1,4 +1,6 @@
-from collections.abc import AsyncGenerator
+import asyncio
+import contextlib
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import ConnectionPool
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -146,3 +149,28 @@ def isolated_data_dir(
     data_dir = tmp_path / "atoms-data"
     monkeypatch.setattr(settings, "data_dir", data_dir)
     return data_dir
+
+
+async def _truncate_committed_rows() -> None:
+    """Remove rows committed by real-database WebSocket tests."""
+    engine = create_async_engine(str(settings.db_url))
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("TRUNCATE TABLE messages, sessions RESTART IDENTITY CASCADE"),
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def cleanup_committed_rows() -> Generator[None, None, None]:
+    """
+    Truncate committed session/message rows after each test.
+
+    Existing scaffold/REST tests use savepoint rollback while WebSocket tests
+    commit real rows; cleaning up keeps test ordering independent.
+    """
+    yield
+    with contextlib.suppress(Exception):
+        asyncio.run(_truncate_committed_rows())

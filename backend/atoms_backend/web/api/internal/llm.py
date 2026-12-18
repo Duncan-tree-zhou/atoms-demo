@@ -1,13 +1,13 @@
 """Internal OpenAI/Anthropic-compatible model gateway used only by the worker."""
 
-import hmac
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.internal_auth import tokens_match
 from atoms_backend.settings import settings
 
 router = APIRouter()
@@ -30,6 +30,7 @@ _DROP_REQUEST_HEADERS = (
             "host",
             "content-length",
             "x-api-key",
+            "x-internal-token",
             "authorization",
             "connection",
         },
@@ -64,9 +65,8 @@ def extract_internal_token(request: Request) -> str | None:
 
 def require_worker_token(request: Request) -> None:
     """Require the worker-scoped gateway token, failing closed when unset."""
-    expected = settings.worker_token
     provided = extract_internal_token(request)
-    if not expected or provided is None or not hmac.compare_digest(provided, expected):
+    if not tokens_match(provided, settings.worker_token):
         raise ApiError(
             401,
             ErrorCode.UNAUTHORIZED,
@@ -112,15 +112,13 @@ async def _proxy(
     *,
     method: str,
     upstream_url: str,
-    provider_headers: dict[str, str],
+    provider_headers: Callable[[str], dict[str, str]],
 ) -> StreamingResponse:
     """Forward a request to the configured provider with the real API key."""
     api_key = _real_api_key()
     body = await request.body()
     headers = _filtered_request_headers(request)
-    headers.update(provider_headers)
-    for key, value in list(headers.items()):
-        headers[key] = value.replace("__REAL_KEY__", api_key)
+    headers.update(provider_headers(api_key))
 
     transport: httpx.AsyncBaseTransport | None = getattr(
         request.app.state,
@@ -177,7 +175,7 @@ async def proxy_messages(
         request,
         method="POST",
         upstream_url=settings.deepseek_messages_url,
-        provider_headers={"x-api-key": "__REAL_KEY__"},
+        provider_headers=lambda api_key: {"x-api-key": api_key},
     )
 
 
@@ -191,7 +189,7 @@ async def proxy_chat_completions(
         request,
         method="POST",
         upstream_url=settings.deepseek_chat_completions_url,
-        provider_headers={"Authorization": "Bearer __REAL_KEY__"},
+        provider_headers=lambda api_key: {"Authorization": f"Bearer {api_key}"},
     )
 
 
@@ -205,5 +203,5 @@ async def proxy_models(
         request,
         method="GET",
         upstream_url=settings.deepseek_models_url,
-        provider_headers={"Authorization": "Bearer __REAL_KEY__"},
+        provider_headers=lambda api_key: {"Authorization": f"Bearer {api_key}"},
     )

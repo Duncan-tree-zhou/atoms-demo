@@ -106,9 +106,26 @@ The internal API is intentionally not part of the public frontend contract.
   (completed non-empty/empty, running/queued cancelled, error), single active
   turn per session, global max 3 `generating` turns with FIFO `queued` turns,
   broadcast-once-per-connection to every client of a session, disconnect-safe
-  execution, upgrade-time `404` denial with the JSON envelope, and auto-title
-  (only while the title is still the default `"New session"`; caller-provided
-  titles are preserved).
+  execution, upgrade-time `404` denial with the JSON envelope.
+- **Title provenance and auto-title**: `sessions.title_source` (`default`,
+  `caller`, or `auto`) tracks provenance. Auto-title (first 60 chars of the
+  first user message, trimmed single-line) applies **exactly once** and only
+  when no caller title was supplied. A caller-provided title is never
+  overwritten — even if it is literally `"New session"` — and a default session
+  whose first message auto-titles to `"New session"` is not auto-titled again on
+  later messages.
+- **WebSocket concurrency**: each connection has its own outgoing queue and
+  sender task with a bounded send timeout (default 5 s); frames are enqueued
+  once per connection in per-session order, and a stalled/dead client is
+  removed without holding the hub lock across network I/O. The turn coordinator
+  uses per-session locks plus a short scheduling lock only for in-memory
+  queue/counter state, so a slow client on one session cannot block ready,
+  broadcasts, or turns on another session.
+- **Status reconciliation**: on startup and graceful shutdown, sessions left
+  `queued`/`generating`/`publishing` are reconciled to `failed` with a short
+  `last_error` and bumped `updated_at` (and broadcast `session`/`status`
+  frames), so a restart cannot permanently stick a session. Outcome/queued-start
+  DB-failure branches also attempt a safe failed-status update and broadcast.
 
 ### Publish hooks (issue #17, not implemented here)
 
@@ -130,7 +147,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_PORT` | `8000` | API | Uvicorn port |
 | `ATOMS_BACKEND_WORKERS_COUNT` | `1` | API | Uvicorn worker count (in-memory turn coordinator expects one process) |
 | `ATOMS_BACKEND_RELOAD` | `false` | API | Uvicorn auto-reload |
-| `ATOMS_BACKEND_ENVIRONMENT` | `dev` | API | Environment name (`pytest` under tests) |
+| `ATOMS_BACKEND_ENVIRONMENT` | `dev` | API/worker | Environment name (`pytest` under tests); non-root worker fallback is refused outside dev/local/test values |
 | `ATOMS_BACKEND_LOG_LEVEL` | `INFO` | API/worker | Log level |
 | `ATOMS_BACKEND_DB_HOST` | `127.0.0.1` | API | PostgreSQL host |
 | `ATOMS_BACKEND_DB_PORT` | `5432` | API | PostgreSQL port |
@@ -207,12 +224,15 @@ export ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-v4-flash
 uv run python -m atoms_backend.worker
 ```
 
-On macOS or a non-root host the worker cannot drop per-session uids/chown; it
-uses the documented **non-root dev fallback** (current user, 0700 dirs, minimal
-child env) and logs no false claim of OS isolation. Every Harness/agent/tool
-process is still a separate worker-side child with a scrubbed environ and
-workspace-local `DSH_HOME`; the Linux/ECS container is where per-session uid
-isolation is actually enforced and must be verified by Ops.
+On macOS or a non-root host the worker cannot drop per-session uids/chown; in
+`dev`/`local`/`test`/`pytest` environments it uses the documented **non-root
+dev fallback** (current user, 0700 dirs, minimal child env) and logs a prominent
+warning that per-session isolation/staging protection are disabled. Outside
+those development environments the non-root fallback is refused, so a
+production misconfiguration cannot silently drop confinement. Every
+Harness/agent/tool process is still a separate worker-side child with a scrubbed
+environ and workspace-local `DSH_HOME`; the Linux/ECS container is where
+per-session uid isolation is actually enforced and must be verified by Ops.
 
 ## DeepSeek Harness integration
 
@@ -255,9 +275,11 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
     never exposed. Because the Harness emits text chunks post-commit with the
     assistant message, deltas are grouped/bursty rather than token-live; clients
     must treat `assistant_message` as authoritative (contract-compliant).
-  - Cancellation closes the Harness runtime (bounded shutdown in the child);
-    durable session state is repaired on the next resume. It is not mid-token
-    cancellation.
+  - Cancellation closes the Harness runtime (bounded shutdown in the child with
+    a 5 s hard-exit watchdog); durable session state is repaired on the next
+    resume. It is not mid-token cancellation. If the child is still alive after
+    supervisor cancel/kill attempts, the supervisor retains active tracking
+    until its reaper observes exit.
 - **Prompt**: a stable prefix instructs the agent to work only in `app/` and
   workspace-root `requirements.md`, keep a buildable Vite + React site with
   relative asset paths (`base: './'`), never expose secrets or call the backend,
@@ -280,30 +302,41 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
   2. allocates a unique per-session unprivileged uid (deterministic hash in
      `200000–599999`, reusing the owner of an existing session workspace and
      skipping owners already in use by other workspaces);
-  3. creates supervisor-only `staging/<id>/` (mode `0700`) and
-     `<workspace>/.dsh-home/{tmp,.cache}` (mode `0700`);
+  3. creates supervisor-only `staging/<id>/` (mode `0700`, chowned to the
+     supervisor) and `<workspace>/.dsh-home/{tmp,.cache}` (mode `0700`);
   4. recursively chowns the workspace to that uid (symlinks not followed) on
      the first turn and sets the workspace mode to `0700`; the workspaces root is
-     `0711` so sessions can traverse only their own 0700 directory;
+     chowned to the supervisor and `0711` so sessions can traverse only their own
+     0700 directory. Path collection happens while the supervisor still owns the
+     tree; leaves/symlinks are chowned first, then directories deepest-first, and
+     the workspace root **last**, because a capability-restricted supervisor
+     without `CAP_DAC_OVERRIDE` can no longer traverse a directory once it is
+     owned by the session uid;
   5. spawns the Harness child as `user=uid, group=uid, extra_groups=[]` with the
      minimal env and `cwd` = workspaces root; the child drops into
      `workspaces/<id>/` after privilege drop (so the root supervisor without
      `CAP_DAC_OVERRIDE` never needs to traverse session-owned directories).
   - The supervisor runs as root with only those capabilities, so cancellation
     is cooperative over the child stdin pipe (no `CAP_KILL`); the child closes
-    the Harness runtime with its bounded shutdown timeout. A timed-out child is
-    terminated when permitted (dev/non-root); in the capability-restricted root
-    container the supervisor still closes stdin and relies on the child's
-    bounded shutdown.
+    the Harness runtime with its bounded shutdown timeout and arms a hard
+    self-exit watchdog (5 s grace) if cooperative shutdown does not finish. A
+    timed-out child is terminated when permitted (dev/non-root); if the child
+    is still alive after cancel/kill attempts, the supervisor **retains active
+    tracking** (blocking overlapping turns for that session/workspace) and a
+    reaper task releases it only when the child actually exits, instead of
+    silently dropping it. Ops #19 should still force a hung child in the real
+    Linux container to verify exit timing and absence of orphans.
   - Assumption for Ops: the API service writes session workspaces as the
     container's root/volume owner so the restricted supervisor can traverse and
     chown them on the first turn. If the API is run as a different non-root uid,
     the supervisor cannot traverse the 0700 workspace without `CAP_DAC_OVERRIDE`
     (by design); align container uids/ownership or document the exception in
     `ops/`.
-- **Non-root dev fallback (macOS/local)**: no chown/uid drop; current user owns
-  workspace/staging/`0700` dirs; every agent process is still a separate child
-  with cwd workspace, per-session `.dsh-home`, and scrubbed minimal env.
+- **Non-root dev fallback (macOS/local)**: allowed only for dev/local/test/
+  pytest environments (refused otherwise, with a warning in dev); no chown/uid
+  drop; current user owns workspace/staging/`0700` dirs; every agent process is
+  still a separate child with cwd workspace, per-session `.dsh-home`, and
+  scrubbed minimal env.
 - **Worker mounts/network**: compose mounts only
   `atoms-backend-16-workspaces` (at `/data/workspaces`) and
   `atoms-backend-16-staging` (at `/data/staging`); no `.env`, repo checkout,
@@ -345,19 +378,27 @@ multiple clients (sender included, other sessions excluded), completed
 non-empty/empty, cancelled running/queued, error codes, disconnect-continues,
 upgrade-time 404 handshake, global max-3 FIFO queue, internal gateway token gate
 + real-key injection with a fake upstream, worker env scrubbing, supervisor
-streaming/cancel/timeout/limits, and Harness notification/result mapping.
+streaming/cancel/timeout/limits (including alive-child retention), hub
+per-connection queues/ready-provider ordering, cross-session stalled-client
+isolation, restart/shutdown reconciliation, outcome/queued-start DB-failure
+fallbacks, title provenance/auto-title-once edge cases, non-ASCII token gates,
+gateway header hygiene, root-branch chown ordering, and Harness
+notification/result mapping.
 
 ## Migrations
 
 Alembic is configured in `alembic.ini` and uses `settings.db_url`. Migration
 `9f3c2a7b1d4e` (down revision `2b7380507a71`) creates the `sessions` and
-`messages` tables plus the `session_status` and `message_role` enum types; the
-existing scaffold migrations and `GET /api/health` keep working.
+`messages` tables plus the `session_status` and `message_role` enum types;
+migration `b7e4c2d91f03` (down revision `9f3c2a7b1d4e`) adds
+`sessions.title_source` and the `session_title_source` enum type (backfilling
+existing non-default titles as caller-sourced). The existing scaffold
+migrations and `GET /api/health` keep working.
 
 ```bash
 cd backend
 uv run alembic upgrade head      # apply migrations to ATOMS_BACKEND_DB_BASE (idempotent)
-uv run alembic current           # show current revision (expected: 9f3c2a7b1d4e (head))
+uv run alembic current           # show current revision (expected: b7e4c2d91f03 (head))
 uv run alembic downgrade base    # revert all migrations
 uv run alembic revision --autogenerate -m "message"
 ```
@@ -400,7 +441,9 @@ docker compose down
 - The worker mounts only `workspaces` and `staging`; it has no `env_file`,
   receives only internal/gateway tokens + model settings, and runs with
   `cap_drop: [ALL]`, `cap_add: [SETUID, SETGID, CHOWN]`,
-  `security_opt: [no-new-privileges:true]`.
+  `security_opt: [no-new-privileges:true]`. The local compose worker sets
+  `ATOMS_BACKEND_ENVIRONMENT` (default `dev`); production Ops must set a
+  non-development value so a non-root worker refuses the unsafe fallback.
 - `ATOMS_BACKEND_HOST: 0.0.0.0` / worker `0.0.0.0` are in-container bind
   addresses only; published ports remain loopback-only.
 - Tests still target `atoms_backend_test` (created/dropped by fixtures), not the

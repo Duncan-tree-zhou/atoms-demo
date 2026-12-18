@@ -29,6 +29,14 @@ class MessageRole(enum.StrEnum):
     ASSISTANT = "assistant"
 
 
+class TitleSource(enum.StrEnum):
+    """Where a session's title came from (controls first-message auto-title)."""
+
+    DEFAULT = "default"
+    CALLER = "caller"
+    AUTO = "auto"
+
+
 def _enum_values(enum_cls: type[enum.StrEnum]) -> list[str]:
     """Return the string values stored in PostgreSQL enums."""
     return [member.value for member in enum_cls]
@@ -50,6 +58,18 @@ class Session(Base):
         nullable=False,
         default=DEFAULT_SESSION_TITLE,
         server_default=sa.text(f"'{DEFAULT_SESSION_TITLE}'"),
+    )
+    title_source: Mapped[TitleSource] = mapped_column(
+        sa.Enum(
+            TitleSource,
+            name="session_title_source",
+            values_callable=_enum_values,
+            native_enum=True,
+            create_constraint=False,
+        ),
+        nullable=False,
+        default=TitleSource.DEFAULT,
+        server_default=sa.text("'default'"),
     )
     status: Mapped[SessionStatus] = mapped_column(
         sa.Enum(
