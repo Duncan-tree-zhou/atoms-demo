@@ -589,6 +589,41 @@ def test_ws_activity_redaction_multiline_quoted_in_public_frames() -> None:
             ]
 
 
+def test_ws_activity_redaction_round5_shapes_in_public_frames() -> None:
+    """Embedded quotes, qualified chains, and quoted-key Digest redact in WS."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "activity-redaction-round5"})
+            frames = recv_status(ws, "idle")
+            raw_frames = json.dumps(frames)
+            assert "S3CR3T" not in raw_frames
+            tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
+            assert json.loads(tool_call["arguments"]) == {
+                "command": "password=[redacted]",
+                "env": "API_KEY=[redacted]",
+                "chain": 'config["db"].password="[redacted]"',
+                "quote": "password=[redacted]",
+                "after": 7,
+            }
+            tool_result = next(
+                frame for frame in frames if frame["type"] == "tool_result"
+            )
+            assert tool_result["summary"] == (
+                "password=[redacted] "
+                'config["db"].password="[redacted]" '
+                '"Authorization": [redacted] diagnostic line kept'
+            )
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+
+
 def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
     """Reconnect mid-turn misses past activity and receives future frames."""
     prepare_test_database()

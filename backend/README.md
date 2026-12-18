@@ -615,24 +615,38 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       header keys with non-string JSON values (`null`, booleans, numbers,
       objects, arrays) are replaced with the quoted `"[redacted]"` so the JSON
       stays valid and following fields are preserved; string values preserve
-      their quote style. Standalone `Bearer <token>`, `sk-...` API keys, and
-      unquoted credential values also consume folded continuation lines (a real
-      newline or escaped JSON `\n` followed by indentation) so wrapped token
-      tails are redacted whole. Credential assignments (`*_TOKEN=`, `*_KEY=`,
-      `*PASSWORD=`, `*_PASS=`, `*_SECRET=`, etc.) are handled by a linear
-      quote-aware scanner covering quoted/unquoted keys with hyphen/case
-      variants, camelCase names (`accessToken`, `clientSecret`,
-      `dbPassword`), CLI flag and dotted keys (`--password=`, `--api-key=`,
-      `db.password=`), nested/unquoted subscript assignments
+      their quote style. Quoted-key Authorization with an unquoted
+      Digest/Basic/Token value consumes through the end of the line (plus
+      folded continuation lines) so parameters after commas are redacted; an
+      existing `[redacted]` marker after a quoted key is preserved unchanged,
+      keeping quoted-key summary sanitization idempotent. Standalone
+      `Bearer <token>`, `sk-...` API keys, and unquoted credential values also
+      consume folded continuation lines (a real newline or escaped JSON `\n`
+      followed by indentation) so wrapped token tails are redacted whole, and
+      unquoted credential values consume embedded quotes/apostrophes/escapes
+      (`'`, `"`, `\"`, `\'`) through the true delimiter rather than stopping at
+      an embedded quote. Quoted string contents are scoped and recursively
+      sanitized preserving their enclosing quotes in plain text; valid JSON
+      documents are detected and redacted structurally (credential/Authorization
+      keys replace their whole JSON value with quoted `"[redacted]"`; other
+      string values are decoded, redacted with the same scanners, and
+      re-encoded), preserving valid JSON, closing quotes, and following fields
+      for assignments/headers embedded inside JSON string values. Credential
+      assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`,
+      etc.) are handled by a linear quote-aware chain scanner covering
+      quoted/unquoted keys with hyphen/case variants, camelCase names
+      (`accessToken`, `clientSecret`, `dbPassword`), CLI flag/leading-dot/dotted
+      keys (`--password=`, `---password=`, `.password=`, `x."password"=`,
+      `--api-key=`, `db.password=`), mixed qualified attributes
+      (`config["db"].password`, `arr[0].password`, `foo().password`,
+      `config["db"].apiKey`, `mod["a"].b["password"]`,
+      `foo()[0]["password"]`), nested/unquoted subscript assignments
       (`secrets["password"] = ...`, `config["db"]["password"] = ...`,
       `os.environ["API_KEY"] = ...`, `secrets[password] = ...`), multiline
       quoted values (spaces, commas, Unicode, escaped quotes/backslashes), and
-      line breaks around `:`/`=`. Valid JSON documents are detected and
-      redacted structurally (credential/Authorization keys replace their whole
-      JSON value with quoted `"[redacted]"`; other string values are decoded,
-      redacted with the same scanners, and re-encoded), preserving valid JSON,
-      closing quotes, and following fields for assignments/headers embedded
-      inside JSON string values.
+      line breaks around `:`/`=`. Complex subscript/call groups stop the chain
+      so their inner text is scanned for credential assignments; simple
+      subscript keys and simple/empty call groups are consumed as qualifiers.
     - Sanitization pipeline order is fixed and identical in child and API:
       valid JSON input is redacted structurally first, otherwise plain text
       uses the linear Authorization/Bearer/sk-/credential scanners; for
@@ -648,20 +662,27 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       boundary or split by line wrapping cannot leak and the marker stays
       within the limit. Sanitization is idempotent/two-pass-safe: existing
       `[redacted]` markers (including an unquoted `Authorization: [redacted]`
-      followed by same-line diagnostics) stop before the following text, so the
-      real child-sanitized summary relayed through supervisor/engine/coordinator
-      keeps later diagnostics and does not re-consume them. Known conservative
-      costs/limits: unquoted header values consume the rest of the current line
-      (and indented folded continuation lines), so adjacent same-line content
-      after an unquoted header is removed; unclosed quoted values fall back to
-      the folded header line; continuation matching requires indentation after
-      a newline; benign names matching `*_KEY`/`*_key`/camelCase `*Key` (for
-      example `public-key`, `sort_key`, `publicKey`) are also redacted by the
-      pre-existing credential-name pattern (configured literal secret values
-      are always redacted regardless of pattern names). All scanners were
-      audited on 200k-character adversarial inputs (dotted chains, hyphens,
-      repeated quotes/escapes, repeated headers/assignments, long JSON
-      strings/arrays) and stay linear/fast.
+      or quoted-key `"Authorization": [redacted]` followed by same-line
+      diagnostics) stop before the following text and keep the same quote/marker
+      style, so the real child-sanitized summary relayed through
+      supervisor/engine/coordinator keeps later diagnostics and does not
+      re-consume them. Known conservative costs/limits: unquoted header values
+      consume the rest of the current line (and indented folded continuation
+      lines), so adjacent same-line content after an unquoted header is removed;
+      unquoted credential values stop at whitespace, comma, semicolon, `}` or
+      `]`, and their folded continuation matching requires indentation after a
+      newline, so any later same-line space-separated text is not part of the
+      value; an opening quote with no closing quote of the same type until a
+      later unrelated quote is treated as one multiline value (closed multiline
+      quotes are consumed; unclosed values fall back to the folded header line);
+      benign names
+      matching `*_KEY`/`*_key`/camelCase `*Key` (for example `public-key`,
+      `sort_key`, `publicKey`) are also redacted by the pre-existing
+      credential-name pattern (configured literal secret values are always
+      redacted regardless of pattern names). All scanners were audited on
+      200k-character adversarial inputs (dotted chains, hyphens, repeated
+      quotes/escapes, repeated headers/assignments, qualified chains, unclosed
+      brackets/calls, long JSON strings/arrays) and stay linear/fast.
     - Absolute server paths are normalized **before** truncation: the session
       workspace path becomes `workspaces/<session_id>`, the data root
       (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes

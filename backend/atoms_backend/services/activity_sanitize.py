@@ -57,7 +57,8 @@ _KEY_CHARS = frozenset(
 )
 _KEY_PREV_CHARS = _KEY_CHARS | frozenset(".")
 _MAX_KEY_LENGTH = 128
-_MAX_SUBSCRIPT_DEPTH = 8
+_MAX_GROUP_SPAN = 256
+_MAX_QUOTE_DEPTH = 16
 _NON_TEXT_BLOCK_TYPES = frozenset(
     {"reasoning", "tool", "tool_use", "tool-call", "tool_call"},
 )
@@ -225,6 +226,21 @@ def _parse_quoted_authorization_value(
     return end, f"{quote}{REDACTED}{quote}"
 
 
+def _parse_quoted_key_bare_value(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Parse a quoted-key Authorization bare/header-line value."""
+    if text.startswith(REDACTED, start):
+        return start + len(REDACTED), REDACTED
+    first = text[start]
+    if first in {'"', "'"}:
+        end = _consume_header_line(text, start)
+        return (end, f"{first}{REDACTED}{first}") if end > start else None
+    end = _consume_header_line(text, start)
+    return (end, REDACTED) if end > start and text[start:end].strip() else None
+
+
 def _parse_quoted_key_json_value(
     text: str,
     start: int,
@@ -232,6 +248,8 @@ def _parse_quoted_key_json_value(
     """Parse a quoted-key JSON non-string value without consuming later fields."""
     if start >= len(text):
         return None
+    if text.startswith(REDACTED, start):
+        return start + len(REDACTED), REDACTED
     first = text[start]
     if first in "{[":
         end = _consume_json_container(text, start)
@@ -241,13 +259,7 @@ def _parse_quoted_key_json_value(
         return literal.end(), f'"{REDACTED}"'
     if first in ",}]":
         return None
-    if first in {'"', "'"}:
-        end = _consume_header_line(text, start)
-        return (end, f"{first}{REDACTED}{first}") if end > start else None
-    end = start
-    while end < len(text) and text[end] not in ",}]\n":
-        end += 1
-    return (end, REDACTED) if end > start and text[start:end].strip() else None
+    return _parse_quoted_key_bare_value(text, start)
 
 
 def _parse_bare_authorization_value(
@@ -355,14 +367,6 @@ def _is_sensitive_json_key(name: str) -> bool:
     return _is_authorization_key(name) or _is_credential_key_like(name)
 
 
-def _consume_short_quoted(text: str, start: int, limit: int) -> int | None:
-    """Return the end of a short single-line quoted key within ``limit``."""
-    end = _consume_quoted(text, start)
-    if end is None or end - start - 2 > limit:
-        return None
-    return end
-
-
 def _skip_space(text: str, start: int) -> int:
     """Return the first index at/after ``start`` that is not whitespace."""
     pos = start
@@ -381,62 +385,150 @@ def _skip_horizontal_space(text: str, start: int) -> int:
     return pos
 
 
-def _parse_key_chain(text: str, start: int) -> tuple[int, str] | None:
-    """Parse a dotted key chain and return its end and last segment."""
-    if start >= len(text) or text[start] not in _KEY_CHARS or text[start] in ".-":
+def _consume_balanced_group(
+    text: str,
+    start: int,
+    open_char: str,
+    close_char: str,
+) -> int | None:
+    """Consume a bounded balanced group, skipping quoted strings/escapes."""
+    if start >= len(text) or text[start] != open_char:
+        return None
+    limit = min(len(text), start + _MAX_GROUP_SPAN)
+    if text.find(close_char, start + 1, limit) == -1:
+        return None
+    pos = start
+    depth = 0
+    while pos < limit:
+        char = text[pos]
+        if char in {'"', "'"}:
+            end = _consume_quoted(text, pos)
+            if end is None or end > limit:
+                return None
+            pos = end
+            continue
+        if char == open_char:
+            depth += 1
+        elif char == close_char:
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+        pos += 1
+    return None
+
+
+def _simple_subscript_key(inner: str) -> str | None:
+    """Return a simple ``[key]`` key name, or None for complex expressions."""
+    if not inner or len(inner) > _MAX_KEY_LENGTH + 2:
+        return None
+    if len(inner) >= 2 and inner[0] in {'"', "'"} and inner[-1] == inner[0]:
+        end = _consume_quoted(inner, 0)
+        if end != len(inner):
+            return None
+        key = inner[1:-1]
+        return key if 0 < len(key) <= _MAX_KEY_LENGTH else None
+    if len(inner) <= _MAX_KEY_LENGTH and all(
+        char in _KEY_CHARS or char == "." for char in inner
+    ):
+        return inner
+    return None
+
+
+def _parse_bracket_group(text: str, start: int) -> tuple[int, str] | None:
+    """Parse a simple ``[key]``/``["key"]`` group, returning end and key."""
+    end = _consume_balanced_group(text, start, "[", "]")
+    if end is None:
+        return None
+    key = _simple_subscript_key(text[start + 1 : end - 1].strip())
+    if key is None:
+        return None
+    return end, key
+
+
+def _parse_call_group(text: str, start: int) -> int | None:
+    """Consume a simple/empty ``(...)`` call group; stop before complex args."""
+    end = _consume_balanced_group(text, start, "(", ")")
+    if end is None:
+        return None
+    inner = text[start + 1 : end - 1].strip()
+    if not inner:
+        return end
+    if len(inner) <= _MAX_KEY_LENGTH and all(
+        char in _KEY_CHARS or char in " ,.\t" for char in inner
+    ):
+        return end
+    return None
+
+
+def _parse_quoted_chain_segment(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Parse a quoted key segment whose inner name is a simple key."""
+    end = _consume_quoted(text, start)
+    if end is None:
+        return None
+    inner = text[start + 1 : end - 1]
+    if (
+        not inner
+        or len(inner) > _MAX_KEY_LENGTH
+        or not all(item in _KEY_CHARS or item == "." for item in inner)
+    ):
+        return None
+    return end, inner
+
+
+def _parse_chain_segment(text: str, start: int) -> tuple[int, str | None] | None:
+    """Parse one quoted/name/subscript/call chain segment."""
+    if start >= len(text):
+        return None
+    char = text[start]
+    if char in {'"', "'"}:
+        return _parse_quoted_chain_segment(text, start)
+    if char == "[":
+        return _parse_bracket_group(text, start)
+    if char == "(":
+        end = _parse_call_group(text, start)
+        return (end, None) if end is not None else None
+    if char not in _KEY_CHARS:
         return None
     pos = start
     length = len(text)
-    while pos < length and (text[pos] in _KEY_CHARS or text[pos] == "."):
+    while pos < length and text[pos] in _KEY_CHARS:
         pos += 1
-    chain = text[start:pos].rstrip(".")
-    if not chain:
-        return None
-    last = chain.rsplit(".", 1)[-1]
-    return pos, last
+    return pos, text[start:pos]
 
 
-def _parse_subscript_key(text: str, start: int) -> tuple[int, str] | None:
-    """Parse one ``["key"]``/``[key]`` subscript body, returning end and key."""
-    pos = _skip_horizontal_space(text, start)
-    if pos >= len(text):
-        return None
-    if text[pos] in {'"', "'"}:
-        end = _consume_short_quoted(text, pos, 256)
-        if end is None:
-            return None
-        key = text[pos + 1 : end - 1]
-        pos = end
-    else:
-        seg_start = pos
-        while pos < len(text) and text[pos] in _KEY_CHARS:
-            pos += 1
-        if pos == seg_start or pos - seg_start > _MAX_KEY_LENGTH:
-            return None
-        key = text[seg_start:pos]
-    pos = _skip_horizontal_space(text, pos)
-    if pos >= len(text) or text[pos] != "]":
-        return None
-    return pos + 1, key
+def _is_chain_follower(char: str) -> bool:
+    """Return whether a char can start a segment after a dot."""
+    return char in _KEY_CHARS or char in {'"', "'", "[", "("}
 
 
-def _consume_subscripts(text: str, start: int) -> tuple[int, str] | None:
-    """Parse one or more ``["key"]``/``[key]`` subscripts after a chain."""
+def _parse_credential_chain(text: str, start: int) -> tuple[int, str | None]:
+    """Parse a qualified key chain and return its end and final key segment."""
     pos = start
-    last = ""
-    depth = 0
-    while pos < len(text) and text[pos] == "[":
-        depth += 1
-        if depth > _MAX_SUBSCRIPT_DEPTH:
-            return None
-        parsed = _parse_subscript_key(text, pos + 1)
+    length = len(text)
+    while pos < length and text[pos] in "-.":
+        pos += 1
+    last_key: str | None = None
+    segments = 0
+    while pos < length:
+        parsed = _parse_chain_segment(text, pos)
         if parsed is None:
-            return None
-        pos, last = parsed
-        pos = _skip_horizontal_space(text, pos)
-    if not last:
-        return None
-    return pos, last
+            break
+        pos, last_key = parsed
+        segments += 1
+        if pos < length and text[pos] == ".":
+            if pos + 1 < length and _is_chain_follower(text[pos + 1]):
+                pos += 1
+                continue
+            break
+        if pos < length and text[pos] in "[(":
+            continue
+        break
+    if segments == 0:
+        return start, None
+    return pos, last_key
 
 
 def _consume_unquoted_chunk(text: str, start: int) -> int:
@@ -445,7 +537,7 @@ def _consume_unquoted_chunk(text: str, start: int) -> int:
     length = len(text)
     while pos < length:
         char = text[pos]
-        if char in " \t\r\n,;}]\"'":
+        if char in " \t\r\n,;}]":
             break
         if (
             char == "\\"
@@ -515,58 +607,25 @@ def _parse_assignment_value(
     return value_end, value_start, value_replacement
 
 
-def _try_quoted_key_assignment(
+def _scan_chain_assignment(
     text: str,
     start: int,
-) -> tuple[int, str] | None:
-    """Try to redact a ``"key": value``/``'key': value`` assignment."""
-    end = _consume_quoted(text, start)
-    if end is None:
-        return None
-    inner = text[start + 1 : end - 1]
-    if len(inner) > _MAX_KEY_LENGTH or not _is_credential_key_like(inner):
-        return None
-    parsed = _parse_assignment_value(text, end)
+) -> tuple[int, tuple[int, str] | None]:
+    """Return chain end and optional (value_end, replacement) assignment."""
+    chain_end, final_key = _parse_credential_chain(text, start)
+    if final_key is None or not _is_credential_key_like(final_key):
+        return chain_end, None
+    parsed = _parse_assignment_value(text, chain_end)
     if parsed is None:
-        return None
+        return chain_end, None
     value_end, value_start, value_replacement = parsed
-    return value_end, f"{text[start:value_start]}{value_replacement}"
+    return chain_end, (
+        value_end,
+        f"{text[start:value_start]}{value_replacement}",
+    )
 
 
-def _try_bare_key_assignment(
-    text: str,
-    start: int,
-) -> tuple[int, str] | None:
-    """Try to redact an unquoted key/flag/dotted/subscript assignment."""
-    pos = start
-    if text.startswith("--", pos):
-        pos += 2
-    elif text.startswith("-", pos):
-        pos += 1
-    chain = _parse_key_chain(text, pos)
-    if chain is None:
-        return None
-    chain_end, last_segment = chain
-    pos = _skip_horizontal_space(text, chain_end)
-    if pos < len(text) and text[pos] == "[":
-        subscript = _consume_subscripts(text, pos)
-        if subscript is None:
-            return None
-        pos, key_name = subscript
-        if not _is_credential_key_like(key_name):
-            return None
-    else:
-        pos = chain_end
-        if not _is_credential_key_like(last_segment):
-            return None
-    parsed = _parse_assignment_value(text, pos)
-    if parsed is None:
-        return None
-    value_end, value_start, value_replacement = parsed
-    return value_end, f"{text[start:value_start]}{value_replacement}"
-
-
-def _redact_credential_assignments(text: str) -> str:
+def _redact_credential_assignments(text: str, *, depth: int = 0) -> str:
     """Linear scan that redacts credential assignments with multiline values."""
     pieces: list[str] = []
     cursor = 0
@@ -574,25 +633,50 @@ def _redact_credential_assignments(text: str) -> str:
     length = len(text)
     while index < length:
         char = text[index]
-        parsed: tuple[int, str] | None = None
         if char in {'"', "'"}:
-            if index == 0 or (
-                text[index - 1] not in _KEY_PREV_CHARS
-                and text[index - 1] not in {'"', "'", "\\"}
-            ):
-                parsed = _try_quoted_key_assignment(text, index)
-        elif char in _KEY_CHARS and (
-            index == 0 or text[index - 1] not in _KEY_PREV_CHARS
-        ):
-            parsed = _try_bare_key_assignment(text, index)
-        if parsed is not None:
-            end, replacement = parsed
-            if end > index:
+            if index > 0 and text[index - 1] == "\\":
+                index += 1
+                continue
+            _chain_end, matched = _scan_chain_assignment(text, index)
+            if matched is not None:
+                end, replacement = matched
                 pieces.append(text[cursor:index])
                 pieces.append(replacement)
                 cursor = end
                 index = end
                 continue
+            quote_end = _consume_quoted(text, index)
+            if quote_end is not None:
+                inner = text[index + 1 : quote_end - 1]
+                redacted_inner = (
+                    inner
+                    if depth >= _MAX_QUOTE_DEPTH
+                    else _redact_credential_assignments(inner, depth=depth + 1)
+                )
+                if redacted_inner != inner:
+                    pieces.append(text[cursor:index])
+                    pieces.append(char)
+                    pieces.append(redacted_inner)
+                    pieces.append(char)
+                    cursor = quote_end
+                index = quote_end
+                continue
+            index += 1
+            continue
+        if char in _KEY_CHARS or char == ".":
+            if index > 0 and text[index - 1] in _KEY_PREV_CHARS:
+                index += 1
+                continue
+            chain_end, matched = _scan_chain_assignment(text, index)
+            if matched is not None:
+                end, replacement = matched
+                pieces.append(text[cursor:index])
+                pieces.append(replacement)
+                cursor = end
+                index = end
+                continue
+            index = chain_end if chain_end > index else index + 1
+            continue
         index += 1
     pieces.append(text[cursor:])
     return "".join(pieces)

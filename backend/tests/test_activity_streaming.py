@@ -1,6 +1,7 @@
 """Unit tests for activity sanitization and Harness activity extraction."""
 
 import json
+import random
 import time
 import uuid
 from pathlib import Path
@@ -562,6 +563,289 @@ def test_json_string_credential_values_preserve_json_validity() -> None:
             assert redact_text(output) == output
 
 
+def test_redaction_embedded_quotes_in_unquoted_values() -> None:
+    """Embedded quotes/apostrophes/escapes in unquoted values are redacted whole."""
+    sanitizer = ActivitySanitizer()
+    cases = [
+        ("password=abc'defS3CR3T", "password=[redacted]"),
+        ('password=abc"defS3CR3T', "password=[redacted]"),
+        ('password=abc\\"defS3CR3T', "password=[redacted]"),
+        ("API_KEY=abc'defS3CR3T", "API_KEY=[redacted]"),
+        ("password=abc\\'defS3CR3T", "password=[redacted]"),
+    ]
+    for raw, expected in cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert output == expected
+            assert "S3CR3T" not in output
+            assert redact_text(output) == output
+
+    json_cases = [
+        (
+            '{"command": "password=abc\\"S3CR3T"}',
+            {"command": "password=[redacted]"},
+        ),
+        (
+            '{"command": "password=abc\'defS3CR3T"}',
+            {"command": "password=[redacted]"},
+        ),
+        (
+            '{"env": "API_KEY=abc\\"defS3CR3T", "timeout": 5}',
+            {"env": "API_KEY=[redacted]", "timeout": 5},
+        ),
+    ]
+    for json_raw, json_expected in json_cases:
+        outputs = [
+            redact_text(json_raw),
+            sanitizer.tool_summary(json_raw),
+            sanitizer.tool_arguments(json_raw),
+            "".join(sanitizer.thinking_frames(json_raw)),
+        ]
+        for output in outputs:
+            assert json.loads(output) == json_expected
+            assert "S3CR3T" not in output
+            assert redact_text(output) == output
+
+
+def test_redaction_qualified_credential_chains() -> None:
+    """Credential attributes after mixed qualifiers are redacted."""
+    sanitizer = ActivitySanitizer()
+    cases = [
+        (
+            'config["db"].password="S3CR3T"',
+            'config["db"].password="[redacted]"',
+        ),
+        ('arr[0].password="S3CR3T"', 'arr[0].password="[redacted]"'),
+        ('foo().password="S3CR3T"', 'foo().password="[redacted]"'),
+        ('config["db"].apiKey="S3CR3T"', 'config["db"].apiKey="[redacted]"'),
+        (
+            'mod["a"].b["password"]="S3CR3T"',
+            'mod["a"].b["password"]="[redacted]"',
+        ),
+        (".password=S3CR3T", ".password=[redacted]"),
+        ('x."password"=S3CR3T', 'x."password"=[redacted]'),
+        ("---password=S3CR3T", "---password=[redacted]"),
+        ('config["db"].password=S3CR3T', 'config["db"].password=[redacted]'),
+        ("foo().apiKey=S3CR3T", "foo().apiKey=[redacted]"),
+        (
+            'foo()[0]["password"]="S3CR3T"',
+            'foo()[0]["password"]="[redacted]"',
+        ),
+    ]
+    for raw, expected in cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert output == expected
+            assert "S3CR3T" not in output
+            assert redact_text(output) == output
+
+    expressions = [
+        'config["db"].password="S3CR3T"',
+        "arr[0].password=S3CR3T",
+        "foo().password=S3CR3T",
+        'mod["a"].b["apiKey"]=foo()',
+        'x."password"=S3CR3T',
+        "---password=S3CR3T",
+    ]
+    for expression in expressions:
+        raw = json.dumps({"command": expression, "after": 1})
+        expected_command = redact_text(expression)
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            parsed = json.loads(output)
+            assert parsed == {"command": expected_command, "after": 1}
+            assert "S3CR3T" not in output
+            assert redact_text(output) == output
+
+
+def test_quoted_key_authorization_unquoted_digest_and_idempotence() -> None:
+    """Quoted-key Authorization unquoted values consume EOL and stay idempotent."""
+    sanitizer = ActivitySanitizer()
+    cases = [
+        (
+            '"Authorization": Digest username="u", response="S3CR3T"',
+            '"Authorization": [redacted]',
+        ),
+        (
+            '\'Authorization\': Digest username="u", response="S3CR3T"',
+            "'Authorization': [redacted]",
+        ),
+        (
+            '"Proxy-Authorization": Digest username="u", response="S3CR3T"',
+            '"Proxy-Authorization": [redacted]',
+        ),
+        ('"Authorization": Basic S3CR3T', '"Authorization": [redacted]'),
+    ]
+    for raw, expected in cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert output == expected
+            assert "S3CR3T" not in output
+            assert redact_text(output) == output
+            assert sanitizer.tool_summary(output) == output
+            assert sanitizer.tool_arguments(output) == output
+            assert "".join(sanitizer.thinking_frames(output)) == output
+
+    trailing = '"Authorization": [redacted] line3 diagnostic'
+    for output in (
+        redact_text(trailing),
+        sanitizer.tool_summary(trailing),
+        sanitizer.tool_arguments(trailing),
+        "".join(sanitizer.thinking_frames(trailing)),
+    ):
+        assert output == trailing
+        assert redact_text(output) == output
+        assert sanitizer.tool_summary(output) == output
+
+    folded = '"Authorization": Digest username="u",\n  response="S3CR3T"\ndiag kept'
+    outputs = [
+        redact_text(folded),
+        sanitizer.tool_summary(folded),
+        sanitizer.tool_arguments(folded),
+        "".join(sanitizer.thinking_frames(folded)),
+    ]
+    for output in outputs:
+        assert "S3CR3T" not in output
+        assert "diag kept" in output
+        assert redact_text(output) == output
+        assert sanitizer.tool_summary(output) == sanitizer.tool_summary(output)
+    assert sanitizer.tool_summary(outputs[0]) == sanitizer.tool_summary(
+        sanitizer.tool_summary(folded),
+    )
+    json_wrapped = json.dumps(
+        {"note": '"Authorization": Digest username="u", response="S3CR3T"'},
+    )
+    json_out = sanitizer.tool_arguments(json_wrapped)
+    parsed_json = json.loads(json_out)
+    assert "S3CR3T" not in json_out
+    assert parsed_json["note"] == '"Authorization": [redacted]'
+
+
+def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
+    """Deterministic fuzz over credential/header/JSON shapes never leaks."""
+    rng = random.Random(35)  # noqa: S311
+    pseudo_value = "S3CR3T"
+    known_value = "KNOWN-FUZZ-SECRET-9f7"
+    sanitizer = ActivitySanitizer(secrets=(known_value,))
+    plain_keys = [
+        "password",
+        "token",
+        "api_key",
+        "API_KEY",
+        "accessToken",
+        "clientSecret",
+        "dbPassword",
+        "secrets[password]",
+        'secrets["password"]',
+        'config["db"].password',
+        "arr[0].password",
+        "foo().password",
+        'config["db"].apiKey',
+        'mod["a"].b["password"]',
+        ".password",
+        'x."password"',
+        "---password",
+    ]
+    separators = ["=", ":", " = ", " =", "\n= ", "\t: "]
+    values = [
+        f"abc'def{pseudo_value}",
+        f'abc"def{pseudo_value}',
+        f'abc\\"def{pseudo_value}',
+        f"abc\\'def{pseudo_value}",
+        f'"{pseudo_value} two words"',
+        f"'{pseudo_value} alpha,beta café'",
+        f'"{pseudo_value}\\n  wrapped tail"',
+        f'"{pseudo_value}\n  real newline tail"',
+    ]
+    auth_shapes = [
+        f"Authorization: Bearer {pseudo_value}",
+        f"Authorization: Basic {pseudo_value}",
+        f'Authorization: Digest username="u", response="{pseudo_value}"',
+        (f'Proxy-Authorization: Digest username="u",\n  response="{pseudo_value}"'),
+        f'"Authorization": "Basic {pseudo_value}"',
+        f'"Authorization": Digest username="u", response="{pseudo_value}"',
+        (f'\'Proxy-Authorization\': Digest username="u", response="{pseudo_value}"'),
+        f'"Authorization": Basic {pseudo_value}',
+    ]
+    probes = 0
+    for _ in range(300):
+        mode = rng.randrange(3)
+        if mode == 0:
+            key = rng.choice(plain_keys)
+            raw = (
+                f"note {known_value} {key}{rng.choice(separators)}"
+                f"{rng.choice(values)} tail"
+            )
+        elif mode == 1:
+            raw = f"note {known_value} {rng.choice(auth_shapes)} tail"
+        else:
+            command = (
+                rng.choice(auth_shapes)
+                if rng.random() < 0.5
+                else (
+                    f"{rng.choice(plain_keys)}{rng.choice(separators)}"
+                    f"{rng.choice(values)}"
+                )
+            )
+            raw = json.dumps(
+                {
+                    "command": command,
+                    "note": f"{known_value}",
+                    "after": rng.randint(1, 9),
+                },
+            )
+        outputs = [
+            redact_text(raw, sanitizer.secrets),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert pseudo_value not in output, (raw, output)
+            assert known_value not in output, (raw, output)
+            assert redact_text(output, sanitizer.secrets) == output
+        assert sanitizer.tool_summary(sanitizer.tool_summary(raw)) == (
+            sanitizer.tool_summary(raw)
+        )
+        assert sanitizer.tool_arguments(sanitizer.tool_arguments(raw)) == (
+            sanitizer.tool_arguments(raw)
+        )
+        joined = "".join(sanitizer.thinking_frames(raw))
+        assert "".join(sanitizer.thinking_frames(joined)) == joined
+        try:
+            json.loads(raw)
+        except ValueError:
+            pass
+        else:
+            expected_after = json.loads(raw)["after"]
+            for output in outputs:
+                parsed = json.loads(output)
+                assert parsed["after"] == expected_after
+                assert parsed["note"] == "[redacted]"
+        probes += 1
+    assert probes == 300
+
+
 def test_sanitizer_large_adversarial_inputs_complete_quickly() -> None:
     """Adversarial 200k-char inputs stay linear and complete quickly."""
     sanitizer = ActivitySanitizer()
@@ -574,6 +858,8 @@ def test_sanitizer_large_adversarial_inputs_complete_quickly() -> None:
         '\\"' * 100_000,
         'password="' * 20_000,
         "Authorization: Bearer abc\n" * 10_000,
+        'config["db"].password="abc"; ' * 6000,
+        "foo().password=abc; " * 9000,
         '{"command": "password=abc", "pad": "' + "P" * 190_000 + '"}',
     ]
     started = time.perf_counter()
@@ -605,6 +891,9 @@ async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
         "'Authorization': 'Digest username=\"Mufasa\",\n"
         '  response="deadbeef"\'\n'
         "Authorization: Bearer child-gateway-secret-xyz\n"
+        "API_KEY=abc'defpipeS3CR3T\n"
+        'config["db"].password="pipeQualifiedS3CR3T"\n'
+        '"Authorization": Digest username="u", response="pipeDigestS3CR3T"\n'
         "diagnostic line kept\n"
         "server-deepseek-value-xyz\n"
     )
@@ -624,7 +913,10 @@ async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
     assert 'password="[redacted]"' in child_summary
     assert '"Authorization": "[redacted]"' in child_summary
     assert "'Authorization': '[redacted]'" in child_summary
+    assert '"Authorization": [redacted]' in child_summary
     assert "Authorization: [redacted]" in child_summary
+    assert "API_KEY=[redacted]" in child_summary
+    assert 'config["db"].password="[redacted]"' in child_summary
     assert "diagnostic line kept" in child_summary
     assert "server-deepseek-value-xyz" in child_summary
     for leaked in (
@@ -635,6 +927,9 @@ async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
         "Mufasa",
         "deadbeef",
         "child-gateway-secret-xyz",
+        "pipeS3CR3T",
+        "pipeQualifiedS3CR3T",
+        "pipeDigestS3CR3T",
     ):
         assert leaked not in child_summary
 
@@ -684,6 +979,9 @@ async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
         "Mufasa",
         "deadbeef",
         "child-gateway-secret-xyz",
+        "pipeS3CR3T",
+        "pipeQualifiedS3CR3T",
+        "pipeDigestS3CR3T",
     ):
         assert leaked not in public_summary
     assert sanitizer.tool_summary(public_summary) == public_summary

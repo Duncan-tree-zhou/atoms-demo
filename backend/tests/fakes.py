@@ -135,6 +135,7 @@ class FakeEngine:
             "activity-redaction-summary": self._script_activity_redaction_summary,
             "activity-redaction-nonstring": (self._script_activity_redaction_nonstring),
             "activity-redaction-multiline": (self._script_activity_redaction_multiline),
+            "activity-redaction-round5": self._script_activity_redaction_round5,
             "activity-multistep": self._script_activity_multistep,
         }
         if prompt in exact:
@@ -343,6 +344,29 @@ class FakeEngine:
         )
         yield EngineToolCall(1, "toolu_multi", "bash", arguments)
         yield EngineToolResult(1, "toolu_multi", "bash", False, summary)
+        yield EngineCompleted("Done")
+
+    async def _script_activity_redaction_round5(
+        self,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit embedded-quote, qualified-chain, and quoted-key header shapes."""
+        arguments = json.dumps(
+            {
+                "command": 'password=abc"S3CR3T',
+                "env": "API_KEY=abc'defS3CR3T",
+                "chain": 'config["db"].password="S3CR3T"',
+                "quote": 'password=abc\\"defS3CR3T',
+                "after": 7,
+            },
+        )
+        summary = (
+            "password=abc'defS3CR3T\n"
+            'config["db"].password="S3CR3T"\n'
+            '"Authorization": Digest username="u", response="S3CR3T"\n'
+            "diagnostic line kept\n"
+        )
+        yield EngineToolCall(1, "toolu_round5", "bash", arguments)
+        yield EngineToolResult(1, "toolu_round5", "bash", False, summary)
         yield EngineCompleted("Done")
 
     async def _script_activity_multistep(self) -> AsyncIterator[EngineEvent]:
