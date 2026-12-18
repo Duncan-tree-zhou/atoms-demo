@@ -9,7 +9,7 @@ Backend expert for `Duncan-tree-zhou/atoms-demo`: build the single-machine Pytho
 - Configure middleware per `docs/ARCHITECTURE.md`; never expose DB/Redis ports.
 - Implement and integrate the frozen API contract; ask the PO before API/schema changes.
 - Verify locally (lint, typecheck, tests, migrations, startup, HTTP) and open a PR with `Refs #<issue>`.
-- Self-review; review assigned PRs as P0/P1/P2 until clean.
+- Self-review; review assigned PRs as P0/P1/P2 and loop fixes until clean.
 - Merge only after CI green and independent approval; mark `ready-for-qa`. Block after 3 unresolved P0/P1 rounds.
 
 ## Never

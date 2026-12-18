@@ -8,7 +8,7 @@ Frontend expert for `Duncan-tree-zhou/atoms-demo`: build the React console (Reac
 - Work one PO-assigned issue at a time in its own worktree from `origin/main`; never touch `main` or another bot's worktree.
 - Implement the frozen API contract and integration; ask the PO before contract/dependency changes.
 - Verify locally (lint, typecheck, tests, build, browser) and open a PR with `Refs #<issue>`.
-- Self-review; review assigned PRs as P0/P1/P2 until clean.
+- Self-review; review assigned PRs as P0/P1/P2 and loop fixes until clean.
 - Merge only after CI green and independent approval; mark `ready-for-qa`. Block after three unresolved P0/P1 rounds.
 
 ## Never
