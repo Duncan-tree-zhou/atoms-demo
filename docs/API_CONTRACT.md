@@ -31,6 +31,10 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 409 | `turn_in_progress` | session has a `queued` or `generating` turn |
   | 409 | `publish_in_progress` | this session is already `publishing` |
   | 409 | `publish_busy` | another session's publish build is running (global limit 1) |
+  | 409 | `session_deleting` | session is `deleting`, `delete_ready`, or `delete_failed` (chat/publish not allowed) |
+  | 409 | `delete_in_progress` | staged deletion cleanup is already running for this session |
+  | 409 | `cleanup_required` | final `DELETE` requested before staged cleanup completed |
+  | 409 | `cleanup_already_complete` | staged cleanup already completed; use `DELETE` to finalize |
   | 413 | `payload_too_large` | request body exceeds the server limit |
   | 500 | `internal_error` | unexpected server error |
   | 503 | `service_unavailable` | backend dependency unavailable (not used for `GET /api/health`, which uses `{"status":"error"}`) |
@@ -59,7 +63,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 - `id`: server-generated UUIDv4.
 - `title`: optional caller-provided title on create (trimmed; empty/whitespace treated as absent); otherwise `"New session"` until the first user message is accepted, when the backend sets it to the first 60 characters of that message text (trimmed, single line).
-- `status` (one of): `idle` (no turn or publish running), `queued` (turn accepted, waiting for a global generation slot), `generating` (turn running), `publishing` (manual publish build running), `failed` (last turn or publish failed; see `last_error`). A new accepted turn or publish clears `failed`/`last_error`.
+- `status` (one of): `idle` (no turn or publish running), `queued` (turn accepted, waiting for a global generation slot), `generating` (turn running), `publishing` (manual publish build running), `failed` (last turn or publish failed; see `last_error`), `deleting` (staged deletion cleanup running), `delete_ready` (cleanup completed; session row awaits the final `DELETE` confirmation), `delete_failed` (a staged deletion cleanup step failed; see `last_error`; retry allowed). A new accepted turn or publish clears `failed`/`last_error`. While `status` is `deleting`, `delete_ready`, or `delete_failed`, chat turns and publish are rejected (`409 session_deleting`) and `POST /api/sessions/{id}/delete` starts or retries cleanup. After a successful final `DELETE`, the session no longer exists (`GET` returns `404 session_not_found`).
 - `published_url`: `null` until the first successful publish; afterwards the last successful publication URL (`https://atoms.treezh.com/p/<id>/` by default).
 - `published_at`: `null` or ISO 8601 UTC time of the last successful publish.
 - `last_error`: `null` or a short human-readable error summary.
@@ -152,7 +156,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: none (session id in path).
 - Upgrade: if the session does not exist, reject the upgrade with HTTP `404` and JSON error envelope `session_not_found` (no WebSocket opened).
 - Protocol: JSON text frames, UTF-8. Binary frames are not used.
-- **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `assistant_message`, `turn_finished`, `published`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
+- **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `assistant_message`, `turn_finished`, `published`, `delete_progress`, `session_deleted`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
 - On connect, the server sends:
   ```json
   {"type": "ready", "session": {"id": "...", "status": "idle", "...": "..."}}
@@ -162,6 +166,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - `text` is trimmed; empty or non-string → `{"type":"error","code":"invalid_request","message":"..."}`; frame ignored (connection stays open).
     - If the session already has a turn `queued` or `generating`: `{"type":"error","code":"turn_in_progress","message":"..."}`; nothing persisted.
     - If the session `status` is `publishing`: `{"type":"error","code":"publish_in_progress","message":"..."}`; nothing persisted.
+    - If the session `status` is `deleting`, `delete_ready`, or `delete_failed`: `{"type":"error","code":"session_deleting","message":"..."}`; nothing persisted.
     - Otherwise the backend persists the user message, assigns a `turn_id` (UUID), accepts the turn (status becomes `generating`, or `queued` if 3 turns are already generating), updates `updated_at`/title per contract, and broadcasts, in order:
       1. `{"type":"user_message","turn_id":"<uuid>","message": <user Message>, "client_message_id": "<echoed if supplied>"}`
       2. `{"type":"session","session": <Session>}` (current state, including new title/status/updated_at)
@@ -188,15 +193,24 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - `{"type":"tool_result","turn_id":"<uuid>","step":<integer>,"call_id":"<string>","name":"<tool name>","is_error":<boolean>,"summary":"<string>"}` — emitted when the tool call settles; `summary` is a bounded (≤1000 chars) sanitized textual summary of the tool result, with secrets redacted; transient. `call_id` pairs it with its earlier `tool_call` on the same turn.
     - `{"type":"assistant_message","turn_id":"<uuid>","message": <assistant Message>}`
     - `{"type":"turn_finished","turn_id":"<uuid>","finish_reason":"completed" | "cancelled" | "error","error"?: {"code":"agent_error" | "model_error" | "timeout" | "internal_error","message":"<text>"}}`
-    - `{"type":"status","session_id":"<id>","status":"idle" | "failed"}` (or any status transition)
+    - `{"type":"status","session_id":"<id>","status":"<SessionStatus>"}` (any session status transition, including deletion statuses)
     - `{"type":"session","session": <Session>}` — also broadcast whenever any Session field changes (status, title, published fields, last_error, updated_at), so clients always have the latest snapshot.
+    - `{"type":"delete_progress","session_id":"<id>","status":"deleting" | "delete_ready" | "delete_failed","steps":[{"id":"take_site_offline" | "clean_files" | "remove_config","label":"<human label>","status":"pending" | "active" | "done" | "error","error"?: "<short message>"}],"current_step":"<id>" | null,"error"?: {"step":"<id>","message":"<text>"}}` — staged deletion progress snapshot; `steps` is always the fixed ordered list below with stable server-supplied labels `"Take website offline"`, `"Clean session files"`, `"Remove publication config"`; `current_step` is the `active` step id while `deleting`, the failing step id when `delete_failed`, and `null` when `delete_ready`; the failing step carries a short `error` string and the top-level `error` is `{"step":"<failing id>","message":"<text>"}`; broadcast on cleanup start, on every step transition, and on completion/failure; retry resets all steps to `pending` then first step `active` (already-done steps from a failed attempt are re-run idempotently); transient (never persisted, never replayed on connect/reconnect).
+    - `{"type":"session_deleted","session_id":"<id>"}` — broadcast to clients connected to that session after the final `DELETE` succeeds; clients remove the session from their state; the server may close that session's WebSocket connections after sending (clients must not reconnect).
+- **Deletion broadcasts (broadcast to all clients connected to the session):**
+  - Start/retry: `delete_progress` (first step `active`) + `session` (status `deleting`, `last_error: null`) + `status` (`deleting`).
+  - Each step transition: `delete_progress` with the updated step statuses/current_step.
+  - Cleanup done: `delete_progress` (all steps `done`, status `delete_ready`, `current_step: null`) + `session` (status `delete_ready`, `last_error: null`) + `status` (`delete_ready`).
+  - Cleanup failure: `delete_progress` (failing step `error` + `error:{step,message}`, status `delete_failed`, remaining steps `pending`) + `session` (status `delete_failed`, `last_error` short message) + `status` (`delete_failed`).
+  - Final delete: `session_deleted` (after the DB transaction commits); no further frames for that session.
 - **Publish broadcasts (broadcast to all clients connected to the session):**
   - Start: `{"type":"status","session_id":"<id>","status":"publishing"}` + `{"type":"session","session": <Session>}`
   - Success: `{"type":"published","session_id":"<id>","published_url":"https://atoms.treezh.com/p/<id>/","published_at":"<ISO UTC>"}`, then `{"type":"session","session": <Session>}` (with `published_url`/`published_at` and `status: "idle"`), then `{"type":"status","session_id":"<id>","status":"idle"}`
   - Failure: `{"type":"session","session": <Session>}` (with `status: "failed"`, `last_error`), then `{"type":"status","session_id":"<id>","status":"failed"}` (previous publication fields remain if any)
 - **Concurrency rules:** at most one turn per session; at most 3 turns `generating` globally; additional accepted turns stay `queued` and start in FIFO order as generation slots free.
 - **Disconnect:** an accepted turn or publish continues to completion and is persisted. On reconnect the client recovers via `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages`; missed transient frames (`assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`) are not replayed and `ready` carries the current session state. An active turn keeps emitting future activity frames to the new connection.
-- **Errors:** protocol/validation errors use `{"type":"error","code":"invalid_request" | "turn_in_progress" | "publish_in_progress" | "internal_error","message":"..."}` and keep the connection open unless the server explicitly closes it.
+- **Errors:** protocol/validation errors use `{"type":"error","code":"invalid_request" | "turn_in_progress" | "publish_in_progress" | "session_deleting" | "internal_error","message":"..."}` and keep the connection open unless the server explicitly closes it.
+- **Staged deletion semantics:** after the final `DELETE`, the session row and its messages no longer exist; `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages` return `404 session_not_found`, and the public `/p/<id>/` URL returns `404` (it was already taken offline in the first cleanup step). If the API restarts while a session is `deleting`, startup reconciliation marks it `delete_failed` with a short `last_error` so the user can retry cleanup; a `delete_ready` session stays `delete_ready` across restarts.
 
 - **Activity streaming semantics (server):**
   - Activity frames are produced from DeepSeek Harness session events forwarded as they arrive: committed `assistant/message` embedded compact stream `reasoning-chunks` → `thinking_delta` (per chunk) then `thinking_end` per step; `tool/call` → `tool_call`; `tool/result` → `tool_result`; `assistant/message` `text-chunks` → `assistant_delta` (existing behavior).
@@ -212,12 +226,24 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - While the turn is `generating`, the per-turn activity panel is expanded by default and updates live (auto-scroll to newest activity). On `turn_finished` (any outcome), the whole per-turn activity panel auto-collapses by default to a compact summary line (e.g. `思考与工具调用 · N 次工具调用 · 展开`), leaving the final assistant answer (or error) as the main visible content.
   - Users can manually expand/collapse the panel or individual items at any time; a manual toggle is respected until the next turn. A turn with no activity frames renders no activity panel (no empty placeholder).
 
+- **Deletion UI behavior (console):**
+  - Each session exposes a delete action (e.g. sidebar/header control) that starts staged cleanup (`POST /api/sessions/{id}/delete`). When the session is `queued`/`generating`/`publishing`, show a clear conflict message from the `409` response instead of deleting; when `deleting`, starting again is refused but progress stays visible; when `delete_ready`/`delete_failed`, opening the deletion dialog shows the current state (final confirm enabled only for `delete_ready`; retry for `delete_failed`).
+  - Show a real-time **flowchart** dialog/panel for the deletion with the three fixed ordered steps in order (`take_site_offline` → `clean_files` → `remove_config`) connected as a flow (nodes + connectors/arrows) and a per-step node state: `pending` (dim), `active` (spinner/pulse + current label), `done` (✓), `error` (✗ + short error message). Drive it live from `delete_progress`, `session`, and `status` frames. `delete_progress` is live-only and is NOT replayed on connect/reconnect/open; when the client has no `delete_progress` snapshot for the current cleanup, fall back deterministically from `session.status`:
+    - `delete_ready`: derive all three steps as `done` (cleanup complete).
+    - `deleting`: show a generic "Deleting…" active state with all steps `pending` (do not invent per-step progress) until the next `delete_progress` frame arrives; then render its step states.
+    - `delete_failed`: show a failed banner using `session.last_error` with steps in a neutral/pending "unknown" state (the failing step id is not stored outside transient `delete_progress`); enable Retry and keep final delete disabled. Once a `delete_progress` from the current attempt has been received, show its `error` step/message instead.
+  - While `deleting`: disable chat composer, publish, and starting another cleanup; show "Deleting…" status and step progress; if the user switches session/panel, the session list keeps showing `Deleting` status.
+  - When `delete_ready`: all three steps show `done` (from the snapshot or derived from status), the dialog shows cleanup-complete confirmation and enables the final **"Final cleanup / Delete session"** button (the only action that calls `DELETE /api/sessions/{id}`). The final button must be disabled/hidden for every other status.
+  - On `delete_failed`: when a current-attempt `delete_progress` snapshot was received, the failing step is marked `error` with its message; without a snapshot, use the `session.last_error` failed banner fallback above. Show Retry (calls `POST /api/sessions/{id}/delete` again) and keep the final delete button disabled.
+  - On final `DELETE` success (`204` or `session_deleted` frame): close the dialog, remove the session from the sidebar/state, and navigate to the welcome screen or another remaining session. If `DELETE` returns `404` (already deleted) remove it locally; if `409 cleanup_required` refresh session state; on `500`/network error show a clear error and keep the session (allow retry).
+  - Confirmation safeguards: starting staged cleanup and clicking final delete are distinct explicit actions; final delete is never auto-triggered on cleanup completion.
+
 ### POST /api/sessions/{id}/publish
 
 - Purpose: manually build the session's `app/` site and publish it to its public URL.
 - Auth: none.
 - Request: no body.
-- Preconditions: session exists; session status must be `idle` or `failed`; no other session's publish build is running (global publish limit 1).
+- Preconditions: session exists; session status must be `idle` or `failed`; no other session's publish build is running (global publish limit 1). Sessions in `deleting`, `delete_ready`, or `delete_failed` reject publish with `409 session_deleting`.
 - Behavior: sets session `status` to `publishing`, clears `last_error`, returns `202` immediately, and runs the build asynchronously: the backend API calls the internal worker to run `pnpm install --frozen-lockfile && pnpm build` as the session uid in `workspaces/<id>/app/` with a bounded timeout (e.g. 300s; logs under `workspaces/<id>/logs/`). On success the worker copies `dist/` into `staging/<id>/`; the backend API verifies `index.html`, atomically replaces `published/<id>/` with the staging snapshot (previous snapshot stays readable until the swap), writes `publish.json` (including `version`), updates the session (`published_url`, `published_at`, `status: "idle"`, `last_error: null`), and broadcasts frames per the WebSocket section. On failure the previous `published/<id>/` and `publish.json` remain untouched; session `status` becomes `failed` with a build error summary in `last_error`.
 - Success response:
   - Status: `202`
@@ -227,16 +253,61 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `409 turn_in_progress` — session status is `queued` or `generating`.
   - `409 publish_in_progress` — session status is already `publishing`.
   - `409 publish_busy` — another session's publish build is currently running (retry after it finishes).
+  - `409 session_deleting` — session status is `deleting`, `delete_ready`, or `delete_failed`.
   - `500 internal_error`.
 - Acceptance example:
   - After a completed turn, `POST /api/sessions/{id}/publish` → `202` with `status: "publishing"`.
   - Poll `GET /api/sessions/{id}` → eventually `status: "idle"`, `published_url: "https://atoms.treezh.com/p/<id>/"`, `published_at` set.
   - `GET https://atoms.treezh.com/p/<id>/` returns the built Vite + React site.
 
+### POST /api/sessions/{id}/delete
+
+- Purpose: start (or retry) the staged deletion cleanup for a session: take its website offline, clean related files, and remove publication configuration/metadata. The session row and messages remain until the final `DELETE /api/sessions/{id}` confirmation.
+- Auth: none.
+- Request: no body.
+- Preconditions: session exists; `status` must be `idle`, `failed`, or `delete_failed`.
+- Behavior: sets `status` to `deleting`, clears `last_error`, bumps `updated_at`, returns `202` immediately with the updated Session, and runs the cleanup steps asynchronously in this fixed order (missing paths/files count as success, making every step idempotent):
+  1. `take_site_offline` (label `"Take website offline"`): remove `data/published/<id>/` so `https://atoms.treezh.com/p/<id>/` returns `404` (no-op if never published). The site must be offline before files are removed. This step does not change DB publication fields: the Session still carries its previous `published_url`/`published_at` during `deleting` and if a later step fails (`delete_failed`).
+  2. `clean_files` (label `"Clean session files"`): remove `data/workspaces/<id>/` (including `app/`, `.dsh-home/`, `requirements.md`, `publish.json`, `logs/`), `data/staging/<id>/`, publish backups `data/staging/.publish-backups/<id>.json` and temp siblings `data/staging/.publish-backups/.<id>.json.tmp-*`, and stale published-swap siblings `data/published/.<id>.old-*`. No session files may remain after this step.
+  3. `remove_config` (label `"Remove publication config"`): DB metadata only — set `published_url` and `published_at` to `null` and `last_error` to `null`; no separate publish-records table exists and files/backups are already handled in step 2. The session row and its messages are retained for the final confirmation.
+  Broadcast `delete_progress` on start, on each step transition, and on completion/failure, plus `session` and `status` frames on status transitions (see WebSocket section). On all steps done: session `status` becomes `delete_ready`, `published_url`/`published_at`/`last_error` are `null`, `updated_at` bumped; the public URL was already taken offline in step 1 and keeps returning `404`.
+- Failure: if a step fails, stop the remaining steps (they stay `pending`), mark the failing step `error` with a short message in `delete_progress` (with `current_step` = failing step id), set session `status` to `delete_failed` with a short `last_error`, bump `updated_at`, and broadcast `delete_progress` + `session` + `status`. Publication DB fields keep their previous values on failure before step 3. A subsequent `POST /api/sessions/{id}/delete` retries cleanup from the first step (all steps idempotent; `delete_progress` resets steps to pending then first active).
+- Success response:
+  - Status: `202`
+  - Body: updated Session object (`status: "deleting"`).
+- Error responses:
+  - `404 session_not_found`
+  - `409 turn_in_progress` — session status is `queued` or `generating`.
+  - `409 publish_in_progress` — session status is `publishing`.
+  - `409 delete_in_progress` — session status is already `deleting`.
+  - `409 cleanup_already_complete` — session status is already `delete_ready`; use `DELETE /api/sessions/{id}` to finalize.
+  - `500 internal_error`.
+- Acceptance example:
+  - `POST /api/sessions/{id}/delete` on an `idle` published session → `202` `status: "deleting"`; WS `delete_progress` steps progress to all `done`; `GET https://atoms.treezh.com/p/<id>/` → `404`; session `GET` → `status: "delete_ready"`, `published_url: null`, `published_at: null`.
+
+### DELETE /api/sessions/{id}
+
+- Purpose: final cleanup confirmation — permanently delete the session record and its messages after the staged cleanup completed. This is the only action wired to the "Final cleanup / Delete session" button.
+- Auth: none.
+- Request: no body.
+- Preconditions: session exists; `status` must be `delete_ready`.
+- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row and its messages rows in one transaction (messages cascade). Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
+- Success response:
+  - Status: `204` (no body).
+- Error responses:
+  - `404 session_not_found`
+  - `409 delete_in_progress` — staged cleanup is still running (`status: deleting`).
+  - `409 cleanup_required` — staged cleanup has not completed (status is anything other than `delete_ready`/`deleting`, e.g. `idle`, `failed`, `generating`, `delete_failed`).
+  - `500 internal_error`.
+- Acceptance example:
+  - `DELETE /api/sessions/{id}` while `delete_ready` → `204`; `GET /api/sessions/{id}` → `404`; session gone from `GET /api/sessions`.
+
 ## Concurrency and limits
 
 - At most 3 concurrent generation turns across all sessions; the number of sessions is unlimited. One active turn per session.
 - At most 1 publish build at a time across all sessions (`409 publish_busy` for others).
-- Turns and publish never run together for the same session; overlapping requests get `409` as defined above.
+- Turns and publish never run together for the same session; overlapping requests get `409` as defined above. Staged deletion cleanup requires the session to be `idle`/`failed`/`delete_failed` (no active turn or publish) and is serialized per session; `delete_ready`/`deleting`/`delete_failed` sessions reject chat and publish with `session_deleting`.
 - No auth/accounts; session UUID is the capability token. The console is served at the same origin; no cross-origin access is required.
 - Publishing is manual only; there is no auto-publish on turn end.
+- `POST /api/sessions/{id}/delete` is allowed while another session's publish build is running (there is no global cleanup limit); conflict checks for turn/publish/delete are per-session status checks before any global `publish_busy` check. `cancel` on a `deleting`/`delete_ready`/`delete_failed` session is a no-op (no active turn). The `status` WS frame carries any Session status, including the deletion statuses.
+- `GET /api/sessions` continues to list `deleting`/`delete_ready`/`delete_failed` sessions (until the final `DELETE`) with their `status`, and `GET /api/sessions/{id}/messages` continues to return retained messages until final deletion (404 afterwards); the sidebar should show these states (`Deleting`, `Ready to delete`, `Delete failed`).
