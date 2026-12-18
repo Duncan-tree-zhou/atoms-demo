@@ -15,6 +15,9 @@ def main() -> None:
         log_level=settings.log_level.value.lower(),
         access_log=True,
         factory=True,
+        # uvloop rejects the user/group/extra_groups subprocess kwargs used for
+        # per-session uid confinement of Harness/turn/publish children.
+        loop="asyncio",
     )
 
 

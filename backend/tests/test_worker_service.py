@@ -14,6 +14,7 @@ from pytest import MonkeyPatch
 
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
+from atoms_backend.worker import __main__ as worker_main_module
 from atoms_backend.worker import supervisor as supervisor_module
 from atoms_backend.worker.application import get_app as get_worker_app
 from atoms_backend.worker.supervisor import TurnSupervisor, WorkerTurnError
@@ -43,6 +44,34 @@ def worker_settings(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("ATOMS_BACKEND_DEEPSEEK_API_KEY", "real-key-should-not-leak")
     monkeypatch.setenv("ATOMS_BACKEND_DB_PASS", "db-pass-should-not-leak")
     monkeypatch.setenv("ATOMS_BACKEND_REDIS_PASS", "redis-pass-should-not-leak")
+
+
+def test_worker_entrypoint_forces_asyncio_loop(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The worker entrypoint pins uvicorn to the standard asyncio loop."""
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def _fake_run(*args: Any, **kwargs: Any) -> None:
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(worker_main_module.uvicorn, "run", _fake_run)
+    worker_main_module.main()
+
+    assert calls == [
+        (
+            ("atoms_backend.worker.application:get_app",),
+            {
+                "host": settings.worker_host,
+                "port": settings.worker_port,
+                "reload": False,
+                "log_level": settings.log_level.value.lower(),
+                "access_log": True,
+                "factory": True,
+                "loop": "asyncio",
+            },
+        ),
+    ]
 
 
 def _make_service(tmp_path: Path) -> WorkspaceService:

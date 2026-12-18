@@ -459,6 +459,11 @@ export ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=300
 uv run python -m atoms_backend.worker
 ```
 
+The worker forces uvicorn's standard `asyncio` event loop (`loop="asyncio"`), not
+`uvloop`, because `uvloop` rejects the `user`/`group`/`extra_groups` subprocess
+kwargs needed for per-session uid confinement of Harness/turn/publish children.
+The API entrypoint is unchanged.
+
 For a local end-to-end publish, also set `ATOMS_BACKEND_PUBLIC_ORIGIN` and a
 writable `ATOMS_BACKEND_DATA_DIR` on the API, then `POST /api/sessions/{id}/publish`
 and inspect `<data>/published/<id>/index.html` and
