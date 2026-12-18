@@ -203,6 +203,26 @@ async def finalize_worker_publish(
         raise ApiError(exc.status_code, exc.code, exc.message) from exc
 
 
+@router.post("/publish/{session_id}/restore")
+async def restore_worker_publish(
+    session_id: str,
+    payload: PublishMetadataPayload,
+    supervisor: PublishSupervisor = Depends(get_publish_supervisor),
+    _: None = Depends(require_internal_token),
+) -> dict[str, Any]:
+    """Restore the previous publish.json snapshot after ambiguous finalize."""
+    metadata = PublishMetadata(
+        session_id=session_id,
+        published_url=payload.published_url,
+        published_at=payload.published_at,
+        version=payload.version,
+    )
+    try:
+        return await supervisor.restore(session_id, metadata)
+    except WorkerPublishError as exc:
+        raise ApiError(exc.status_code, exc.code, exc.message) from exc
+
+
 @router.post("/publish/{session_id}/cancel")
 async def cancel_worker_publish(
     session_id: str,

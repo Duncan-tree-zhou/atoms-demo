@@ -429,8 +429,11 @@ def handoff_workspace_to_session(
         return
     workspace = workspace_service.workspace_path(parse_session_id(context.session_id))
     try:
-        _chown_tree(workspace, context.uid, context.gid)
+        # chmod before chown: after _chown_tree the workspace root belongs to
+        # the session uid, and a capability-restricted root supervisor without
+        # CAP_FOWNER can no longer chmod it (EPERM).
         workspace.chmod(SESSION_WORKSPACE_MODE)
+        _chown_tree(workspace, context.uid, context.gid)
     except OSError as exc:
         raise WorkspaceError("Could not hand off the session workspace.") from exc
 

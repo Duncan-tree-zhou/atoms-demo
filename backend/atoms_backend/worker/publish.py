@@ -1,7 +1,9 @@
 """Worker publish supervisor: isolated site build, staging copy, publish metadata."""
 
 import asyncio
+import base64
 import contextlib
+import json
 import logging
 import os
 import re
@@ -48,6 +50,10 @@ DEFAULT_BUILD_SCRIPT = (
     'set -eu\ncd -- "$1"\npnpm install --frozen-lockfile\npnpm build\n'
 )
 PUBLISH_LOG_MAX_BYTES = 10 * 1024 * 1024
+PUBLISH_DIST_MAX_BYTES = 100 * 1024 * 1024
+PUBLISH_DIST_MAX_FILES = 2000
+PUBLISH_JSON_MAX_BYTES = 1024 * 1024
+PUBLISH_BACKUP_DIRNAME = ".publish-backups"
 VERSION_PATTERN = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 LOG_TOKEN_BYTES = 3
 READ_CHUNK_SIZE = 65_536
@@ -96,6 +102,16 @@ class ActivePublish:
     process: asyncio.subprocess.Process | None = None
     cancel_requested: bool = False
     finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass(slots=True)
+class _CopyBudget:
+    """Track bounded copy size/file count while staging a built site."""
+
+    max_bytes: int
+    max_files: int
+    total_bytes: int = 0
+    total_files: int = 0
 
 
 def validate_session_id(value: str) -> str:
@@ -154,6 +170,15 @@ def _validate_metadata(metadata: PublishMetadata) -> PublishMetadata:
             ErrorCode.INVALID_REQUEST.value,
             str(exc),
         ) from exc
+
+
+def _metadata_fields(metadata: PublishMetadata) -> dict[str, str]:
+    """Return the three API-supplied metadata fields for comparisons."""
+    return {
+        "published_url": metadata.published_url,
+        "published_at": metadata.published_at,
+        "version": metadata.version,
+    }
 
 
 def _sanitize_summary(message: str) -> str:
@@ -268,14 +293,14 @@ class PublishSupervisor:
             active.cancel_requested = True
             if active.process is not None:
                 await self._terminate_process(active.process)
-            self._cleanup_staging(parsed)
+            await self._cleanup_staging_async(parsed)
             raise
         except WorkerPublishError:
-            self._cleanup_staging(parsed)
+            await self._cleanup_staging_async(parsed)
             raise
         except Exception:
             logger.error("Unexpected worker publish error")
-            self._cleanup_staging(parsed)
+            await self._cleanup_staging_async(parsed)
             result = _failure(
                 validated.session_id,
                 "worker_error",
@@ -287,7 +312,7 @@ class PublishSupervisor:
                     self._active = None
             active.finished.set()
         if result.get("outcome") != "succeeded":
-            self._cleanup_staging(parsed)
+            await self._cleanup_staging_async(parsed)
         return result
 
     async def _execute_publish(
@@ -417,6 +442,26 @@ class PublishSupervisor:
                 "Publish failed: the build was cancelled (see logs).",
                 log_name,
             )
+        return await self._reclaim_and_stage(
+            active=active,
+            metadata=metadata,
+            parsed=parsed,
+            context=context,
+            workspace=workspace,
+            log_name=log_name,
+        )
+
+    async def _reclaim_and_stage(
+        self,
+        *,
+        active: ActivePublish,
+        metadata: PublishMetadata,
+        parsed: uuid.UUID,
+        context: IsolationContext,
+        workspace: Path,
+        log_name: str,
+    ) -> dict[str, Any]:
+        """Reclaim the workspace for staging and stage the built site."""
         claimed = False
         try:
             await asyncio.to_thread(
@@ -425,11 +470,20 @@ class PublishSupervisor:
                 self._workspace_service,
             )
             claimed = context.is_root_uid_isolation
+            if active.cancel_requested:
+                await self._cleanup_staging_async(parsed)
+                return _failure(
+                    metadata.session_id,
+                    "cancelled",
+                    "Publish failed: the build was cancelled (see logs).",
+                    log_name,
+                )
             return await self._stage_build(
                 metadata,
                 parsed,
                 workspace,
                 log_name,
+                active,
             )
         finally:
             if claimed:
@@ -721,13 +775,22 @@ class PublishSupervisor:
         parsed: uuid.UUID,
         workspace: Path,
         log_name: str,
+        active: ActivePublish,
     ) -> dict[str, Any]:
         """Validate the built dist and copy it into supervisor-owned staging."""
         try:
-            self._stage_build_sync(parsed, workspace)
+            await self._run_stage_thread(parsed, workspace)
         except _PublishStageError as exc:
-            self._cleanup_staging(parsed)
+            await self._cleanup_staging_async(parsed)
             return _failure(metadata.session_id, exc.code, exc.message, log_name)
+        if active.cancel_requested:
+            await self._cleanup_staging_async(parsed)
+            return _failure(
+                metadata.session_id,
+                "cancelled",
+                "Publish failed: the build was cancelled (see logs).",
+                log_name,
+            )
         return {
             "outcome": "succeeded",
             "session_id": metadata.session_id,
@@ -736,6 +799,22 @@ class PublishSupervisor:
             "version": metadata.version,
             "log_file": log_name,
         }
+
+    async def _run_stage_thread(
+        self,
+        parsed: uuid.UUID,
+        workspace: Path,
+    ) -> None:
+        """Run the staging copy off the event loop, waiting safely on cancel."""
+        task = asyncio.create_task(
+            asyncio.to_thread(self._stage_build_sync, parsed, workspace),
+        )
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await task
+            raise
 
     def _stage_build_sync(
         self,
@@ -760,9 +839,13 @@ class PublishSupervisor:
             )
         staging_path = self._workspace_service.staging_path(parsed)
         self._cleanup_staging(parsed)
+        budget = _CopyBudget(
+            max_bytes=PUBLISH_DIST_MAX_BYTES,
+            max_files=PUBLISH_DIST_MAX_FILES,
+        )
         try:
             staging_path.mkdir(mode=0o700, parents=False, exist_ok=False)
-            self._copy_tree(dist_path, staging_path)
+            self._copy_tree(dist_path, staging_path, budget)
         except _PublishStageError:
             raise
         except OSError as exc:
@@ -794,8 +877,13 @@ class PublishSupervisor:
             return False
         return stat.S_ISREG(info.st_mode)
 
-    def _copy_tree(self, source: Path, destination: Path) -> None:
-        """Copy a dist tree rejecting symlinks and special files."""
+    def _copy_tree(
+        self,
+        source: Path,
+        destination: Path,
+        budget: _CopyBudget,
+    ) -> None:
+        """Copy a dist tree rejecting symlinks, special files, and oversize."""
         with os.scandir(source) as entries:
             children = list(entries)
         for entry in children:
@@ -808,9 +896,15 @@ class PublishSupervisor:
                 )
             if entry.is_dir(follow_symlinks=False):
                 dst.mkdir(mode=0o755, exist_ok=False)
-                self._copy_tree(src, dst)
+                self._copy_tree(src, dst, budget)
             elif entry.is_file(follow_symlinks=False):
-                self._copy_file(src, dst)
+                budget.total_files += 1
+                if budget.total_files > budget.max_files:
+                    raise _PublishStageError(
+                        "validation_error",
+                        "Publish failed: the build output is too large (see logs).",
+                    )
+                self._copy_file(src, dst, budget)
             else:
                 raise _PublishStageError(
                     "validation_error",
@@ -819,8 +913,12 @@ class PublishSupervisor:
                 )
 
     @staticmethod
-    def _copy_file(source: Path, destination: Path) -> None:
-        """Copy one regular file without following symlinks."""
+    def _copy_file(
+        source: Path,
+        destination: Path,
+        budget: _CopyBudget,
+    ) -> None:
+        """Copy one regular file without following symlinks within the cap."""
         src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             info = os.fstat(src_fd)
@@ -840,6 +938,12 @@ class PublishSupervisor:
                     chunk = os.read(src_fd, READ_CHUNK_SIZE)
                     if not chunk:
                         break
+                    budget.total_bytes += len(chunk)
+                    if budget.total_bytes > budget.max_bytes:
+                        raise _PublishStageError(
+                            "validation_error",
+                            "Publish failed: the build output is too large (see logs).",
+                        )
                     _write_all(dst_fd, chunk)
                 os.fchmod(dst_fd, 0o644)
             finally:
@@ -861,10 +965,21 @@ class PublishSupervisor:
         except OSError:
             logger.warning("Could not clean publish staging for session %s", parsed)
 
-    async def finalize(
-        self, session_id: str, metadata: PublishMetadata
-    ) -> dict[str, Any]:
-        """Atomically write publish.json as the supervisor with API metadata."""
+    async def _cleanup_staging_async(self, parsed: uuid.UUID) -> None:
+        """Remove staging off the worker event loop."""
+        try:
+            await asyncio.to_thread(self._cleanup_staging, parsed)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                self._cleanup_staging(parsed)
+            raise
+
+    def _prepare_metadata_request(
+        self,
+        session_id: str,
+        metadata: PublishMetadata,
+    ) -> tuple[str, PublishMetadata, uuid.UUID, Path]:
+        """Validate a finalize/restore request and resolve workspace paths."""
         try:
             canonical = validate_session_id(session_id)
         except ValueError as exc:
@@ -888,18 +1003,29 @@ class PublishSupervisor:
                 ErrorCode.WORKSPACE_NOT_FOUND.value,
                 "Session workspace not found.",
             )
+        return canonical, validated, parsed, workspace
+
+    async def finalize(
+        self, session_id: str, metadata: PublishMetadata
+    ) -> dict[str, Any]:
+        """Atomically write publish.json with snapshot backup for rollback."""
+        canonical, validated, parsed, workspace = self._prepare_metadata_request(
+            session_id,
+            metadata,
+        )
         try:
             context = await asyncio.to_thread(
                 prepare_session_isolation,
                 self._workspace_service,
                 canonical,
             )
-        except WorkspaceError as exc:
-            raise WorkerPublishError(
-                500,
-                ErrorCode.INTERNAL_ERROR.value,
-                "Could not prepare session isolation.",
-            ) from exc
+        except WorkspaceError:
+            logger.error("Failed to prepare session isolation for publish finalize")
+            return _failure(
+                canonical,
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            )
         claimed = False
         try:
             await asyncio.to_thread(
@@ -908,10 +1034,15 @@ class PublishSupervisor:
                 self._workspace_service,
             )
             claimed = context.is_root_uid_isolation
-            await asyncio.to_thread(self._write_metadata_atomic, workspace, validated)
+            await asyncio.to_thread(
+                self._finalize_sync,
+                parsed,
+                workspace,
+                validated,
+            )
         except _PublishStageError as exc:
             return _failure(canonical, exc.code, exc.message)
-        except OSError:
+        except (OSError, WorkspaceError):
             logger.error("Failed to finalize publish metadata")
             return _failure(
                 canonical,
@@ -934,15 +1065,337 @@ class PublishSupervisor:
             "version": validated.version,
         }
 
+    async def restore(
+        self, session_id: str, metadata: PublishMetadata
+    ) -> dict[str, Any]:
+        """Restore the previous publish.json snapshot after ambiguous finalize."""
+        canonical, validated, parsed, workspace = self._prepare_metadata_request(
+            session_id,
+            metadata,
+        )
+        try:
+            context = await asyncio.to_thread(
+                prepare_session_isolation,
+                self._workspace_service,
+                canonical,
+            )
+        except WorkspaceError:
+            logger.error("Failed to prepare session isolation for publish restore")
+            return _failure(
+                canonical,
+                "metadata_error",
+                "Publish failed: the publish metadata could not be restored.",
+            )
+        claimed = False
+        try:
+            await asyncio.to_thread(
+                reclaim_workspace_for_supervisor,
+                context,
+                self._workspace_service,
+            )
+            claimed = context.is_root_uid_isolation
+            restored = await asyncio.to_thread(
+                self._restore_sync,
+                parsed,
+                workspace,
+                validated,
+            )
+        except _PublishStageError as exc:
+            return _failure(canonical, exc.code, exc.message)
+        except (OSError, WorkspaceError):
+            logger.error("Failed to restore publish metadata")
+            return _failure(
+                canonical,
+                "metadata_error",
+                "Publish failed: the publish metadata could not be restored.",
+            )
+        finally:
+            if claimed:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        handoff_workspace_to_session,
+                        context,
+                        self._workspace_service,
+                    )
+        return {
+            "outcome": "ok",
+            "session_id": canonical,
+            "restored": restored,
+            "published_url": validated.published_url,
+            "published_at": validated.published_at,
+            "version": validated.version,
+        }
+
+    def _backup_root(self) -> Path:
+        """Return the supervisor-only directory that stores metadata backups."""
+        staging_root = self._workspace_service.staging_root()
+        if staging_root.is_symlink():
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            )
+        try:
+            staging_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            ) from exc
+        if not staging_root.is_dir():
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            )
+        backup_root = staging_root / PUBLISH_BACKUP_DIRNAME
+        if backup_root.is_symlink():
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            )
+        try:
+            backup_root.mkdir(mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            ) from exc
+        if not backup_root.is_dir():
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata could not be saved.",
+            )
+        return backup_root
+
+    def _backup_path(self, parsed: uuid.UUID) -> Path:
+        """Return the backup snapshot path for one session."""
+        return self._backup_root() / f"{parsed}.json"
+
+    def _finalize_sync(
+        self,
+        parsed: uuid.UUID,
+        workspace: Path,
+        metadata: PublishMetadata,
+    ) -> None:
+        """Snapshot previous publish.json, then atomically write the new one."""
+        new_content = self._encode_metadata(metadata)
+        backup_path = self._backup_path(parsed)
+        existing = self._read_backup_file(backup_path)
+        fields = _metadata_fields(metadata)
+        if (
+            isinstance(existing, dict)
+            and existing.get("session_id") == metadata.session_id
+            and existing.get("applied") == fields
+        ):
+            current = self._read_publish_bytes(workspace)
+            if current == new_content:
+                return
+            # The backup already holds the previous snapshot for this exact
+            # metadata; finish an interrupted/retried write idempotently.
+            self._write_publish_bytes_atomic(workspace, new_content)
+            return
+        previous = self._read_publish_bytes(workspace)
+        self._write_backup_file(backup_path, metadata, previous)
+        self._write_publish_bytes_atomic(workspace, new_content)
+
+    def _restore_sync(
+        self,
+        parsed: uuid.UUID,
+        workspace: Path,
+        metadata: PublishMetadata,
+    ) -> bool:
+        """Restore the previous publish.json snapshot when one matches."""
+        backup_path = self._backup_path(parsed)
+        backup = self._read_backup_file(backup_path)
+        if backup is None:
+            return False
+        if backup.get("session_id") != metadata.session_id or backup.get(
+            "applied"
+        ) != _metadata_fields(metadata):
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata snapshot does not match.",
+            )
+        previous_existed = backup.get("previous_existed")
+        if previous_existed is True:
+            encoded = backup.get("previous_b64")
+            if not isinstance(encoded, str):
+                raise _PublishStageError(
+                    "metadata_error",
+                    "Publish failed: the publish metadata snapshot is invalid.",
+                )
+            try:
+                previous = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise _PublishStageError(
+                    "metadata_error",
+                    "Publish failed: the publish metadata snapshot is invalid.",
+                ) from exc
+            self._write_publish_bytes_atomic(workspace, previous)
+        elif previous_existed is False:
+            publish_path = workspace / PUBLISH_METADATA_FILENAME
+            with contextlib.suppress(FileNotFoundError):
+                publish_path.unlink()
+        else:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata snapshot is invalid.",
+            )
+        self._remove_backup_file(backup_path)
+        return True
+
+    def _write_backup_file(
+        self,
+        backup_path: Path,
+        metadata: PublishMetadata,
+        previous: bytes | None,
+    ) -> None:
+        """Atomically persist the previous publish.json snapshot."""
+        payload = {
+            "session_id": metadata.session_id,
+            "applied": _metadata_fields(metadata),
+            "previous_existed": previous is not None,
+            "previous_b64": (
+                base64.b64encode(previous).decode("ascii")
+                if previous is not None
+                else None
+            ),
+        }
+        content = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        temp_path = backup_path.parent / f".{backup_path.name}.tmp-{uuid.uuid4().hex}"
+        try:
+            fd = os.open(
+                temp_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                _write_all(fd, content)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            temp_path.replace(backup_path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+            raise
+
     @staticmethod
-    def _write_metadata_atomic(workspace: Path, metadata: PublishMetadata) -> None:
-        """Write publish.json via a temporary file and atomic replace."""
-        content = encode_publish_metadata(
+    def _read_backup_file(backup_path: Path) -> dict[str, Any] | None:
+        """Read a backup snapshot JSON object, or return None if absent."""
+        try:
+            fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata snapshot is unreadable.",
+            ) from exc
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_size > PUBLISH_JSON_MAX_BYTES * 2
+            ):
+                raise _PublishStageError(
+                    "metadata_error",
+                    "Publish failed: the publish metadata snapshot is invalid.",
+                )
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > PUBLISH_JSON_MAX_BYTES * 2:
+                    raise _PublishStageError(
+                        "metadata_error",
+                        "Publish failed: the publish metadata snapshot is invalid.",
+                    )
+                chunks.append(chunk)
+            data: Any = json.loads(b"".join(chunks).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise _PublishStageError(
+                    "metadata_error",
+                    "Publish failed: the publish metadata snapshot is invalid.",
+                )
+            return data
+        except _PublishStageError:
+            raise
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata snapshot is invalid.",
+            ) from exc
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _remove_backup_file(backup_path: Path) -> None:
+        """Best-effort remove a consumed backup snapshot."""
+        try:
+            backup_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove publish metadata backup snapshot")
+
+    @staticmethod
+    def _read_publish_bytes(workspace: Path) -> bytes | None:
+        """Read the current publish.json bytes without following symlinks."""
+        publish_path = workspace / PUBLISH_METADATA_FILENAME
+        try:
+            fd = os.open(publish_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata is unreadable.",
+            ) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > PUBLISH_JSON_MAX_BYTES:
+                raise _PublishStageError(
+                    "metadata_error",
+                    "Publish failed: the publish metadata is invalid.",
+                )
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > PUBLISH_JSON_MAX_BYTES:
+                    raise _PublishStageError(
+                        "metadata_error",
+                        "Publish failed: the publish metadata is invalid.",
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except _PublishStageError:
+            raise
+        except OSError as exc:
+            raise _PublishStageError(
+                "metadata_error",
+                "Publish failed: the publish metadata is unreadable.",
+            ) from exc
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _encode_metadata(metadata: PublishMetadata) -> bytes:
+        """Encode publish.json content for the supplied metadata."""
+        return encode_publish_metadata(
             session_id=metadata.session_id,
             published_url=metadata.published_url,
             published_at=metadata.published_at,
             version=metadata.version,
         ).encode("utf-8")
+
+    @staticmethod
+    def _write_publish_bytes_atomic(workspace: Path, content: bytes) -> None:
+        """Write publish.json via a temporary file and atomic replace."""
         temp_path = workspace / f".publish.json.tmp-{uuid.uuid4().hex}"
         try:
             fd = os.open(
