@@ -249,6 +249,7 @@ class PublishSupervisor:
         self._exit_grace_seconds = exit_grace_seconds
         self._kill_grace_seconds = kill_grace_seconds
         self._lock = asyncio.Lock()
+        self._metadata_lock = asyncio.Lock()
         self._active: ActivePublish | None = None
 
     def timeout_seconds(self) -> float:
@@ -1013,6 +1014,22 @@ class PublishSupervisor:
             session_id,
             metadata,
         )
+        async with self._metadata_lock:
+            return await self._finalize_locked(
+                canonical,
+                validated,
+                parsed,
+                workspace,
+            )
+
+    async def _finalize_locked(
+        self,
+        canonical: str,
+        validated: PublishMetadata,
+        parsed: uuid.UUID,
+        workspace: Path,
+    ) -> dict[str, Any]:
+        """Run one serialized metadata finalize operation."""
         try:
             context = await asyncio.to_thread(
                 prepare_session_isolation,
@@ -1073,6 +1090,22 @@ class PublishSupervisor:
             session_id,
             metadata,
         )
+        async with self._metadata_lock:
+            return await self._restore_locked(
+                canonical,
+                validated,
+                parsed,
+                workspace,
+            )
+
+    async def _restore_locked(
+        self,
+        canonical: str,
+        validated: PublishMetadata,
+        parsed: uuid.UUID,
+        workspace: Path,
+    ) -> dict[str, Any]:
+        """Run one serialized metadata restore operation."""
         try:
             context = await asyncio.to_thread(
                 prepare_session_isolation,

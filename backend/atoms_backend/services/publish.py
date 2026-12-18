@@ -37,6 +37,9 @@ CANCEL_TIMEOUT_SECONDS = 5.0
 ERROR_SUMMARY_MAX_LENGTH = 500
 SHUTDOWN_CANCEL_WAIT_SECONDS = 5.0
 RESTORE_TIMEOUT_SECONDS = 10.0
+RESTORE_ATTEMPTS = 3
+RESTORE_BACKOFF_SECONDS = 0.05
+RESTORE_CANCEL_WAIT_SECONDS = 12.0
 FAILURE_PERSIST_ATTEMPTS = 3
 FAILURE_PERSIST_BACKOFF_SECONDS = 0.05
 VALID_VERSION_FORMAT = "%Y%m%dT%H%M%SZ"
@@ -102,6 +105,13 @@ class _PublishAttempt:
 
     metadata: PublishMetadata
     build: PublishBuildOutcome
+
+
+@dataclass(slots=True)
+class _ReconcileState:
+    """Track whether ambiguous-finalize metadata restore completed."""
+
+    completed: bool = False
 
 
 class _PublishFailureError(RuntimeError):
@@ -684,11 +694,19 @@ class PublishCoordinator:
                     attempt.metadata,
                 )
             except _PublishFailureError as exc:
-                await self._apply_failure_locked(
-                    session_id,
-                    exc.message,
-                    exc.previous_publication,
-                )
+                try:
+                    await self._apply_failure_locked(
+                        session_id,
+                        exc.message,
+                        exc.previous_publication,
+                    )
+                except asyncio.CancelledError:
+                    if exc.previous_publication is not None:
+                        await self._restore_publication_after_cancel_shielded(
+                            session_id,
+                            exc.previous_publication,
+                        )
+                    raise
                 return
             await self._broadcast_success(
                 session_id,
@@ -724,6 +742,7 @@ class PublishCoordinator:
                 "Publish failed: the published site could not be updated.",
             ) from exc
         finalize_started = False
+        reconcile_state = _ReconcileState()
         try:
             session_json = await self._persist_success_for_swap(
                 session_id,
@@ -732,7 +751,7 @@ class PublishCoordinator:
             finalize_started = True
             outcome = await self._request_finalize(metadata)
             if not outcome.succeeded:
-                await self._reconcile_finalize(metadata)
+                await self._reconcile_finalize(metadata, reconcile_state)
                 raise _PublishFailureError(
                     sanitize_publish_error(
                         outcome.message
@@ -745,10 +764,16 @@ class PublishCoordinator:
             return session_json
         except asyncio.CancelledError:
             if finalize_started:
-                await self._reconcile_finalize(metadata)
+                await self._reconcile_finalize_during_cancel(
+                    metadata,
+                    reconcile_state,
+                )
             rollback_published_swap(swap)
             cleanup_staging_path(staging_path)
-            await self._restore_publication_after_cancel(session_id, previous)
+            await self._restore_publication_after_cancel_shielded(
+                session_id,
+                previous,
+            )
             raise
         except _PublishFailureError:
             rollback_published_swap(swap)
@@ -756,7 +781,10 @@ class PublishCoordinator:
             raise
         except Exception as exc:
             if finalize_started:
-                await self._reconcile_finalize(metadata)
+                await self._reconcile_finalize_during_cancel(
+                    metadata,
+                    reconcile_state,
+                )
             rollback_published_swap(swap)
             cleanup_staging_path(staging_path)
             logger.error("Unexpected publish success finalization error")
@@ -820,16 +848,116 @@ class PublishCoordinator:
                 message="Publish failed: the publish metadata could not be saved.",
             )
 
-    async def _reconcile_finalize(self, metadata: PublishMetadata) -> None:
-        """Restore worker publish.json after an ambiguous finalize outcome."""
-        client = self._get_publish_client()
+    async def _reconcile_finalize(
+        self,
+        metadata: PublishMetadata,
+        state: _ReconcileState,
+    ) -> None:
+        """Restore worker publish.json, never swallowing cancellation."""
+        if state.completed:
+            return
+        task = asyncio.create_task(
+            self._restore_metadata_with_retry(metadata),
+            name=f"publish-restore-{metadata.session_id}",
+        )
         try:
-            result = await client.restore(metadata)
-        except (asyncio.CancelledError, Exception):
+            restored = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await self._wait_task_after_cancel(task)
+            state.completed = True
+            self._log_restore_result(task)
+            raise
+        except Exception:
+            logger.error("Failed to reconcile publish.json after ambiguous finalize")
+            state.completed = True
+            return
+        state.completed = True
+        if not restored:
+            logger.error(
+                "Publish metadata restore did not complete after ambiguous finalize",
+            )
+
+    async def _reconcile_finalize_during_cancel(
+        self,
+        metadata: PublishMetadata,
+        state: _ReconcileState,
+    ) -> None:
+        """Finish metadata restore uninterruptibly while already cancelling."""
+        if state.completed:
+            return
+        task = asyncio.create_task(
+            self._restore_metadata_with_retry(metadata),
+            name=f"publish-restore-cancel-{metadata.session_id}",
+        )
+        await self._wait_task_after_cancel(task)
+        state.completed = True
+        self._log_restore_result(task)
+
+    async def _restore_metadata_with_retry(self, metadata: PublishMetadata) -> bool:
+        """Call worker restore with a bounded retry for ambiguous finalize."""
+        client = self._get_publish_client()
+        for attempt in range(RESTORE_ATTEMPTS):
+            try:
+                result = await client.restore(metadata)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.error(
+                    "Failed to reconcile publish.json (attempt %d/%d)",
+                    attempt + 1,
+                    RESTORE_ATTEMPTS,
+                )
+            else:
+                if result.succeeded:
+                    return True
+                logger.error(
+                    "Publish metadata restore failed (attempt %d/%d)",
+                    attempt + 1,
+                    RESTORE_ATTEMPTS,
+                )
+            if attempt + 1 < RESTORE_ATTEMPTS:
+                await asyncio.sleep(RESTORE_BACKOFF_SECONDS)
+        return False
+
+    @staticmethod
+    async def _wait_task_after_cancel(task: asyncio.Task[Any]) -> None:
+        """Await a shielded task after cancellation with a bounded deadline."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + RESTORE_CANCEL_WAIT_SECONDS
+        while not task.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                logger.error(
+                    "Timed out waiting for publish metadata restore after cancel",
+                )
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+                return
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except asyncio.CancelledError:
+                continue
+            except TimeoutError:
+                continue
+            except Exception:
+                return
+
+    @staticmethod
+    def _log_restore_result(task: asyncio.Task[bool]) -> None:
+        """Log a failed background restore task result without raising."""
+        if task.cancelled():
+            logger.error("Publish metadata restore was cancelled after timeout")
+            return
+        try:
+            restored = task.result()
+        except Exception:
             logger.error("Failed to reconcile publish.json after ambiguous finalize")
             return
-        if not result.succeeded:
-            logger.error("Publish metadata restore failed after ambiguous finalize")
+        if not restored:
+            logger.error(
+                "Publish metadata restore did not complete after ambiguous finalize",
+            )
 
     async def _persist_success(
         self,
@@ -869,6 +997,24 @@ class PublishCoordinator:
                 session.updated_at = next_after(session.updated_at, utc_now())
                 await db.commit()
         except BaseException:
+            logger.error("Failed to restore publish state after cancellation")
+
+    async def _restore_publication_after_cancel_shielded(
+        self,
+        session_id: str,
+        previous: _PreviousPublication,
+    ) -> None:
+        """Restore previous publication fields without cancellation interruption."""
+        task = asyncio.create_task(
+            self._restore_publication_after_cancel(session_id, previous),
+            name=f"publish-restore-db-{session_id}",
+        )
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await self._wait_task_after_cancel(task)
+            raise
+        except Exception:
             logger.error("Failed to restore publish state after cancellation")
 
     async def _broadcast_success(
