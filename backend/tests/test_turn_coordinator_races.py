@@ -269,3 +269,81 @@ async def test_shutdown_during_inflight_queued_start_reconciles_failed(  # noqa:
                 await shutdown_task
         await coordinator.shutdown()
         await db_engine.dispose()
+
+
+async def test_shutdown_during_inflight_accept_waits_then_fails_session(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown waits for an in-flight accept, starts no turn, and fails the row."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    release_gate = asyncio.Event()
+    entered_gate = asyncio.Event()
+    accept_task: asyncio.Task[tuple[str, str] | None] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        session = (await _create_sessions(app, 1))[0]
+        session_id = session["id"]
+        before = await get_session_row_async(session_id)
+        original_broadcast_accept = coordinator._broadcast_accept  # noqa: SLF001
+
+        async def gated_broadcast_accept(
+            target_session_id: str,
+            turn: Any,
+            user_message_json: dict[str, object],
+            session_json: dict[str, object],
+            client_message_id: str | None,
+        ) -> None:
+            entered_gate.set()
+            await release_gate.wait()
+            await original_broadcast_accept(
+                target_session_id,
+                turn,
+                user_message_json,
+                session_json,
+                client_message_id,
+            )
+
+        monkeypatch.setattr(
+            coordinator,
+            "_broadcast_accept",
+            gated_broadcast_accept,
+        )
+        accept_task = asyncio.create_task(
+            coordinator.handle_user_message(session_id, "accept-gated", None),
+        )
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert coordinator._accepting == 1  # noqa: SLF001
+
+        release_gate.set()
+        assert await asyncio.wait_for(accept_task, timeout=5.0) is None
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+
+        row = await get_session_row_async(session_id)
+        assert row["status"] == "failed"
+        assert row["last_error"] is not None
+        assert "server shutdown" in row["last_error"]
+        assert row["updated_at"] > before["updated_at"]
+        assert "accept-gated" not in [request.prompt for request in fake.run_requests]
+        assert not coordinator._active  # noqa: SLF001
+        assert not coordinator._queue  # noqa: SLF001
+        assert coordinator._generating_count == 0  # noqa: SLF001
+        assert all(task.done() for task in coordinator._tasks)  # noqa: SLF001
+        assert coordinator._session_locks == {}  # noqa: SLF001
+        assert hub._session_locks == {}  # noqa: SLF001
+    finally:
+        release_gate.set()
+        for task in (accept_task, shutdown_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await coordinator.shutdown()
+        await db_engine.dispose()
