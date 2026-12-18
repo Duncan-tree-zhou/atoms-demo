@@ -143,3 +143,38 @@ export function ChatIcon({ className }: IconProps) {
     </Icon>
   );
 }
+
+export function ChevronRightIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="m9 6 6 6-6 6" />
+    </Icon>
+  );
+}
+
+export function ThinkingIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M9.5 4A3.5 3.5 0 0 0 6 7.5v.2A3 3 0 0 0 4 10.5a3 3 0 0 0 1.2 2.4A3 3 0 0 0 7 17.5h2.5V4Z" />
+      <path d="M14.5 4A3.5 3.5 0 0 1 18 7.5v.2a3 3 0 0 1 2 2.8 3 3 0 0 1-1.2 2.4A3 3 0 0 1 17 17.5h-2.5V4Z" />
+      <path d="M12 4v13.5M9.5 20h5" />
+    </Icon>
+  );
+}
+
+export function ToolIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4Z" />
+    </Icon>
+  );
+}
+
+export function AlertIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M12 3 2.5 20h19Z" />
+      <path d="M12 9v4M12 16.5h.01" />
+    </Icon>
+  );
+}

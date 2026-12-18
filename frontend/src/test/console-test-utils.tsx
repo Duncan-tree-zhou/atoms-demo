@@ -5,6 +5,10 @@ import { env } from '@/shared/config/env';
 import {
   makeMessage,
   makeSession,
+  makeThinkingDelta,
+  makeThinkingEnd,
+  makeToolCall,
+  makeToolResult,
   OTHER_SESSION_ID,
   publishedUrl,
   SESSION_ID,
@@ -14,6 +18,10 @@ import { MockWebSocket } from './mock-websocket';
 export {
   makeMessage,
   makeSession,
+  makeThinkingDelta,
+  makeThinkingEnd,
+  makeToolCall,
+  makeToolResult,
   OTHER_SESSION_ID,
   publishedUrl,
   SESSION_ID,
@@ -41,6 +49,12 @@ export function latestSocket(): MockWebSocket {
 export async function emitFrame(socket: MockWebSocket, frame: unknown) {
   await act(async () => {
     socket.emit(frame);
+  });
+}
+
+export async function emitFrames(socket: MockWebSocket, frames: unknown[]) {
+  await act(async () => {
+    socket.emitMany(frames);
   });
 }
 

@@ -48,6 +48,25 @@ export type ServerFrame =
   | { type: 'session'; session: Session }
   | { type: 'status'; session_id: string; status: SessionStatus }
   | { type: 'assistant_delta'; turn_id: string; text: string }
+  | { type: 'thinking_delta'; turn_id: string; step: number; text: string }
+  | { type: 'thinking_end'; turn_id: string; step: number }
+  | {
+      type: 'tool_call';
+      turn_id: string;
+      step: number;
+      call_id: string;
+      name: string;
+      arguments: string;
+    }
+  | {
+      type: 'tool_result';
+      turn_id: string;
+      step: number;
+      call_id: string;
+      name: string;
+      is_error: boolean;
+      summary: string;
+    }
   | { type: 'assistant_message'; turn_id: string; message: Message }
   | {
       type: 'turn_finished';

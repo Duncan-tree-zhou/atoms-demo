@@ -1,5 +1,5 @@
 import { cn } from 'cn';
-import { useEffect, useRef } from 'react';
+import { Fragment, useEffect, useRef } from 'react';
 import {
   Alert,
   AlertAction,
@@ -17,6 +17,7 @@ import {
 import { Skeleton } from '@/UI/Base/skeleton';
 import type { Session, SessionStatus } from '../types';
 import { useSessionChat } from '../useSessionChat';
+import { ActivityPanel } from './ActivityPanel';
 import { ChatMessage, StreamingMessage, TypingIndicator } from './ChatMessage';
 import { Composer } from './Composer';
 import { CloseIcon, RetryIcon, SparkleIcon, UploadIcon } from './Icons';
@@ -121,6 +122,8 @@ export function ChatView({
     publish,
     retry,
     clearActionError,
+    toggleActivityPanel,
+    toggleActivityItem,
   } = useSessionChat({
     onPublished,
     onSessionSnapshot,
@@ -132,13 +135,27 @@ export function ChatView({
   const session = state.session;
   const status = session?.status;
   const messageCount = state.messages.length;
+  const visibleActivity =
+    state.activity !== null && state.activity.items.length > 0
+      ? state.activity
+      : null;
+  const activityScrollKey =
+    visibleActivity === null
+      ? ''
+      : `${visibleActivity.turnId}:${visibleActivity.items
+          .map((item) =>
+            item.kind === 'thinking'
+              ? `t${item.step}:${item.status}:${item.text.length}`
+              : `u${item.id}:${item.status}:${item.arguments.length}:${item.summary.length}`,
+          )
+          .join('|')}`;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to the newest message when history, status or streaming changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to the newest message when history, status, streaming or activity changes
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
     element.scrollTop = element.scrollHeight;
-  }, [messageCount, status, streamingText]);
+  }, [messageCount, status, streamingText, activityScrollKey]);
 
   if (state.loading && !session) {
     return <LoadingChat titleFallback={titleFallback} />;
@@ -197,6 +214,26 @@ export function ChatView({
     state.actionError && state.actionError !== session.last_error
       ? state.actionError
       : null;
+
+  let activityInsertIndex = -1;
+  if (visibleActivity) {
+    let lastUserIndex = -1;
+    for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+      if (state.messages[index]?.role === 'user') {
+        lastUserIndex = index;
+        break;
+      }
+    }
+    if (lastUserIndex !== -1) {
+      activityInsertIndex = lastUserIndex + 1;
+    } else {
+      const lastMessage = state.messages.at(-1);
+      activityInsertIndex =
+        lastMessage?.role === 'assistant'
+          ? state.messages.length - 1
+          : state.messages.length;
+    }
+  }
 
   let composerHint = 'Enter to send · Shift+Enter for a new line';
   if (state.connection === 'reconnecting') {
@@ -314,7 +351,10 @@ export function ChatView({
         className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
         ref={scrollRef}
       >
-        {messageCount === 0 && streamingText === '' && !isTurnActive ? (
+        {messageCount === 0 &&
+        streamingText === '' &&
+        !isTurnActive &&
+        visibleActivity === null ? (
           <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
             <Empty className="border-0 p-0">
               <EmptyHeader className="gap-2">
@@ -331,9 +371,26 @@ export function ChatView({
           </div>
         ) : (
           <div className="mx-auto flex max-w-3xl flex-col gap-4">
-            {state.messages.map((message) => (
-              <ChatMessage key={message.id} message={message} />
+            {state.messages.map((message, index) => (
+              <Fragment key={message.id}>
+                {visibleActivity && index === activityInsertIndex && (
+                  <ActivityPanel
+                    activity={visibleActivity}
+                    onToggleItem={toggleActivityItem}
+                    onTogglePanel={toggleActivityPanel}
+                  />
+                )}
+                <ChatMessage message={message} />
+              </Fragment>
             ))}
+            {visibleActivity &&
+              activityInsertIndex >= state.messages.length && (
+                <ActivityPanel
+                  activity={visibleActivity}
+                  onToggleItem={toggleActivityItem}
+                  onTogglePanel={toggleActivityPanel}
+                />
+              )}
             {streamingText !== '' && <StreamingMessage text={streamingText} />}
             {currentStatus === 'generating' && streamingText === '' && (
               <TypingIndicator />

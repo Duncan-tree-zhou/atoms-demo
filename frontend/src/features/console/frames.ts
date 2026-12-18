@@ -15,6 +15,10 @@ function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === 'string';
 }
 
+function isInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value);
+}
+
 export function isSession(value: unknown): value is Session {
   if (!isRecord(value)) return false;
   return (
@@ -96,6 +100,67 @@ export function parseServerFrameObject(value: unknown): ServerFrame | null {
             message: value.message,
           }
         : null;
+    case 'thinking_delta':
+      if (
+        typeof value.turn_id !== 'string' ||
+        !isInteger(value.step) ||
+        typeof value.text !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        type: 'thinking_delta',
+        turn_id: value.turn_id,
+        step: value.step,
+        text: value.text,
+      };
+    case 'thinking_end':
+      if (typeof value.turn_id !== 'string' || !isInteger(value.step)) {
+        return null;
+      }
+      return {
+        type: 'thinking_end',
+        turn_id: value.turn_id,
+        step: value.step,
+      };
+    case 'tool_call':
+      if (
+        typeof value.turn_id !== 'string' ||
+        !isInteger(value.step) ||
+        typeof value.call_id !== 'string' ||
+        typeof value.name !== 'string' ||
+        typeof value.arguments !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        type: 'tool_call',
+        turn_id: value.turn_id,
+        step: value.step,
+        call_id: value.call_id,
+        name: value.name,
+        arguments: value.arguments,
+      };
+    case 'tool_result':
+      if (
+        typeof value.turn_id !== 'string' ||
+        !isInteger(value.step) ||
+        typeof value.call_id !== 'string' ||
+        typeof value.name !== 'string' ||
+        typeof value.is_error !== 'boolean' ||
+        typeof value.summary !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        type: 'tool_result',
+        turn_id: value.turn_id,
+        step: value.step,
+        call_id: value.call_id,
+        name: value.name,
+        is_error: value.is_error,
+        summary: value.summary,
+      };
     case 'turn_finished': {
       if (
         typeof value.turn_id !== 'string' ||

@@ -4,6 +4,8 @@ import {
   type ChatState,
   chatReducer,
   createInitialChatState,
+  isActivityItemExpanded,
+  isActivityPanelExpanded,
   mergeMessages,
   upsertMessage,
 } from './chat-state';
@@ -678,5 +680,713 @@ describe('Chat state reducer', () => {
 
     const other = upsertMessage([makeMessage('m1')], makeMessage('m1'));
     expect(other).toHaveLength(1);
+  });
+
+  test('Should accumulate thinking deltas per step in arrival order', () => {
+    const base = activeTurnState();
+    expect(base.activity).toBeNull();
+
+    let state = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'First ',
+    });
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'thought',
+    });
+
+    expect(state.activity?.turnId).toBe('t1');
+    expect(state.activity?.finished).toBe(false);
+    expect(state.activity?.items).toHaveLength(1);
+    const first = state.activity?.items[0];
+    expect(first).toMatchObject({
+      kind: 'thinking',
+      step: 1,
+      text: 'First thought',
+      status: 'streaming',
+    });
+    expect(first ? isActivityItemExpanded(first) : null).toBe(true);
+    expect(
+      state.activity ? isActivityPanelExpanded(state.activity) : null,
+    ).toBe(true);
+
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 2,
+      text: 'Second ',
+    });
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 2,
+      text: 'thought',
+    });
+
+    const items = state.activity?.items ?? [];
+    expect(
+      items.map((item) => (item.kind === 'thinking' ? item.step : 0)),
+    ).toEqual([1, 2]);
+    expect(items[0]).toMatchObject({
+      kind: 'thinking',
+      step: 1,
+      text: 'First thought',
+      status: 'ended',
+    });
+    expect(items[0] ? isActivityItemExpanded(items[0]) : null).toBe(false);
+    expect(items[1]).toMatchObject({
+      kind: 'thinking',
+      step: 2,
+      text: 'Second thought',
+      status: 'streaming',
+    });
+    expect(items[1] ? isActivityItemExpanded(items[1]) : null).toBe(true);
+    expect(state.messages).toHaveLength(1);
+  });
+
+  test('Should collapse finished thinking segments deterministically for bursts and missing ends', () => {
+    const base = activeTurnState();
+
+    // Burst: deltas followed by thinking_end in one ordered batch.
+    let state = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'A',
+    });
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'B',
+    });
+    state = apply(state, { type: 'thinking_end', turn_id: 't1', step: 1 });
+    const ended = state.activity?.items[0];
+    expect(ended).toMatchObject({
+      kind: 'thinking',
+      text: 'AB',
+      status: 'ended',
+    });
+    expect(ended ? isActivityItemExpanded(ended) : null).toBe(false);
+
+    // Missing thinking_end: the next non-thinking phase ends the segment.
+    let superseded = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Before tool',
+    });
+    superseded = apply(superseded, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c1',
+      name: 'ls',
+      arguments: '{}',
+    });
+    const supersededThinking = superseded.activity?.items[0];
+    expect(supersededThinking).toMatchObject({
+      kind: 'thinking',
+      status: 'ended',
+    });
+    expect(
+      supersededThinking ? isActivityItemExpanded(supersededThinking) : null,
+    ).toBe(false);
+
+    // assistant_delta also ends a streaming thinking segment.
+    const beforeAnswer = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Then answer',
+    });
+    const answered = apply(beforeAnswer, {
+      type: 'assistant_delta',
+      turn_id: 't1',
+      text: 'Hello',
+    });
+    expect(answered.activity?.items[0]).toMatchObject({ status: 'ended' });
+    expect(answered.streamingByTurn.t1).toBe('Hello');
+
+    // thinking_end without any delta does not create an empty row.
+    const endOnly = apply(base, {
+      type: 'thinking_end',
+      turn_id: 't1',
+      step: 4,
+    });
+    expect(endOnly.activity?.items ?? []).toHaveLength(0);
+    expect(endOnly.messages).toHaveLength(1);
+  });
+
+  test('Should pair tool calls with results and append orphan results standalone', () => {
+    const base = activeTurnState();
+    let state = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Plan',
+    });
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c1',
+      name: 'read_file',
+      arguments: '{"path":"a.ts"',
+    });
+
+    let items = state.activity?.items ?? [];
+    expect(items.map((item) => item.kind)).toEqual(['thinking', 'tool']);
+    expect(items[1]).toMatchObject({
+      kind: 'tool',
+      callId: 'c1',
+      name: 'read_file',
+      arguments: '{"path":"a.ts"',
+      status: 'running',
+      isError: false,
+      summary: '',
+    });
+    expect(items[1] ? isActivityItemExpanded(items[1]) : null).toBe(true);
+
+    // Duplicate tool_call updates the same row in place.
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c1',
+      name: 'read_file',
+      arguments: '{"path":"b.ts"',
+    });
+    items = state.activity?.items ?? [];
+    expect(items).toHaveLength(2);
+    expect(items[1]).toMatchObject({
+      kind: 'tool',
+      arguments: '{"path":"b.ts"',
+      status: 'running',
+      name: 'read_file',
+    });
+
+    // Matching success result collapses the paired row.
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c1',
+      name: 'read_file',
+      is_error: false,
+      summary: 'Read b.ts',
+    });
+    items = state.activity?.items ?? [];
+    expect(items).toHaveLength(2);
+    expect(items[1]).toMatchObject({
+      kind: 'tool',
+      callId: 'c1',
+      status: 'completed',
+      isError: false,
+      summary: 'Read b.ts',
+      arguments: '{"path":"b.ts"',
+    });
+    expect(items[1] ? isActivityItemExpanded(items[1]) : null).toBe(false);
+
+    // Error result is marked and keeps its arrival position.
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c2',
+      name: 'run_build',
+      arguments: '{}',
+    });
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c2',
+      name: 'run_build',
+      is_error: true,
+      summary: 'build failed',
+    });
+    items = state.activity?.items ?? [];
+    expect(
+      items.map((item) => (item.kind === 'tool' ? item.callId : item.kind)),
+    ).toEqual(['thinking', 'c1', 'c2']);
+    expect(items[2]).toMatchObject({
+      kind: 'tool',
+      status: 'error',
+      isError: true,
+      summary: 'build failed',
+    });
+    expect(items[2] ? isActivityItemExpanded(items[2]) : null).toBe(false);
+
+    // Orphan result creates a standalone row.
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'orphan-1',
+      name: 'unknown',
+      is_error: true,
+      summary: 'Lost call output',
+    });
+    items = state.activity?.items ?? [];
+    expect(items).toHaveLength(4);
+    expect(items[3]).toMatchObject({
+      kind: 'tool',
+      callId: 'orphan-1',
+      name: 'unknown',
+      arguments: '',
+      status: 'error',
+      isError: true,
+      summary: 'Lost call output',
+    });
+    expect(items[3] ? isActivityItemExpanded(items[3]) : null).toBe(false);
+
+    // Empty orphan name falls back to "unknown".
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'orphan-2',
+      name: '   ',
+      is_error: false,
+      summary: 'ok',
+    });
+    expect(state.activity?.items[4]).toMatchObject({
+      kind: 'tool',
+      callId: 'orphan-2',
+      name: 'unknown',
+      status: 'completed',
+      isError: false,
+    });
+
+    // Activity frames never enter the persisted messages list.
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]).toMatchObject({
+      role: 'user',
+      content: 'Build a site',
+    });
+  });
+
+  test('Should ignore stale, other-turn, post-finish and idle activity frames', () => {
+    const base = activeTurnState();
+    const thinking = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Live',
+    });
+
+    const otherTurn = apply(thinking, {
+      type: 'thinking_delta',
+      turn_id: 't9',
+      step: 1,
+      text: 'stale',
+    });
+    expect(otherTurn).toBe(thinking);
+    const otherTool = apply(thinking, {
+      type: 'tool_call',
+      turn_id: 't9',
+      step: 1,
+      call_id: 'x',
+      name: 'n',
+      arguments: '',
+    });
+    expect(otherTool).toBe(thinking);
+    const otherEnd = apply(thinking, {
+      type: 'thinking_end',
+      turn_id: 't9',
+      step: 1,
+    });
+    expect(otherEnd).toBe(thinking);
+
+    const finished = apply(thinking, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    expect(
+      apply(finished, {
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: 2,
+        text: 'late',
+      }),
+    ).toBe(finished);
+    expect(
+      apply(finished, { type: 'thinking_end', turn_id: 't1', step: 1 }),
+    ).toBe(finished);
+    expect(
+      apply(finished, {
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 2,
+        call_id: 'c',
+        name: 'x',
+        arguments: '',
+      }),
+    ).toBe(finished);
+    expect(
+      apply(finished, {
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 2,
+        call_id: 'c',
+        name: 'x',
+        is_error: false,
+        summary: '',
+      }),
+    ).toBe(finished);
+
+    const idle = readyState();
+    expect(
+      apply(idle, {
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: 1,
+        text: 'x',
+      }),
+    ).toBe(idle);
+  });
+
+  test('Should adopt activity frames after reconnecting mid-generation', () => {
+    const reconnected = readyState(makeSession({ status: 'generating' }));
+    expect(reconnected.activeTurnId).toBeNull();
+
+    const adopted = apply(reconnected, {
+      type: 'thinking_delta',
+      turn_id: 't9',
+      step: 1,
+      text: 'Recovered',
+    });
+    expect(adopted.activeTurnId).toBe('t9');
+    expect(adopted.activity?.turnId).toBe('t9');
+    expect(adopted.activity?.items[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'Recovered',
+      status: 'streaming',
+    });
+    expect(adopted.activity?.items[0]?.manualExpanded).toBeNull();
+  });
+
+  test('Should retain finished activity collapsed on every outcome until next turn or ready', () => {
+    const outcomes = ['completed', 'cancelled', 'error'] as const;
+    for (const finishReason of outcomes) {
+      let state = activeTurnState();
+      state = apply(state, {
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: 1,
+        text: 'Think',
+      });
+      state = apply(state, {
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'ls',
+        arguments: '{}',
+      });
+      state = apply(state, {
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'ls',
+        is_error: false,
+        summary: 'ok',
+      });
+      expect(
+        state.activity ? isActivityPanelExpanded(state.activity) : null,
+      ).toBe(true);
+
+      const finishedFrame: ServerFrame =
+        finishReason === 'error'
+          ? {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: finishReason,
+              error: { code: 'model_error', message: 'Boom' },
+            }
+          : {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: finishReason,
+            };
+      state = apply(state, finishedFrame);
+
+      expect(state.activeTurnId).toBeNull();
+      expect(state.activity?.finished).toBe(true);
+      expect(state.activity?.finishReason).toBe(finishReason);
+      expect(
+        state.activity ? isActivityPanelExpanded(state.activity) : null,
+      ).toBe(false);
+      expect(state.activity?.items).toHaveLength(2);
+      expect(state.activity?.items[0]).toMatchObject({
+        kind: 'thinking',
+        status: 'ended',
+      });
+      expect(state.activity?.items[1]).toMatchObject({
+        kind: 'tool',
+        status: 'completed',
+      });
+
+      const idleStatus = apply(state, {
+        type: 'status',
+        session_id: 's1',
+        status: 'idle',
+      });
+      expect(idleStatus.activity?.items).toHaveLength(2);
+      expect(idleStatus.activity?.finished).toBe(true);
+
+      const nextTurn = apply(state, {
+        type: 'user_message',
+        turn_id: 't2',
+        message: makeMessage('u2', 'user', 'Next turn'),
+      });
+      expect(nextTurn.activity).toBeNull();
+      expect(nextTurn.activeTurnId).toBe('t2');
+      expect(nextTurn.finishedTurnIds).toContain('t1');
+    }
+  });
+
+  test('Should clear transient activity on reconnect/ready/fatal boundaries', () => {
+    const base = activeTurnState();
+    const withActivity = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Live',
+    });
+
+    const reconnecting = chatReducer(withActivity, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    expect(reconnecting.activity).toBeNull();
+    expect(reconnecting.messages).toEqual(withActivity.messages);
+
+    const ready = apply(withActivity, {
+      type: 'ready',
+      session: makeSession({ status: 'generating' }),
+    });
+    expect(ready.activity).toBeNull();
+    expect(ready.activeTurnId).toBeNull();
+    expect(ready.messages).toEqual(withActivity.messages);
+
+    const fatal = chatReducer(withActivity, {
+      type: 'fatal_error',
+      message: 'gone',
+    });
+    expect(fatal.activity).toBeNull();
+  });
+
+  test('Should respect manual panel and item overrides through auto events until next turn', () => {
+    const base = activeTurnState();
+    let state = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Planning',
+    });
+
+    // Manual collapse while streaming sticks through later deltas.
+    state = chatReducer(state, {
+      type: 'toggle_activity_item',
+      itemId: 'thinking:1',
+    });
+    expect(
+      state.activity?.items[0]
+        ? isActivityItemExpanded(state.activity.items[0])
+        : null,
+    ).toBe(false);
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: ' more',
+    });
+    expect(state.activity?.items[0]).toMatchObject({
+      text: 'Planning more',
+      status: 'streaming',
+    });
+    expect(
+      state.activity?.items[0]
+        ? isActivityItemExpanded(state.activity.items[0])
+        : null,
+    ).toBe(false);
+
+    // Manual expand sticks through thinking_end auto-collapse.
+    state = chatReducer(state, {
+      type: 'toggle_activity_item',
+      itemId: 'thinking:1',
+    });
+    expect(
+      state.activity?.items[0]
+        ? isActivityItemExpanded(state.activity.items[0])
+        : null,
+    ).toBe(true);
+    state = apply(state, {
+      type: 'thinking_end',
+      turn_id: 't1',
+      step: 1,
+    });
+    expect(state.activity?.items[0]).toMatchObject({ status: 'ended' });
+    expect(
+      state.activity?.items[0]
+        ? isActivityItemExpanded(state.activity.items[0])
+        : null,
+    ).toBe(true);
+
+    // Manual collapse of a running tool sticks through the result.
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c1',
+      name: 'edit',
+      arguments: '{}',
+    });
+    expect(
+      state.activity?.items[1]
+        ? isActivityItemExpanded(state.activity.items[1])
+        : null,
+    ).toBe(true);
+    state = chatReducer(state, {
+      type: 'toggle_activity_item',
+      itemId: 'tool:c1',
+    });
+    expect(
+      state.activity?.items[1]
+        ? isActivityItemExpanded(state.activity.items[1])
+        : null,
+    ).toBe(false);
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'c1',
+      name: 'edit',
+      is_error: false,
+      summary: 'done',
+    });
+    expect(state.activity?.items[1]).toMatchObject({ status: 'completed' });
+    expect(
+      state.activity?.items[1]
+        ? isActivityItemExpanded(state.activity.items[1])
+        : null,
+    ).toBe(false);
+    state = chatReducer(state, {
+      type: 'toggle_activity_item',
+      itemId: 'tool:c1',
+    });
+    expect(
+      state.activity?.items[1]
+        ? isActivityItemExpanded(state.activity.items[1])
+        : null,
+    ).toBe(true);
+
+    // Manual panel collapse during streaming stays collapsed through live
+    // events and turn_finished.
+    state = chatReducer(state, { type: 'toggle_activity_panel' });
+    expect(
+      state.activity ? isActivityPanelExpanded(state.activity) : null,
+    ).toBe(false);
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 2,
+      text: 'More',
+    });
+    expect(
+      state.activity ? isActivityPanelExpanded(state.activity) : null,
+    ).toBe(false);
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'c2',
+      name: 'ls',
+      arguments: '{}',
+    });
+    expect(
+      state.activity ? isActivityPanelExpanded(state.activity) : null,
+    ).toBe(false);
+    state = apply(state, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    expect(state.activity?.finished).toBe(true);
+    expect(
+      state.activity ? isActivityPanelExpanded(state.activity) : null,
+    ).toBe(false);
+
+    // Manual panel expand after finish stays expanded.
+    state = chatReducer(state, { type: 'toggle_activity_panel' });
+    expect(
+      state.activity ? isActivityPanelExpanded(state.activity) : null,
+    ).toBe(true);
+
+    // New turn resets overrides and activity.
+    const nextTurn = apply(state, {
+      type: 'user_message',
+      turn_id: 't2',
+      message: makeMessage('u2', 'user', 'Next'),
+    });
+    expect(nextTurn.activity).toBeNull();
+    const fresh = apply(nextTurn, {
+      type: 'thinking_delta',
+      turn_id: 't2',
+      step: 1,
+      text: 'Fresh',
+    });
+    expect(
+      fresh.activity ? isActivityPanelExpanded(fresh.activity) : null,
+    ).toBe(true);
+    const freshItem = fresh.activity?.items[0];
+    expect(freshItem?.manualExpanded).toBeNull();
+    expect(freshItem ? isActivityItemExpanded(freshItem) : null).toBe(true);
+  });
+
+  test('Should ignore activity toggles when no matching activity or item exists', () => {
+    const base = activeTurnState();
+    expect(chatReducer(base, { type: 'toggle_activity_panel' })).toBe(base);
+    expect(
+      chatReducer(base, { type: 'toggle_activity_item', itemId: 'thinking:1' }),
+    ).toBe(base);
+
+    const withActivity = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'x',
+    });
+    expect(
+      chatReducer(withActivity, {
+        type: 'toggle_activity_item',
+        itemId: 'missing',
+      }),
+    ).toBe(withActivity);
+  });
+
+  test('Should preserve same-turn activity on a duplicate user_message echo', () => {
+    const base = activeTurnState();
+    const withActivity = apply(base, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Keep',
+    });
+    const duplicate = apply(withActivity, {
+      type: 'user_message',
+      turn_id: 't1',
+      message: makeMessage('u1', 'user', 'Build a site'),
+    });
+    expect(duplicate.activity).toBe(withActivity.activity);
+    expect(duplicate.messages).toHaveLength(1);
   });
 });

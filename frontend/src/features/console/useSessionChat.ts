@@ -50,6 +50,8 @@ export interface UseSessionChatResult {
   publish: () => Promise<void>;
   retry: () => void;
   clearActionError: () => void;
+  toggleActivityPanel: () => void;
+  toggleActivityItem: (itemId: string) => void;
 }
 
 export function useSessionChat({
@@ -424,6 +426,14 @@ export function useSessionChat({
     () => dispatch({ type: 'clear_action_error' }),
     [],
   );
+  const toggleActivityPanel = useCallback(
+    () => dispatch({ type: 'toggle_activity_panel' }),
+    [],
+  );
+  const toggleActivityItem = useCallback(
+    (itemId: string) => dispatch({ type: 'toggle_activity_item', itemId }),
+    [],
+  );
 
   const status = state.session?.status;
   const streamingText = activeStreamingText(state);
@@ -454,5 +464,7 @@ export function useSessionChat({
     publish,
     retry,
     clearActionError,
+    toggleActivityPanel,
+    toggleActivityItem,
   };
 }

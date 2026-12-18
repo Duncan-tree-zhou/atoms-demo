@@ -104,4 +104,216 @@ describe('Contract frame parsing', () => {
     ).toBeNull();
     expect(parseServerFrameObject({ type: 'ready', session: {} })).toBeNull();
   });
+
+  test('Should parse live thinking and tool activity frames', () => {
+    const frames = [
+      { type: 'thinking_delta', turn_id: 't1', step: 1, text: 'Plan ' },
+      { type: 'thinking_end', turn_id: 't1', step: 1 },
+      {
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 2,
+        call_id: 'call-1',
+        name: 'read_file',
+        // Deliberately truncated raw JSON: arguments is opaque text.
+        arguments: '{"path":"src/App.tsx","content":"…[truncated]',
+      },
+      {
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 2,
+        call_id: 'call-1',
+        name: 'read_file',
+        is_error: false,
+        summary: 'Read 42 lines from src/App.tsx',
+      },
+      {
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 3,
+        call_id: 'call-2',
+        name: 'build',
+        is_error: true,
+        summary: 'Command failed with exit code 1',
+      },
+    ];
+    for (const frame of frames) {
+      expect(parseServerFrame(JSON.stringify(frame))).toEqual(frame);
+    }
+  });
+
+  test('Should ignore malformed activity frames', () => {
+    // thinking_delta
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: 1,
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: 1,
+        text: 42,
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_delta',
+        turn_id: 1,
+        step: 1,
+        text: 'x',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: 1.5,
+        text: 'x',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_delta',
+        turn_id: 't1',
+        step: '1',
+        text: 'x',
+      }),
+    ).toBeNull();
+
+    // thinking_end
+    expect(
+      parseServerFrameObject({ type: 'thinking_end', turn_id: 't1' }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_end',
+        turn_id: 't1',
+        step: '1',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'thinking_end',
+        turn_id: 't1',
+        step: Number.NaN,
+      }),
+    ).toBeNull();
+
+    // tool_call
+    expect(
+      parseServerFrameObject({
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'read_file',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'read_file',
+        arguments: { path: 'src/App.tsx' },
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 1,
+        call_id: 7,
+        name: 'read_file',
+        arguments: '{}',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_call',
+        turn_id: 't1',
+        step: '1',
+        call_id: 'c1',
+        name: 'read_file',
+        arguments: '{}',
+      }),
+    ).toBeNull();
+
+    // tool_result
+    expect(
+      parseServerFrameObject({
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'read_file',
+        is_error: 'false',
+        summary: 'ok',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'read_file',
+        is_error: 0,
+        summary: 'ok',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'read_file',
+        is_error: false,
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 1,
+        call_id: 'c1',
+        name: 'read_file',
+        summary: 'ok',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 1.2,
+        call_id: 'c1',
+        name: 'read_file',
+        is_error: false,
+        summary: 'ok',
+      }),
+    ).toBeNull();
+
+    // unknown activity-like types stay ignored
+    expect(
+      parseServerFrameObject({
+        type: 'thinking',
+        turn_id: 't1',
+        step: 1,
+        text: 'x',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'tool_progress',
+        turn_id: 't1',
+        step: 1,
+      }),
+    ).toBeNull();
+  });
 });

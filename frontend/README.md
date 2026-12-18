@@ -20,11 +20,27 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 - **Live chat** — loads session state and message history, then connects to
   WebSocket `/api/sessions/{id}/ws` (derived from the page origin and API base). It
   handles `ready`, `user_message`, `session`, `status`, `assistant_delta`,
-  `assistant_message`, `turn_finished`, `published` and `error` frames, renders history +
-  live messages in order without duplicates, shows streaming assistant text, supports
-  best-effort Cancel while a turn is active, and reconnects with bounded backoff
-  (1s → 2s → 4s, capped) while re-fetching session + messages to recover missed state.
-  Session switches close the old socket and ignore stale events/loads.
+  `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `assistant_message`,
+  `turn_finished`, `published` and `error` frames, renders history + live messages in
+  order without duplicates, shows streaming assistant text, supports best-effort Cancel
+  while a turn is active, and reconnects with bounded backoff (1s → 2s → 4s, capped)
+  while re-fetching session + messages to recover missed state. Session switches close
+  the old socket and ignore stale events/loads.
+- **Collapsible live activity** — transient live-only thinking segments and tool calls
+  render in arrival order above the final assistant answer inside a per-turn expandable
+  activity panel. While a turn is generating the panel is expanded and auto-scrolls,
+  thinking segments stream with an indicator, and running tool calls show their name +
+  a safe single-line opaque `arguments` preview (never JSON-parsed). `thinking_end`
+  (or the next non-thinking phase) collapses a thinking segment to a one-line summary;
+  `tool_result` collapses a tool row to name, success/error status and a result snippet,
+  visibly marking errors and safely rendering `summary` as plain text. Orphan
+  `tool_result` frames create standalone rows (`name` falls back to `unknown`). On
+  `turn_finished` (any outcome) the whole panel auto-collapses while retaining the
+  finished turn's rows for inspection; manual panel/item toggles take precedence over
+  automatic defaults until the next turn. `ready`/reconnect clears transient activity,
+  turns with no activity frames render no panel, and activity frames never enter the
+  message history. Toggles are real accessible buttons with
+  `aria-expanded`/`aria-controls`, keyboard support and a polite live status.
 - **Manual publish** — Publish is available only when the session is `idle` or `failed`,
   calls `POST /api/sessions/{id}/publish` (no body), shows `publishing` feedback, and
   surfaces the published URL as an external link (`target="_blank"`,
@@ -136,8 +152,11 @@ browser still talks to the same-origin `/api` base without CORS.
   fixtures, 409/500 envelopes, deferred responses, etc. No real backend is required.
 - WebSocket behavior is tested deterministically with `MockWebSocket`
   (`src/test/mock-websocket.ts`), a fake `WebSocket` installed with `vi.stubGlobal` that
-  records sent frames and lets tests emit contract frames, simulate server closes, and
-  assert reconnect/cleanup behavior.
+  records sent frames and lets tests emit contract frames (including bursts via
+  `emitMany`/`emitFrames`), simulate server closes, and assert reconnect/cleanup
+  behavior. `src/test/fixtures.ts` includes helpers for the live activity frames
+  (`makeThinkingDelta`, `makeThinkingEnd`, `makeToolCall`, `makeToolResult`), and
+  `Activity.spec.tsx` covers the streaming/collapse/manual-override/reconnect UX.
 - Shared fixtures and helpers live in `src/test/fixtures.ts` and
   `src/test/console-test-utils.tsx`; reconnect/polling timings are mocked to small values
   in reconnect tests.
