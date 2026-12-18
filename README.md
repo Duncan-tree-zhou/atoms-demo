@@ -7,19 +7,19 @@ A working demo of an Atoms-style AI app builder: React console + Python/FastAPI 
 - [Bot team workflow](docs/BOT_TEAM_WORKFLOW.md) — roles, labels, issue/PR lifecycle, shared-machine concurrency rules, review severity, QA, and deployment gates.
 - [Architecture baseline](docs/ARCHITECTURE.md) — frontend/backend stack, repository layout, DeepSeek integration, single-machine constraints.
 - [API contract](docs/API_CONTRACT.md) — contract-first interface between frontend and backend, owned by the Product Owner.
-- [Aliyun operations playbook](ops/ALIYUN.md) — how Ops uses the locally configured Alibaba Cloud profile, deploys, verifies, and rolls back.
-- [Bot souls](bots/) — portable `SOUL.md` files for Orca.
+- [Aliyun operations index](ALIYUN.md) — key rules and links to the modular Ops runbook in `ops/aliyun/`.
+- [Bot soul backups](souls/) — backup copies of the live Orca bot souls.
 
 ## Bot team
 
 | Bot | Role | Soul |
 |---|---|---|
-| `Atoms - Product Owner` | Product Owner/Manager: scope, issues, interface contracts, dispatch, acceptance | [SOUL.md](bots/atoms-product-owner/SOUL.md) |
-| `Atoms - Frontend Dev` | React/Vite/Tailwind/shadcn implementation, local verification, cross-review | [SOUL.md](bots/atoms-frontend-dev/SOUL.md) |
-| `Atoms - Backend Dev` | Python/FastAPI/PostgreSQL/Redis/DeepSeek implementation, local verification, cross-review | [SOUL.md](bots/atoms-backend-dev/SOUL.md) |
-| `Atoms - Ops` | Alibaba Cloud deployment, real-run verification, operational improvements | [SOUL.md](bots/atoms-ops/SOUL.md) |
+| `Atoms - Product Owner` | Product Owner/Manager: scope, issues, interface contracts, dispatch, acceptance | [Atoms - Product Owner SOUL.md](<souls/Atoms - Product Owner SOUL.md>) |
+| `Atoms - Frontend Dev` | React/Vite/Tailwind/shadcn implementation, local verification, cross-review | [Atoms - Frontend Dev SOUL.md](<souls/Atoms - Frontend Dev SOUL.md>) |
+| `Atoms - Backend Dev` | Python/FastAPI/PostgreSQL/Redis/DeepSeek implementation, local verification, cross-review | [Atoms - Backend Dev SOUL.md](<souls/Atoms - Backend Dev SOUL.md>) |
+| `Atoms - Ops` | Alibaba Cloud deployment, real-run verification, operational improvements | [Atoms - Ops SOUL.md](<souls/Atoms - Ops SOUL.md>) |
 
-Each folder under `bots/` contains that bot's `SOUL.md`, usable as the Orca bot's soul. Create the bots in Orca as the owner, use these names, and bind each bot to this repository (or a worktree of it). This repository does not create the bots automatically.
+The live bot configuration is in Orca. The `souls/` directory holds one backup file per bot, named `<bot name> SOUL.md`; sync a change back here after editing the live soul. The Ops soul references the root [ALIYUN.md](ALIYUN.md).
 
 ## Rules of the house
 

@@ -26,11 +26,12 @@ Status: initial baseline for `atoms-demo`, owned by the Product Owner and update
 ## Repository layout
 
 ```text
+ALIYUN.md    Aliyun operations index and key rules
 frontend/    React + Vite application
 backend/     FastAPI service, worker, and tests
-ops/         Docker Compose, reverse proxy, deployment scripts, and ALIYUN.md
+ops/         Docker Compose, reverse proxy, deployment scripts, and aliyun/ modules
 docs/        Bot team workflow, architecture, API contract
-bots/        Orca bot SOUL.md files
+souls/       Backup copies of the live Orca bot SOULs
 scripts/     Small repository maintenance scripts
 .github/     Issue and PR templates
 ```

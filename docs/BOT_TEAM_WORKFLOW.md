@@ -26,7 +26,7 @@ One role per concern. A cross-cutting change is split into frontend, backend, an
 6. **Deploy only reviewed, merged `main`.** Ops proves the demo actually runs; the PO verifies product acceptance on the deployed demo.
 7. **One shared machine.** Concurrency is scheduled, not hoped for. See `§5`.
 8. **Secrets stay in approved stores.** No credentials in issues, PRs, chat, logs, or the repo.
-9. **Short souls.** Each `bots/*/SOUL.md` stays under 1,000 characters and references the detailed docs here; put details in the repo, not in the soul.
+9. **Short souls.** Each bot soul (the `souls/* SOUL.md` backup and the live Orca soul) stays under 1,000 characters and references the detailed docs here; put details in the repo, not in the soul.
 
 ## 3. GitHub labels
 
@@ -46,7 +46,7 @@ Every open workflow issue carries exactly one category label and exactly one are
 - `area:backend` — `backend/`.
 - `area:ops` — `ops/` and Aliyun runtime configuration.
 - `area:shared` — cross-cutting work that cannot be confined to one area; requires sequencing.
-- `area:docs` — `docs/`, `bots/`, `.github/`, `scripts/`.
+- `area:docs` — `docs/`, `souls/`, `.github/`, `scripts/`.
 
 **Statuses (pick one):**
 
@@ -199,7 +199,7 @@ After merge, the author moves the issue to `ready-for-qa`, comments the PR and `
 When one or more issues are `ready-for-qa` and involve a runtime change:
 
 1. The PO asks Ops to deploy the current `main` (or a named commit) and verify. Ops records the SHA and announces the deploy slot.
-2. Ops deploys using `ops/ALIYUN.md`, runs health/API checks and the core browser flow on the public URL, and inspects logs/TLS/domain as relevant.
+2. Ops deploys using the root `ALIYUN.md` index and its modules (starting with `ops/aliyun/deployment.md`), runs health/API checks and the core browser flow on the public URL, and inspects logs/TLS/domain as relevant.
 3. Ops comments the deployed SHA, URL, commands, and results on each affected issue and notifies the PO. If deployment fails, Ops rolls back, preserves evidence, opens/updates a blocking issue, and notifies the owner/PO.
 4. Only after Ops confirms the demo is live does the PO perform product acceptance.
 
@@ -222,7 +222,7 @@ Deployment verification is not "containers are running." The demo must be usable
 
 ## 8. Ops and Aliyun delegation
 
-- Ops is the only role that operates the Aliyun account or the ECS deployment. Full interaction logic is in `ops/ALIYUN.md`; it is the detailed layer for the Ops soul.
+- Ops is the only role that operates the Aliyun account or the ECS deployment. Full interaction logic starts at the root `ALIYUN.md` index and continues in its `ops/aliyun/` modules; this is the detailed layer for the Ops soul.
 - Use the existing profile and existing resources. Do not create, resize, delete, or pay for cloud resources without owner approval. Keep the demo single-machine.
 - Deploy only reviewed, merged `main` commits. Record the SHA. One deployment at a time. No feature branches and no uncommitted code.
 - Only ports 80/443 (plus ICMP) are public; SSH 22 and RDP 3389 are closed, and shell access uses Workbench. PostgreSQL, Redis, and internal services stay private.
@@ -238,6 +238,6 @@ Deployment verification is not "containers are running." The demo must be usable
 - **Blocked issues:** the blocker, attempted actions, and exact unblock ask must be posted on the issue. The PO tracks it; the owner resolves owner-level blockers.
 - **Review impasse:** after the three-round escalation, the PO decides the next step (scope change, new issue, or owner decision). Do not lower the severity or merge with open `P0`/`P1`.
 - **Owner override:** the owner may change scope, priority, labels, or workflow. Record the override on the affected issue/PR.
-- **Document precedence:** `docs/ARCHITECTURE.md` fixes the technical baseline; `docs/API_CONTRACT.md` fixes the interface; `docs/BOT_TEAM_WORKFLOW.md` fixes the process; each bot's `SOUL.md` fixes its role. `ops/ALIYUN.md` is authoritative for Aliyun operations. Changes to these documents require a reviewed PR.
+- **Document precedence:** `docs/ARCHITECTURE.md` fixes the technical baseline; `docs/API_CONTRACT.md` fixes the interface; `docs/BOT_TEAM_WORKFLOW.md` fixes the process; each bot's `SOUL.md` fixes its role. `ALIYUN.md` and its `ops/aliyun/` modules are authoritative for Aliyun operations. Changes to these documents require a reviewed PR.
 - **Silence is not success.** A bot that cannot proceed reports `blocked` with evidence; it does not guess credentials, scope, or merge order.
 - **Workflow changes** go through a PR reviewed by the owner/PO. Each bot re-reads this file and its `SOUL.md` when it wakes or resumes with fresh context.

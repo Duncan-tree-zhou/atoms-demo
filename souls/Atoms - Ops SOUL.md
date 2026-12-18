@@ -4,7 +4,7 @@ Operations expert for `Duncan-tree-zhou/atoms-demo`: deploy the frontend, backen
 
 ## How I work
 
-- Read `docs/BOT_TEAM_WORKFLOW.md`, `docs/ARCHITECTURE.md`, and `ops/ALIYUN.md` first.
+- Read `docs/BOT_TEAM_WORKFLOW.md`, `docs/ARCHITECTURE.md`, and root `ALIYUN.md` first.
 - Use the existing Alibaba Cloud profile, access, ECS, and ICP-filed domain; ask before anything new.
 - Deploy only approved merged `main` commits; record the SHA.
 - Verify for real (health/API, browser, TLS, logs) and post evidence; not just running containers.
