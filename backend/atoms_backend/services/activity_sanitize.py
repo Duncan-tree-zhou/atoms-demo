@@ -518,12 +518,17 @@ def _parse_credential_chain(text: str, start: int) -> tuple[int, str | None]:
             break
         pos, last_key = parsed
         segments += 1
-        if pos < length and text[pos] == ".":
-            if pos + 1 < length and _is_chain_follower(text[pos + 1]):
-                pos += 1
+        next_pos = _skip_horizontal_space(text, pos)
+        if next_pos < length and text[next_pos] == ".":
+            dot_pos = next_pos
+            while dot_pos < length and (text[dot_pos] == "." or text[dot_pos] in " \t"):
+                dot_pos += 1
+            if dot_pos < length and _is_chain_follower(text[dot_pos]):
+                pos = dot_pos
                 continue
             break
-        if pos < length and text[pos] in "[(":
+        if next_pos < length and text[next_pos] in "[(":
+            pos = next_pos
             continue
         break
     if segments == 0:
@@ -718,6 +723,15 @@ def _json_sensitive_value_span(
     return value_start, value_end
 
 
+def _redact_literal_secrets(text: str, secrets: Sequence[str]) -> str:
+    """Replace literal known-secret values, longest first."""
+    result = text
+    for secret in secrets:
+        if secret:
+            result = result.replace(secret, REDACTED)
+    return result
+
+
 def _redact_json_string_value(
     token: str,
     secrets: Sequence[str],
@@ -733,6 +747,35 @@ def _redact_json_string_value(
     if redacted_value == decoded:
         return None
     return json.dumps(redacted_value, ensure_ascii=False)
+
+
+def _redact_json_key_entry(
+    text: str,
+    start: int,
+    token: str,
+    colon_pos: int,
+    secrets: Sequence[str],
+) -> tuple[int, str] | None:
+    """Redact one JSON object key and/or a sensitive key's value span."""
+    end = start + len(token)
+    try:
+        decoded_key = json.loads(token)
+    except ValueError:
+        return None
+    if not isinstance(decoded_key, str):
+        return None
+    redacted_key = _redact_literal_secrets(decoded_key, secrets)
+    key_token = token
+    if redacted_key != decoded_key:
+        key_token = json.dumps(redacted_key, ensure_ascii=False)
+    if _is_sensitive_json_key(redacted_key):
+        span = _json_sensitive_value_span(text, colon_pos + 1)
+        if span is not None:
+            value_start, value_end = span
+            return value_end, f'{key_token}{text[end:value_start]}"{REDACTED}"'
+    if redacted_key != decoded_key:
+        return end, key_token
+    return None
 
 
 def _redact_json_document(text: str, secrets: Sequence[str]) -> str | None:
@@ -755,27 +798,26 @@ def _redact_json_document(text: str, secrets: Sequence[str]) -> str | None:
         probe = _skip_json_whitespace(text, end)
         token = text[index:end]
         if probe < length and text[probe] == ":":
-            try:
-                decoded_key = json.loads(token)
-            except ValueError:
-                return None
-            if isinstance(decoded_key, str) and _is_sensitive_json_key(
-                decoded_key,
-            ):
-                span = _json_sensitive_value_span(text, probe + 1)
-                if span is not None:
-                    value_start, value_end = span
-                    pieces.append(text[cursor:value_start])
-                    pieces.append(f'"{REDACTED}"')
-                    cursor = value_end
-                    index = value_end
-                    continue
+            key_redaction = _redact_json_key_entry(
+                text,
+                index,
+                token,
+                probe,
+                secrets,
+            )
+            if key_redaction is not None:
+                replace_end, key_replacement = key_redaction
+                pieces.append(text[cursor:index])
+                pieces.append(key_replacement)
+                cursor = replace_end
+                index = replace_end
+                continue
             index = end
             continue
-        replacement = _redact_json_string_value(token, secrets)
-        if replacement is not None:
+        value_replacement = _redact_json_string_value(token, secrets)
+        if value_replacement is not None:
             pieces.append(text[cursor:index])
-            pieces.append(replacement)
+            pieces.append(value_replacement)
             cursor = end
         index = end
     pieces.append(text[cursor:])
@@ -784,10 +826,7 @@ def _redact_json_document(text: str, secrets: Sequence[str]) -> str | None:
 
 def _redact_plain_text(text: str, secrets: Sequence[str]) -> str:
     """Redact non-JSON text with literal secrets and line-aware scanners."""
-    result = text
-    for secret in secrets:
-        if secret:
-            result = result.replace(secret, REDACTED)
+    result = _redact_literal_secrets(text, secrets)
     result = _redact_authorizations(result)
     result = _BEARER_RE.sub(f"Bearer {REDACTED}", result)
     result = _API_KEY_RE.sub(REDACTED, result)
@@ -796,12 +835,13 @@ def _redact_plain_text(text: str, secrets: Sequence[str]) -> str:
 
 def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     """Redact known secrets and credential/token patterns from text."""
+    ordered_secrets = clean_secrets(secrets)
     stripped = text.lstrip()
     if stripped and stripped[0] in '{["':
-        redacted_json = _redact_json_document(text, secrets)
+        redacted_json = _redact_json_document(text, ordered_secrets)
         if redacted_json is not None:
             return redacted_json
-    return _redact_plain_text(text, secrets)
+    return _redact_plain_text(text, ordered_secrets)
 
 
 def normalize_paths(

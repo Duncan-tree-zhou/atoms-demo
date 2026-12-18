@@ -629,10 +629,14 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       sanitized by the credential scanner preserving their enclosing quotes in
       plain text; valid JSON documents are detected and redacted structurally
       (credential/Authorization keys replace their whole JSON value with quoted
-      `"[redacted]"`; other string values are decoded, redacted with the same
-      scanners, and re-encoded), preserving valid JSON, closing quotes, and
-      following fields for assignments/headers embedded inside JSON string
-      values. Credential
+      `"[redacted]"`; every JSON object key is decoded and literal
+      configured/known secrets (longest first) are replaced with `[redacted]`
+      in the decoded key and re-encoded, covering `\u`-escaped key forms,
+      nested objects/arrays, and sensitive key names containing a literal
+      secret before their values are replaced; other string values are decoded,
+      redacted with the same scanners, and re-encoded), preserving valid JSON,
+      formatting, closing quotes, and following fields for
+      assignments/headers embedded inside JSON string values. Credential
       assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`,
       etc.) are handled by a linear quote-aware chain scanner covering
       quoted/unquoted keys with hyphen/case variants, camelCase names
@@ -641,7 +645,11 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       `--api-key=`, `db.password=`), mixed qualified attributes
       (`config["db"].password`, `arr[0].password`, `foo().password`,
       `config["db"].apiKey`, `mod["a"].b["password"]`,
-      `foo()[0]["password"]`), nested/unquoted subscript assignments
+      `foo()[0]["password"]`), optional horizontal whitespace before
+      subscripts/call groups and repeated-dot separators
+      (`config ["db"]["password"]`, `secrets [password]`,
+      `x ["a"] ["password"]`, `a..password`, `a...password`),
+      nested/unquoted subscript assignments
       (`secrets["password"] = ...`, `config["db"]["password"] = ...`,
       `os.environ["API_KEY"] = ...`, `secrets[password] = ...`), multiline
       quoted values (spaces, commas, Unicode, escaped quotes/backslashes), and
@@ -678,13 +686,18 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       unquoted credential values stop at whitespace, comma, semicolon, `}` or
       `]`, and their folded continuation matching requires indentation after a
       newline, so any later same-line space-separated text is not part of the
-      value; benign names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
+      value; malformed same-type nested quoting inside an outer quote (for
+      example `echo "password="S3CR3T""`) is not matched by the quote-scoped
+      recursion (escaping inner quotes or well-formed quoting is handled);
+      benign names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
       `public-key`, `sort_key`, `publicKey`) are also redacted by the
       pre-existing credential-name pattern (configured literal secret values are
-      always redacted regardless of pattern names). All scanners were audited on
+      always redacted regardless of pattern names, including in decoded valid
+      JSON object keys and `\u`-escaped key forms). All scanners were audited on
       200k-character adversarial inputs (dotted chains, hyphens, repeated
       quotes/escapes, repeated headers/assignments, qualified chains, unclosed
-      brackets/calls, long JSON strings/arrays) and stay linear/fast.
+      brackets/calls, long JSON strings/arrays, JSON-object-key-heavy documents)
+      and stay linear/fast.
     - Absolute server paths are normalized **before** truncation: the session
       workspace path becomes `workspaces/<session_id>`, the data root
       (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes
@@ -849,10 +862,15 @@ folded continuation lines after scheme or parameters), JSON non-string
 Authorization values, line-wrapped Bearer/sk-/credential values in summaries,
 arguments and thinking, multiline quoted credential/Authorization values
 (real newlines, spaces, commas, Unicode, escaped quotes), JSON-string
-closing-quote/JSON-validity preservation, summary diagnostic preservation and
+closing-quote/JSON-validity preservation, known configured-secret literals in
+valid-JSON object keys (nested/array/multiple-longest-first/sensitive-key/
+`\u`-escaped key forms) across all four output paths and child mapper,
+deterministic JSON-key-mode fuzz, summary diagnostic preservation and
 two-pass idempotence, real child-mapper→supervisor→engine→coordinator two-pass
-pipeline test, nested/camelCase/flag/subscript credential assignments,
-200k-char adversarial linear-performance regression, post-terminal activity
+pipeline test (including backend-secret JSON key), nested/camelCase/flag/
+subscript/whitespace-before-subscript/repeated-dot credential assignments,
+200k-char adversarial linear-performance regression (including
+JSON-object-key-heavy documents), post-terminal activity
 absence on cancel, activity secret redaction before truncation, server path
 normalization, activity
 bounds/marker counting, supervisor/worker API activity

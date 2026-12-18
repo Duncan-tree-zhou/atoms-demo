@@ -563,6 +563,113 @@ def test_json_string_credential_values_preserve_json_validity() -> None:
             assert redact_text(output) == output
 
 
+def test_known_secret_literals_in_json_object_keys() -> None:
+    """Known secret literals in valid-JSON object keys are redacted."""
+    secrets = ("KNOWN-SECRET-XYZ", "KNOWN-SECRET-XYZ-EXTRA")
+    sanitizer = ActivitySanitizer(secrets=secrets)
+    cases: list[tuple[str, object]] = [
+        (
+            '{"KNOWN-SECRET-XYZ": "value", "after": 1}',
+            {"[redacted]": "value", "after": 1},
+        ),
+        (
+            '{"nested":{"KNOWN-SECRET-XYZ":"x"},"after":1}',
+            {"nested": {"[redacted]": "x"}, "after": 1},
+        ),
+        (
+            '[{"KNOWN-SECRET-XYZ":"x"}]',
+            [{"[redacted]": "x"}],
+        ),
+        (
+            '{"\\u004bNOWN-SECRET-XYZ": "value", "after": 1}',
+            {"[redacted]": "value", "after": 1},
+        ),
+        (
+            '{"KNOWN-SECRET-XYZ-EXTRA": "value"}',
+            {"[redacted]": "value"},
+        ),
+        (
+            '{"KNOWN-SECRET-XYZ-a":"1","KNOWN-SECRET-XYZ-EXTRA":"2"}',
+            {"[redacted]-a": "1", "[redacted]": "2"},
+        ),
+        (
+            '{"KNOWN-SECRET-XYZ_password": "leak"}',
+            {"[redacted]_password": "[redacted]"},
+        ),
+        (
+            '{"KNOWN-SECRET-XYZ": "KNOWN-SECRET-XYZ-EXTRA"}',
+            {"[redacted]": "[redacted]"},
+        ),
+        (
+            '{"KNOWN-SECRET-XYZ": {"inner": "KNOWN-SECRET-XYZ"}}',
+            {"[redacted]": {"inner": "[redacted]"}},
+        ),
+        (
+            '{"\\u006bey": "keep", "\\u004bNOWN-SECRET-XYZ": "value"}',
+            {"key": "keep", "[redacted]": "value"},
+        ),
+    ]
+    for raw, expected in cases:
+        outputs = [
+            redact_text(raw, secrets),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert "KNOWN-SECRET" not in output
+            assert json.loads(output) == expected
+            assert redact_text(output, secrets) == output
+        assert sanitizer.tool_summary(sanitizer.tool_summary(raw)) == (
+            sanitizer.tool_summary(raw)
+        )
+        assert sanitizer.tool_arguments(sanitizer.tool_arguments(raw)) == (
+            sanitizer.tool_arguments(raw)
+        )
+        joined = "".join(sanitizer.thinking_frames(raw))
+        assert "".join(sanitizer.thinking_frames(joined)) == joined
+    mixed_escaped = '{"\\u006bey": "keep", "\\u004bNOWN-SECRET-XYZ": "value"}'
+    assert '"\\u006bey"' in redact_text(mixed_escaped, secrets)
+
+
+def test_known_secret_literal_in_json_key_child_mapper(tmp_path: Path) -> None:
+    """Child Harness mapper redacts a known secret used as a JSON object key."""
+    known_marker = "KNOWN-CHILD-SECRET-XYZ"
+    session_id = str(uuid.uuid4())
+    mapper = HarnessActivityMapper(
+        workspace_path=tmp_path / "data" / "workspaces" / session_id,
+        session_id=session_id,
+        secrets=(known_marker,),
+    )
+    summaries: list[tuple[str, object]] = [
+        (
+            json.dumps(
+                {known_marker: "value", "nested": {known_marker: "x"}, "after": 1}
+            ),
+            {"[redacted]": "value", "nested": {"[redacted]": "x"}, "after": 1},
+        ),
+        (
+            '{"\\u004bNOWN-CHILD-SECRET-XYZ": "value", "after": 1}',
+            {"[redacted]": "value", "after": 1},
+        ),
+    ]
+    for raw_summary, expected in summaries:
+        payload = _tool_result_payload(
+            message={
+                "role": "tool",
+                "toolCallId": "toolu_json_key",
+                "content": [{"type": "text", "text": raw_summary}],
+                "isError": False,
+            },
+        )
+        lines = mapper.lines_for("session.event", payload)
+        assert len(lines) == 1
+        assert lines[0]["type"] == "tool_result"
+        summary = cast(str, lines[0]["summary"])
+        assert known_marker not in summary
+        assert json.loads(summary) == expected
+
+
 def test_redaction_embedded_quotes_in_unquoted_values() -> None:
     """Embedded quotes/apostrophes/escapes in unquoted values are redacted whole."""
     sanitizer = ActivitySanitizer()
@@ -636,6 +743,17 @@ def test_redaction_qualified_credential_chains() -> None:
             'foo()[0]["password"]="S3CR3T"',
             'foo()[0]["password"]="[redacted]"',
         ),
+        (
+            'config ["db"]["password"] = "S3CR3T"',
+            'config ["db"]["password"] = "[redacted]"',
+        ),
+        ("secrets [password]=S3CR3T", "secrets [password]=[redacted]"),
+        (
+            'x ["a"] ["password"] = "S3CR3T"',
+            'x ["a"] ["password"] = "[redacted]"',
+        ),
+        ("a..password=S3CR3T", "a..password=[redacted]"),
+        ("a...password=S3CR3T", "a...password=[redacted]"),
     ]
     for raw, expected in cases:
         outputs = [
@@ -650,16 +768,22 @@ def test_redaction_qualified_credential_chains() -> None:
             assert redact_text(output) == output
 
     expressions = [
-        'config["db"].password="S3CR3T"',
-        "arr[0].password=S3CR3T",
-        "foo().password=S3CR3T",
-        'mod["a"].b["apiKey"]=foo()',
-        'x."password"=S3CR3T',
-        "---password=S3CR3T",
+        ('config["db"].password="S3CR3T"', 'config["db"].password="[redacted]"'),
+        ("arr[0].password=S3CR3T", "arr[0].password=[redacted]"),
+        ("foo().password=S3CR3T", "foo().password=[redacted]"),
+        ('mod["a"].b["apiKey"]=S3CR3T', 'mod["a"].b["apiKey"]=[redacted]'),
+        ('x."password"=S3CR3T', 'x."password"=[redacted]'),
+        ("---password=S3CR3T", "---password=[redacted]"),
+        (
+            'config ["db"]["password"] = "S3CR3T"',
+            'config ["db"]["password"] = "[redacted]"',
+        ),
+        ("secrets [password]=S3CR3T", "secrets [password]=[redacted]"),
+        ("a..password=S3CR3T", "a..password=[redacted]"),
+        ("a...password=S3CR3T", "a...password=[redacted]"),
     ]
-    for expression in expressions:
+    for expression, expected_command in expressions:
         raw = json.dumps({"command": expression, "after": 1})
-        expected_command = redact_text(expression)
         outputs = [
             redact_text(raw),
             sanitizer.tool_summary(raw),
@@ -724,14 +848,19 @@ def test_quoted_key_authorization_unquoted_digest_and_idempotence() -> None:
         sanitizer.tool_arguments(folded),
         "".join(sanitizer.thinking_frames(folded)),
     ]
+    raw_expected = '"Authorization": [redacted]\ndiag kept'
+    summary_expected = '"Authorization": [redacted] diag kept'
+    assert outputs[0] == raw_expected
+    assert outputs[1] == summary_expected
+    assert outputs[2] == raw_expected
+    assert outputs[3] == raw_expected
     for output in outputs:
         assert "S3CR3T" not in output
         assert "diag kept" in output
         assert redact_text(output) == output
-        assert sanitizer.tool_summary(output) == sanitizer.tool_summary(output)
-    assert sanitizer.tool_summary(outputs[0]) == sanitizer.tool_summary(
-        sanitizer.tool_summary(folded),
-    )
+    assert sanitizer.tool_summary(outputs[0]) == summary_expected
+    assert sanitizer.tool_summary(outputs[1]) == summary_expected
+    assert sanitizer.tool_arguments(outputs[2]) == raw_expected
     json_wrapped = json.dumps(
         {"note": '"Authorization": Digest username="u", response="S3CR3T"'},
     )
@@ -739,6 +868,41 @@ def test_quoted_key_authorization_unquoted_digest_and_idempotence() -> None:
     parsed_json = json.loads(json_out)
     assert "S3CR3T" not in json_out
     assert parsed_json["note"] == '"Authorization": [redacted]'
+
+
+def _fuzz_json_key_document(
+    rng: random.Random,
+    known_value: str,
+    pseudo_value: str,
+) -> str:
+    """Build one valid JSON document containing known secrets in object keys."""
+    after = rng.randint(1, 9)
+    if rng.random() < 0.5:
+        escaped_known = "\\u004b" + known_value[1:]
+        pseudo_token = json.dumps(f"password=abc'def{pseudo_value}")
+        return (
+            '{"'
+            + escaped_known
+            + '": '
+            + pseudo_token
+            + ', "nested": {"'
+            + known_value
+            + '": "x"}, "after": '
+            + str(after)
+            + "}"
+        )
+    return json.dumps(
+        {
+            known_value: f"password=abc'def{pseudo_value}",
+            f"{known_value}_password": "value",
+            "nested": {
+                known_value: "x",
+                "pad": f"password={pseudo_value}",
+            },
+            "after": after,
+        },
+        ensure_ascii=False,
+    )
 
 
 def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
@@ -789,7 +953,7 @@ def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
     ]
     probes = 0
     for _ in range(300):
-        mode = rng.randrange(3)
+        mode = rng.randrange(4)
         if mode == 0:
             key = rng.choice(plain_keys)
             raw = (
@@ -798,7 +962,7 @@ def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
             )
         elif mode == 1:
             raw = f"note {known_value} {rng.choice(auth_shapes)} tail"
-        else:
+        elif mode == 2:
             command = (
                 rng.choice(auth_shapes)
                 if rng.random() < 0.5
@@ -814,6 +978,8 @@ def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
                     "after": rng.randint(1, 9),
                 },
             )
+        else:
+            raw = _fuzz_json_key_document(rng, known_value, pseudo_value)
         outputs = [
             redact_text(raw, sanitizer.secrets),
             sanitizer.tool_summary(raw),
@@ -841,7 +1007,8 @@ def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
             for output in outputs:
                 parsed = json.loads(output)
                 assert parsed["after"] == expected_after
-                assert parsed["note"] == "[redacted]"
+                if mode == 2:
+                    assert parsed["note"] == "[redacted]"
         probes += 1
     assert probes == 300
 
@@ -849,6 +1016,10 @@ def test_redaction_deterministic_fuzz_no_secret_leaks() -> None:
 def test_sanitizer_large_adversarial_inputs_complete_quickly() -> None:
     """Adversarial 200k-char inputs stay linear and complete quickly."""
     sanitizer = ActivitySanitizer()
+    key_heavy = (
+        "{" + ",".join(f'"KNOWN-SECRET-XYZ-{i}": {i}' for i in range(8000)) + "}"
+    )
+    plain_key_heavy = "{" + ",".join(f'"key_{i}": {i}' for i in range(12000)) + "}"
     inputs = [
         "a." * 100_000,
         "a.accessToken." * 14285,
@@ -861,16 +1032,68 @@ def test_sanitizer_large_adversarial_inputs_complete_quickly() -> None:
         'config["db"].password="abc"; ' * 6000,
         "foo().password=abc; " * 9000,
         '{"command": "password=abc", "pad": "' + "P" * 190_000 + '"}',
+        key_heavy,
+        plain_key_heavy,
     ]
+    key_sanitizer = ActivitySanitizer(secrets=("KNOWN-SECRET-XYZ",))
     started = time.perf_counter()
     for raw in inputs:
         assert isinstance(redact_text(raw), str)
         assert isinstance(sanitizer.tool_summary(raw), str)
         assert isinstance(sanitizer.tool_arguments(raw), str)
+    for raw in (key_heavy, plain_key_heavy):
+        for output in (
+            redact_text(raw, ("KNOWN-SECRET-XYZ",)),
+            key_sanitizer.tool_summary(raw),
+            key_sanitizer.tool_arguments(raw),
+        ):
+            assert "KNOWN-SECRET-XYZ" not in output
     elapsed = time.perf_counter() - started
     assert elapsed < 5.0, f"sanitizer took {elapsed:.2f}s on adversarial inputs"
     dotted = "a." * 100_000
     assert redact_text(dotted) == dotted
+
+
+async def _exercise_pipeline_json_key_redaction(
+    mapper: HarnessActivityMapper,
+    coordinator: TurnCoordinator,
+    turn: ActiveTurn,
+    sanitizer: ActivitySanitizer,
+    hub: _RecordingHub,
+) -> None:
+    """Run a backend-secret JSON object key through the second pipeline pass."""
+    json_raw_summary = '{"server-deepseek-value-xyz": "value", "after": 1}'
+    json_payload = _tool_result_payload(
+        message={
+            "role": "tool",
+            "toolCallId": "toolu_pipe_json",
+            "content": [{"type": "text", "text": json_raw_summary}],
+            "isError": False,
+        },
+    )
+    json_lines = mapper.lines_for("session.event", json_payload)
+    assert len(json_lines) == 1
+    child_json_summary = cast(str, json_lines[0]["summary"])
+    assert "server-deepseek-value-xyz" in child_json_summary
+    normalized_json = TurnSupervisor._normalize_activity(  # noqa: SLF001
+        "tool_result",
+        json_lines[0],
+    )
+    assert normalized_json is not None
+    json_event = WorkerTurnEngine._parse_line(  # noqa: SLF001
+        json.dumps(normalized_json),
+    )
+    assert isinstance(json_event, EngineToolResult)
+    await coordinator._handle_activity_event(  # noqa: SLF001
+        turn,
+        json_event,
+        sanitizer,
+    )
+    assert len(hub.frames) == 2
+    json_public = cast(str, hub.frames[1][1]["summary"])
+    assert "server-deepseek-value-xyz" not in json_public
+    assert json.loads(json_public) == {"[redacted]": "value", "after": 1}
+    assert sanitizer.tool_summary(json_public) == json_public
 
 
 async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
@@ -986,6 +1209,14 @@ async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
         assert leaked not in public_summary
     assert sanitizer.tool_summary(public_summary) == public_summary
     assert public_summary == sanitizer.tool_summary(child_summary)
+
+    await _exercise_pipeline_json_key_redaction(
+        mapper,
+        coordinator,
+        turn,
+        sanitizer,
+        hub,
+    )
 
 
 def test_redaction_camel_case_and_subscript_credential_names() -> None:
