@@ -197,6 +197,7 @@ class TurnSupervisor:
                 prepare_session_isolation,
                 self._workspace_service,
                 session_id,
+                ensure_app_writable=True,
             )
         except WorkspaceError as exc:
             raise WorkerTurnError(

@@ -1,7 +1,9 @@
 """Trusted session workspace path and initialization helpers."""
 
 import json
+import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 
@@ -22,6 +24,56 @@ TEMPLATE_IGNORE_PATTERNS = (
     "__pycache__",
     ".DS_Store",
 )
+APP_TREE_DIR_MODE = 0o755
+APP_TREE_FILE_MODE = 0o644
+APP_TREE_EXECUTABLE_FILE_MODE = 0o755
+
+
+def ensure_app_tree_writable(app_dir: Path) -> None:
+    """Normalize an app/ tree so its session owner can read and write it.
+
+    The copied template or a legacy workspace may contain read-only modes
+    (0555/0444); the per-session Harness/build child owns the tree but needs
+    owner-writable directories/files to work and build. Directories become
+    0755, regular non-executable files 0644, and executable files keep their
+    owner-executable bit (0755). Symlinks and special files are not followed
+    or modified. Missing or non-directory app/ paths are a no-op so callers
+    can preserve the publish validation contract.
+    """
+    try:
+        root_info = app_dir.lstat()
+    except OSError:
+        return
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        return
+    for root, dir_names, file_names in os.walk(
+        app_dir,
+        topdown=True,
+        followlinks=False,
+    ):
+        root_path = Path(root)
+        root_mode = stat.S_IMODE(root_path.lstat().st_mode)
+        if root_mode != APP_TREE_DIR_MODE:
+            root_path.chmod(APP_TREE_DIR_MODE)
+        dir_names[:] = [
+            name for name in dir_names if not (root_path / name).is_symlink()
+        ]
+        for name in file_names:
+            path = root_path / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            current_mode = stat.S_IMODE(info.st_mode)
+            target_mode = (
+                APP_TREE_EXECUTABLE_FILE_MODE
+                if current_mode & 0o111
+                else APP_TREE_FILE_MODE
+            )
+            if current_mode != target_mode:
+                path.chmod(target_mode)
 
 
 class InvalidSessionIdError(ValueError):
@@ -148,6 +200,7 @@ class WorkspaceService:
                 app_dir,
                 ignore=shutil.ignore_patterns(*TEMPLATE_IGNORE_PATTERNS),
             )
+            ensure_app_tree_writable(app_dir)
         except WorkspaceError:
             shutil.rmtree(workspace, ignore_errors=True)
             raise

@@ -306,15 +306,22 @@ The internal API is intentionally not part of the public frontend contract.
   to open the log, write `publish.json`, and copy `dist/` to staging, then
   hands it back to the session uid (bottom-up) before spawning/canceling/
   returning. Before handoff it validates `app/` while the supervisor still owns
-  the workspace (real directory containing `package.json`, `pnpm-lock.yaml`,
-  `index.html`), and after the build it reclaims the workspace before reading
-  `app/dist/` into staging; finalize/restore likewise reclaim before touching
-  `publish.json`, so the supervisor never traverses the session-owned `0700`
-  workspace without `CAP_DAC_OVERRIDE`. Handoff `chmod`s the workspace `0700`
-  **before** chowning it to the session uid (a capability-restricted root
-  supervisor without `CAP_FOWNER` cannot chmod a directory owned by the session
-  uid); verify ordering with the
-  capability-model root tests. The worker still needs only
+  the workspace (existing real directory, not a symlink), and after the build
+  it reclaims the workspace before reading `app/dist/` into staging;
+  finalize/restore likewise reclaim before touching `publish.json`, so the
+  supervisor never traverses the session-owned `0700` workspace without
+  `CAP_DAC_OVERRIDE`. While the supervisor owns the workspace (new workspace
+  creation, first root handoff, publish/finalize/restore reclaim, and the turn
+  path's temporary reclaim for already session-owned legacy workspaces), it
+  normalizes the copied `app/` tree to owner-writable modes (directories
+  `0755`, non-executable files `0644`, existing executable files keep `0755`;
+  symlinks are not followed) so read-only template copies from the a00b0ee
+  image (444/555) cannot break Harness turns or builds. New sessions are clean
+  and old pre-fix test sessions are normalized on their next turn/publish or
+  may be recreated. Handoff `chmod`s the workspace `0700` **before** chowning
+  it to the session uid (a capability-restricted root supervisor without
+  `CAP_FOWNER` cannot chmod a directory owned by the session uid); verify
+  ordering with the capability-model root tests. The worker still needs only
   `SETUID`/`SETGID`/`CHOWN`/`KILL`, not `DAC_OVERRIDE`. Staging copy, cleanup,
   and dist validation run off the event loop via worker threads (`asyncio.
   to_thread`/shield), reject symlinks/special files, and enforce a bounded

@@ -6,9 +6,11 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from atoms_backend.constants import APP_DIRNAME
 from atoms_backend.services.workspace import (
     WorkspaceError,
     WorkspaceService,
+    ensure_app_tree_writable,
     parse_session_id,
 )
 from atoms_backend.settings import settings
@@ -294,11 +296,20 @@ def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
     context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
 
 
-def prepare_session_isolation(
+def prepare_session_isolation(  # noqa: C901
     workspace_service: WorkspaceService,
     session_id: str,
+    *,
+    ensure_app_writable: bool = False,
 ) -> IsolationContext:
-    """Prepare per-session workspace/staging ownership and return the context."""
+    """Prepare per-session workspace/staging ownership and return the context.
+
+    When ``ensure_app_writable`` is set (the Harness turn path), an existing
+    session-owned workspace is briefly reclaimed to normalize a legacy
+    read-only ``app/`` tree and then handed back before any session-uid child
+    starts. Publish/finalize/restore paths pass False here because they
+    reclaim ownership explicitly before touching workspace content.
+    """
     parsed = parse_session_id(session_id)
     workspace = workspace_service.workspace_path(parsed)
     if not workspace.is_dir() or workspace.is_symlink():
@@ -320,6 +331,13 @@ def prepare_session_isolation(
             settings.environment,
         )
         workspace_service.ensure_dsh_home(parsed)
+        if ensure_app_writable:
+            try:
+                ensure_app_tree_writable(workspace / APP_DIRNAME)
+            except OSError as exc:
+                raise WorkspaceError(
+                    "Could not normalize the session workspace.",
+                ) from exc
         context = IsolationContext(
             session_id=str(parsed),
             workspace_path=workspace,
@@ -357,11 +375,26 @@ def prepare_session_isolation(
     if owner == supervisor_uid:
         workspace_service.ensure_dsh_home(parsed)
         _ensure_workspace_dsh_dirs(context)
+        try:
+            ensure_app_tree_writable(workspace / APP_DIRNAME)
+        except OSError as exc:
+            raise WorkspaceError(
+                "Could not normalize the session workspace.",
+            ) from exc
         # Leaves first, directories deepest-first, workspace root last.
         _chown_tree(workspace, uid, uid)
     elif owner == uid:
-        # Already confined to its session uid; the supervisor must not enter it.
-        pass
+        # Already confined to its session uid; the supervisor normally must
+        # not enter it. For turns, briefly reclaim to normalize a legacy
+        # read-only app/ tree, then hand the workspace back before spawn.
+        if ensure_app_writable:
+            reclaimed = False
+            try:
+                reclaim_workspace_for_supervisor(context, workspace_service)
+                reclaimed = True
+            finally:
+                if reclaimed:
+                    handoff_workspace_to_session(context, workspace_service)
     else:
         raise WorkspaceError("The session workspace is not supervisor-managed.")
     context.staging_path.chmod(SUPERVISOR_ONLY_MODE)
@@ -397,25 +430,32 @@ def reclaim_workspace_for_supervisor(
     """Temporarily give the root supervisor ownership of a session workspace.
 
     Used only for trusted supervisor steps (opening build logs, copying the
-    built ``dist/`` into staging, writing ``publish.json``). The workspace is
-    handed back to the session uid with :func:`handoff_workspace_to_session`
-    before any untrusted process runs and in every exit path. On the non-root
-    dev fallback the current user already owns the tree, so this is a no-op.
+    built ``dist/`` into staging, writing ``publish.json``). While the
+    supervisor owns the tree it also normalizes ``app/`` modes so legacy
+    read-only copies become owner-writable before any session-uid child runs.
+    The workspace is handed back to the session uid with
+    :func:`handoff_workspace_to_session` before any untrusted process runs and
+    in every exit path. On the non-root dev fallback the current user already
+    owns the tree, so only the mode normalization runs.
     """
-    if not context.is_root_uid_isolation:
-        return
     workspace = workspace_service.workspace_path(parse_session_id(context.session_id))
-    supervisor_uid = os.geteuid()
+    if context.is_root_uid_isolation:
+        supervisor_uid = os.geteuid()
+        try:
+            owner = workspace.lstat().st_uid
+        except OSError as exc:
+            raise WorkspaceError("The session workspace does not exist.") from exc
+        if owner != supervisor_uid:
+            try:
+                _reclaim_tree(workspace, supervisor_uid, os.getegid())
+            except OSError as exc:
+                raise WorkspaceError(
+                    "Could not reclaim the session workspace."
+                ) from exc
     try:
-        owner = workspace.lstat().st_uid
+        ensure_app_tree_writable(workspace / APP_DIRNAME)
     except OSError as exc:
-        raise WorkspaceError("The session workspace does not exist.") from exc
-    if owner == supervisor_uid:
-        return
-    try:
-        _reclaim_tree(workspace, supervisor_uid, os.getegid())
-    except OSError as exc:
-        raise WorkspaceError("Could not reclaim the session workspace.") from exc
+        raise WorkspaceError("Could not normalize the session workspace.") from exc
 
 
 def handoff_workspace_to_session(

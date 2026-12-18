@@ -54,7 +54,6 @@ PUBLISH_DIST_MAX_BYTES = 100 * 1024 * 1024
 PUBLISH_DIST_MAX_FILES = 2000
 PUBLISH_JSON_MAX_BYTES = 1024 * 1024
 PUBLISH_BACKUP_DIRNAME = ".publish-backups"
-APP_REQUIRED_FILENAMES = ("package.json", "pnpm-lock.yaml", "index.html")
 VERSION_PATTERN = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 LOG_TOKEN_BYTES = 3
 READ_CHUNK_SIZE = 65_536
@@ -372,7 +371,6 @@ class PublishSupervisor:
                 workspace / APP_DIRNAME,
                 log_handle,
                 metadata.session_id,
-                log_name,
             )
             if invalid_app is not None:
                 return invalid_app
@@ -563,33 +561,24 @@ class PublishSupervisor:
         app_path: Path,
         log_handle: BinaryIO,
         session_id: str,
-        log_name: str,
     ) -> dict[str, Any] | None:
-        """Verify app/ and its starter files before the untrusted build spawns."""
+        """Verify the session app directory exists before spawning the build."""
         try:
             app_stat = app_path.lstat()
         except OSError:
             app_stat = None
-        invalid = (
+        if (
             app_stat is None
             or not stat.S_ISDIR(app_stat.st_mode)
             or app_path.is_symlink()
-        )
-        if not invalid:
-            invalid = not all(
-                PublishSupervisor._is_real_file(app_path / name)
-                for name in APP_REQUIRED_FILENAMES
-            )
-        if invalid:
+        ):
             with contextlib.suppress(OSError):
                 log_handle.write(b"app directory is missing or invalid\n")
                 log_handle.flush()
             return _failure(
                 session_id,
                 "build_error",
-                "Publish failed: the site app directory is missing or invalid "
-                "(see logs).",
-                log_name,
+                "Publish failed: the site app directory is missing (see logs).",
             )
         return None
 

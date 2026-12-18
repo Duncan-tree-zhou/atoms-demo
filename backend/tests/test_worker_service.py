@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -151,6 +152,43 @@ async def test_supervisor_streams_turn_and_scrubs_child_env(
         assert leaked not in meta_text
     assert supervisor.active_count() == 0
     assert not supervisor.is_session_active(str(session_id))
+
+
+async def test_supervisor_normalizes_read_only_app_before_turn(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """A read-only legacy app/ tree is writable before the Harness child starts."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    app_dir = workspace / "app"
+    directories = [app_dir, app_dir / "src"]
+    files = [path for path in app_dir.rglob("*") if path.is_file()]
+    for path in files:
+        path.chmod(0o444)
+    for path in reversed(directories):
+        path.chmod(0o555)
+    try:
+        supervisor = _supervisor(service)
+        frames = [
+            frame
+            async for frame in await supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "read-only app",
+            )
+        ]
+        assert frames[-1]["outcome"] == "completed"
+        assert stat.S_IMODE(app_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE((app_dir / "src").stat().st_mode) == 0o755
+        for path in files:
+            assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    finally:
+        for path in directories:
+            path.chmod(0o755)
+        for path in files:
+            path.chmod(0o644)
 
 
 async def test_supervisor_cancels_running_child(
