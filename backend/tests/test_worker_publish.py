@@ -1,8 +1,11 @@
 """Tests for the worker publish supervisor, staging, logs, and HTTP API."""
 
 import asyncio
+import errno
 import json
 import os
+import shutil
+import stat
 import threading
 import uuid
 from pathlib import Path
@@ -612,10 +615,12 @@ async def test_worker_http_publish_cancel_route_cancels_active_build(
 
 
 class _CapabilityModel:
-    """Simulated capability-restricted root filesystem ownership model.
+    """Simulated capability-restricted root filesystem model.
 
-    chown only updates modeled ownership; chmod succeeds only when the caller
-    owns the path (modeling a root supervisor without CAP_FOWNER).
+    Models the worker container's root supervisor capabilities (CHOWN/SETUID/
+    SETGID/KILL, no CAP_FOWNER, no CAP_DAC_OVERRIDE): chown updates modeled
+    ownership, chmod succeeds only when the caller owns the path, and traversing
+    or reading a 0700 directory owned by a per-session uid fails with EACCES.
     """
 
     def __init__(self) -> None:
@@ -623,11 +628,116 @@ class _CapabilityModel:
         self.events: list[tuple[str, str, int]] = []
         self._real_stat = os.stat
         self._real_lstat = os.lstat
+        self._real_open = os.open
+        self._real_scandir = os.scandir
+        self._real_listdir = os.listdir
+        self._real_mkdir = os.mkdir
+        self._real_unlink = os.unlink
+        self._real_replace = os.replace
+        self._real_rmdir = os.rmdir
         self._real_chmod = os.chmod
 
     @staticmethod
     def _key(path: Any) -> Path:
         return Path(os.fspath(path))
+
+    @staticmethod
+    def _has_access(
+        mode: int,
+        owner: int,
+        *,
+        read: bool = False,
+        write: bool = False,
+        execute: bool = False,
+    ) -> bool:
+        bits = (mode >> 6) if owner == os.geteuid() else (mode & 0o7)
+        return (
+            (not read or bool(bits & 0o4))
+            and (not write or bool(bits & 0o2))
+            and (not execute or bool(bits & 0o1))
+        )
+
+    def _model_key(
+        self,
+        path: Any,
+        *,
+        dir_fd: int | None = None,
+    ) -> Path | None:
+        if isinstance(path, int) or dir_fd is not None:
+            return None
+        try:
+            raw = os.fspath(path)
+        except TypeError:
+            return None
+        if isinstance(raw, bytes):
+            raw = os.fsdecode(raw)
+        candidate = Path(raw)
+        return candidate if candidate.is_absolute() else None
+
+    def _require_ancestor_execute(self, path: Path) -> None:
+        for ancestor in path.parents:
+            try:
+                info = self._real_stat(ancestor)
+            except OSError:
+                return
+            if not stat.S_ISDIR(info.st_mode):
+                return
+            key = self._key(ancestor)
+            owner = self.owners.get(key, info.st_uid)
+            if not self._has_access(
+                stat.S_IMODE(info.st_mode),
+                owner,
+                execute=True,
+            ):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    def _require_dir_access(
+        self,
+        path: Path,
+        *,
+        read: bool = False,
+        write: bool = False,
+        execute: bool = False,
+    ) -> None:
+        try:
+            info = self._real_stat(path)
+        except OSError:
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        key = self._key(path)
+        owner = self.owners.get(key, info.st_uid)
+        if not self._has_access(
+            stat.S_IMODE(info.st_mode),
+            owner,
+            read=read,
+            write=write,
+            execute=execute,
+        ):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    def _require_file_access(
+        self,
+        path: Path,
+        *,
+        read: bool = False,
+        write: bool = False,
+    ) -> None:
+        try:
+            info = self._real_lstat(path)
+        except OSError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        key = self._key(path)
+        owner = self.owners.get(key, info.st_uid)
+        if not self._has_access(
+            stat.S_IMODE(info.st_mode),
+            owner,
+            read=read,
+            write=write,
+        ):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
 
     def owner(self, path: Path) -> int:
         """Return the modeled owner uid for a path."""
@@ -636,11 +746,18 @@ class _CapabilityModel:
             return self.owners[key]
         return int(self._real_stat(key).st_uid)
 
-    def patch(self, monkeypatch: MonkeyPatch) -> None:  # noqa: C901
+    def patch(self, monkeypatch: MonkeyPatch) -> None:  # noqa: C901, PLR0915
         """Install the ownership/capability model on the os module."""
         model = self
         real_stat = self._real_stat
         real_lstat = self._real_lstat
+        real_open = self._real_open
+        real_scandir = self._real_scandir
+        real_listdir = self._real_listdir
+        real_mkdir = self._real_mkdir
+        real_unlink = self._real_unlink
+        real_replace = self._real_replace
+        real_rmdir = self._real_rmdir
         real_chmod = self._real_chmod
 
         def _replace_owner(result: os.stat_result, owner: int) -> os.stat_result:
@@ -662,8 +779,12 @@ class _CapabilityModel:
         def fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
             if isinstance(path, int):
                 return real_stat(path)
+            key = model._model_key(path, dir_fd=kwargs.get("dir_fd"))
+            if key is not None:
+                model._require_ancestor_execute(key)
             result = real_stat(path, *args, **kwargs)
-            key = model._key(path)
+            if key is None:
+                return result
             owner = model.owners.get(key)
             if owner is None:
                 return result
@@ -672,8 +793,12 @@ class _CapabilityModel:
         def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
             if isinstance(path, int):
                 raise TypeError("fd lstat is not supported by test model")
+            key = model._model_key(path, dir_fd=kwargs.get("dir_fd"))
+            if key is not None:
+                model._require_ancestor_execute(key)
             result = real_lstat(path, *args, **kwargs)
-            key = model._key(path)
+            if key is None:
+                return result
             owner = model.owners.get(key)
             if owner is None:
                 return result
@@ -690,6 +815,7 @@ class _CapabilityModel:
             if isinstance(path, int):
                 return
             key = model._key(path)
+            model._require_ancestor_execute(key)
             model.owners[key] = uid
             model.events.append(("chown", str(key), uid))
 
@@ -704,15 +830,125 @@ class _CapabilityModel:
                 real_chmod(path, mode)
                 return
             key = model._key(path)
+            model._require_ancestor_execute(key)
             if model.owner(key) != os.geteuid():
                 raise PermissionError(1, "Operation not permitted", str(key))
             model.events.append(("chmod", str(key), mode))
             real_chmod(path, mode, follow_symlinks=follow_symlinks)
 
+        def fake_open(
+            path: Any,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            key = model._model_key(path, dir_fd=dir_fd)
+            if key is not None:
+                model._require_ancestor_execute(key)
+                exists = True
+                try:
+                    real_lstat(key)
+                except OSError:
+                    exists = False
+                if flags & os.O_CREAT and not exists:
+                    model._require_dir_access(
+                        key.parent,
+                        write=True,
+                        execute=True,
+                    )
+                elif (flags & os.O_ACCMODE) == os.O_RDONLY:
+                    model._require_file_access(key, read=True)
+                else:
+                    model._require_file_access(key, write=True)
+            if dir_fd is None:
+                return real_open(path, flags, mode)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def fake_scandir(path: Any = ".") -> Any:
+            key = model._model_key(path)
+            if key is not None:
+                model._require_ancestor_execute(key)
+                model._require_dir_access(key, read=True, execute=True)
+            return real_scandir(path)
+
+        def fake_listdir(path: Any = ".") -> Any:
+            key = model._model_key(path)
+            if key is not None:
+                model._require_ancestor_execute(key)
+                model._require_dir_access(key, read=True, execute=True)
+            return real_listdir(path)
+
+        def fake_mkdir(
+            path: Any,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> None:
+            key = model._model_key(path, dir_fd=dir_fd)
+            if key is not None:
+                model._require_ancestor_execute(key)
+                model._require_dir_access(key.parent, write=True, execute=True)
+            if dir_fd is None:
+                real_mkdir(path, mode)
+            else:
+                real_mkdir(path, mode, dir_fd=dir_fd)
+
+        def fake_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+            key = model._model_key(path, dir_fd=dir_fd)
+            if key is not None:
+                model._require_ancestor_execute(key)
+                model._require_dir_access(key.parent, write=True, execute=True)
+            if dir_fd is None:
+                real_unlink(path)
+            else:
+                real_unlink(path, dir_fd=dir_fd)
+
+        def fake_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+            key = model._model_key(path, dir_fd=dir_fd)
+            if key is not None:
+                model._require_ancestor_execute(key)
+                model._require_dir_access(key.parent, write=True, execute=True)
+            if dir_fd is None:
+                real_rmdir(path)
+            else:
+                real_rmdir(path, dir_fd=dir_fd)
+
+        def fake_replace(
+            src: Any,
+            dst: Any,
+            *,
+            src_dir_fd: int | None = None,
+            dst_dir_fd: int | None = None,
+        ) -> None:
+            for candidate, dir_fd in ((src, src_dir_fd), (dst, dst_dir_fd)):
+                key = model._model_key(candidate, dir_fd=dir_fd)
+                if key is None:
+                    continue
+                model._require_ancestor_execute(key)
+                model._require_dir_access(
+                    key.parent,
+                    write=True,
+                    execute=True,
+                )
+            real_replace(
+                src,
+                dst,
+                src_dir_fd=src_dir_fd,
+                dst_dir_fd=dst_dir_fd,
+            )
+
         monkeypatch.setattr(os, "stat", fake_stat)
         monkeypatch.setattr(os, "lstat", fake_lstat)
         monkeypatch.setattr(os, "chown", fake_chown)
         monkeypatch.setattr(os, "chmod", fake_chmod)
+        monkeypatch.setattr(os, "open", fake_open)
+        monkeypatch.setattr(os, "scandir", fake_scandir)
+        monkeypatch.setattr(os, "listdir", fake_listdir)
+        monkeypatch.setattr(os, "mkdir", fake_mkdir)
+        monkeypatch.setattr(os, "unlink", fake_unlink)
+        monkeypatch.setattr(os, "rmdir", fake_rmdir)
+        monkeypatch.setattr(os, "replace", fake_replace)
 
 
 async def test_root_branch_reclaim_handoff_and_publish_without_fowner(
@@ -793,6 +1029,119 @@ async def test_root_branch_reclaim_handoff_and_publish_without_fowner(
     assert finalize_chmods
     assert finalize_root_chowns
     assert finalize_chmods[0] < finalize_root_chowns[-1]
+
+
+async def test_root_branch_post_handoff_supervisor_access_requires_reclaim(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root publish/finalize/restore work without DAC_OVERRIDE via reclaim."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert context.uid is not None
+    assert model.owner(workspace) == context.uid
+
+    # A root supervisor without CAP_DAC_OVERRIDE cannot enter the 0700
+    # session-owned workspace directly.
+    with pytest.raises(PermissionError):
+        (workspace / "publish.json").lstat()
+    with pytest.raises(PermissionError):
+        os.scandir(workspace)
+
+    # Reclaim restores supervisor traversal; handoff revokes it again.
+    reclaim_workspace_for_supervisor(context, service)
+    assert model.owner(workspace) == os.geteuid()
+    assert (workspace / "publish.json").lstat().st_uid == os.geteuid()
+    handoff_workspace_to_session(context, service)
+    assert model.owner(workspace) == context.uid
+    with pytest.raises(PermissionError):
+        (workspace / "publish.json").lstat()
+
+    # Every trusted post-build/finalize/restore path check reclaims first and
+    # hands the workspace back before returning.
+    monkeypatch.setattr(
+        publish_module,
+        "subprocess_privileges",
+        lambda _ctx: SubprocessPrivileges(),
+    )
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    metadata = _metadata(session_id)
+    result = await supervisor.publish(metadata)
+    assert result["outcome"] == "succeeded"
+    assert model.owner(workspace) == context.uid
+    assert (service.staging_path(session_id) / "index.html").is_file()
+
+    finalized = await supervisor.finalize(str(session_id), metadata)
+    assert finalized["outcome"] == "ok"
+    assert model.owner(workspace) == context.uid
+    assert _read_publish(workspace)["published_url"] == metadata.published_url
+
+    restored = await supervisor.restore(str(session_id), metadata)
+    assert restored["outcome"] == "ok"
+    assert restored["restored"] is True
+    assert model.owner(workspace) == context.uid
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+
+
+@pytest.mark.parametrize(
+    "removed",
+    ["app", "app/package.json", "app/pnpm-lock.yaml", "app/index.html"],
+)
+async def test_root_branch_publish_rejects_missing_app_before_handoff(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+    removed: str,
+) -> None:
+    """Missing app/ or required starter files fail before handoff, no build."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    target = workspace / removed
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert context.uid is not None
+    script = 'echo ran > "$1/../build-ran.txt"\n'
+    supervisor = PublishSupervisor(service, build_script=script)
+
+    result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "build_error"
+    assert result["message"] == (
+        "Publish failed: the site app directory is missing or invalid (see logs)."
+    )
+    assert isinstance(result["log_file"], str)
+    assert result["log_file"].startswith("publish-")
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "app directory is missing or invalid" in log_text
+    assert "publish finished" not in log_text
+    with pytest.raises(FileNotFoundError):
+        (workspace / "build-ran.txt").open("rb")
+    assert model.owner(workspace) == context.uid
 
 
 async def test_worker_finalize_snapshot_restore_and_structured_failure(
