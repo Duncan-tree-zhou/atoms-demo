@@ -1,0 +1,652 @@
+"""Unit tests for activity sanitization and Harness activity extraction."""
+
+from pathlib import Path
+from typing import Any, cast
+
+from atoms_backend.services.activity_sanitize import (
+    MAX_ARGUMENTS_CHARS,
+    MAX_CALL_ID_CHARS,
+    MAX_SUMMARY_CHARS,
+    MAX_THINKING_FRAME_CHARS,
+    MAX_TOOL_NAME_CHARS,
+    REDACTED,
+    TRUNCATION_MARKER,
+    ActivitySanitizer,
+    build_path_rules,
+    clean_secrets,
+    normalize_paths,
+    redact_text,
+    split_text_frames,
+    truncate_with_marker,
+)
+from atoms_backend.worker.harness_child import (
+    HarnessActivityMapper,
+    extract_delta_texts,
+)
+
+
+def _reasoning_payload(
+    *,
+    step: object = 1,
+    stream: list[object],
+    message: dict[str, object] | None = None,
+) -> dict[str, Any]:
+    """Build an assistant/message session.event payload with a stream."""
+    data: dict[str, object] = {
+        "turn": 1,
+        "step": step,
+        "usage": {"input_tokens": 1},
+        "stream": stream,
+    }
+    if message is not None:
+        data["message"] = message
+    return {
+        "sessionId": "sess-1",
+        "event": {"type": "assistant/message", "data": data},
+    }
+
+
+def _tool_call_payload(
+    *,
+    step: object = 1,
+    call_id: object = "toolu_probe_1",
+    name: object = "read",
+    arguments: object = '{"file_path": "requirements.md"}',
+) -> dict[str, Any]:
+    """Build a tool/call session.event payload."""
+    return {
+        "sessionId": "sess-1",
+        "event": {
+            "type": "tool/call",
+            "data": {
+                "turn": 1,
+                "step": step,
+                "callId": call_id,
+                "name": name,
+                "arguments": arguments,
+            },
+        },
+    }
+
+
+def _tool_result_payload(
+    *,
+    step: object = 1,
+    message: dict[str, object],
+    error: object = None,
+    meta: object = None,
+) -> dict[str, Any]:
+    """Build a tool/result session.event payload."""
+    data: dict[str, object] = {
+        "turn": 1,
+        "step": step,
+        "message": message,
+    }
+    if error is not None:
+        data["error"] = error
+    if meta is not None:
+        data["meta"] = meta
+    return {
+        "sessionId": "sess-1",
+        "event": {"type": "tool/result", "data": data},
+    }
+
+
+def test_redaction_patterns_and_idempotence() -> None:
+    """Known secrets and credential patterns are redacted idempotently."""
+    secret = "gateway-secret-token"  # noqa: S105
+    raw = " ".join(
+        (
+            f"token={secret}",
+            "Authorization: Bearer abc.def-123",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "api_key=sk-abcdef1234567890",
+            "ATOMS_BACKEND_DEEPSEEK_API_KEY=sk-live-secret123456",
+            "REDIS_PASSWORD=hunter2",
+            "x-internal-token: hidden-internal",
+            '{"api_key": "quoted-secret"}',
+        ),
+    )
+    redacted = redact_text(raw, clean_secrets((secret, "")))
+    for leaked in (
+        secret,
+        "abc.def-123",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "sk-abcdef1234567890",
+        "sk-live-secret123456",
+        "hunter2",
+        "hidden-internal",
+        "quoted-secret",
+    ):
+        assert leaked not in redacted
+    assert redacted.count(REDACTED) >= 7
+    assert redact_text(redacted, (secret,)) == redacted
+    # Benign identifiers that merely contain "key" are left alone.
+    assert redact_text("monkey=banana key=value") == "monkey=banana key=value"
+
+
+def test_truncation_bounds_markers_and_redaction_before_slicing() -> None:
+    """Bounds include the marker and secrets are redacted before truncation."""
+    secret = "supersecretvalue123"  # noqa: S105
+    sanitizer = ActivitySanitizer(secrets=clean_secrets((secret,)))
+
+    assert truncate_with_marker("x" * MAX_ARGUMENTS_CHARS, MAX_ARGUMENTS_CHARS) == (
+        "x" * MAX_ARGUMENTS_CHARS
+    )
+    exact = truncate_with_marker(
+        "x" * (MAX_ARGUMENTS_CHARS + 1),
+        MAX_ARGUMENTS_CHARS,
+    )
+    assert len(exact) == MAX_ARGUMENTS_CHARS
+    assert exact.endswith(TRUNCATION_MARKER)
+    assert len(TRUNCATION_MARKER) == 12
+
+    # The secret straddles the naive truncation boundary; redacting first must
+    # remove it entirely before the prefix is sliced.
+    raw_arguments = ("a" * 3970) + secret + ("b" * 100)
+    arguments = sanitizer.tool_arguments(raw_arguments)
+    assert len(arguments) == MAX_ARGUMENTS_CHARS
+    assert arguments.endswith(TRUNCATION_MARKER)
+    assert secret not in arguments
+    assert REDACTED in arguments
+
+    raw_summary = ("word " * 180) + secret + (" tail" * 100)
+    summary = sanitizer.tool_summary(raw_summary)
+    assert len(summary) <= MAX_SUMMARY_CHARS
+    assert summary.endswith(TRUNCATION_MARKER)
+    assert len(summary) == MAX_SUMMARY_CHARS
+    assert secret not in summary
+    assert "\n" not in summary
+    assert "  " not in summary
+
+    short_summary = sanitizer.tool_summary("  one\n   two\tthree  ")
+    assert short_summary == "one two three"
+
+
+def test_thinking_text_splits_without_dropping_and_bounds_identifiers() -> None:
+    """Reasoning splits into non-empty bounded frames preserving all text."""
+    secret = "thinking-secret-xyz"  # noqa: S105
+    sanitizer = ActivitySanitizer(secrets=clean_secrets((secret,)))
+    raw = ("R" * 5000) + secret + ("S" * 3500)
+    frames = sanitizer.thinking_frames(raw)
+    assert len(frames) >= 3
+    assert all(0 < len(frame) <= MAX_THINKING_FRAME_CHARS for frame in frames)
+    joined = "".join(frames)
+    assert secret not in joined
+    assert REDACTED in joined
+    assert joined == ("R" * 5000) + REDACTED + ("S" * 3500)
+    assert split_text_frames("") == []
+    assert split_text_frames("abc", 2) == ["ab", "c"]
+
+    long_call_id = "call-" + ("c" * (MAX_CALL_ID_CHARS + 20))
+    bounded_call_id = sanitizer.call_id(long_call_id)
+    assert len(bounded_call_id) == MAX_CALL_ID_CHARS
+    assert bounded_call_id.endswith(TRUNCATION_MARKER)
+
+    long_name = "tool-" + ("n" * (MAX_TOOL_NAME_CHARS + 20))
+    bounded_name = sanitizer.tool_name(long_name)
+    assert len(bounded_name) == MAX_TOOL_NAME_CHARS
+    assert bounded_name.endswith(TRUNCATION_MARKER)
+
+
+def test_path_normalization_strips_server_workspaces_and_data_paths(
+    tmp_path: Path,
+) -> None:
+    """Server, data, and workspace prefixes become neutral placeholders."""
+    workspace = "/opt/atoms-demo/data/workspaces/sess-1"
+    rules = build_path_rules(
+        workspace_path=workspace,
+        session_id="sess-1",
+    )
+    assert rules == (
+        (workspace, "workspaces/sess-1"),
+        ("/opt/atoms-demo/data", "<data>"),
+        ("/opt/atoms-demo", "<server>"),
+    )
+    text = (
+        f"<path>{workspace}/app/src/main.tsx</path> "
+        "/opt/atoms-demo/data/staging/sess-1/index.html "
+        "/opt/atoms-demo/.env /opt/atoms-demo-other/x"
+    )
+    cleaned = normalize_paths(text, rules)
+    assert "workspaces/sess-1/app/src/main.tsx" in cleaned
+    assert "<data>/staging/sess-1/index.html" in cleaned
+    assert "<server>/.env" in cleaned
+    assert "/opt/atoms-demo/data" not in cleaned
+    assert "/opt/atoms-demo/.env" not in cleaned
+    assert "/opt/atoms-demo" not in cleaned.replace("/opt/atoms-demo-other", "")
+    assert "/opt/atoms-demo-other/x" in cleaned
+
+    local_rules = build_path_rules(
+        workspace_path=tmp_path / "data" / "workspaces" / "abc",
+        data_dir=tmp_path / "data",
+    )
+    local_cleaned = normalize_paths(
+        f"read {tmp_path / 'data' / 'workspaces' / 'abc' / 'app' / 'x.js'}",
+        local_rules,
+    )
+    assert local_cleaned == "read workspaces/abc/app/x.js"
+    assert (
+        normalize_paths(
+            "prefix/opt/atoms-demo/data/workspaces/sess-1/app",
+            rules,
+        )
+        == "prefix/opt/atoms-demo/data/workspaces/sess-1/app"
+    )
+
+    real_ws = tmp_path / "real-ws"
+    real_ws.mkdir()
+    link_ws = tmp_path / "linked-ws"
+    link_ws.symlink_to(real_ws, target_is_directory=True)
+    link_rules = build_path_rules(workspace_path=link_ws)
+    assert any(
+        prefix == str(real_ws.resolve()) and replacement == "workspaces/linked-ws"
+        for prefix, replacement in link_rules
+    )
+    assert normalize_paths(f"{real_ws}/app/x", link_rules) == (
+        "workspaces/linked-ws/app/x"
+    )
+
+    sanitizer = ActivitySanitizer(
+        secrets=clean_secrets(("secret-value",)),
+        path_rules=rules,
+    )
+    bounded = sanitizer.tool_arguments(
+        f"cat {workspace}/app/x token=secret-value " + ("z" * 5000),
+    )
+    assert len(bounded) <= MAX_ARGUMENTS_CHARS
+    assert secret_marker_absent(bounded)
+
+    long_summary = sanitizer.tool_summary(
+        f"output at {workspace}/app/out.txt with secret-value " + ("q" * 1500),
+    )
+    assert len(long_summary) <= MAX_SUMMARY_CHARS
+    assert len(long_summary) == MAX_SUMMARY_CHARS
+    assert long_summary.endswith(TRUNCATION_MARKER)
+    assert "workspaces/sess-1/app/out.txt" in long_summary
+    assert secret_marker_absent(long_summary)
+
+
+def secret_marker_absent(text: str) -> bool:
+    """Return whether redaction markers are present without raw secret values."""
+    return "secret-value" not in text and REDACTED in text
+
+
+def test_harness_mapper_orders_reasoning_before_text_and_ignores_tool_chunks() -> None:
+    """Reasoning maps before thinking_end, then text deltas; others ignored."""
+    mapper = HarnessActivityMapper(
+        workspace_path=Path("/opt/atoms-demo/data/workspaces/sess-1"),
+        session_id="sess-1",
+    )
+    payload = _reasoning_payload(
+        message={
+            "role": "assistant",
+            "content": [{"type": "reasoning", "text": "First thought second thought"}],
+        },
+        stream=[
+            {
+                "type": "chunk",
+                "chunk": {"type": "block-start", "blockType": "reasoning"},
+            },
+            {
+                "type": "reasoning-chunks",
+                "index": 0,
+                "texts": ["First thought", " second thought"],
+            },
+            {
+                "type": "chunk",
+                "chunk": {
+                    "type": "text-delta",
+                    "blockType": "reasoning",
+                    "text": "duplicate-reasoning",
+                },
+            },
+            {"type": "chunk", "chunk": {"type": "block-end", "blockType": "reasoning"}},
+            {"type": "chunk", "chunk": {"type": "block-start", "blockType": "text"}},
+            {"type": "text-chunks", "index": 1, "texts": ["Answer ", "text"]},
+            {"type": "tool-call-chunks", "index": 2, "texts": ["NEVER_TEXT"]},
+            {"type": "chunk", "chunk": {"type": "block-end", "blockType": "text"}},
+        ],
+    )
+    assert mapper.lines_for("session.event", payload) == [
+        {"type": "thinking_delta", "step": 1, "text": "First thought"},
+        {"type": "thinking_delta", "step": 1, "text": " second thought"},
+        {"type": "thinking_end", "step": 1},
+        {"type": "delta", "text": "Answer "},
+        {"type": "delta", "text": "text"},
+    ]
+    assert extract_delta_texts("session.event", payload) == ["Answer ", "text"]
+
+
+def test_harness_mapper_multiple_reasoning_chunks_long_and_malformed_steps() -> None:
+    """Multiple reasoning entries share one end; long text splits; bad steps skip."""
+    mapper = HarnessActivityMapper(
+        workspace_path=Path("/opt/atoms-demo/data/workspaces/sess-1"),
+        session_id="sess-1",
+    )
+    long_reasoning = "A" * 4500
+    payload = _reasoning_payload(
+        step=2,
+        stream=[
+            {"type": "reasoning-chunks", "texts": ["first"]},
+            {"type": "reasoning-chunks", "texts": [3, "", "second"]},
+            {"type": "reasoning-chunks", "texts": [long_reasoning]},
+            {"type": "text-chunks", "texts": ["final"]},
+        ],
+    )
+    lines = mapper.lines_for("session.event", payload)
+    assert [line["type"] for line in lines] == [
+        "thinking_delta",
+        "thinking_delta",
+        "thinking_delta",
+        "thinking_delta",
+        "thinking_end",
+        "delta",
+    ]
+    assert lines[:2] == [
+        {"type": "thinking_delta", "step": 2, "text": "first"},
+        {"type": "thinking_delta", "step": 2, "text": "second"},
+    ]
+    long_frames = lines[2:4]
+    assert all(
+        0 < len(cast(str, frame["text"])) <= MAX_THINKING_FRAME_CHARS
+        for frame in long_frames
+    )
+    assert "".join(cast(str, frame["text"]) for frame in long_frames) == long_reasoning
+    assert lines[4] == {"type": "thinking_end", "step": 2}
+    assert lines[5] == {"type": "delta", "text": "final"}
+
+    # No reasoning chunks -> no thinking frames or thinking_end.
+    no_reasoning = _reasoning_payload(
+        step=3,
+        stream=[{"type": "text-chunks", "texts": ["plain"]}],
+    )
+    assert mapper.lines_for("session.event", no_reasoning) == [
+        {"type": "delta", "text": "plain"},
+    ]
+
+    # Invalid/missing step skips thinking safely while text deltas continue.
+    for invalid_step in (None, True, "1", 1.5):
+        bad_step = _reasoning_payload(
+            step=invalid_step,
+            stream=[
+                {"type": "reasoning-chunks", "texts": ["skip"]},
+                {"type": "text-chunks", "texts": ["keep"]},
+            ],
+        )
+        if invalid_step is None:
+            bad_step["event"]["data"].pop("step", None)
+        assert mapper.lines_for("session.event", bad_step) == [
+            {"type": "delta", "text": "keep"},
+        ]
+
+    malformed_stream = _reasoning_payload(
+        step=1,
+        stream=[
+            None,
+            {"type": "reasoning-chunks", "texts": "bad"},
+            {"type": "reasoning-chunks", "texts": [1, "", "ok"]},
+            {"type": "text-chunks", "texts": [3, "t"]},
+        ],
+    )
+    assert mapper.lines_for("session.event", malformed_stream) == [
+        {"type": "thinking_delta", "step": 1, "text": "ok"},
+        {"type": "thinking_end", "step": 1},
+        {"type": "delta", "text": "t"},
+    ]
+
+
+def test_harness_mapper_tool_call_exact_fields_and_sanitization() -> None:
+    """tool/call maps exact fields, sanitizes arguments, and bounds fields."""
+    workspace = Path("/opt/atoms-demo/data/workspaces/sess-1")
+    mapper = HarnessActivityMapper(
+        workspace_path=workspace,
+        session_id="sess-1",
+        secrets=("gateway-token-xyz",),
+    )
+    call = _tool_call_payload()
+    assert mapper.lines_for("session.event", call) == [
+        {
+            "type": "tool_call",
+            "step": 1,
+            "call_id": "toolu_probe_1",
+            "name": "read",
+            "arguments": '{"file_path": "requirements.md"}',
+        },
+    ]
+
+    missing_name = _tool_call_payload(call_id="toolu_2", name=None)
+    assert mapper.lines_for("session.event", missing_name) == [
+        {
+            "type": "tool_call",
+            "step": 1,
+            "call_id": "toolu_2",
+            "name": "unknown",
+            "arguments": '{"file_path": "requirements.md"}',
+        },
+    ]
+    missing_args = _tool_call_payload(call_id="toolu_3", arguments=None)
+    assert mapper.lines_for("session.event", missing_args)[0]["arguments"] == ""
+
+    raw_args = (
+        f'{{"file":"{workspace}/app/x","token":"gateway-token-xyz",'
+        f'"pad":"{"p" * 4200}"}}'
+    )
+    sanitized = mapper.lines_for(
+        "session.event",
+        _tool_call_payload(call_id="toolu_4", arguments=raw_args),
+    )
+    assert len(sanitized) == 1
+    assert sanitized[0]["type"] == "tool_call"
+    arguments = cast(str, sanitized[0]["arguments"])
+    assert len(arguments) == MAX_ARGUMENTS_CHARS
+    assert arguments.endswith(TRUNCATION_MARKER)
+    assert "workspaces/sess-1/app/x" in arguments
+    assert "/opt/atoms-demo" not in arguments
+    assert "gateway-token-xyz" not in arguments
+
+    for bad_call in (
+        _tool_call_payload(step=True),
+        _tool_call_payload(step=None),
+        _tool_call_payload(call_id=""),
+        _tool_call_payload(call_id="   "),
+        _tool_call_payload(call_id=123),
+        _tool_call_payload(arguments=5),
+    ):
+        assert mapper.lines_for("session.event", bad_call) == []
+
+
+def test_harness_mapper_tool_result_derivations_and_correlation() -> None:
+    """tool/result derives name/is_error/summary/open fields and tolerates bad data."""
+    workspace = Path("/opt/atoms-demo/data/workspaces/sess-1")
+    mapper = HarnessActivityMapper(
+        workspace_path=workspace,
+        session_id="sess-1",
+        secrets=("gateway-token-xyz",),
+    )
+    assert mapper.lines_for("session.event", _tool_call_payload()) == [
+        {
+            "type": "tool_call",
+            "step": 1,
+            "call_id": "toolu_probe_1",
+            "name": "read",
+            "arguments": '{"file_path": "requirements.md"}',
+        },
+    ]
+    success = _tool_result_payload(
+        message={
+            "role": "tool",
+            "source": {"kind": "tool", "callId": "toolu_probe_1"},
+            "toolCallId": "toolu_probe_1",
+            "content": [
+                {"type": "text", "text": "line one\n   line two"},
+                {"type": "image", "data": "ignored"},
+                {"type": "text", "text": "third"},
+            ],
+            "isError": False,
+            "id": "m1",
+        },
+        meta={"secret": "never-expose-meta"},
+    )
+    assert mapper.lines_for("session.event", success) == [
+        {
+            "type": "tool_result",
+            "step": 1,
+            "call_id": "toolu_probe_1",
+            "name": "read",
+            "is_error": False,
+            "summary": "line one line two third",
+        },
+    ]
+
+    # call_id falls back to message.source.callId and reuses correlated name.
+    fallback_call = _tool_call_payload(call_id="toolu_fallback", name="bash")
+    mapper.lines_for("session.event", fallback_call)
+    fallback = _tool_result_payload(
+        message={
+            "role": "tool",
+            "source": {"kind": "tool", "callId": "toolu_fallback"},
+            "toolCallId": "",
+            "content": [{"type": "text", "text": "ok"}],
+            "isError": False,
+        },
+    )
+    assert mapper.lines_for("session.event", fallback) == [
+        {
+            "type": "tool_result",
+            "step": 1,
+            "call_id": "toolu_fallback",
+            "name": "bash",
+            "is_error": False,
+            "summary": "ok",
+        },
+    ]
+
+    # Unseen call_id uses "unknown"; message.isError true sets is_error.
+    unseen = _tool_result_payload(
+        message={
+            "role": "tool",
+            "toolCallId": "toolu_unseen",
+            "content": [{"type": "text", "text": "oops"}],
+            "isError": True,
+        },
+    )
+    assert mapper.lines_for("session.event", unseen) == [
+        {
+            "type": "tool_result",
+            "step": 1,
+            "call_id": "toolu_unseen",
+            "name": "unknown",
+            "is_error": True,
+            "summary": "oops",
+        },
+    ]
+
+    # A non-empty error object marks is_error true even when isError is false.
+    errored = _tool_result_payload(
+        message={
+            "role": "tool",
+            "toolCallId": "toolu_probe_1",
+            "content": [{"type": "text", "text": "bad args"}],
+            "isError": False,
+        },
+        error={"name": "ToolArgsError", "code": "INVALID_ARGS"},
+    )
+    assert mapper.lines_for("session.event", errored) == [
+        {
+            "type": "tool_result",
+            "step": 1,
+            "call_id": "toolu_probe_1",
+            "name": "read",
+            "is_error": True,
+            "summary": "bad args",
+        },
+    ]
+
+    # Summary ignores meta/non-text blocks and is sanitized + bounded.
+    long_summary_payload = _tool_result_payload(
+        message={
+            "role": "tool",
+            "toolCallId": "toolu_probe_1",
+            "content": [
+                {"type": "text", "text": f"{workspace}/app/x gateway-token-xyz"},
+                {"type": "text", "text": " second block "},
+                {"type": "text", "text": "S" * 1500},
+                {"type": "image", "text": "ignored-non-text"},
+            ],
+            "isError": False,
+        },
+        meta={"error": "never-expose"},
+    )
+    bounded = mapper.lines_for("session.event", long_summary_payload)
+    assert len(bounded) == 1
+    summary = cast(str, bounded[0]["summary"])
+    assert len(summary) == MAX_SUMMARY_CHARS
+    assert summary.endswith(TRUNCATION_MARKER)
+    assert "workspaces/sess-1/app/x" in summary
+    assert "second block" in summary
+    assert "/opt/atoms-demo" not in summary
+    assert "gateway-token-xyz" not in summary
+    assert "ignored-non-text" not in summary
+    assert "never-expose" not in summary
+
+    # Malformed step/call_id/message payloads are skipped silently.
+    for bad_result in (
+        _tool_result_payload(step=True, message={"toolCallId": "x"}),
+        _tool_result_payload(message={"toolCallId": "", "source": {}}),
+        _tool_result_payload(message={"toolCallId": 5}),
+        _tool_result_payload(message=cast(dict[str, object], "not-a-dict")),
+        _tool_result_payload(
+            message={"toolCallId": "x", "content": "not-list"},
+        ),
+    ):
+        result = mapper.lines_for("session.event", bad_result)
+        if bad_result["event"]["data"]["message"] == {
+            "toolCallId": "x",
+            "content": "not-list",
+        }:
+            assert result == [
+                {
+                    "type": "tool_result",
+                    "step": 1,
+                    "call_id": "x",
+                    "name": "unknown",
+                    "is_error": False,
+                    "summary": "",
+                },
+            ]
+        else:
+            assert result == []
+
+
+def test_harness_mapper_tolerates_malformed_and_unknown_notifications() -> None:
+    """Malformed/unknown notifications return no lines without raising."""
+    mapper = HarnessActivityMapper()
+    assert mapper.lines_for("session.event", cast(Any, "not-a-dict")) == []
+    assert mapper.lines_for("session.status", {"event": {"type": "x"}}) == []
+    assert mapper.lines_for("session.event", {"event": "bad"}) == []
+    assert mapper.lines_for("session.event", {"event": {"type": "x"}}) == []
+    assert (
+        mapper.lines_for(
+            "session.event",
+            {"event": {"type": "unknown/event", "data": {}}},
+        )
+        == []
+    )
+    assert (
+        mapper.lines_for(
+            "session.event",
+            {"event": {"type": "tool/call", "data": "bad"}},
+        )
+        == []
+    )
+
+    assert mapper.lines_for(
+        "session.event",
+        {
+            "event": {
+                "type": "assistant/delta",
+                "data": {"text": "chunk"},
+            },
+        },
+    ) == [{"type": "delta", "text": "chunk"}]

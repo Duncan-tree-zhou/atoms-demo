@@ -12,6 +12,13 @@ from typing import Any, cast
 
 from deepseek_harness import DeepSeekHarness
 
+from atoms_backend.services.activity_sanitize import (
+    ActivitySanitizer,
+    build_path_rules,
+    clean_secrets,
+    is_non_text_stream_entry,
+    valid_step,
+)
 from atoms_backend.worker.isolation import (
     build_harness_env,
     build_harness_prompt,
@@ -32,6 +39,8 @@ def emit_line(line: dict[str, object]) -> None:
 
 def _chunk_text(value: dict[str, Any]) -> str | None:
     """Extract text from a streaming chunk entry when present."""
+    if is_non_text_stream_entry(value):
+        return None
     chunk_type = value.get("type")
     if chunk_type not in {"text-delta", "text", "text_chunk"}:
         return None
@@ -46,8 +55,8 @@ def _chunk_text(value: dict[str, Any]) -> str | None:
 
 
 def _stream_entry_texts(entry: object) -> list[str]:
-    """Extract text chunks from one assistant/message stream entry."""
-    if not isinstance(entry, dict):
+    """Extract final-answer text chunks from one assistant/message stream entry."""
+    if not isinstance(entry, dict) or is_non_text_stream_entry(entry):
         return []
     entry_type = entry.get("type")
     if entry_type == "text-chunks":
@@ -57,7 +66,9 @@ def _stream_entry_texts(entry: object) -> list[str]:
         return [raw for raw in raw_texts if isinstance(raw, str) and raw]
     if entry_type == "chunk":
         chunk = entry.get("chunk")
-        text = _chunk_text(chunk) if isinstance(chunk, dict) else None
+        if not isinstance(chunk, dict) or is_non_text_stream_entry(chunk):
+            return []
+        text = _chunk_text(chunk)
         return [text] if text else []
     text = _chunk_text(entry)
     return [text] if text else []
@@ -73,6 +84,22 @@ def _assistant_message_texts(data: dict[str, Any]) -> list[str]:
     return texts
 
 
+def _assistant_message_reasoning_texts(data: dict[str, Any]) -> list[str]:
+    """Extract ordered reasoning-chunks texts from assistant/message data."""
+    texts: list[str] = []
+    stream = data.get("stream")
+    if not isinstance(stream, list):
+        return texts
+    for entry in stream:
+        if not isinstance(entry, dict) or entry.get("type") != "reasoning-chunks":
+            continue
+        raw_texts = entry.get("texts")
+        if not isinstance(raw_texts, list):
+            continue
+        texts.extend(raw for raw in raw_texts if isinstance(raw, str) and raw)
+    return texts
+
+
 def extract_delta_texts(method: str, payload: dict[str, Any]) -> list[str]:
     """Extract assistant text chunks from a Harness notification.
 
@@ -81,7 +108,7 @@ def extract_delta_texts(method: str, payload: dict[str, Any]) -> list[str]:
     (``text-chunks`` groups). We also accept direct delta event shapes for
     forward compatibility.
     """
-    if method != "session.event":
+    if method != "session.event" or not isinstance(payload, dict):
         return []
     event = payload.get("event")
     if not isinstance(event, dict):
@@ -96,6 +123,168 @@ def extract_delta_texts(method: str, payload: dict[str, Any]) -> list[str]:
         raw = data.get("text", data.get("delta"))
         return [raw] if isinstance(raw, str) and raw else []
     return []
+
+
+class HarnessActivityMapper:
+    """Map one Harness turn's notifications to internal worker NDJSON lines.
+
+    The mapper keeps per-turn tool call name correlation state and applies the
+    shared activity sanitizer (secret redaction, server path normalization, and
+    frame bounds) before lines are emitted to stdout.
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_path: Path | None = None,
+        session_id: str | None = None,
+        secrets: tuple[str, ...] = (),
+    ) -> None:
+        self._sanitizer = ActivitySanitizer(
+            secrets=clean_secrets(secrets),
+            path_rules=build_path_rules(
+                workspace_path=workspace_path,
+                session_id=session_id,
+            ),
+        )
+        self._tool_names: dict[str, str] = {}
+
+    def lines_for(
+        self,
+        method: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, object]]:
+        """Return ordered internal NDJSON activity/delta lines for a notification."""
+        try:
+            return self._lines_for(method, payload)
+        except Exception:
+            return []
+
+    def _lines_for(
+        self,
+        method: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, object]]:
+        """Map recognized notifications; unknown or malformed shapes yield []."""
+        if method != "session.event" or not isinstance(payload, dict):
+            return []
+        event = payload.get("event")
+        if not isinstance(event, dict):
+            return []
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return []
+        event_type = event.get("type")
+        if event_type in {"assistant/delta", "assistant/text-delta"}:
+            texts = extract_delta_texts(method, payload)
+            return [{"type": "delta", "text": text} for text in texts]
+        handlers = {
+            "assistant/message": self._assistant_message_lines,
+            "tool/call": self._tool_call_lines,
+            "tool/result": self._tool_result_lines,
+        }
+        if isinstance(event_type, str):
+            handler = handlers.get(event_type)
+            if handler is not None:
+                return handler(data)
+        return []
+
+    def _assistant_message_lines(
+        self,
+        data: dict[str, Any],
+    ) -> list[dict[str, object]]:
+        """Emit thinking frames then text deltas from one assistant/message."""
+        lines: list[dict[str, object]] = []
+        step = valid_step(data.get("step"))
+        reasoning_texts = _assistant_message_reasoning_texts(data)
+        if step is not None and reasoning_texts:
+            emitted = False
+            for raw_text in reasoning_texts:
+                for frame_text in self._sanitizer.thinking_frames(raw_text):
+                    lines.append(
+                        {
+                            "type": "thinking_delta",
+                            "step": step,
+                            "text": frame_text,
+                        },
+                    )
+                    emitted = True
+            if emitted:
+                lines.append({"type": "thinking_end", "step": step})
+        for text in _assistant_message_texts(data):
+            lines.append({"type": "delta", "text": text})
+        return lines
+
+    def _tool_call_lines(self, data: dict[str, Any]) -> list[dict[str, object]]:
+        """Map a tool/call event, recording call_id -> name for tool/result."""
+        step = valid_step(data.get("step"))
+        if step is None:
+            return []
+        raw_call_id = data.get("callId")
+        if not isinstance(raw_call_id, str) or not raw_call_id.strip():
+            return []
+        raw_arguments = data.get("arguments")
+        if raw_arguments is None:
+            raw_arguments = ""
+        if not isinstance(raw_arguments, str):
+            return []
+        call_id = self._sanitizer.call_id(raw_call_id.strip())
+        if not call_id:
+            return []
+        raw_name = data.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            name = self._sanitizer.tool_name(raw_name.strip()) or "unknown"
+        else:
+            name = "unknown"
+        self._tool_names[call_id] = name
+        return [
+            {
+                "type": "tool_call",
+                "step": step,
+                "call_id": call_id,
+                "name": name,
+                "arguments": self._sanitizer.tool_arguments(raw_arguments),
+            },
+        ]
+
+    def _tool_result_lines(self, data: dict[str, Any]) -> list[dict[str, object]]:
+        """Map a tool/result event with correlated name and safe summary."""
+        step = valid_step(data.get("step"))
+        if step is None:
+            return []
+        message = data.get("message")
+        if not isinstance(message, dict):
+            return []
+        raw_call_id = message.get("toolCallId")
+        if not (isinstance(raw_call_id, str) and raw_call_id.strip()):
+            source = message.get("source")
+            raw_call_id = source.get("callId") if isinstance(source, dict) else None
+        if not (isinstance(raw_call_id, str) and raw_call_id.strip()):
+            return []
+        call_id = self._sanitizer.call_id(raw_call_id.strip())
+        if not call_id:
+            return []
+        name = self._tool_names.get(call_id, "unknown")
+        is_error = message.get("isError") is True or bool(data.get("error"))
+        text_parts: list[str] = []
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "text":
+                    continue
+                block_text = block.get("text")
+                if isinstance(block_text, str) and block_text:
+                    text_parts.append(block_text)
+        return [
+            {
+                "type": "tool_result",
+                "step": step,
+                "call_id": call_id,
+                "name": name,
+                "is_error": is_error,
+                "summary": self._sanitizer.tool_summary(" ".join(text_parts)),
+            },
+        ]
 
 
 def _extract_turn_end_error(
@@ -435,6 +624,11 @@ def _run_child(config: ChildConfig) -> int:
     os.environ.update(clean_env)
 
     secrets = (config.gateway_token,)
+    activity_mapper = HarnessActivityMapper(
+        workspace_path=workspace,
+        session_id=config.session_id,
+        secrets=secrets,
+    )
     cancel_event = threading.Event()
     done_event = threading.Event()
     closer = _HarnessCloser()
@@ -447,8 +641,11 @@ def _run_child(config: ChildConfig) -> int:
     reader.start()
 
     def on_notification(notification: Any) -> None:
-        for text in extract_delta_texts(notification.method, notification.payload):
-            emit_line({"type": "delta", "text": text})
+        payload = notification.payload
+        if not isinstance(payload, dict):
+            return
+        for line in activity_mapper.lines_for(notification.method, payload):
+            emit_line(line)
 
     final_line: dict[str, object]
     try:

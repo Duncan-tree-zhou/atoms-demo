@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from atoms_backend.errors import ErrorCode
+from atoms_backend.services.activity_sanitize import valid_step
 from atoms_backend.services.engine import ALLOWED_ENGINE_ERROR_CODES
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -349,7 +350,7 @@ class TurnSupervisor:
         self,
         active: ActiveWorkerTurn,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Yield delta frames and the normalized result from child stdout."""
+        """Yield delta, activity, and the normalized result from child stdout."""
         stdout = active.process.stdout
         if stdout is None:
             yield self._error_frame(
@@ -369,9 +370,75 @@ class TurnSupervisor:
                 text = data.get("text")
                 if isinstance(text, str) and text:
                     yield {"type": "delta", "text": text}
+            elif frame_type in {
+                "thinking_delta",
+                "thinking_end",
+                "tool_call",
+                "tool_result",
+            }:
+                activity = self._normalize_activity(frame_type, data)
+                if activity is not None:
+                    yield activity
             elif frame_type == "result":
                 yield self._normalize_result(data, active)
                 return
+
+    @staticmethod
+    def _normalize_activity(
+        frame_type: str,
+        data: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Validate and relay one child activity line, skipping malformed lines."""
+        step = valid_step(data.get("step"))
+        if step is None:
+            return None
+        frame: dict[str, Any] | None = None
+        if frame_type == "thinking_delta":
+            text = data.get("text")
+            if isinstance(text, str) and text:
+                frame = {"type": "thinking_delta", "step": step, "text": text}
+        elif frame_type == "thinking_end":
+            frame = {"type": "thinking_end", "step": step}
+        elif frame_type == "tool_call":
+            call_id = data.get("call_id")
+            name = data.get("name")
+            arguments = data.get("arguments")
+            if (
+                isinstance(call_id, str)
+                and call_id
+                and isinstance(name, str)
+                and name
+                and isinstance(arguments, str)
+            ):
+                frame = {
+                    "type": "tool_call",
+                    "step": step,
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }
+        elif frame_type == "tool_result":
+            call_id = data.get("call_id")
+            name = data.get("name")
+            is_error = data.get("is_error")
+            summary = data.get("summary")
+            if (
+                isinstance(call_id, str)
+                and call_id
+                and isinstance(name, str)
+                and name
+                and isinstance(is_error, bool)
+                and isinstance(summary, str)
+            ):
+                frame = {
+                    "type": "tool_result",
+                    "step": step,
+                    "call_id": call_id,
+                    "name": name,
+                    "is_error": is_error,
+                    "summary": summary,
+                }
+        return frame
 
     @staticmethod
     def _decode_child_line(raw_line: bytes) -> dict[str, Any] | None:

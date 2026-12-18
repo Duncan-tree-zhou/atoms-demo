@@ -154,6 +154,78 @@ async def test_supervisor_streams_turn_and_scrubs_child_env(
     assert not supervisor.is_session_active(str(session_id))
 
 
+async def test_supervisor_and_worker_api_stream_activity_lines(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Activity NDJSON lines relay unchanged in order; malformed lines skip."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    expected = [
+        {"type": "delta", "text": "fake-activity "},
+        {"type": "thinking_delta", "step": 1, "text": "plan-1"},
+        {"type": "thinking_delta", "step": 1, "text": "plan-2"},
+        {"type": "thinking_end", "step": 1},
+        {
+            "type": "tool_call",
+            "step": 1,
+            "call_id": "toolu_1",
+            "name": "read",
+            "arguments": '{"file_path":"requirements.md"}',
+        },
+        {
+            "type": "tool_result",
+            "step": 1,
+            "call_id": "toolu_1",
+            "name": "read",
+            "is_error": False,
+            "summary": "requirements text",
+        },
+        {"type": "delta", "text": "done"},
+        {
+            "type": "result",
+            "outcome": "completed",
+            "final_text": "Fake final: fake-activity",
+        },
+    ]
+
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-activity",
+        )
+    ]
+    assert frames == expected
+    assert supervisor.active_count() == 0
+
+    api_session = uuid.uuid4()
+    service.create_session_workspace(api_session)
+    app = get_worker_app()
+    app.state.supervisor = supervisor
+    auth = {"Authorization": f"Bearer {settings.internal_token}"}
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        streamed = await client.post(
+            "/internal/worker/turns",
+            json={
+                "session_id": str(api_session),
+                "turn_id": str(uuid.uuid4()),
+                "prompt": "fake-activity",
+            },
+            headers=auth,
+        )
+        assert streamed.status_code == 200
+        assert [
+            json.loads(line) for line in streamed.text.splitlines() if line.strip()
+        ] == expected
+
+
 async def test_supervisor_normalizes_read_only_app_before_turn(
     tmp_path: Path,
     worker_settings: None,

@@ -70,6 +70,61 @@ def _run_prompt(workspace: Path, prompt: str) -> None:
         time.sleep(0.8)
     elif "fake-group" in prompt:
         _run_group_script(workspace)
+    elif "fake-activity" in prompt:
+        emit({"type": "delta", "text": "fake-activity "})
+        emit({"type": "thinking_delta", "step": 1, "text": "plan-1"})
+        emit({"type": "thinking_delta", "step": 1, "text": "plan-2"})
+        emit({"type": "thinking_end", "step": 1})
+        emit(
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "arguments": '{"file_path":"requirements.md"}',
+            },
+        )
+        emit(
+            {
+                "type": "tool_result",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "is_error": False,
+                "summary": "requirements text",
+            },
+        )
+        # Malformed activity lines must be skipped without failing the turn.
+        emit({"type": "thinking_delta", "step": True, "text": "bad-step"})
+        emit({"type": "thinking_end", "step": "1"})
+        emit(
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": "",
+                "name": "read",
+                "arguments": "{}",
+            },
+        )
+        emit(
+            {
+                "type": "tool_result",
+                "step": 1,
+                "call_id": "toolu_1",
+                "name": "read",
+                "is_error": "no",
+                "summary": "bad",
+            },
+        )
+        emit({"type": "thinking_delta", "step": 1, "text": ""})
+        emit({"type": "delta", "text": "done"})
+        emit(
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": "Fake final: fake-activity",
+            },
+        )
     else:
         emit({"type": "delta", "text": "fake-"})
         emit({"type": "delta", "text": prompt})
