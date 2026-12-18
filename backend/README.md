@@ -120,12 +120,20 @@ The internal API is intentionally not part of the public frontend contract.
   removed without holding the hub lock across network I/O. The turn coordinator
   uses per-session locks plus a short scheduling lock only for in-memory
   queue/counter state, so a slow client on one session cannot block ready,
-  broadcasts, or turns on another session.
+  broadcasts, or turns on another session. Per-session lock entries are
+  evicted once idle/closed (for unlimited sessions), and app lifespan shutdown
+  explicitly calls `SessionHub.shutdown()` to cancel sender tasks, close
+  connections deterministically, and clear unused locks. FIFO admission never
+  lets a new turn take a freed generation slot while older queued turns wait.
 - **Status reconciliation**: on startup and graceful shutdown, sessions left
   `queued`/`generating`/`publishing` are reconciled to `failed` with a short
   `last_error` and bumped `updated_at` (and broadcast `session`/`status`
   frames), so a restart cannot permanently stick a session. Outcome/queued-start
   DB-failure branches also attempt a safe failed-status update and broadcast.
+  Graceful shutdown first drains in-flight acceptance and queued-start work
+  (with `_shutting_down` checks before broadcasts/starting tasks), cancels all
+  tracked turn tasks, then reconciles; an in-flight queued start therefore
+  cannot overwrite the reconcile or start a turn after shutdown.
 
 ### Publish hooks (issue #17, not implemented here)
 
@@ -338,6 +346,20 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
     the supervisor cannot traverse the 0700 workspace without `CAP_DAC_OVERRIDE`
     (by design); align container uids/ownership or document the exception in
     `ops/`.
+  - **Ops `ops/compose.yaml` must stay in sync**: grant `CAP_KILL` alongside
+    `SETUID`/`SETGID`/`CHOWN`, set a non-development
+    `ATOMS_BACKEND_ENVIRONMENT` (for example `production`) so a non-root worker
+    refuses the unsafe fallback, and run exactly one API process
+    (`ATOMS_BACKEND_WORKERS_COUNT=1`): the in-memory coordinator and startup
+    reconcile assume a single API process, so multiple API workers would let
+    one worker's startup reconcile mark another worker's active turns failed.
+  - **Accepted low-risk edge**: `TurnSupervisor.start_turn` holds the
+    supervisor's global lock across isolation preparation, child spawn, and the
+    initial stdin start-line write. A huge prompt (> pipe capacity, ~64 KB;
+    WebSocket frames have no size cap) could delay cancel/shutdown/other session
+    starts until the child reads stdin. Normal prompts fit the pipe buffer; this
+    is documented as an accepted demo edge (a per-session reservation would
+    remove it) and does not affect the API-side termination/cancel contracts.
 - **Non-root dev fallback (macOS/local)**: allowed only for dev/local/test/
   pytest environments (refused otherwise, with a warning in dev); no chown/uid
   drop; current user owns workspace/staging/`0700` dirs; every agent process is
@@ -399,7 +421,11 @@ Alembic is configured in `alembic.ini` and uses `settings.db_url`. Migration
 migration `b7e4c2d91f03` (down revision `9f3c2a7b1d4e`) adds
 `sessions.title_source` and the `session_title_source` enum type (backfilling
 existing non-default titles as caller-sourced). The existing scaffold
-migrations and `GET /api/health` keep working.
+migrations and `GET /api/health` keep working. Backfill caveat: a
+pre-existing row created with a caller title literally `"New session"` cannot
+be distinguished from the default and becomes `default` (it would be
+auto-titled on its next message); there is no production database yet for this
+first deployment, and a future migration cannot recover that lost provenance.
 
 ```bash
 cd backend

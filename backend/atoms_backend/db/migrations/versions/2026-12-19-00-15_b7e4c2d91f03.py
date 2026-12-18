@@ -40,6 +40,11 @@ def upgrade() -> None:
     )
     # Existing non-default titles were caller-provided or already auto-titled;
     # mark them non-default so they are never auto-rewritten on later messages.
+    # Backfill caveat: a pre-existing caller title literally "New session" is
+    # indistinguishable from the default and becomes "default" (would be
+    # auto-titled on its next message). No production DB exists yet for this
+    # first deployment; unlike this backfill, future migrations cannot recover
+    # lost provenance.
     op.execute(
         "UPDATE sessions SET title_source = 'caller' WHERE title <> 'New session'",
     )

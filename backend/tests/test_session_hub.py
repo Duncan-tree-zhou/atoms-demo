@@ -24,10 +24,12 @@ class FakeWebSocket:
         self.sent: list[str] = []
         self._stall = stall
         self.unblock = asyncio.Event()
+        self.send_started = asyncio.Event()
         self.closed = False
 
     async def send_text(self, text: str) -> None:
         """Record a sent frame, optionally blocking until released."""
+        self.send_started.set()
         if self._stall:
             await self.unblock.wait()
         self.sent.append(text)
@@ -278,5 +280,120 @@ async def test_stalled_client_does_not_block_other_session_turns() -> None:
             await hub.disconnect(session_a["id"], cast(WebSocket, stalled))
         if session_b:
             await hub.disconnect(session_b["id"], cast(WebSocket, fast))
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_hub_queue_full_evicts_unhealthy_connection() -> None:
+    """A full outgoing queue evicts the connection instead of blocking senders."""
+    hub = SessionHub(queue_maxsize=1)
+    ws = FakeWebSocket(stall=True)
+    try:
+        await hub.connect(
+            "session-full",
+            cast(WebSocket, ws),
+            {"type": "ready", "session": {"id": "session-full"}},
+        )
+        await asyncio.wait_for(ws.send_started.wait(), timeout=0.5)
+        await hub.broadcast(
+            "session-full",
+            {"type": "assistant_delta", "turn_id": "t", "text": "one"},
+        )
+        await hub.broadcast(
+            "session-full",
+            {"type": "assistant_delta", "turn_id": "t", "text": "two"},
+        )
+        assert hub.connection_count("session-full") == 0
+        assert hub._connections == {}  # noqa: SLF001
+        assert hub._by_websocket == {}  # noqa: SLF001
+        assert hub._session_locks == {}  # noqa: SLF001
+    finally:
+        ws.unblock.set()
+        await hub.disconnect("session-full", cast(WebSocket, ws))
+
+
+async def test_hub_shutdown_cancels_senders_and_closes_connections() -> None:
+    """Shutdown deterministically cancels sender tasks, closes sockets, clears locks."""
+    hub = SessionHub(send_timeout=5.0)
+    stalled = FakeWebSocket(stall=True)
+    fast = FakeWebSocket()
+    try:
+        await hub.connect(
+            "shutdown-a",
+            cast(WebSocket, stalled),
+            {"type": "ready", "session": {"id": "shutdown-a"}},
+        )
+        await hub.connect(
+            "shutdown-b",
+            cast(WebSocket, fast),
+            {"type": "ready", "session": {"id": "shutdown-b"}},
+        )
+        await _wait_until(lambda: len(fast.sent) == 1)
+        await asyncio.wait_for(stalled.send_started.wait(), timeout=0.5)
+        stalled_conn = hub._by_websocket[cast(WebSocket, stalled)]  # noqa: SLF001
+        fast_conn = hub._by_websocket[cast(WebSocket, fast)]  # noqa: SLF001
+        sender_tasks = [stalled_conn.sender_task, fast_conn.sender_task]
+
+        await asyncio.wait_for(hub.shutdown(), timeout=1.0)
+
+        assert hub.connection_count("shutdown-a") == 0
+        assert hub.connection_count("shutdown-b") == 0
+        assert hub._connections == {}  # noqa: SLF001
+        assert hub._by_websocket == {}  # noqa: SLF001
+        assert hub._session_locks == {}  # noqa: SLF001
+        assert stalled.closed
+        assert fast.closed
+        assert all(task is not None and task.done() for task in sender_tasks)
+    finally:
+        stalled.unblock.set()
+        await hub.shutdown()
+
+
+async def test_hub_and_coordinator_evict_idle_session_locks() -> None:
+    """Idle per-session lock entries do not accumulate across sessions."""
+    await prepare_test_database_async()
+    app = get_app()
+    fake = FakeEngine()
+    db_engine = create_async_engine(str(settings.db_url))
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    app.state.db_session_factory = factory
+    hub = SessionHub(send_timeout=0.05)
+    coordinator = TurnCoordinator(
+        hub=hub,
+        workspace_service=app.state.workspace_service,
+        get_engine=lambda: fake,
+        get_session_factory=lambda: factory,
+    )
+    session: dict[str, Any] = {}
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            session = (await client.post("/api/sessions", json={})).json()
+        assert (
+            await coordinator.handle_user_message(session["id"], "hello", None) is None
+        )
+        await _wait_until(
+            lambda: (
+                not coordinator._active  # noqa: SLF001
+                and not coordinator._session_locks  # noqa: SLF001
+                and not hub._session_locks  # noqa: SLF001
+            ),
+            timeout=2.0,
+        )
+        assert coordinator._session_locks == {}  # noqa: SLF001
+        assert hub._session_locks == {}  # noqa: SLF001
+        assert (
+            await coordinator.handle_user_message(session["id"], "hello", None) is None
+        )
+        await _wait_until(
+            lambda: (
+                not coordinator._active  # noqa: SLF001
+                and not coordinator._session_locks  # noqa: SLF001
+            ),
+            timeout=2.0,
+        )
+    finally:
         await coordinator.shutdown()
         await db_engine.dispose()

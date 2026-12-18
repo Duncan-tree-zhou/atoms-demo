@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,15 +51,41 @@ class SessionHub:
         self._connections: dict[str, list[HubConnection]] = {}
         self._by_websocket: dict[WebSocket, HubConnection] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_lock_users: dict[str, int] = {}
         self._registry_lock = asyncio.Lock()
 
-    def _session_lock(self, session_id: str) -> asyncio.Lock:
-        """Return the per-session ordering lock."""
+    @contextlib.asynccontextmanager
+    async def _session_lock_guard(
+        self,
+        session_id: str,
+    ) -> AsyncIterator[asyncio.Lock]:
+        """Hold a per-session ordering lock and track all waiters/users."""
         lock = self._session_locks.get(session_id)
         if lock is None:
             lock = asyncio.Lock()
             self._session_locks[session_id] = lock
-        return lock
+        self._session_lock_users[session_id] = (
+            self._session_lock_users.get(session_id, 0) + 1
+        )
+        try:
+            async with lock:
+                yield lock
+        finally:
+            remaining = self._session_lock_users.get(session_id, 1) - 1
+            if remaining <= 0:
+                self._session_lock_users.pop(session_id, None)
+            else:
+                self._session_lock_users[session_id] = remaining
+
+    def _evict_session_lock_if_idle(self, session_id: str) -> None:
+        """Drop an unused per-session lock once its session has no clients."""
+        if self._session_lock_users.get(session_id, 0) > 0:
+            return
+        if self._connections.get(session_id):
+            return
+        lock = self._session_locks.get(session_id)
+        if lock is not None and not lock.locked():
+            self._session_locks.pop(session_id, None)
 
     async def connect(
         self,
@@ -75,8 +101,7 @@ class SessionHub:
         provider is supplied) and attaching the connection, so broadcasts for
         this session cannot slip between snapshot load and registration.
         """
-        session_lock = self._session_lock(session_id)
-        async with session_lock:
+        async with self._session_lock_guard(session_id):
             if ready_provider is not None:
                 ready = await ready_provider()
             elif ready_frame is not None:
@@ -112,9 +137,8 @@ class SessionHub:
     ) -> None:
         """Queue a frame for one connection in per-session order."""
         text = encode_frame(frame)
-        session_lock = self._session_lock(session_id)
         connection: HubConnection | None = None
-        async with session_lock:
+        async with self._session_lock_guard(session_id):
             async with self._registry_lock:
                 candidate = self._by_websocket.get(websocket)
                 if candidate is not None and candidate.session_id == session_id:
@@ -124,6 +148,7 @@ class SessionHub:
             else:
                 fallback_direct = False
                 enqueued = self._enqueue(connection, text)
+        self._evict_session_lock_if_idle(session_id)
         if fallback_direct:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
@@ -137,9 +162,8 @@ class SessionHub:
     async def broadcast(self, session_id: str, frame: dict[str, Any]) -> None:
         """Send a frame exactly once to every client connected to a session."""
         text = encode_frame(frame)
-        session_lock = self._session_lock(session_id)
         dead: list[HubConnection] = []
-        async with session_lock:
+        async with self._session_lock_guard(session_id):
             async with self._registry_lock:
                 connections = list(self._connections.get(session_id, []))
             for connection in connections:
@@ -147,6 +171,7 @@ class SessionHub:
                     dead.append(connection)
         for connection in dead:
             await self._remove_connection(connection)
+        self._evict_session_lock_if_idle(session_id)
 
     def connection_count(self, session_id: str) -> int:
         """Return the number of registered connections for a session."""
@@ -206,6 +231,31 @@ class SessionHub:
         while not connection.queue.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
                 connection.queue.get_nowait()
+        self._evict_session_lock_if_idle(connection.session_id)
+
+    async def shutdown(self) -> None:
+        """Deterministically cancel sender tasks and close all connections."""
+        async with self._registry_lock:
+            connections = [
+                connection
+                for session_connections in self._connections.values()
+                for connection in session_connections
+            ]
+        for connection in connections:
+            await self._remove_connection(connection)
+            await self._close_quietly(connection.websocket)
+        async with self._registry_lock:
+            self._connections.clear()
+            self._by_websocket.clear()
+            for session_id, lock in list(self._session_locks.items()):
+                if (
+                    self._session_lock_users.get(session_id, 0) == 0
+                    and not lock.locked()
+                ):
+                    self._session_locks.pop(session_id, None)
+            for session_id in list(self._session_lock_users):
+                if self._session_lock_users.get(session_id, 0) <= 0:
+                    self._session_lock_users.pop(session_id, None)
 
     @staticmethod
     async def _close_quietly(websocket: WebSocket) -> None:
