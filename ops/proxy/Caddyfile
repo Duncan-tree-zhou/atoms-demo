@@ -1,0 +1,77 @@
+# atoms-demo public edge (Caddy 2).
+# Routes:
+#   /api/*  -> backend:8000 (REST + WebSocket upgrade, long turn timeouts)
+#   /p/*    -> /srv/published/<session-id>/ (static published site, no listing)
+#   /*      -> /srv/console (built frontend SPA, history fallback)
+#
+# HTTPS is terminated on 443 with automatic ACME certificates; HTTP 80 redirects
+# to HTTPS. Only 80/443 are published by compose.
+
+{$ATOMS_DOMAIN} {
+	encode zstd gzip
+
+	# Redirect /p/<id> to /p/<id>/ so relative asset paths resolve inside the site.
+	@published_no_slash path_regexp ^/p/[^/]+$
+	redir @published_no_slash {http.request.uri.path}/ 308
+
+	# Backend REST + WebSocket (must stay under /api, no path rewriting).
+	@api path /api/* /api
+	handle @api {
+		reverse_proxy backend:8000 {
+			flush_interval -1
+			transport http {
+				dial_timeout 10s
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# Published session sites: /p/<session-id>/... -> data/published/<session-id>/...
+	handle_path /p/* {
+		root * /srv/published
+
+		@existing_file file
+		@assets path */assets/*
+		handle @existing_file {
+			file_server {
+				browse off
+			}
+		}
+
+		# Missing paths fall back to that session's own index.html (SPA routes);
+		# unknown session ids still return 404, never a directory listing.
+		handle {
+			@session path_regexp session ^/([^/]+)(?:/.*)?$
+			rewrite @session /{re.session.1}/index.html
+			file_server {
+				browse off
+			}
+		}
+
+		header Cache-Control "no-cache"
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+	}
+
+	# Console SPA (built frontend).
+	handle {
+		root * /srv/console
+
+		@console_file file
+		@console_assets path /assets/*
+		handle @console_file {
+			file_server {
+				browse off
+			}
+		}
+		handle {
+			rewrite * /index.html
+			file_server {
+				browse off
+			}
+		}
+
+		header Cache-Control "no-cache"
+		header @console_assets Cache-Control "public, max-age=31536000, immutable"
+	}
+}

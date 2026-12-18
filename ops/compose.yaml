@@ -1,0 +1,190 @@
+# atoms-demo production/runtime stack on the single Aliyun ECS.
+# Owned by Atoms - Ops. Read ops/aliyun/runtime.md and ALIYUN.md before changing.
+#
+# - Only the proxy publishes ports (80/443). PostgreSQL, Redis, and the backend
+#   stay on internal networks and are never published to the host.
+# - Persistent data lives outside release directories under
+#   ATOMS_DEMO_DATA_DIR (default /opt/atoms-demo/data):
+#     data/published/<session-id>/  -> served read-only at /p/<session-id>/
+#     data/dsh-home/                -> DeepSeek Harness home (inside backend)
+#     data/workspaces/<session-id>/ -> per-session working directories (inside backend)
+# - Secrets live only in /opt/atoms-demo/.env (mode 600, never committed).
+#   Load with: docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ...
+#
+# Never run `docker compose down -v`, `docker volume prune`, or `docker system prune`.
+name: atoms-demo
+
+services:
+  proxy:
+    build:
+      context: ..
+      dockerfile: ops/proxy/Dockerfile
+    image: atoms-demo-proxy:${ATOMS_DEMO_VERSION:-local}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ATOMS_DOMAIN: ${ATOMS_DOMAIN:?set ATOMS_DOMAIN in /opt/atoms-demo/.env}
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/published:/srv/published:ro
+    networks:
+      - edge
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  backend:
+    build:
+      context: ..
+      dockerfile: ops/backend/Dockerfile
+    image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    env_file:
+      - /opt/atoms-demo/.env
+    environment:
+      # Inside-container coordinates override the host-oriented values in .env.
+      ATOMS_BACKEND_HOST: 0.0.0.0
+      ATOMS_BACKEND_PORT: 8000
+      ATOMS_BACKEND_ENVIRONMENT: production
+      ATOMS_BACKEND_DB_HOST: postgres
+      ATOMS_BACKEND_DB_PORT: 5432
+      ATOMS_BACKEND_REDIS_HOST: redis
+      ATOMS_BACKEND_REDIS_PORT: 6379
+      ATOMS_BACKEND_DATA_DIR: /opt/atoms-demo/data
+      # Required secrets/settings: fail early if /opt/atoms-demo/.env is incomplete.
+      ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:?set ATOMS_BACKEND_DB_PASS in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_REDIS_PASS: ${ATOMS_BACKEND_REDIS_PASS:?set ATOMS_BACKEND_REDIS_PASS in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_DEEPSEEK_API_KEY: ${ATOMS_BACKEND_DEEPSEEK_API_KEY:?set ATOMS_BACKEND_DEEPSEEK_API_KEY in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
+      ATOMS_BACKEND_PUBLIC_ORIGIN: ${ATOMS_BACKEND_PUBLIC_ORIGIN:-https://atoms.treezh.com}
+      ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
+    volumes:
+      - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}:/opt/atoms-demo/data
+    networks:
+      - edge
+      - internal
+    mem_limit: 3g
+    cpus: 2.0
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  migrator:
+    build:
+      context: ..
+      dockerfile: ops/backend/Dockerfile
+    image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    working_dir: /app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - /opt/atoms-demo/.env
+    environment:
+      ATOMS_BACKEND_ENVIRONMENT: production
+      ATOMS_BACKEND_DB_HOST: postgres
+      ATOMS_BACKEND_DB_PORT: 5432
+      ATOMS_BACKEND_REDIS_HOST: redis
+      ATOMS_BACKEND_REDIS_PORT: 6379
+      ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:?set ATOMS_BACKEND_DB_PASS in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_REDIS_PASS: ${ATOMS_BACKEND_REDIS_PASS:?set ATOMS_BACKEND_REDIS_PASS in /opt/atoms-demo/.env}
+    networks:
+      - edge
+      - internal
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${ATOMS_BACKEND_DB_USER:?set ATOMS_BACKEND_DB_USER in /opt/atoms-demo/.env}
+      POSTGRES_PASSWORD: ${ATOMS_BACKEND_DB_PASS:?set ATOMS_BACKEND_DB_PASS in /opt/atoms-demo/.env}
+      POSTGRES_DB: ${ATOMS_BACKEND_DB_BASE:?set ATOMS_BACKEND_DB_BASE in /opt/atoms-demo/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    mem_limit: 1g
+    cpus: 1.0
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${ATOMS_BACKEND_REDIS_PASS:?set ATOMS_BACKEND_REDIS_PASS in /opt/atoms-demo/.env}
+    environment:
+      ATOMS_BACKEND_REDIS_PASS: ${ATOMS_BACKEND_REDIS_PASS:?set ATOMS_BACKEND_REDIS_PASS in /opt/atoms-demo/.env}
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - redis-cli --no-auth-warning -a "$$ATOMS_BACKEND_REDIS_PASS" ping | grep -q PONG
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+networks:
+  # Non-internal bridge: proxy <-> backend and outbound access for the backend
+  # (DeepSeek API, pnpm registry during manual publish/generation).
+  edge:
+    driver: bridge
+  # Internal-only network for PostgreSQL and Redis; no external connectivity.
+  internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  # Named volumes persist across releases and rollbacks. Never remove them.
+  postgres_data:
+  redis_data:
+  # Caddy stores ACME account data and certificates here.
+  caddy_data:
+  caddy_config:

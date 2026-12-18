@@ -24,8 +24,9 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Read the key rules there
 | Public origin | `atoms.treezh.com` → `115.29.190.80` (A, TTL 600, `default` line, Alibaba Cloud DNS record `2133902651627722752`, zone `treezh.com`) |
 | Local Aliyun CLI | `/opt/homebrew/bin/aliyun` 3.6.8; profile `default` (AK mode, `cn-hangzhou`); identity RAM user `power-application-user` |
 | Local Workbench CLI | `workbench` v1.0.6; profile `default` (`RamRoleArn` → `admin-role`); shell commands run as `root` |
+| Host Docker | `moby` 29.5.1 + `docker-compose-plugin` 2.26.1 installed and enabled on 2026-12-18; registry mirror `https://docker.m.daocloud.io` configured (Docker Hub is unreachable from the ECS) |
 
-Verified on 2026-12-18: `aliyun sts GetCallerIdentity`, `aliyun ecs DescribeInstances`, and Workbench `list`/`exec`/`upload` succeed. The instance is running; `dnf` is available; outbound access to `mirrors.aliyun.com` works; Docker/Compose and the web/TLS stack are not installed yet. The domain resolves to the ECS but serves no application yet. The owner's existing `treezh.com` `@`/`www`/MX records are unrelated to this demo and must not be changed; `treezh.cn` is out of scope.
+Verified on 2026-12-18: `aliyun sts GetCallerIdentity`, `aliyun ecs DescribeInstances`, and Workbench `list`/`exec`/`upload` succeed. The instance is running; `dnf` is available; outbound access to `mirrors.aliyun.com`, PyPI, and the npm registry works; Docker/Compose are installed and the runtime stack is defined in `ops/compose.yaml` (see [Runtime stack](runtime.md)). The owner's existing `treezh.com` `@`/`www`/MX records are unrelated to this demo and must not be changed; `treezh.cn` is out of scope.
 
 Normal shell access is **Workbench only**; see [Access and credentials](access.md).
 
@@ -95,4 +96,4 @@ Before the first deploy, Ops confirms:
 - [ ] The ICP-filed public subdomain `atoms.treezh.com` resolves to the ECS.
 - [ ] The security group has only 80/443 (plus ICMP) public; 22 and 3389 are closed.
 - [ ] Server-side `.env` variable names verified against `ops/.env.example`; values set only on the server.
-- [ ] Docker/Compose installed (currently not installed); first deployment SHA and the last known-good release (if any) recorded.
+- [ ] Docker/Compose installed and daemon registry mirror configured; first deployment SHA and the last known-good release (if any) recorded.

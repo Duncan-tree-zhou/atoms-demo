@@ -4,6 +4,7 @@ The canonical index and key rules are at [`ALIYUN.md`](../ALIYUN.md) in the repo
 
 - [Environment and preflight](aliyun/environment.md)
 - [Access and credentials](aliyun/access.md)
+- [Runtime stack](aliyun/runtime.md)
 - [Deployment](aliyun/deployment.md)
 - [Verification](aliyun/verification.md)
 - [Rollback and incidents](aliyun/rollback.md)

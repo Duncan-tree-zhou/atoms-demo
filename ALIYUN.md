@@ -25,6 +25,7 @@ Owner: `Atoms - Ops`. This is the canonical entry point for Aliyun operations on
 | Public origin | `atoms.treezh.com` |
 | Security group | `sg-bp10lw6ldtzs4s02298r` — public: TCP 80/443 + ICMP; 22/3389 closed |
 | Shell access | Workbench CLI only (`workbench exec` / `connect` / `upload` / `download`) |
+| Runtime stack | `ops/compose.yaml` (Caddy proxy + console, FastAPI backend, migrator, PostgreSQL 16, Redis 7); see [Runtime stack](ops/aliyun/runtime.md) |
 
 ## Modules
 
@@ -32,6 +33,7 @@ Read the module for the task at hand; the key rules above always apply.
 
 - [Environment and preflight](ops/aliyun/environment.md) — current target, verified state, DNS/security group, discovery, first-run checklist.
 - [Access and credentials](ops/aliyun/access.md) — Aliyun CLI, Workbench CLI, profile/config handling, no-SSH policy.
+- [Runtime stack](ops/aliyun/runtime.md) — compose services, runtime toolchains, data layout, server `.env` + DeepSeek token procedure, proxy routes (`/api` + WS, `/p/<id>/`, console), Docker mirror.
 - [Deployment](ops/aliyun/deployment.md) — host baseline, Docker/Compose, release layout, deploy steps.
 - [Verification](ops/aliyun/verification.md) — real-run checks and evidence required.
 - [Rollback and incidents](ops/aliyun/rollback.md) — rollback command and incident handling.
