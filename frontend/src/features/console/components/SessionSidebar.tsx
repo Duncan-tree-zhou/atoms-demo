@@ -1,0 +1,213 @@
+import { cn } from 'cn';
+import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
+import { Button } from '@/UI/Base/button';
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/UI/Base/empty';
+import { Skeleton } from '@/UI/Base/skeleton';
+import type { Session } from '../types';
+import type { SessionListState } from '../useSessions';
+import { AtomsWordmark } from './AtomsLogo';
+import {
+  ChatIcon,
+  CloseIcon,
+  ExternalLinkIcon,
+  GlobeIcon,
+  PlusIcon,
+  RetryIcon,
+} from './Icons';
+import { SessionStatusBadge } from './StatusBadge';
+
+type SessionSidebarProps = {
+  sessions: Session[];
+  listState: SessionListState;
+  listError: string | null;
+  selectedId: string | null;
+  creating: boolean;
+  createError: string | null;
+  onSelect: (id: string) => void;
+  onNewSession: () => void;
+  onRetry: () => void;
+  onClose?: () => void;
+};
+
+function SessionSkeleton() {
+  return (
+    <div
+      aria-live="polite"
+      className="flex flex-col gap-2 px-2 py-2"
+      role="status"
+    >
+      <span className="sr-only">Loading sessions…</span>
+      {[0, 1, 2, 3].map((item) => (
+        <div
+          className="flex flex-col gap-2 rounded-lg border border-border/60 p-3"
+          key={item}
+        >
+          <Skeleton className="h-4 w-3/4" />
+          <Skeleton className="h-4 w-20 rounded-full" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SessionRow({
+  session,
+  selected,
+  onSelect,
+}: {
+  session: Session;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <li className="flex items-stretch gap-1">
+      <button
+        aria-current={selected ? 'page' : undefined}
+        className={cn(
+          'flex min-w-0 flex-1 flex-col gap-1.5 rounded-lg px-3 py-2.5 text-left transition-colors outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+          selected ? 'bg-sidebar-accent text-sidebar-accent-foreground' : '',
+        )}
+        onClick={() => onSelect(session.id)}
+        type="button"
+      >
+        <span className="truncate text-sm font-medium">{session.title}</span>
+        <span className="flex flex-wrap items-center gap-2">
+          <SessionStatusBadge status={session.status} />
+          {session.published_url && (
+            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <GlobeIcon className="size-3" />
+              Published
+            </span>
+          )}
+        </span>
+      </button>
+      {session.published_url && (
+        <a
+          aria-label={`Open published site for ${session.title}`}
+          className="flex w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+          href={session.published_url}
+          rel="noopener noreferrer"
+          target="_blank"
+          title={session.published_url}
+        >
+          <ExternalLinkIcon className="size-3.5" />
+        </a>
+      )}
+    </li>
+  );
+}
+
+export function SessionSidebar({
+  sessions,
+  listState,
+  listError,
+  selectedId,
+  creating,
+  createError,
+  onSelect,
+  onNewSession,
+  onRetry,
+  onClose,
+}: SessionSidebarProps) {
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-sidebar text-sidebar-foreground">
+      <div className="flex items-center justify-between gap-2 px-4 pt-4">
+        <AtomsWordmark markClassName="size-6" />
+        {onClose && (
+          <Button
+            aria-label="Close sessions"
+            onClick={onClose}
+            size="icon-sm"
+            type="button"
+            variant="ghost"
+          >
+            <CloseIcon />
+          </Button>
+        )}
+      </div>
+      <p className="px-4 pt-0.5 text-xs text-muted-foreground">
+        AI app builder console
+      </p>
+
+      <div className="px-4 pt-4">
+        <Button
+          className="w-full"
+          disabled={creating}
+          onClick={onNewSession}
+          type="button"
+        >
+          <PlusIcon className="size-4" />
+          {creating ? 'Creating…' : 'New session'}
+        </Button>
+      </div>
+
+      {createError && (
+        <div className="px-4 pt-3">
+          <Alert variant="destructive">
+            <AlertTitle>Could not create a session</AlertTitle>
+            <AlertDescription>{createError}</AlertDescription>
+          </Alert>
+        </div>
+      )}
+
+      <div className="mt-4 flex min-h-0 flex-1 flex-col border-t border-sidebar-border">
+        {listState === 'loading' && <SessionSkeleton />}
+
+        {listState === 'error' && (
+          <div className="flex flex-col items-start gap-3 px-4 py-4">
+            <Alert variant="destructive">
+              <AlertTitle>Could not load sessions</AlertTitle>
+              <AlertDescription>
+                {listError ?? 'Please try again.'}
+              </AlertDescription>
+            </Alert>
+            <Button onClick={onRetry} size="sm" type="button" variant="outline">
+              <RetryIcon className="size-3.5" />
+              Retry
+            </Button>
+          </div>
+        )}
+
+        {listState === 'ready' && sessions.length === 0 && (
+          <div className="px-3 py-4">
+            <Empty className="gap-3 border p-6">
+              <EmptyHeader className="gap-2">
+                <EmptyMedia className="mb-0" variant="icon">
+                  <ChatIcon className="size-5" />
+                </EmptyMedia>
+                <EmptyTitle className="text-base">No sessions yet</EmptyTitle>
+                <EmptyDescription>
+                  Create a session to start building a site with Atoms.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          </div>
+        )}
+
+        {listState === 'ready' && sessions.length > 0 && (
+          <nav
+            aria-label="Sessions"
+            className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+          >
+            <ul className="flex flex-col gap-1">
+              {sessions.map((session) => (
+                <SessionRow
+                  key={session.id}
+                  onSelect={onSelect}
+                  selected={session.id === selectedId}
+                  session={session}
+                />
+              ))}
+            </ul>
+          </nav>
+        )}
+      </div>
+    </div>
+  );
+}

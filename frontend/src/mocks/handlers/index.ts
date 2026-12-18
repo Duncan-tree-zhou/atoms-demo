@@ -1,4 +1,5 @@
-import { subscriptionsHandlers } from './subscriptions';
-import { usersHandlers } from './users';
+import { sessionsHandlers } from './sessions';
 
-export const handlers = [...usersHandlers, ...subscriptionsHandlers];
+export { resetMockStore } from './sessions';
+
+export const handlers = [...sessionsHandlers];

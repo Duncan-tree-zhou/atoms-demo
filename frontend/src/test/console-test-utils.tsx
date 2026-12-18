@@ -1,0 +1,80 @@
+import { act } from '@testing-library/react';
+import type { Session } from '@/features/console/types';
+import { worker } from '@/mocks/browser';
+import { env } from '@/shared/config/env';
+import {
+  makeMessage,
+  makeSession,
+  OTHER_SESSION_ID,
+  publishedUrl,
+  SESSION_ID,
+} from './fixtures';
+import { MockWebSocket } from './mock-websocket';
+
+export {
+  makeMessage,
+  makeSession,
+  OTHER_SESSION_ID,
+  publishedUrl,
+  SESSION_ID,
+  worker,
+};
+
+export const sessionsUrl = `${env.API_URL}/sessions`;
+export const sessionUrl = (id = SESSION_ID) => `${env.API_URL}/sessions/${id}`;
+export const messagesUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/messages`;
+export const publishUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/publish`;
+
+export function installMockWebSocket() {
+  MockWebSocket.reset();
+  vi.stubGlobal('WebSocket', MockWebSocket);
+}
+
+export function latestSocket(): MockWebSocket {
+  const socket = MockWebSocket.latest();
+  if (!socket) throw new Error('No WebSocket was opened');
+  return socket;
+}
+
+export async function emitFrame(socket: MockWebSocket, frame: unknown) {
+  await act(async () => {
+    socket.emit(frame);
+  });
+}
+
+export async function connectSocket(socket: MockWebSocket, session: Session) {
+  await act(async () => {
+    socket.simulateOpen();
+    socket.emit({ type: 'ready', session });
+  });
+}
+
+export async function closeSocketFromServer(socket: MockWebSocket) {
+  await act(async () => {
+    socket.serverClose();
+  });
+}
+
+export function stubClipboard(writeText: (text: string) => Promise<void>) {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  });
+  return () => {
+    if (original) {
+      Object.defineProperty(navigator, 'clipboard', original);
+    } else {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  };
+}
+
+export function makeHistory() {
+  return [
+    makeMessage('u1', 'user', 'Build a coffee shop landing page'),
+    makeMessage('a1', 'assistant', 'I built a coffee shop page.'),
+  ];
+}

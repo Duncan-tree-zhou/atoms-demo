@@ -1,15 +1,10 @@
 import babel from '@rolldown/plugin-babel';
-import { sentryVitePlugin } from '@sentry/bundler-plugins/vite';
 import tailwindcss from '@tailwindcss/vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import { playwright } from '@vitest/browser-playwright';
 import type { Logger } from 'babel-plugin-react-compiler';
 import { msw } from 'msw/vite';
 import { defineConfig } from 'vitest/config';
-import packageJson from './package.json' with { type: 'json' };
-
-// The Sentry plugin reads SENTRY_ORG and SENTRY_PROJECT from the environment
-const uploadSourceMaps = Boolean(process.env.SENTRY_AUTH_TOKEN);
 
 const compilerLogger: Logger = {
   logEvent(filename, event) {
@@ -22,6 +17,8 @@ const compilerLogger: Logger = {
   },
 };
 
+const devApiTarget = process.env.DEV_API_TARGET ?? 'http://127.0.0.1:8000';
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
@@ -33,43 +30,31 @@ export default defineConfig({
         ]),
     tailwindcss(),
     { ...msw({ mode: 'worker-only' }), apply: 'serve' },
-    ...(uploadSourceMaps
-      ? sentryVitePlugin({
-          release: { name: packageJson.version },
-          sourcemaps: { filesToDeleteAfterUpload: ['./dist/**/*.map'] },
-          telemetry: false,
-          errorHandler: (err) => {
-            throw err;
-          },
-        })
-      : []),
   ],
   resolve: {
     tsconfigPaths: true,
   },
-  // Drops the Sentry SDK debug logger from the bundle: `debug: true` in
-  // Sentry.init prints nothing while this is false
-  define: { __SENTRY_DEBUG__: false },
+  // Local development only: the production console calls the same-origin /api
+  // behind the reverse proxy. This proxy lets `pnpm dev` talk to the local
+  // backend (HTTP + WebSocket upgrade) without CORS.
+  server: {
+    proxy: {
+      '/api': {
+        target: devApiTarget,
+        changeOrigin: true,
+        ws: true,
+      },
+    },
+  },
   build: {
-    sourcemap: uploadSourceMaps ? 'hidden' : false,
+    sourcemap: false,
     rolldownOptions: {
       output: {
         codeSplitting: {
           groups: [
-            // React, React DOM, React Router and React Redux, with their
-            // dependencies
             {
               name: 'vendor-react',
               test: /[\\/]node_modules[\\/](react|react-dom|react-router[^\\/]*|react-redux)[\\/]/,
-            },
-            // Redux Toolkit (includes RTK Query, immer, reselect)
-            {
-              name: 'vendor-redux',
-              test: /[\\/]node_modules[\\/]@reduxjs[\\/]toolkit[\\/]/,
-            },
-            {
-              name: 'vendor-sentry',
-              test: /[\\/]node_modules[\\/]@sentry[\\/]/,
             },
           ],
         },
@@ -112,6 +97,8 @@ export default defineConfig({
         'src/main.tsx',
         'src/**/*.d.ts',
         'src/UI/Base/**',
+        'src/UI/Elements/**',
+        'src/UI/Layout/global.css',
         'src/mocks/**',
         'src/test/**',
       ],
