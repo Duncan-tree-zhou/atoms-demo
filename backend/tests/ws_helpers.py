@@ -174,6 +174,8 @@ async def _get_session_row(session_id: uuid.UUID) -> dict[str, Any]:
                 "last_error": session.last_error,
                 "title": session.title,
                 "title_source": session.title_source.value,
+                "published_url": session.published_url,
+                "published_at": session.published_at,
                 "created_at": session.created_at,
                 "updated_at": session.updated_at,
             }

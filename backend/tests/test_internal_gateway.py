@@ -83,7 +83,7 @@ async def test_gateway_messages_injects_real_key_and_forwards_stream(
         )
 
     _install_upstream(fastapi_app, handler)
-    payload = b'{"model":"deepseek-v4-flash","stream":true}'
+    payload = b'{"model":"deepseek-flash","stream":true}'
     response = await client.post(
         "/internal/llm/v1/messages",
         content=payload,
@@ -141,7 +141,7 @@ async def test_gateway_chat_completions_and_models_inject_bearer_key(
     _install_upstream(fastapi_app, handler)
     response = await client.post(
         "/internal/llm/v1/chat/completions",
-        content=b'{"model":"deepseek-v4-flash","stream":true}',
+        content=b'{"model":"deepseek-flash","stream":true}',
         headers={
             "content-type": "application/json",
             "authorization": f"Bearer {WORKER_TOKEN}",

@@ -22,6 +22,17 @@ def format_iso_utc(value: datetime) -> str:
     )
 
 
+def parse_iso_utc(value: str) -> datetime:
+    """Parse an ISO 8601 UTC timestamp string into an aware UTC datetime."""
+    candidate = value.strip()
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(candidate)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def next_after(
     previous: datetime | None,
     candidate: datetime | None = None,

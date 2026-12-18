@@ -32,6 +32,23 @@ class WorkspaceError(RuntimeError):
     """Raised when a session workspace cannot be safely created or accessed."""
 
 
+def encode_publish_metadata(
+    *,
+    session_id: str,
+    published_url: str | None,
+    published_at: str | None,
+    version: str | None,
+) -> str:
+    """Encode publish.json content in the frozen field order and format."""
+    metadata = {
+        "session_id": session_id,
+        "published_url": published_url,
+        "published_at": published_at,
+        "version": version,
+    }
+    return json.dumps(metadata, separators=(",", ":")) + "\n"
+
+
 def parse_session_id(value: str) -> uuid.UUID:
     """Parse and validate a session UUID string."""
     if not isinstance(value, str):
@@ -155,13 +172,12 @@ class WorkspaceService:
     @staticmethod
     def _write_publish_metadata(session_id: uuid.UUID, workspace: Path) -> None:
         """Write the unpublished publish.json baseline."""
-        metadata = {
-            "session_id": str(session_id),
-            "published_url": None,
-            "published_at": None,
-            "version": None,
-        }
         (workspace / PUBLISH_METADATA_FILENAME).write_text(
-            json.dumps(metadata, separators=(",", ":")) + "\n",
+            encode_publish_metadata(
+                session_id=str(session_id),
+                published_url=None,
+                published_at=None,
+                version=None,
+            ),
             encoding="utf-8",
         )

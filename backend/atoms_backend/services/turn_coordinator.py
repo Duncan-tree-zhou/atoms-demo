@@ -181,6 +181,18 @@ class TurnCoordinator:
             else:
                 self._session_lock_users[session_id] = remaining
 
+    @contextlib.asynccontextmanager
+    async def session_order_lock(
+        self,
+        session_id: str,
+    ) -> AsyncIterator[None]:
+        """Hold a session's ordering lock and evict it when idle."""
+        try:
+            async with self._session_lock_guard(session_id):
+                yield
+        finally:
+            self._evict_session_lock_if_idle(session_id)
+
     def _evict_session_lock_if_idle(self, session_id: str) -> None:
         """Drop an unused per-session lock once the session has no active turn."""
         if self._session_lock_users.get(session_id, 0) > 0:
