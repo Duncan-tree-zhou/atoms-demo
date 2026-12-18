@@ -626,12 +626,13 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       unquoted credential values consume embedded quotes/apostrophes/escapes
       (`'`, `"`, `\"`, `\'`) through the true delimiter rather than stopping at
       an embedded quote. Quoted string contents are scoped and recursively
-      sanitized preserving their enclosing quotes in plain text; valid JSON
-      documents are detected and redacted structurally (credential/Authorization
-      keys replace their whole JSON value with quoted `"[redacted]"`; other
-      string values are decoded, redacted with the same scanners, and
-      re-encoded), preserving valid JSON, closing quotes, and following fields
-      for assignments/headers embedded inside JSON string values. Credential
+      sanitized by the credential scanner preserving their enclosing quotes in
+      plain text; valid JSON documents are detected and redacted structurally
+      (credential/Authorization keys replace their whole JSON value with quoted
+      `"[redacted]"`; other string values are decoded, redacted with the same
+      scanners, and re-encoded), preserving valid JSON, closing quotes, and
+      following fields for assignments/headers embedded inside JSON string
+      values. Credential
       assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`,
       etc.) are handled by a linear quote-aware chain scanner covering
       quoted/unquoted keys with hyphen/case variants, camelCase names
@@ -668,18 +669,19 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       supervisor/engine/coordinator keeps later diagnostics and does not
       re-consume them. Known conservative costs/limits: unquoted header values
       consume the rest of the current line (and indented folded continuation
-      lines), so adjacent same-line content after an unquoted header is removed;
+      lines), so adjacent same-line content after an unquoted header is removed,
+      including a line-oriented Authorization header inside a plain non-JSON
+      quoted string (its closing quote is consumed as part of the header line);
+      an opening quote with no closing quote of the same type until a later
+      unrelated quote is treated as one multiline value (closed multiline
+      quotes are consumed; unclosed values fall back to the folded header line);
       unquoted credential values stop at whitespace, comma, semicolon, `}` or
       `]`, and their folded continuation matching requires indentation after a
       newline, so any later same-line space-separated text is not part of the
-      value; an opening quote with no closing quote of the same type until a
-      later unrelated quote is treated as one multiline value (closed multiline
-      quotes are consumed; unclosed values fall back to the folded header line);
-      benign names
-      matching `*_KEY`/`*_key`/camelCase `*Key` (for example `public-key`,
-      `sort_key`, `publicKey`) are also redacted by the pre-existing
-      credential-name pattern (configured literal secret values are always
-      redacted regardless of pattern names). All scanners were audited on
+      value; benign names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
+      `public-key`, `sort_key`, `publicKey`) are also redacted by the
+      pre-existing credential-name pattern (configured literal secret values are
+      always redacted regardless of pattern names). All scanners were audited on
       200k-character adversarial inputs (dotted chains, hyphens, repeated
       quotes/escapes, repeated headers/assignments, qualified chains, unclosed
       brackets/calls, long JSON strings/arrays) and stay linear/fast.
