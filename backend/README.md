@@ -604,44 +604,64 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       `thinking_delta` frame text ≤4000 chars by splitting (no loss); tool
       `name` ≤200 and `call_id` ≤256 (truncated with the same marker).
     - Known secrets are replaced with `[redacted]`: the child's `secrets` tuple
-      (`gateway_token`), plus idempotent patterns for `Authorization` /
-      `Proxy-Authorization` headers (quoted or unquoted key/value with
-      single/double quotes, escaped quotes/backslashes, JSON object syntax, and
-      whitespace/newlines around the separator; any scheme — `Bearer`, `Basic`,
-      `Token`, `Digest`, `AWS4-HMAC-SHA256`, custom schemes — redacts the
-      **entire** header value including Digest parameters and folded
-      continuation lines whether the fold starts after the scheme or after
-      scheme parameters). JSON-quoted header keys with non-string JSON values
-      (`null`, booleans, numbers, objects, arrays) are replaced with the
-      quoted `"[redacted]"` so the JSON stays valid and following fields are
-      preserved; string values preserve their quote style. Standalone
-      `Bearer <token>`, `sk-...` API keys, and unquoted credential values also
-      consume folded continuation lines (a real newline or escaped JSON `\n`
-      followed by indentation) so wrapped token tails are redacted whole.
-      Credential assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`,
-      `*_SECRET=`, etc.) cover quoted/unquoted keys with hyphen/case variants,
-      camelCase names (`accessToken`, `clientSecret`, `dbPassword`), CLI flag
-      and dotted keys (`--password=`, `--api-key=`, `db.password=`), subscript
-      assignments (`secrets["password"] = ...`, `os.environ["API_KEY"] = ...`),
-      escaped quotes/backslashes in quoted values, and line breaks around
-      `:`/`=`.
+      (`gateway_token`), plus idempotent linear scanners and token patterns for
+      `Authorization` / `Proxy-Authorization` headers (quoted or unquoted
+      key/value with single/double quotes, escaped quotes/backslashes, JSON
+      object syntax, real multiline quoted values, and whitespace/newlines
+      around the separator; any scheme — `Bearer`, `Basic`, `Token`, `Digest`,
+      `AWS4-HMAC-SHA256`, custom schemes — redacts the **entire** header value
+      including Digest parameters and folded continuation lines whether the
+      fold starts after the scheme or after scheme parameters). JSON-quoted
+      header keys with non-string JSON values (`null`, booleans, numbers,
+      objects, arrays) are replaced with the quoted `"[redacted]"` so the JSON
+      stays valid and following fields are preserved; string values preserve
+      their quote style. Standalone `Bearer <token>`, `sk-...` API keys, and
+      unquoted credential values also consume folded continuation lines (a real
+      newline or escaped JSON `\n` followed by indentation) so wrapped token
+      tails are redacted whole. Credential assignments (`*_TOKEN=`, `*_KEY=`,
+      `*PASSWORD=`, `*_PASS=`, `*_SECRET=`, etc.) are handled by a linear
+      quote-aware scanner covering quoted/unquoted keys with hyphen/case
+      variants, camelCase names (`accessToken`, `clientSecret`,
+      `dbPassword`), CLI flag and dotted keys (`--password=`, `--api-key=`,
+      `db.password=`), nested/unquoted subscript assignments
+      (`secrets["password"] = ...`, `config["db"]["password"] = ...`,
+      `os.environ["API_KEY"] = ...`, `secrets[password] = ...`), multiline
+      quoted values (spaces, commas, Unicode, escaped quotes/backslashes), and
+      line breaks around `:`/`=`. Valid JSON documents are detected and
+      redacted structurally (credential/Authorization keys replace their whole
+      JSON value with quoted `"[redacted]"`; other string values are decoded,
+      redacted with the same scanners, and re-encoded), preserving valid JSON,
+      closing quotes, and following fields for assignments/headers embedded
+      inside JSON string values.
     - Sanitization pipeline order is fixed and identical in child and API:
-      for `summary`, raw text is redacted **line-aware first** (so folded token
-      continuations are consumed and later unindented diagnostic lines are
-      preserved), then whitespace is collapsed to one line, then absolute
-      server paths are normalized, then the result is truncated with the
-      marker; for `arguments`, `thinking` text, `name`, and `call_id`, redaction
-      runs first, then path normalization, then truncation/splitting (no
-      whitespace collapse so raw JSON/reasoning whitespace is preserved).
-      Redaction and path normalization therefore always happen **before**
-      slicing, so a credential crossing the truncation boundary or split by
-      line wrapping cannot leak and the marker stays within the limit.
-      Known conservative costs/limits: unquoted header values consume the rest
-      of the current line (and indented folded continuation lines), so adjacent
-      same-line content after an unquoted header is removed; benign names
-      matching `*_KEY`/`*_key` (for example `public-key`, `sort_key`) are also
-      redacted by the pre-existing credential-name pattern (configured literal
-      secret values are always redacted regardless of pattern names).
+      valid JSON input is redacted structurally first, otherwise plain text
+      uses the linear Authorization/Bearer/sk-/credential scanners; for
+      `summary`, raw text is redacted **line-aware first** (so folded token
+      continuations and multiline quoted values are consumed while later
+      unindented diagnostic lines are preserved), then whitespace is collapsed
+      to one line, then absolute server paths are normalized, then the result
+      is truncated with the marker; for `arguments`, `thinking` text, `name`,
+      and `call_id`, redaction runs first, then path normalization, then
+      truncation/splitting (no whitespace collapse so raw JSON/reasoning
+      whitespace is preserved). Redaction and path normalization therefore
+      always happen **before** slicing, so a credential crossing the truncation
+      boundary or split by line wrapping cannot leak and the marker stays
+      within the limit. Sanitization is idempotent/two-pass-safe: existing
+      `[redacted]` markers (including an unquoted `Authorization: [redacted]`
+      followed by same-line diagnostics) stop before the following text, so the
+      real child-sanitized summary relayed through supervisor/engine/coordinator
+      keeps later diagnostics and does not re-consume them. Known conservative
+      costs/limits: unquoted header values consume the rest of the current line
+      (and indented folded continuation lines), so adjacent same-line content
+      after an unquoted header is removed; unclosed quoted values fall back to
+      the folded header line; continuation matching requires indentation after
+      a newline; benign names matching `*_KEY`/`*_key`/camelCase `*Key` (for
+      example `public-key`, `sort_key`, `publicKey`) are also redacted by the
+      pre-existing credential-name pattern (configured literal secret values
+      are always redacted regardless of pattern names). All scanners were
+      audited on 200k-character adversarial inputs (dotted chains, hyphens,
+      repeated quotes/escapes, repeated headers/assignments, long JSON
+      strings/arrays) and stay linear/fast.
     - Absolute server paths are normalized **before** truncation: the session
       workspace path becomes `workspaces/<session_id>`, the data root
       (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes
@@ -804,9 +824,14 @@ tool-call/tool-result payloads, split-reasoning secret redaction, quote-aware
 Authorization/credential redaction (quoted/escaped/JSON/Digest/any scheme,
 folded continuation lines after scheme or parameters), JSON non-string
 Authorization values, line-wrapped Bearer/sk-/credential values in summaries,
-arguments and thinking, summary diagnostic preservation, camelCase/subscript
-credential assignments, post-terminal activity absence on cancel, activity
-secret redaction before truncation, server path normalization, activity
+arguments and thinking, multiline quoted credential/Authorization values
+(real newlines, spaces, commas, Unicode, escaped quotes), JSON-string
+closing-quote/JSON-validity preservation, summary diagnostic preservation and
+two-pass idempotence, real child-mapper→supervisor→engine→coordinator two-pass
+pipeline test, nested/camelCase/flag/subscript credential assignments,
+200k-char adversarial linear-performance regression, post-terminal activity
+absence on cancel, activity secret redaction before truncation, server path
+normalization, activity
 bounds/marker counting, supervisor/worker API activity
 NDJSON passthrough with malformed-line skipping, engine activity
 parsing/continuation/malformed tolerance, WS activity frames broadcast once per

@@ -134,6 +134,7 @@ class FakeEngine:
             "activity-redaction-folded": self._script_activity_redaction_folded,
             "activity-redaction-summary": self._script_activity_redaction_summary,
             "activity-redaction-nonstring": (self._script_activity_redaction_nonstring),
+            "activity-redaction-multiline": (self._script_activity_redaction_multiline),
             "activity-multistep": self._script_activity_multistep,
         }
         if prompt in exact:
@@ -323,6 +324,25 @@ class FakeEngine:
         )
         yield EngineToolCall(1, "toolu_nonstring", "bash", arguments)
         yield EngineToolResult(1, "toolu_nonstring", "bash", False, "nonstring ok")
+        yield EngineCompleted("Done")
+
+    async def _script_activity_redaction_multiline(
+        self,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit multiline quoted credential/Authorization shapes with padding."""
+        arguments = (
+            'password="secret\n  two words"\n'
+            '"Authorization": "Basic dXNlcjpwYXNz\n  dGFpbA=="\n'
+            "pad: " + ("P" * 4100)
+        )
+        summary = (
+            'password="alpha,beta\n  gamma"\n'
+            "'Authorization': 'Digest username=\"Mufasa\",\n"
+            '  response="deadbeef"\'\n'
+            "diagnostic line kept\n" + ("S" * 1200)
+        )
+        yield EngineToolCall(1, "toolu_multi", "bash", arguments)
+        yield EngineToolResult(1, "toolu_multi", "bash", False, summary)
         yield EngineCompleted("Done")
 
     async def _script_activity_multistep(self) -> AsyncIterator[EngineEvent]:

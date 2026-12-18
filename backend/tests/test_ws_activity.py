@@ -533,6 +533,62 @@ def test_ws_activity_redaction_json_nonstring_values_in_public_frames() -> None:
             ]
 
 
+def test_ws_activity_redaction_multiline_quoted_in_public_frames() -> None:
+    """Multiline quoted credential/Authorization values redact in public frames."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    secret_values = (
+        "secret",
+        "two words",
+        "dXNlcjpwYXNz",
+        "dGFpbA==",
+        "alpha",
+        "beta",
+        "gamma",
+        "Mufasa",
+        "deadbeef",
+    )
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {"type": "user_message", "text": "activity-redaction-multiline"}
+            )
+            frames = recv_status(ws, "idle")
+            raw_frames = json.dumps(frames)
+            for leaked in secret_values:
+                assert leaked not in raw_frames
+            tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
+            arguments = tool_call["arguments"]
+            assert len(arguments) == MAX_ARGUMENTS_CHARS
+            assert arguments.endswith(TRUNCATION_MARKER)
+            assert arguments.startswith(
+                'password="[redacted]"\n"Authorization": "[redacted]"\npad: ',
+            )
+            assert arguments.count("[redacted]") == 2
+            assert "P" * 100 in arguments
+            tool_result = next(
+                frame for frame in frames if frame["type"] == "tool_result"
+            )
+            summary = tool_result["summary"]
+            assert len(summary) == MAX_SUMMARY_CHARS
+            assert summary.endswith(TRUNCATION_MARKER)
+            assert summary.startswith(
+                "password=\"[redacted]\" 'Authorization': '[redacted]' "
+                "diagnostic line kept ",
+            )
+            assert summary.count("[redacted]") == 2
+            assert "S" * 100 in summary
+            assert "\n" not in summary
+            assert "\t" not in summary
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+
+
 def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
     """Reconnect mid-turn misses past activity and receives future frames."""
     prepare_test_database()

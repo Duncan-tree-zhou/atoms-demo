@@ -1,8 +1,12 @@
 """Unit tests for activity sanitization and Harness activity extraction."""
 
 import json
+import time
+import uuid
 from pathlib import Path
 from typing import Any, cast
+
+from pytest import MonkeyPatch
 
 from atoms_backend.services.activity_sanitize import (
     MAX_ARGUMENTS_CHARS,
@@ -20,10 +24,16 @@ from atoms_backend.services.activity_sanitize import (
     split_text_frames,
     truncate_with_marker,
 )
+from atoms_backend.services.engine import EngineToolResult, WorkerTurnEngine
+from atoms_backend.services.session_hub import SessionHub
+from atoms_backend.services.turn_coordinator import ActiveTurn, TurnCoordinator
+from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.settings import settings
 from atoms_backend.worker.harness_child import (
     HarnessActivityMapper,
     extract_delta_texts,
 )
+from atoms_backend.worker.supervisor import TurnSupervisor
 
 
 def _reasoning_payload(
@@ -91,6 +101,17 @@ def _tool_result_payload(
         "sessionId": "sess-1",
         "event": {"type": "tool/result", "data": data},
     }
+
+
+class _RecordingHub:
+    """Minimal hub double recording coordinator broadcasts in order."""
+
+    def __init__(self) -> None:
+        self.frames: list[tuple[str, dict[str, Any]]] = []
+
+    async def broadcast(self, session_id: str, frame: dict[str, Any]) -> None:
+        """Record one broadcast frame."""
+        self.frames.append((session_id, frame))
 
 
 def test_redaction_patterns_and_idempotence() -> None:
@@ -411,12 +432,262 @@ def test_tool_summary_preserves_diagnostics_after_redacted_headers() -> None:
         "line3 important result\n"
         "line4"
     )
-    assert sanitizer.tool_summary(raw) == (
+    first = sanitizer.tool_summary(raw)
+    assert first == (
         "tool output line 1 Authorization: [redacted] line3 important result line4"
     )
+    assert sanitizer.tool_summary(first) == first
     assert sanitizer.tool_summary("Authorization: Bearer abc same-line tail") == (
         "Authorization: [redacted]"
     )
+    multiline = 'password="secret\n  two words"\nAuthorization: Bearer abc\ndiag'
+    assert sanitizer.tool_summary(multiline) == (
+        'password="[redacted]" Authorization: [redacted] diag'
+    )
+    assert sanitizer.tool_summary(sanitizer.tool_summary(multiline)) == (
+        sanitizer.tool_summary(multiline)
+    )
+
+
+def test_redaction_multiline_quoted_values() -> None:
+    """Quoted credential and Authorization values wrapping real newlines redact."""
+    sanitizer = ActivitySanitizer()
+    cases: list[tuple[str, tuple[str, ...], str]] = [
+        (
+            'password="secret\n  two words"',
+            ("secret", "two words"),
+            'password="[redacted]"',
+        ),
+        (
+            'password="alpha,beta\n  gamma"',
+            ("alpha", "beta", "gamma"),
+            'password="[redacted]"',
+        ),
+        (
+            'password="café naïve\n  two words"',
+            ("café", "naïve", "two words"),
+            'password="[redacted]"',
+        ),
+        (
+            "password='single \"quoted\"\n  café, tail'",
+            ("single", "quoted", "café", "tail"),
+            "password='[redacted]'",
+        ),
+        (
+            'password="escaped \\"quote\\"\n  tail\\\\value"',
+            ("escaped", "quote", "tail", "value"),
+            'password="[redacted]"',
+        ),
+        (
+            '"Authorization": "Basic dXNlcjpwYXNz\n  dGFpbA=="',
+            ("dXNlcjpwYXNz", "dGFpbA=="),
+            '"Authorization": "[redacted]"',
+        ),
+        (
+            (
+                '"Authorization": "Digest username=\\"Mufasa\\",\n'
+                '  response=\\"deadbeef\\""'
+            ),
+            ("Mufasa", "deadbeef"),
+            '"Authorization": "[redacted]"',
+        ),
+        (
+            "'Authorization': 'Digest username=\"Mufasa\",\n  response=\"deadbeef\"'",
+            ("Mufasa", "deadbeef"),
+            "'Authorization': '[redacted]'",
+        ),
+        (
+            'password="abc def"',
+            ("abc", "def"),
+            'password="[redacted]"',
+        ),
+    ]
+    for raw, leaked_values, expected in cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert output == expected
+            for leaked in leaked_values:
+                assert leaked not in output
+            assert redact_text(output) == output
+            assert sanitizer.tool_summary(output) == output
+
+
+def test_json_string_credential_values_preserve_json_validity() -> None:
+    """Credential assignments/headers inside JSON strings stay valid JSON."""
+    cases: list[tuple[str, dict[str, object], tuple[str, ...]]] = [
+        (
+            '{"command": "password=json-secret-xyz"}',
+            {"command": "password=[redacted]"},
+            ("json-secret-xyz",),
+        ),
+        (
+            '{"command": "password=json-secret-xyz", "timeout": 60}',
+            {"command": "password=[redacted]", "timeout": 60},
+            ("json-secret-xyz",),
+        ),
+        (
+            '{"env": "API_KEY=json-key-secret-xyz"}',
+            {"env": "API_KEY=[redacted]"},
+            ("json-key-secret-xyz",),
+        ),
+        (
+            (
+                '{"command": "curl -H \'Authorization: Bearer '
+                'json-bearer-secret-xyz\' https://example.com", "timeout": 60}'
+            ),
+            {
+                "command": "curl -H 'Authorization: [redacted]",
+                "timeout": 60,
+            },
+            ("json-bearer-secret-xyz",),
+        ),
+    ]
+    sanitizer = ActivitySanitizer()
+    for raw, expected, leaked_values in cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert json.loads(output) == expected
+            for leaked in leaked_values:
+                assert leaked not in output
+            assert redact_text(output) == output
+
+
+def test_sanitizer_large_adversarial_inputs_complete_quickly() -> None:
+    """Adversarial 200k-char inputs stay linear and complete quickly."""
+    sanitizer = ActivitySanitizer()
+    inputs = [
+        "a." * 100_000,
+        "a.accessToken." * 14285,
+        "self.config.value." * 11111,
+        "A" * 200_000,
+        "-" * 200_000,
+        '\\"' * 100_000,
+        'password="' * 20_000,
+        "Authorization: Bearer abc\n" * 10_000,
+        '{"command": "password=abc", "pad": "' + "P" * 190_000 + '"}',
+    ]
+    started = time.perf_counter()
+    for raw in inputs:
+        assert isinstance(redact_text(raw), str)
+        assert isinstance(sanitizer.tool_summary(raw), str)
+        assert isinstance(sanitizer.tool_arguments(raw), str)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 5.0, f"sanitizer took {elapsed:.2f}s on adversarial inputs"
+    dotted = "a." * 100_000
+    assert redact_text(dotted) == dotted
+
+
+async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Child-sanitized summaries survive a second coordinator defense pass."""
+    monkeypatch.setattr(settings, "deepseek_api_key", "server-deepseek-value-xyz")
+    session_id = str(uuid.uuid4())
+    mapper = HarnessActivityMapper(
+        workspace_path=tmp_path / "data" / "workspaces" / session_id,
+        session_id=session_id,
+        secrets=("child-gateway-secret-xyz",),
+    )
+    raw_summary = (
+        'password="secret\n  two words"\n'
+        '"Authorization": "Basic dXNlcjpwYXNz\n  dGFpbA=="\n'
+        "'Authorization': 'Digest username=\"Mufasa\",\n"
+        '  response="deadbeef"\'\n'
+        "Authorization: Bearer child-gateway-secret-xyz\n"
+        "diagnostic line kept\n"
+        "server-deepseek-value-xyz\n"
+    )
+    payload = _tool_result_payload(
+        message={
+            "role": "tool",
+            "toolCallId": "toolu_pipe",
+            "content": [{"type": "text", "text": raw_summary}],
+            "isError": False,
+        },
+    )
+    lines = mapper.lines_for("session.event", payload)
+    assert len(lines) == 1
+    child_line = lines[0]
+    assert child_line["type"] == "tool_result"
+    child_summary = cast(str, child_line["summary"])
+    assert 'password="[redacted]"' in child_summary
+    assert '"Authorization": "[redacted]"' in child_summary
+    assert "'Authorization': '[redacted]'" in child_summary
+    assert "Authorization: [redacted]" in child_summary
+    assert "diagnostic line kept" in child_summary
+    assert "server-deepseek-value-xyz" in child_summary
+    for leaked in (
+        "secret",
+        "two words",
+        "dXNlcjpwYXNz",
+        "dGFpbA==",
+        "Mufasa",
+        "deadbeef",
+        "child-gateway-secret-xyz",
+    ):
+        assert leaked not in child_summary
+
+    normalized = TurnSupervisor._normalize_activity(  # noqa: SLF001
+        "tool_result",
+        child_line,
+    )
+    assert normalized is not None
+    assert normalized == child_line
+    event = WorkerTurnEngine._parse_line(  # noqa: SLF001
+        json.dumps(normalized),
+    )
+    assert isinstance(event, EngineToolResult)
+    assert event.summary == child_summary
+
+    hub = _RecordingHub()
+    coordinator = TurnCoordinator(
+        hub=cast(SessionHub, hub),
+        workspace_service=WorkspaceService(data_dir=tmp_path / "data"),
+        get_engine=cast(Any, lambda: None),
+        get_session_factory=cast(Any, lambda: None),
+    )
+    turn = ActiveTurn(
+        session_id=session_id,
+        turn_id=str(uuid.uuid4()),
+        prompt="pipeline",
+        state="generating",
+    )
+    sanitizer = coordinator._activity_sanitizer(turn)  # noqa: SLF001
+    await coordinator._handle_activity_event(  # noqa: SLF001
+        turn,
+        event,
+        sanitizer,
+    )
+    assert len(hub.frames) == 1
+    broadcast_session, frame = hub.frames[0]
+    assert broadcast_session == session_id
+    assert frame["type"] == "tool_result"
+    public_summary = cast(str, frame["summary"])
+    assert "diagnostic line kept" in public_summary
+    assert "server-deepseek-value-xyz" not in public_summary
+    for leaked in (
+        "secret",
+        "two words",
+        "dXNlcjpwYXNz",
+        "dGFpbA==",
+        "Mufasa",
+        "deadbeef",
+        "child-gateway-secret-xyz",
+    ):
+        assert leaked not in public_summary
+    assert sanitizer.tool_summary(public_summary) == public_summary
+    assert public_summary == sanitizer.tool_summary(child_summary)
 
 
 def test_redaction_camel_case_and_subscript_credential_names() -> None:
@@ -433,6 +704,11 @@ def test_redaction_camel_case_and_subscript_credential_names() -> None:
             "os.environ['API_KEY']='abc123'",
             "os.environ['API_KEY']='[redacted]'",
         ),
+        (
+            'config["db"]["password"] = "abc123"',
+            'config["db"]["password"] = "[redacted]"',
+        ),
+        ("secrets[password] = 'abc123'", "secrets[password] = '[redacted]'"),
         ("--password=abc123", "--password=[redacted]"),
         ("--api-key=abc123", "--api-key=[redacted]"),
         ("db.password = 'abc123'", "db.password = '[redacted]'"),

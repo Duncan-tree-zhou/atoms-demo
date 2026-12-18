@@ -6,6 +6,7 @@ path-normalization, framing, and truncation rules. Callers supply the secret
 values and absolute path prefixes that are safe to redact in their process.
 """
 
+import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -20,9 +21,6 @@ TRUNCATION_MARKER = "…[truncated]"
 REDACTED = "[redacted]"
 SERVER_ROOT_PREFIX = "/opt/atoms-demo"
 
-_DOUBLE_QUOTED_VALUE = r'"(?:\\.|[^"\\\n])*"'
-_SINGLE_QUOTED_VALUE = r"'(?:\\.|[^'\\\n])*'"
-_QUOTED_VALUE = rf"(?:{_DOUBLE_QUOTED_VALUE}|{_SINGLE_QUOTED_VALUE})"
 # Folded continuation uses either a real newline or an escaped JSON newline.
 _FOLDED_LINE_BREAK = r"(?:\n|\\n)"
 _BEARER_RE = re.compile(
@@ -32,30 +30,6 @@ _BEARER_RE = re.compile(
 _API_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}"
     rf"(?:{_FOLDED_LINE_BREAK}[ \t]+[A-Za-z0-9_-]+)*",
-)
-_CREDENTIAL_KEY = (
-    r"(?:[A-Za-z0-9_-]+[_-]KEY|"
-    r"(?:[A-Za-z0-9_-]+[_-])?"
-    r"(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|PASS|PWD)|"
-    r"(?-i:[a-z][a-z0-9]*(?:Token|Key|Secret|Password|Passwd|Pwd)))"
-)
-_UNQUOTED_VALUE_CHUNK = r"(?:[^\s,;}\]\\]|\\(?!n[ \t]+))+"
-_FOLDED_UNQUOTED_VALUE = (
-    rf"{_UNQUOTED_VALUE_CHUNK}"
-    rf"(?:{_FOLDED_LINE_BREAK}[ \t]+{_UNQUOTED_VALUE_CHUNK})*"
-)
-_CREDENTIAL_VALUE = rf"(?:{_QUOTED_VALUE}|\[redacted\]|{_FOLDED_UNQUOTED_VALUE})"
-_CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(?P<flag>--?)?(?P<keyquote>["']?)"""
-    rf"""(?P<key>{_CREDENTIAL_KEY})"""
-    r"""(?P=keyquote)(?![A-Za-z0-9_-])(?P<sep>\s*[:=]\s*)"""
-    rf"""(?P<value>{_CREDENTIAL_VALUE})""",
-)
-_SUBSCRIPT_CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])(?P<prefix>[A-Za-z_][A-Za-z0-9_.]*[ \t]*\[[ \t]*)"""
-    rf"""(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY})(?P=keyquote)"""
-    r"""(?P<close>[ \t]*\][ \t]*)(?P<sep>\s*[:=]\s*)"""
-    rf"""(?P<value>{_CREDENTIAL_VALUE})""",
 )
 _AUTH_KEY_RE = re.compile(
     r"""(?i)(?<![A-Za-z0-9_-])"""
@@ -67,6 +41,23 @@ _JSON_LITERAL_RE = re.compile(
     r"(?:null|true|false|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"(?![A-Za-z0-9_])",
 )
+_CREDENTIAL_SUFFIXES = (
+    "token",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+)
+_CAMEL_CASE_SUFFIXES = ("Token", "Key", "Secret", "Password", "Passwd", "Pwd")
+_KEY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
+)
+_KEY_PREV_CHARS = _KEY_CHARS | frozenset(".")
+_MAX_KEY_LENGTH = 128
+_MAX_SUBSCRIPT_DEPTH = 8
 _NON_TEXT_BLOCK_TYPES = frozenset(
     {"reasoning", "tool", "tool_use", "tool-call", "tool_call"},
 )
@@ -159,18 +150,8 @@ def is_non_text_stream_entry(value: dict[str, object]) -> bool:
     return isinstance(entry_type, str) and entry_type.lower() in _NON_TEXT_CHUNK_TYPES
 
 
-def _replacement_for_value(value: str) -> str:
-    """Return REDACTED preserving the original quote style, or unchanged."""
-    if value in (f'"{REDACTED}"', f"'{REDACTED}'", REDACTED):
-        return value
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        quote = value[0]
-        return f"{quote}{REDACTED}{quote}"
-    return REDACTED
-
-
 def _consume_quoted(text: str, start: int) -> int | None:
-    """Return the end index of a quoted string starting at ``start``."""
+    """Return the end index of a quoted string, allowing real newlines."""
     quote = text[start]
     index = start + 1
     while index < len(text):
@@ -180,8 +161,6 @@ def _consume_quoted(text: str, start: int) -> int | None:
             continue
         if char == quote:
             return index + 1
-        if char == "\n":
-            return None
         index += 1
     return None
 
@@ -256,19 +235,19 @@ def _parse_quoted_key_json_value(
     first = text[start]
     if first in "{[":
         end = _consume_json_container(text, start)
-        if end is not None:
-            return end, f'"{REDACTED}"'
+        return (end, f'"{REDACTED}"') if end is not None else None
     literal = _JSON_LITERAL_RE.match(text, start)
     if literal is not None:
         return literal.end(), f'"{REDACTED}"'
     if first in ",}]":
         return None
+    if first in {'"', "'"}:
+        end = _consume_header_line(text, start)
+        return (end, f"{first}{REDACTED}{first}") if end > start else None
     end = start
     while end < len(text) and text[end] not in ",}]\n":
         end += 1
-    if end > start and text[start:end].strip():
-        return end, REDACTED
-    return None
+    return (end, REDACTED) if end > start and text[start:end].strip() else None
 
 
 def _parse_bare_authorization_value(
@@ -276,6 +255,8 @@ def _parse_bare_authorization_value(
     start: int,
 ) -> tuple[int, str] | None:
     """Parse a bare Authorization value line plus folded continuation lines."""
+    if text.startswith(REDACTED, start):
+        return start + len(REDACTED), REDACTED
     end = _consume_header_line(text, start)
     if end <= start:
         return None
@@ -334,32 +315,391 @@ def _redact_authorizations(text: str) -> str:
         search_pos = value_end
 
 
-def _replace_credential(match: re.Match[str]) -> str:
-    """Redact one credential assignment value while keeping the key."""
-    flag = match.group("flag") or ""
-    keyquote = match.group("keyquote")
-    key = match.group("key")
-    separator = match.group("sep")
-    value = match.group("value")
-    if value in {REDACTED, f'"{REDACTED}"', f"'{REDACTED}'"}:
-        return match.group(0)
-    return f"{flag}{keyquote}{key}{keyquote}{separator}{_replacement_for_value(value)}"
+def _is_authorization_key(name: str) -> bool:
+    """Return whether a key name is an Authorization header name."""
+    return name.lower() in {"authorization", "proxy-authorization"}
 
 
-def _replace_subscript_credential(match: re.Match[str]) -> str:
-    """Redact a subscript credential assignment, preserving the assignment."""
-    value = match.group("value")
-    if value in {REDACTED, f'"{REDACTED}"', f"'{REDACTED}'"}:
-        return match.group(0)
-    return (
-        f"{match.group('prefix')}{match.group('keyquote')}{match.group('key')}"
-        f"{match.group('keyquote')}{match.group('close')}{match.group('sep')}"
-        f"{_replacement_for_value(value)}"
-    )
+def _is_credential_key(name: str) -> bool:
+    """Return whether a key name matches the credential-assignment patterns."""
+    if not name:
+        return False
+    lowered = name.lower()
+    if lowered.endswith(("_key", "-key")):
+        return True
+    for suffix in _CREDENTIAL_SUFFIXES:
+        if lowered == suffix:
+            return True
+        if lowered.endswith(("_" + suffix, "-" + suffix)):
+            return True
+    for suffix in _CAMEL_CASE_SUFFIXES:
+        if not name.endswith(suffix):
+            continue
+        prefix = name[: -len(suffix)]
+        if prefix and prefix[0].islower() and all(ch.isalnum() for ch in prefix):
+            return True
+    return False
 
 
-def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
-    """Redact known secrets and credential/token patterns from text."""
+def _is_credential_key_like(name: str) -> bool:
+    """Return whether a key name (or its dotted tail) is a credential key."""
+    if _is_credential_key(name):
+        return True
+    if "." in name:
+        return _is_credential_key(name.rsplit(".", 1)[-1])
+    return False
+
+
+def _is_sensitive_json_key(name: str) -> bool:
+    """Return whether a JSON object key holds an Authorization/credential."""
+    return _is_authorization_key(name) or _is_credential_key_like(name)
+
+
+def _consume_short_quoted(text: str, start: int, limit: int) -> int | None:
+    """Return the end of a short single-line quoted key within ``limit``."""
+    end = _consume_quoted(text, start)
+    if end is None or end - start - 2 > limit:
+        return None
+    return end
+
+
+def _skip_space(text: str, start: int) -> int:
+    """Return the first index at/after ``start`` that is not whitespace."""
+    pos = start
+    length = len(text)
+    while pos < length and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _skip_horizontal_space(text: str, start: int) -> int:
+    """Return the first index that is not space or tab."""
+    pos = start
+    length = len(text)
+    while pos < length and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _parse_key_chain(text: str, start: int) -> tuple[int, str] | None:
+    """Parse a dotted key chain and return its end and last segment."""
+    if start >= len(text) or text[start] not in _KEY_CHARS or text[start] in ".-":
+        return None
+    pos = start
+    length = len(text)
+    while pos < length and (text[pos] in _KEY_CHARS or text[pos] == "."):
+        pos += 1
+    chain = text[start:pos].rstrip(".")
+    if not chain:
+        return None
+    last = chain.rsplit(".", 1)[-1]
+    return pos, last
+
+
+def _parse_subscript_key(text: str, start: int) -> tuple[int, str] | None:
+    """Parse one ``["key"]``/``[key]`` subscript body, returning end and key."""
+    pos = _skip_horizontal_space(text, start)
+    if pos >= len(text):
+        return None
+    if text[pos] in {'"', "'"}:
+        end = _consume_short_quoted(text, pos, 256)
+        if end is None:
+            return None
+        key = text[pos + 1 : end - 1]
+        pos = end
+    else:
+        seg_start = pos
+        while pos < len(text) and text[pos] in _KEY_CHARS:
+            pos += 1
+        if pos == seg_start or pos - seg_start > _MAX_KEY_LENGTH:
+            return None
+        key = text[seg_start:pos]
+    pos = _skip_horizontal_space(text, pos)
+    if pos >= len(text) or text[pos] != "]":
+        return None
+    return pos + 1, key
+
+
+def _consume_subscripts(text: str, start: int) -> tuple[int, str] | None:
+    """Parse one or more ``["key"]``/``[key]`` subscripts after a chain."""
+    pos = start
+    last = ""
+    depth = 0
+    while pos < len(text) and text[pos] == "[":
+        depth += 1
+        if depth > _MAX_SUBSCRIPT_DEPTH:
+            return None
+        parsed = _parse_subscript_key(text, pos + 1)
+        if parsed is None:
+            return None
+        pos, last = parsed
+        pos = _skip_horizontal_space(text, pos)
+    if not last:
+        return None
+    return pos, last
+
+
+def _consume_unquoted_chunk(text: str, start: int) -> int:
+    """Consume one unquoted credential-value chunk stopping at delimiters."""
+    pos = start
+    length = len(text)
+    while pos < length:
+        char = text[pos]
+        if char in " \t\r\n,;}]\"'":
+            break
+        if (
+            char == "\\"
+            and pos + 2 < length
+            and text[pos + 1] == "n"
+            and text[pos + 2] in " \t"
+        ):
+            break
+        pos += 1
+    return pos
+
+
+def _consume_folded_unquoted_value(text: str, start: int) -> int:
+    """Consume an unquoted credential value plus indented wrapped lines."""
+    pos = _consume_unquoted_chunk(text, start)
+    if pos == start:
+        return start
+    length = len(text)
+    while pos < length:
+        if text[pos] == "\n":
+            continuation_start = pos + 1
+        elif text[pos : pos + 2] == "\\n":
+            continuation_start = pos + 2
+        else:
+            break
+        if continuation_start >= length or text[continuation_start] not in " \t":
+            break
+        token_start = _skip_horizontal_space(text, continuation_start)
+        token_end = _consume_unquoted_chunk(text, token_start)
+        if token_end <= token_start:
+            break
+        pos = token_end
+    return pos
+
+
+def _parse_credential_value(text: str, start: int) -> tuple[int, str] | None:
+    """Parse a credential value, preserving quoted/multiline values."""
+    if start >= len(text):
+        return None
+    if text.startswith(REDACTED, start):
+        return start + len(REDACTED), REDACTED
+    first = text[start]
+    if first in {'"', "'"}:
+        end = _consume_quoted(text, start)
+        if end is None:
+            end = _consume_header_line(text, start)
+        return end, f"{first}{REDACTED}{first}"
+    end = _consume_folded_unquoted_value(text, start)
+    if end <= start:
+        return None
+    return end, REDACTED
+
+
+def _parse_assignment_value(
+    text: str,
+    start: int,
+) -> tuple[int, int, str] | None:
+    """Parse separator whitespace plus a credential value after a key."""
+    pos = _skip_space(text, start)
+    if pos >= len(text) or text[pos] not in ":=":
+        return None
+    value_start = _skip_space(text, pos + 1)
+    parsed = _parse_credential_value(text, value_start)
+    if parsed is None:
+        return None
+    value_end, value_replacement = parsed
+    return value_end, value_start, value_replacement
+
+
+def _try_quoted_key_assignment(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Try to redact a ``"key": value``/``'key': value`` assignment."""
+    end = _consume_quoted(text, start)
+    if end is None:
+        return None
+    inner = text[start + 1 : end - 1]
+    if len(inner) > _MAX_KEY_LENGTH or not _is_credential_key_like(inner):
+        return None
+    parsed = _parse_assignment_value(text, end)
+    if parsed is None:
+        return None
+    value_end, value_start, value_replacement = parsed
+    return value_end, f"{text[start:value_start]}{value_replacement}"
+
+
+def _try_bare_key_assignment(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Try to redact an unquoted key/flag/dotted/subscript assignment."""
+    pos = start
+    if text.startswith("--", pos):
+        pos += 2
+    elif text.startswith("-", pos):
+        pos += 1
+    chain = _parse_key_chain(text, pos)
+    if chain is None:
+        return None
+    chain_end, last_segment = chain
+    pos = _skip_horizontal_space(text, chain_end)
+    if pos < len(text) and text[pos] == "[":
+        subscript = _consume_subscripts(text, pos)
+        if subscript is None:
+            return None
+        pos, key_name = subscript
+        if not _is_credential_key_like(key_name):
+            return None
+    else:
+        pos = chain_end
+        if not _is_credential_key_like(last_segment):
+            return None
+    parsed = _parse_assignment_value(text, pos)
+    if parsed is None:
+        return None
+    value_end, value_start, value_replacement = parsed
+    return value_end, f"{text[start:value_start]}{value_replacement}"
+
+
+def _redact_credential_assignments(text: str) -> str:
+    """Linear scan that redacts credential assignments with multiline values."""
+    pieces: list[str] = []
+    cursor = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        parsed: tuple[int, str] | None = None
+        if char in {'"', "'"}:
+            if index == 0 or (
+                text[index - 1] not in _KEY_PREV_CHARS
+                and text[index - 1] not in {'"', "'", "\\"}
+            ):
+                parsed = _try_quoted_key_assignment(text, index)
+        elif char in _KEY_CHARS and (
+            index == 0 or text[index - 1] not in _KEY_PREV_CHARS
+        ):
+            parsed = _try_bare_key_assignment(text, index)
+        if parsed is not None:
+            end, replacement = parsed
+            if end > index:
+                pieces.append(text[cursor:index])
+                pieces.append(replacement)
+                cursor = end
+                index = end
+                continue
+        index += 1
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _json_value_end(text: str, start: int) -> int | None:
+    """Return the end index of one JSON value token/container from ``start``."""
+    if start >= len(text):
+        return None
+    char = text[start]
+    if char == '"':
+        return _consume_quoted(text, start)
+    if char in "{[":
+        return _consume_json_container(text, start)
+    end = start
+    while end < len(text) and text[end] not in ",}] \t\r\n":
+        end += 1
+    return end if end > start else None
+
+
+def _skip_json_whitespace(text: str, start: int) -> int:
+    """Return the first non-JSON-whitespace index at/after ``start``."""
+    pos = start
+    length = len(text)
+    while pos < length and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _json_sensitive_value_span(
+    text: str,
+    after_colon: int,
+) -> tuple[int, int] | None:
+    """Return the start/end span of a JSON value after a sensitive key."""
+    value_start = _skip_json_whitespace(text, after_colon)
+    value_end = _json_value_end(text, value_start)
+    if value_end is None:
+        return None
+    return value_start, value_end
+
+
+def _redact_json_string_value(
+    token: str,
+    secrets: Sequence[str],
+) -> str | None:
+    """Redact one decoded JSON string value, returning None if unchanged."""
+    try:
+        decoded = json.loads(token)
+    except ValueError:
+        return None
+    if not isinstance(decoded, str):
+        return None
+    redacted_value = _redact_plain_text(decoded, secrets)
+    if redacted_value == decoded:
+        return None
+    return json.dumps(redacted_value, ensure_ascii=False)
+
+
+def _redact_json_document(text: str, secrets: Sequence[str]) -> str | None:
+    """Redact credential keys/values inside valid JSON, preserving formatting."""
+    try:
+        json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    pieces: list[str] = []
+    cursor = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != '"':
+            index += 1
+            continue
+        end = _consume_quoted(text, index)
+        if end is None:
+            return None
+        probe = _skip_json_whitespace(text, end)
+        token = text[index:end]
+        if probe < length and text[probe] == ":":
+            try:
+                decoded_key = json.loads(token)
+            except ValueError:
+                return None
+            if isinstance(decoded_key, str) and _is_sensitive_json_key(
+                decoded_key,
+            ):
+                span = _json_sensitive_value_span(text, probe + 1)
+                if span is not None:
+                    value_start, value_end = span
+                    pieces.append(text[cursor:value_start])
+                    pieces.append(f'"{REDACTED}"')
+                    cursor = value_end
+                    index = value_end
+                    continue
+            index = end
+            continue
+        replacement = _redact_json_string_value(token, secrets)
+        if replacement is not None:
+            pieces.append(text[cursor:index])
+            pieces.append(replacement)
+            cursor = end
+        index = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _redact_plain_text(text: str, secrets: Sequence[str]) -> str:
+    """Redact non-JSON text with literal secrets and line-aware scanners."""
     result = text
     for secret in secrets:
         if secret:
@@ -367,11 +707,17 @@ def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     result = _redact_authorizations(result)
     result = _BEARER_RE.sub(f"Bearer {REDACTED}", result)
     result = _API_KEY_RE.sub(REDACTED, result)
-    result = _SUBSCRIPT_CREDENTIAL_ASSIGNMENT_RE.sub(
-        _replace_subscript_credential,
-        result,
-    )
-    return _CREDENTIAL_ASSIGNMENT_RE.sub(_replace_credential, result)
+    return _redact_credential_assignments(result)
+
+
+def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
+    """Redact known secrets and credential/token patterns from text."""
+    stripped = text.lstrip()
+    if stripped and stripped[0] in '{["':
+        redacted_json = _redact_json_document(text, secrets)
+        if redacted_json is not None:
+            return redacted_json
+    return _redact_plain_text(text, secrets)
 
 
 def normalize_paths(
