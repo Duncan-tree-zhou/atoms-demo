@@ -77,7 +77,8 @@ services:
       dockerfile: ./Dockerfile
     image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}-prod
     # Root supervisor with only the capabilities needed to chown a session
-    # workspace to a per-session uid and drop privileges in the child process.
+    # workspace to a per-session uid, drop privileges in the child process, and
+    # kill a cancelled/timed-out child process group (CAP_KILL approved by PO).
     user: "0:0"
     cap_drop:
       - ALL
@@ -85,6 +86,7 @@ services:
       - SETUID
       - SETGID
       - CHOWN
+      - KILL
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped

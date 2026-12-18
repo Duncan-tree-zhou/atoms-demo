@@ -450,6 +450,7 @@ def _run_child(config: ChildConfig) -> int:
         for text in extract_delta_texts(notification.method, notification.payload):
             emit_line({"type": "delta", "text": text})
 
+    final_line: dict[str, object]
     try:
         harness = DeepSeekHarness(
             dsh_home=str(dsh_home),
@@ -469,25 +470,27 @@ def _run_child(config: ChildConfig) -> int:
         )
         done_event.set()
         if cancel_event.is_set():
-            emit_line({"type": "result", "outcome": "cancelled"})
+            final_line = {"type": "result", "outcome": "cancelled"}
         else:
-            emit_line(
-                result_from_run(
-                    result.final_response,
-                    result.finish_reason,
-                    result.events,
-                    secrets=secrets,
-                ),
+            final_line = result_from_run(
+                result.final_response,
+                result.finish_reason,
+                result.events,
+                secrets=secrets,
             )
     except BaseException as exc:
         done_event.set()
         if cancel_event.is_set():
-            emit_line({"type": "result", "outcome": "cancelled"})
+            final_line = {"type": "result", "outcome": "cancelled"}
         else:
-            emit_line(result_from_exception(exc, secrets=secrets))
+            final_line = result_from_exception(exc, secrets=secrets)
     finally:
         done_event.set()
         closer.close()
+    # Close the Harness runtime before emitting the terminal line so the child
+    # exits immediately after result handoff and the supervisor never has to
+    # retain active tracking on normal completion.
+    emit_line(final_line)
     return 0
 
 

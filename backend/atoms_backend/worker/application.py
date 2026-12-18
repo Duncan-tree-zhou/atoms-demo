@@ -1,7 +1,8 @@
 """Internal HTTP API for the generation worker service."""
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import StreamingResponse
@@ -112,6 +113,14 @@ async def cancel_worker_turn(
     return {"cancelled": cancelled}
 
 
+@asynccontextmanager
+async def worker_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Shut down and reap all active child process groups on worker exit."""
+    yield
+    supervisor: TurnSupervisor = app.state.supervisor
+    await supervisor.shutdown()
+
+
 def get_app() -> FastAPI:
     """Build the private worker FastAPI application."""
     app = FastAPI(
@@ -120,6 +129,7 @@ def get_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=worker_lifespan,
     )
     register_exception_handlers(app)
     workspace_service = WorkspaceService()

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -13,6 +14,7 @@ from pytest import MonkeyPatch
 
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
+from atoms_backend.worker import supervisor as supervisor_module
 from atoms_backend.worker.application import get_app as get_worker_app
 from atoms_backend.worker.supervisor import TurnSupervisor, WorkerTurnError
 
@@ -286,6 +288,11 @@ async def test_supervisor_retains_tracking_until_alive_child_exits(
         "kill",
         _denied,
     )
+    monkeypatch.setattr(
+        supervisor_module.os,
+        "killpg",
+        _denied,
+    )
     frames = [
         frame
         async for frame in await supervisor.start_turn(
@@ -309,6 +316,82 @@ async def test_supervisor_retains_tracking_until_alive_child_exits(
         await asyncio.sleep(0.02)
     assert supervisor.active_count() == 0
     assert not supervisor.is_session_active(str(session_id))
+
+
+async def test_supervisor_kills_process_group_for_cancelled_child(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Cancel/timeout tears down the whole child process group."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    turn_id = str(uuid.uuid4())
+
+    stream = await supervisor.start_turn(
+        str(session_id),
+        turn_id,
+        "fake-group",
+    )
+    iterator = stream.__aiter__()
+    first = await iterator.__anext__()
+    assert first == {"type": "delta", "text": "fake-group "}
+    pid_file = workspace / "grandchild.pid"
+    for _ in range(100):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(0.01)
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+
+    assert await supervisor.cancel(turn_id) is True
+    rest = [frame async for frame in iterator]
+    assert rest[-1] == {"type": "result", "outcome": "cancelled"}
+
+    gone = False
+    for _ in range(150):
+        if supervisor.active_count() == 0:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                gone = True
+                break
+        await asyncio.sleep(0.02)
+    assert gone, "grandchild process survived process-group cleanup"
+    assert supervisor.active_count() == 0
+    assert not supervisor.is_session_active(str(session_id))
+
+
+async def test_supervisor_shutdown_reaps_active_children(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Worker shutdown terminates active children and releases tracking."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(
+        service,
+        exit_grace_seconds=0.5,
+        kill_grace_seconds=0.5,
+    )
+    turn_id = str(uuid.uuid4())
+    stream = await supervisor.start_turn(
+        str(session_id),
+        turn_id,
+        "fake-hang",
+    )
+    iterator = stream.__aiter__()
+    first = await iterator.__anext__()
+    assert first == {"type": "delta", "text": "fake-hang "}
+    assert supervisor.active_count() == 1
+
+    await supervisor.shutdown()
+    assert supervisor.active_count() == 0
+    assert not supervisor.is_session_active(str(session_id))
+    rest = [frame async for frame in iterator]
+    assert rest[-1]["outcome"] == "cancelled"
 
 
 async def test_worker_http_api_auth_streaming_and_errors(  # noqa: PLR0915

@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import signal
 import sys
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -29,6 +31,19 @@ from atoms_backend.worker.isolation import (
 
 logger = logging.getLogger(__name__)
 
+
+def _signal_process_group(
+    process: asyncio.subprocess.Process,
+    sig: signal.Signals,
+) -> bool:
+    """Signal the child's dedicated process group when permitted."""
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
 _CHILD_BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
     "from atoms_backend.worker.harness_child import main; main()"
@@ -53,8 +68,10 @@ class ActiveWorkerTurn:
     turn_id: str
     process: asyncio.subprocess.Process
     cancel_requested: bool = False
+    retained: bool = False
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stderr_task: asyncio.Task[None] | None = None
+    cancel_task: asyncio.Task[None] | None = None
 
 
 def default_child_command() -> list[str]:
@@ -85,6 +102,7 @@ class TurnSupervisor:
         turn_timeout_seconds: float | None = None,
         exit_grace_seconds: float = 3.0,
         kill_grace_seconds: float = 2.0,
+        cancel_grace_seconds: float = 5.0,
     ) -> None:
         self._workspace_service = workspace_service
         self._child_command = child_command or default_child_command()
@@ -92,10 +110,11 @@ class TurnSupervisor:
         self._turn_timeout_seconds = turn_timeout_seconds
         self._exit_grace_seconds = exit_grace_seconds
         self._kill_grace_seconds = kill_grace_seconds
+        self._cancel_grace_seconds = cancel_grace_seconds
         self._lock = asyncio.Lock()
         self._active: dict[str, ActiveWorkerTurn] = {}
         self._session_active: dict[str, str] = {}
-        self._retained_tasks: set[asyncio.Task[None]] = set()
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
     def _max_turns(self) -> int:
         """Return the configured worker-side concurrency cap."""
@@ -198,6 +217,9 @@ class TurnSupervisor:
             "cwd": str(self._workspace_service.workspaces_root()),
             "env": env,
             "limit": 8 * 1024 * 1024,
+            # Own process group so cancel/timeout can kill the child and any
+            # Harness/tool descendants together (CAP_KILL is granted per PO).
+            "start_new_session": True,
         }
         if privileges.user is not None:
             spawn_kwargs["user"] = privileges.user
@@ -271,12 +293,27 @@ class TurnSupervisor:
             stdin.write(payload)
             await stdin.drain()
 
+    async def _watch_child_exit(self, active: ActiveWorkerTurn) -> None:
+        """Kill residual group members and release tracking once leader exits.
+
+        ``Process.wait()`` only completes after all inherited pipe handles
+        close, which a descendant can hold open; polling ``returncode``
+        detects leader exit independently of pipe lifetime.
+        """
+        while active.process.returncode is None:
+            await asyncio.sleep(0.02)
+        _signal_process_group(active.process, signal.SIGKILL)
+        await self._unregister_active(active)
+
     async def _stream_turn(
         self,
         active: ActiveWorkerTurn,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read child output and emit normalized protocol frames."""
         terminal_emitted = False
+        exit_watcher = asyncio.create_task(self._watch_child_exit(active))
+        self._background_tasks.add(exit_watcher)
+        exit_watcher.add_done_callback(self._background_tasks.discard)
         try:
             async with asyncio.timeout(self._timeout()):
                 async for frame in self._iter_child_frames(active):
@@ -397,12 +434,17 @@ class TurnSupervisor:
         }
 
     async def cancel(self, turn_id: str) -> bool:
-        """Request cooperative cancellation of an active worker turn."""
+        """Request cooperative cancellation with a timed group-kill escalation."""
         async with self._lock:
             active = self._active.get(turn_id)
             if active is None:
                 return False
             active.cancel_requested = True
+            if active.cancel_task is None or active.cancel_task.done():
+                task = asyncio.create_task(self._escalate_cancel(active))
+                active.cancel_task = task
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
         try:
             await self._write_stdin(active, {"type": "cancel"})
         except OSError:
@@ -411,39 +453,90 @@ class TurnSupervisor:
                     active.process.stdin.close()
         return True
 
-    async def _wait_process(self, process: asyncio.subprocess.Process) -> bool:
-        """Wait briefly for the child process to exit; return whether it exited."""
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                process.wait(),
-                timeout=self._exit_grace_seconds,
+    async def _escalate_cancel(self, active: ActiveWorkerTurn) -> None:
+        """Kill the child process group if cooperative cancel exceeds grace."""
+        try:
+            await asyncio.sleep(self._cancel_grace_seconds)
+        except asyncio.CancelledError:
+            return
+        if active.process.returncode is not None:
+            return
+        logger.warning(
+            "Harness child pid %s ignored cooperative cancel for %.1fs; "
+            "terminating process group",
+            active.process.pid,
+            self._cancel_grace_seconds,
+        )
+        exited = await self._terminate_process(active)
+        if not exited:
+            self._retain_alive_child(active)
+
+    async def shutdown(self) -> None:
+        """Terminate all active child process groups and wait/reap cleanly."""
+        async with self._lock:
+            active_turns = list(self._active.values())
+            for turn in active_turns:
+                turn.cancel_requested = True
+                if turn.cancel_task is not None and not turn.cancel_task.done():
+                    turn.cancel_task.cancel()
+        if active_turns:
+            await asyncio.gather(
+                *(self._terminate_process(turn) for turn in active_turns),
+                return_exceptions=True,
             )
+        for turn in active_turns:
+            exited = turn.process.returncode is not None
+            if exited:
+                _signal_process_group(turn.process, signal.SIGKILL)
+                await self._unregister_active(turn)
+            else:
+                self._retain_alive_child(turn)
+            if turn.process.stdin is not None and not turn.process.stdin.is_closing():
+                with contextlib.suppress(Exception):
+                    turn.process.stdin.close()
+            if turn.stderr_task is not None:
+                turn.stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await turn.stderr_task
+
+    @staticmethod
+    async def _wait_returncode(
+        process: asyncio.subprocess.Process,
+        timeout: float,
+    ) -> bool:
+        """Poll returncode up to timeout, independent of inherited pipes."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while process.returncode is None and loop.time() < deadline:
+            await asyncio.sleep(0.02)
         return process.returncode is not None
 
+    async def _wait_process(self, process: asyncio.subprocess.Process) -> bool:
+        """Wait briefly for the child process to exit; return whether it exited."""
+        return await self._wait_returncode(process, self._exit_grace_seconds)
+
     async def _terminate_process(self, active: ActiveWorkerTurn) -> bool:
-        """Try to stop the child process; return whether it actually exited."""
+        """Stop the child's process group; return whether it actually exited."""
         process = active.process
         if process.stdin is not None and not process.stdin.is_closing():
             with contextlib.suppress(Exception):
                 process.stdin.close()
         if process.returncode is not None:
+            _signal_process_group(process, signal.SIGKILL)
             return True
+        _signal_process_group(process, signal.SIGTERM)
         with contextlib.suppress(ProcessLookupError, PermissionError):
             process.terminate()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                process.wait(),
-                timeout=self._exit_grace_seconds,
-            )
+        if await self._wait_returncode(process, self._exit_grace_seconds):
+            _signal_process_group(process, signal.SIGKILL)
             return True
+        _signal_process_group(process, signal.SIGKILL)
         with contextlib.suppress(ProcessLookupError, PermissionError):
             process.kill()
-        with contextlib.suppress(TimeoutError, ProcessLookupError):
-            await asyncio.wait_for(
-                process.wait(),
-                timeout=self._kill_grace_seconds,
-            )
-        return process.returncode is not None
+        if await self._wait_returncode(process, self._kill_grace_seconds):
+            _signal_process_group(process, signal.SIGKILL)
+            return True
+        return False
 
     async def _unregister_active(self, active: ActiveWorkerTurn) -> None:
         """Remove active/session tracking for a finished child."""
@@ -454,13 +547,10 @@ class TurnSupervisor:
 
     async def _reap_retained_turn(self, active: ActiveWorkerTurn) -> None:
         """Wait for a retained child to exit, then release its tracking."""
-        try:
-            await active.process.wait()
-        except asyncio.CancelledError:
-            raise
-        finally:
-            if active.process.returncode is not None:
-                await self._unregister_active(active)
+        while active.process.returncode is None:
+            await asyncio.sleep(0.02)
+        _signal_process_group(active.process, signal.SIGKILL)
+        await self._unregister_active(active)
         logger.warning(
             "Retained Harness child pid %s exited",
             active.process.pid,
@@ -468,29 +558,65 @@ class TurnSupervisor:
 
     def _retain_alive_child(self, active: ActiveWorkerTurn) -> None:
         """Keep tracking an alive child until a reaper observes its exit."""
+        if active.retained:
+            return
+        active.retained = True
         logger.error(
             "Harness child pid %s did not exit after cancel/cleanup; "
             "retaining active tracking so another turn cannot overlap",
             active.process.pid,
         )
         task = asyncio.create_task(self._reap_retained_turn(active))
-        self._retained_tasks.add(task)
-        task.add_done_callback(self._retained_tasks.discard)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _complete_cancelled_cleanup(self, active: ActiveWorkerTurn) -> None:
+        """Detached cancellation cleanup: terminate or retain, then release."""
+        for _ in range(3):
+            if active.process.returncode is not None:
+                break
+            try:
+                await self._terminate_process(active)
+                break
+            except asyncio.CancelledError:
+                continue
+        if active.process.returncode is not None:
+            _signal_process_group(active.process, signal.SIGKILL)
+            await self._unregister_active(active)
+        else:
+            self._retain_alive_child(active)
 
     async def _cleanup(
         self,
         active: ActiveWorkerTurn,
         terminal_emitted: bool,
     ) -> None:
-        """Remove active state and reap the child process."""
-        exited = active.process.returncode is not None
+        """Remove active state and reap the child process group."""
+        cancelled = False
         try:
             if not terminal_emitted:
                 active.cancel_requested = True
-                exited = await self._terminate_process(active)
-            else:
-                exited = await self._wait_process(active.process)
+                await self._terminate_process(active)
+            elif not await self._wait_process(active.process):
+                await self._terminate_process(active)
+        except asyncio.CancelledError:
+            cancelled = True
+            # A disconnecting HTTP client may cancel the response generator
+            # after the terminal result was already produced. Starlette/anyio
+            # cancellation is level-triggered, so finish termination/reaping in
+            # a detached task and keep tracking until the exit is observed.
+            task = asyncio.create_task(self._complete_cancelled_cleanup(active))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
         finally:
+            if (
+                active.cancel_task is not None
+                and not active.cancel_task.done()
+                and active.cancel_task is not asyncio.current_task()
+            ):
+                active.cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await active.cancel_task
             if (
                 active.process.stdin is not None
                 and not active.process.stdin.is_closing()
@@ -501,10 +627,17 @@ class TurnSupervisor:
                 active.stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await active.stderr_task
-            if exited:
-                await self._unregister_active(active)
-            else:
-                self._retain_alive_child(active)
+            if not cancelled:
+                exited = active.process.returncode is not None
+                if exited:
+                    # Clean any lingering Harness/tool descendants in the
+                    # child's dedicated process group before releasing.
+                    _signal_process_group(active.process, signal.SIGKILL)
+                    await self._unregister_active(active)
+                else:
+                    self._retain_alive_child(active)
+        if cancelled:
+            raise asyncio.CancelledError
 
     def active_count(self) -> int:
         """Return the number of active worker turns."""

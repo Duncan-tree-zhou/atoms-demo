@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,6 +14,72 @@ def emit(line: dict[str, Any]) -> None:
     """Write one protocol line to stdout."""
     sys.stdout.write(json.dumps(line, separators=(",", ":")) + "\n")
     sys.stdout.flush()
+
+
+def _wait_for_cancel() -> None:
+    """Block on stdin until a cancel command or EOF arrives."""
+    for raw_line in sys.stdin:
+        if not raw_line.strip():
+            continue
+        try:
+            command = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(command, dict) and command.get("type") == "cancel":
+            return
+
+
+def _run_cancel_script() -> None:
+    """Emit working delta, wait for cancel, then report cancelled."""
+    emit({"type": "delta", "text": "fake-working "})
+    _wait_for_cancel()
+    emit({"type": "delta", "text": "fake-cancelling "})
+    emit({"type": "result", "outcome": "cancelled"})
+
+
+def _run_group_script(workspace: Path) -> None:
+    """Spawn a grandchild sleeper in the same process group, then wait."""
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    (workspace / "grandchild.pid").write_text(str(sleeper.pid), encoding="utf-8")
+    emit({"type": "delta", "text": "fake-group "})
+    _wait_for_cancel()
+
+
+def _run_prompt(workspace: Path, prompt: str) -> None:
+    """Run the scripted behavior selected by the prompt."""
+    if "fake-cancel" in prompt:
+        _run_cancel_script()
+    elif "fake-error" in prompt:
+        emit({"type": "delta", "text": "fake-err "})
+        emit(
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "model_error",
+                "message": "Fake worker model error",
+            },
+        )
+    elif "fake-hang" in prompt:
+        emit({"type": "delta", "text": "fake-hang "})
+        time.sleep(30)
+    elif "fake-stubborn" in prompt:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        emit({"type": "delta", "text": "fake-stubborn "})
+        time.sleep(0.8)
+    elif "fake-group" in prompt:
+        _run_group_script(workspace)
+    else:
+        emit({"type": "delta", "text": "fake-"})
+        emit({"type": "delta", "text": prompt})
+        emit(
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": f"Fake final: {prompt}",
+            },
+        )
 
 
 def main() -> None:
@@ -31,58 +98,7 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
-    prompt = start.get("prompt", "")
-    if "fake-cancel" in prompt:
-        emit({"type": "delta", "text": "fake-working "})
-        for raw_line in sys.stdin:
-            if not raw_line.strip():
-                continue
-            try:
-                command = json.loads(raw_line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(command, dict) and command.get("type") == "cancel":
-                emit({"type": "delta", "text": "fake-cancelling "})
-                emit({"type": "result", "outcome": "cancelled"})
-                return
-        emit(
-            {
-                "type": "result",
-                "outcome": "error",
-                "code": "internal_error",
-                "message": "stdin closed",
-            },
-        )
-        return
-    if "fake-error" in prompt:
-        emit({"type": "delta", "text": "fake-err "})
-        emit(
-            {
-                "type": "result",
-                "outcome": "error",
-                "code": "model_error",
-                "message": "Fake worker model error",
-            },
-        )
-        return
-    if "fake-hang" in prompt:
-        emit({"type": "delta", "text": "fake-hang "})
-        time.sleep(30)
-        return
-    if "fake-stubborn" in prompt:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        emit({"type": "delta", "text": "fake-stubborn "})
-        time.sleep(0.8)
-        return
-    emit({"type": "delta", "text": "fake-"})
-    emit({"type": "delta", "text": prompt})
-    emit(
-        {
-            "type": "result",
-            "outcome": "completed",
-            "final_text": f"Fake final: {prompt}",
-        },
-    )
+    _run_prompt(workspace, start.get("prompt", ""))
 
 
 if __name__ == "__main__":

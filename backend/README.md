@@ -296,8 +296,10 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
 ## Worker confinement and isolation
 
 - **Linux/ECS container (root supervisor)**: compose runs the worker as root
-  with `cap_drop: ALL` and only `SETUID`, `SETGID`, `CHOWN` (plus
-  `no-new-privileges`). On each turn the supervisor:
+  with `cap_drop: ALL` and `SETUID`, `SETGID`, `CHOWN`, `KILL` (plus
+  `no-new-privileges`; `CAP_KILL` was approved by the PO so cancel/timeout and
+  worker shutdown can tear down the child's process group). On each turn the
+  supervisor:
   1. validates the session UUID and derives paths only from it;
   2. allocates a unique per-session unprivileged uid (deterministic hash in
      `200000–599999`, reusing the owner of an existing session workspace and
@@ -312,20 +314,24 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
      the workspace root **last**, because a capability-restricted supervisor
      without `CAP_DAC_OVERRIDE` can no longer traverse a directory once it is
      owned by the session uid;
-  5. spawns the Harness child as `user=uid, group=uid, extra_groups=[]` with the
-     minimal env and `cwd` = workspaces root; the child drops into
-     `workspaces/<id>/` after privilege drop (so the root supervisor without
-     `CAP_DAC_OVERRIDE` never needs to traverse session-owned directories).
-  - The supervisor runs as root with only those capabilities, so cancellation
-    is cooperative over the child stdin pipe (no `CAP_KILL`); the child closes
-    the Harness runtime with its bounded shutdown timeout and arms a hard
-    self-exit watchdog (5 s grace) if cooperative shutdown does not finish. A
-    timed-out child is terminated when permitted (dev/non-root); if the child
-    is still alive after cancel/kill attempts, the supervisor **retains active
-    tracking** (blocking overlapping turns for that session/workspace) and a
-    reaper task releases it only when the child actually exits, instead of
-    silently dropping it. Ops #19 should still force a hung child in the real
-    Linux container to verify exit timing and absence of orphans.
+  5. spawns the Harness child as `user=uid, group=uid, extra_groups=[]` in its
+     own process group (`start_new_session=True`) with the minimal env and
+     `cwd` = workspaces root; the child drops into `workspaces/<id>/` after
+     privilege drop (so the root supervisor without `CAP_DAC_OVERRIDE` never
+     needs to traverse session-owned directories).
+  - Cancel first requests cooperative shutdown over the child stdin pipe. If
+    the child does not exit within the cancel grace window (5 s), the
+    supervisor escalates with a process-group `SIGTERM` then `SIGKILL`
+    (`CAP_KILL`), killing the Harness/tool descendants with it; worker
+    shutdown terminates and reaps all active process groups. The child also
+    closes the Harness runtime with bounded shutdown and arms a hard self-exit
+    watchdog (5 s grace). Any residual members of the child process group are
+    `SIGKILL`ed before active tracking is released; if a child somehow remains
+    alive after all kill attempts, the supervisor **retains active tracking**
+    (blocking overlapping turns for that session/workspace) and a reaper task
+    releases it only when the child actually exits. Ops #19 should still force
+    a hung child (and descendant) in the real Linux container to verify exit
+    timing and absence of orphans.
   - Assumption for Ops: the API service writes session workspaces as the
     container's root/volume owner so the restricted supervisor can traverse and
     chown them on the first turn. If the API is run as a different non-root uid,
@@ -440,7 +446,7 @@ docker compose down
   accordingly; the worker does not mount the template or the repo.
 - The worker mounts only `workspaces` and `staging`; it has no `env_file`,
   receives only internal/gateway tokens + model settings, and runs with
-  `cap_drop: [ALL]`, `cap_add: [SETUID, SETGID, CHOWN]`,
+  `cap_drop: [ALL]`, `cap_add: [SETUID, SETGID, CHOWN, KILL]`,
   `security_opt: [no-new-privileges:true]`. The local compose worker sets
   `ATOMS_BACKEND_ENVIRONMENT` (default `dev`); production Ops must set a
   non-development value so a non-root worker refuses the unsafe fallback.
