@@ -61,6 +61,18 @@ class _DeleteProgress:
     error_message: str | None = None
 
 
+@dataclass(slots=True)
+class _FailurePersistOutcome:
+    """Result of persisting delete_failed while respecting landed delete_ready."""
+
+    session_json: dict[str, Any] | None
+    already_ready: bool = False
+
+
+class _AdmissionCommitError(Exception):
+    """Internal signal that the admission commit may have landed ambiguously."""
+
+
 def _build_step(step_id: str, status: str) -> dict[str, str]:
     """Build one delete_progress step entry with its stable label."""
     return {
@@ -219,12 +231,7 @@ class DeletionCoordinator:
             async with self._turn_coordinator.session_order_lock(session_id):
                 session_json = await self._admit_delete_locked(session_id)
                 await self._broadcast_delete_start(session_id, session_json)
-                task = asyncio.create_task(
-                    self._run_delete(session_id),
-                    name=f"delete-{session_id}",
-                )
-                self._tasks[session_id] = task
-                task.add_done_callback(self._done_callback(session_id))
+                self._start_cleanup_task(session_id)
             return session_json
         finally:
             self._admitting = max(0, self._admitting - 1)
@@ -246,8 +253,30 @@ class DeletionCoordinator:
 
         return _done
 
+    def _has_live_task(self, session_id: str) -> bool:
+        """Return whether a cleanup task is currently tracked and running."""
+        task = self._tasks.get(session_id)
+        return task is not None and not task.done()
+
+    def _start_cleanup_task(self, session_id: str) -> None:
+        """Create and register the tracked cleanup task for one session."""
+        task = asyncio.create_task(
+            self._run_delete(session_id),
+            name=f"delete-{session_id}",
+        )
+        self._tasks[session_id] = task
+        task.add_done_callback(self._done_callback(session_id))
+
+    @staticmethod
+    def _apply_deleting_state(session: Session) -> None:
+        """Apply the admission fields for a deleting transition."""
+        session.status = SessionStatus.DELETING
+        session.last_error = None
+        session.updated_at = next_after(session.updated_at, utc_now())
+
     async def _admit_delete_locked(self, session_id: str) -> dict[str, Any]:
-        """Validate session state and persist the deleting status atomically."""
+        """Validate state, persist deleting atomically, and heal orphan rows."""
+        ambiguous = False
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
@@ -255,21 +284,70 @@ class DeletionCoordinator:
                     raise ApiError(
                         404, ErrorCode.SESSION_NOT_FOUND, "Session not found."
                     )
-                self._validate_delete_admission(session)
-                session.status = SessionStatus.DELETING
-                session.last_error = None
-                session.updated_at = next_after(session.updated_at, utc_now())
-                await db.commit()
+                if session.status == SessionStatus.DELETING:
+                    if self._has_live_task(session_id):
+                        raise ApiError(
+                            409,
+                            ErrorCode.DELETE_IN_PROGRESS,
+                            "Deletion cleanup is already in progress for this session.",
+                        )
+                    # Orphaned deleting row (lost admission ack, failed
+                    # observation, or an earlier failure-persistence outage):
+                    # restart the idempotent cleanup from the first step.
+                    self._apply_deleting_state(session)
+                else:
+                    self._validate_delete_admission(session)
+                    self._apply_deleting_state(session)
+                try:
+                    await db.commit()
+                except Exception as exc:
+                    ambiguous = True
+                    raise _AdmissionCommitError from exc
                 return serialize_session(session)
+        except _AdmissionCommitError:
+            return await self._recover_ambiguous_admission(session_id)
         except ApiError:
             raise
         except Exception as exc:
+            if ambiguous:
+                return await self._recover_ambiguous_admission(session_id)
             logger.error("Failed to start session deletion")
             raise ApiError(
                 500,
                 ErrorCode.INTERNAL_ERROR,
                 "The deletion could not be started.",
             ) from exc
+
+    async def _recover_ambiguous_admission(self, session_id: str) -> dict[str, Any]:
+        """Continue admission if a failed commit actually landed as deleting."""
+        try:
+            async with self._db() as db:
+                session = await db.get(Session, uuid.UUID(session_id))
+                if session is None:
+                    raise ApiError(
+                        404, ErrorCode.SESSION_NOT_FOUND, "Session not found."
+                    )
+                if session.status == SessionStatus.DELETING:
+                    if (
+                        not self._has_live_task(session_id)
+                        and session.last_error is None
+                    ):
+                        return serialize_session(session)
+                    raise ApiError(
+                        409,
+                        ErrorCode.DELETE_IN_PROGRESS,
+                        "Deletion cleanup is already in progress for this session.",
+                    )
+        except ApiError:
+            raise
+        except Exception:
+            logger.error("Failed to verify ambiguous session deletion admission")
+        logger.error("Failed to start session deletion")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "The deletion could not be started.",
+        )
 
     @staticmethod
     def _validate_delete_admission(session: Session) -> None:
@@ -437,10 +515,18 @@ class DeletionCoordinator:
             if committed is not None:
                 await self._broadcast_completion(session_id, committed)
                 return
-        session_json = await self._persist_delete_failed_with_retry(
+        outcome = await self._persist_delete_failed_with_retry(
             session_id,
             message,
         )
+        if (
+            outcome is not None
+            and outcome.already_ready
+            and outcome.session_json is not None
+        ):
+            await self._broadcast_completion(session_id, outcome.session_json)
+            return
+        session_json = None if outcome is None else outcome.session_json
         await self._safe_broadcast(
             session_id,
             _failure_progress(session_id, index, message),
@@ -491,7 +577,7 @@ class DeletionCoordinator:
         self,
         session_id: str,
         message: str,
-    ) -> dict[str, Any] | None:
+    ) -> _FailurePersistOutcome | None:
         """Persist delete_failed with bounded retries for transient DB errors."""
         for attempt in range(FAILURE_PERSIST_ATTEMPTS):
             try:
@@ -512,17 +598,22 @@ class DeletionCoordinator:
         self,
         session_id: str,
         message: str,
-    ) -> dict[str, Any] | None:
-        """Persist delete_failed/last_error while keeping publication fields."""
+    ) -> _FailurePersistOutcome:
+        """Persist delete_failed unless the row already reached delete_ready."""
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(session_id))
             if session is None:
-                return None
+                return _FailurePersistOutcome(session_json=None)
+            if session.status == SessionStatus.DELETE_READY:
+                return _FailurePersistOutcome(
+                    session_json=serialize_session(session),
+                    already_ready=True,
+                )
             session.status = SessionStatus.DELETE_FAILED
             session.last_error = message
             session.updated_at = next_after(session.updated_at, utc_now())
             await db.commit()
-            return serialize_session(session)
+            return _FailurePersistOutcome(session_json=serialize_session(session))
 
     async def delete_session(self, session_id: str) -> None:
         """Permanently delete a delete_ready session and close its sockets."""

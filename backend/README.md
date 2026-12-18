@@ -421,12 +421,21 @@ frozen staged-deletion contract in `docs/API_CONTRACT.md`:
   (`404 session_not_found`), and under the turn coordinator's per-session
   ordering lock checks status in contract precedence order: `queued`/
   `generating` -> `409 turn_in_progress`; `publishing` ->
-  `409 publish_in_progress`; `deleting` -> `409 delete_in_progress`;
-  `delete_ready` -> `409 cleanup_already_complete`; `idle`/`failed`/
-  `delete_failed` are allowed. It sets `status = deleting`, clears
-  `last_error`, bumps `updated_at` (via `next_after`), commits, returns `202`
-  with the updated Session, broadcasts the start frames, and launches a
-  tracked background cleanup task. There is **no global cleanup lock/limit**:
+  `409 publish_in_progress`; `deleting` -> `409 delete_in_progress` for a
+  genuine live cleanup; `delete_ready` -> `409 cleanup_already_complete`;
+  `idle`/`failed`/`delete_failed` are allowed. It sets `status = deleting`,
+  clears `last_error`, bumps `updated_at` (via `next_after`), commits, returns
+  `202` with the updated Session, broadcasts the start frames, and launches a
+  tracked background cleanup task. Admission handles lost commit
+  acknowledgements: if the `status = deleting` commit raises after PostgreSQL
+  applied it, a fresh read verifies the row is `deleting` with
+  `last_error = NULL` and no live cleanup task, and the request still returns
+  `202` and starts the frames/cleanup instead of `500`. An orphaned `deleting`
+  row with no live tracked task (for example after a commit-verification read
+  also failed or after a prolonged failure-persistence outage) is self-healed
+  on the next `POST /delete` by restarting idempotent cleanup from step 1,
+  while a genuine live cleanup/admission still returns `409
+  delete_in_progress`. There is **no global cleanup lock/limit**:
   different sessions clean up concurrently, and `POST /delete` is allowed while
   another session's publish build is running. While `deleting`/`delete_ready`/
   `delete_failed`, WS `user_message` frames are rejected with
@@ -467,7 +476,12 @@ frozen staged-deletion contract in `docs/API_CONTRACT.md`:
   remove the publication configuration."`) and never include filesystem paths,
   secrets, or tokens. Because `remove_config`'s commit can be ambiguous, a
   failure handler that observes the row already `delete_ready` treats the
-  cleanup as complete and broadcasts completion instead of `delete_failed`.
+  cleanup as complete and broadcasts completion instead of `delete_failed`;
+  the failure write itself is status-aware and returns the `delete_ready`
+  snapshot without overwriting when the row already reached `delete_ready`
+  (even if the initial observation read transiently failed), then broadcasts
+  completion frames (`delete_progress` all done + `session` + `status`
+  `delete_ready`).
 - **WS frames (broadcast once per connected client via `SessionHub`, transient,
   never persisted/replayed):** start/retry `delete_progress` (step 1 `active`) +
   `session` (`deleting`, previous publication fields, `last_error: null`) +
@@ -1046,13 +1060,18 @@ and cleanup exceptions retaining previous fields with session-frame broadcast,
 the bounded restore-cancel-wait timeout residual, and a landed post-finalize
 success commit plus lost acknowledgement restoring previous fields and session
 frame. Issue #39 adds staged deletion coverage: enum serialization and
-Alembic upgrade/downgrade/re-upgrade smoke, POST/DELETE 404/409 precedence,
+Alembic upgrade/downgrade/re-upgrade smoke (deleting/delete_failed rows,
+existing `last_error` preservation, and upgrading a populated
+`b7e4c2d91f03` DB), POST/DELETE 404/409 precedence,
 202 start/retry, ordered progress/status/session frames and frontend
 consistency rules, transient non-replay on reconnect, full artifact cleanup
 (published/workspace/staging/backups/temp/old siblings, other-session
-preservation, 0700 workspace, symlink/file safety, symlinked-root refusal),
+preservation, 0700 workspace, symlink/file safety, symlinked `published`/
+`workspaces`/`staging` root refusal with retry),
 failure at each step with sanitized messages/no path or token leaks, transient
-DB failure retries, delete_ready ambiguous-commit recovery, retry reset,
+DB failure retries, delete_ready ambiguous-commit recovery (including a landed
+commit plus failed observation read), admission commit lost-ack recovery,
+orphaned-`deleting` self-heal on retry POST, retry reset,
 final-delete 204 with residual cleanup and DB rollback failure paths, WS
 `session_deleted` flush-before-close multi-client delivery and other-session
 isolation, WS chat rejection/publish 409/cancel no-op, startup/shutdown

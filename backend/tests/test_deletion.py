@@ -5,7 +5,6 @@ import functools
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -21,7 +20,11 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 from sqlalchemy import func, insert, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from starlette.testclient import WebSocketDenialResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -30,6 +33,7 @@ from atoms_backend.db.models.session_model import (
     MessageRole,
     Session,
     SessionStatus,
+    TitleSource,
 )
 from atoms_backend.services import deletion_storage
 from atoms_backend.services.deletion import (
@@ -403,12 +407,76 @@ async def _enum_labels(engine_url: str) -> list[str]:
         await engine.dispose()
 
 
-def test_alembic_migration_upgrade_downgrade_smoke() -> None:
-    """Deletion enum migration upgrades, maps rows on downgrade, and re-upgrades."""
+async def _seed_migration_rows(
+    engine_url: str,
+    rows: list[dict[str, Any]],
+) -> None:
+    """Insert raw Session rows into a scratch migration database."""
+    engine = create_async_engine(engine_url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            session.add_all(
+                Session(
+                    id=uuid.UUID(str(row["id"])),
+                    title=str(row.get("title", "migration")),
+                    title_source=TitleSource.DEFAULT,
+                    status=row["status"],
+                    published_url=row.get("published_url"),
+                    published_at=row.get("published_at"),
+                    last_error=row.get("last_error"),
+                    created_at=datetime.now(UTC),
+                    updated_at=datetime.now(UTC),
+                )
+                for row in rows
+            )
+            await session.commit()
+    finally:
+        await engine.dispose()
+
+
+async def _read_migration_rows(
+    engine_url: str,
+    ids: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Read Session fields back from a scratch migration database."""
+    engine = create_async_engine(engine_url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    select(Session).where(
+                        Session.id.in_([uuid.UUID(item) for item in ids]),
+                    ),
+                )
+            ).scalars()
+            return {
+                str(row.id): {
+                    "status": row.status.value,
+                    "last_error": row.last_error,
+                    "published_url": row.published_url,
+                    "published_at": row.published_at,
+                    "updated_at": row.updated_at,
+                }
+                for row in rows
+            }
+    finally:
+        await engine.dispose()
+
+
+def test_alembic_migration_upgrade_downgrade_smoke() -> None:  # noqa: PLR0915
+    """Deletion enum migration upgrades, maps all deletion rows, and re-upgrades."""
     db_name = "atoms_backend_migration_test_39"
     _create_scratch_database(db_name)
     url = _scratch_db_url(db_name)
-    session_id = str(uuid.uuid4())
+    deleting_id = str(uuid.uuid4())
+    ready_id = str(uuid.uuid4())
+    failed_delete_id = str(uuid.uuid4())
+    failed_control_id = str(uuid.uuid4())
+    idle_control_id = str(uuid.uuid4())
+    published_at = datetime(2026, 12, 19, 8, 0, 0, tzinfo=UTC)
+    published_url = f"https://atoms.treezh.com/p/{deleting_id}/"
     try:
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
@@ -427,40 +495,39 @@ def test_alembic_migration_upgrade_downgrade_smoke() -> None:
         assert current.returncode == 0
         assert "c3d5e7f9a1b2 (head)" in current.stdout
 
-        async def _insert_row() -> None:
-            engine = create_async_engine(url)
-            try:
-                async with engine.begin() as conn:
-                    await conn.execute(
-                        text(
-                            "INSERT INTO sessions "
-                            "(id, title, title_source, status, created_at, updated_at) "
-                            "VALUES (:id, 'migration', 'default', "
-                            "'delete_ready', now(), now())",
-                        ),
-                        {"id": uuid.UUID(session_id)},
-                    )
-            finally:
-                await engine.dispose()
+        rows: list[dict[str, Any]] = [
+            {
+                "id": deleting_id,
+                "status": SessionStatus.DELETING,
+                "last_error": None,
+                "published_url": published_url,
+                "published_at": published_at,
+            },
+            {
+                "id": ready_id,
+                "status": SessionStatus.DELETE_READY,
+                "last_error": "existing ready error",
+            },
+            {
+                "id": failed_delete_id,
+                "status": SessionStatus.DELETE_FAILED,
+                "last_error": None,
+            },
+            {
+                "id": failed_control_id,
+                "status": SessionStatus.FAILED,
+                "last_error": "existing failure",
+                "published_url": "https://atoms.treezh.com/p/control/",
+            },
+            {
+                "id": idle_control_id,
+                "status": SessionStatus.IDLE,
+                "last_error": None,
+            },
+        ]
+        asyncio.run(_seed_migration_rows(url, rows))
+        ids = [str(row["id"]) for row in rows]
 
-        async def _read_row() -> tuple[str, str | None]:
-            engine = create_async_engine(url)
-            try:
-                async with engine.connect() as conn:
-                    row = (
-                        await conn.execute(
-                            text(
-                                "SELECT status, last_error FROM sessions "
-                                "WHERE id = :id",
-                            ),
-                            {"id": uuid.UUID(session_id)},
-                        )
-                    ).one()
-                    return str(row[0]), row[1]
-            finally:
-                await engine.dispose()
-
-        asyncio.run(_insert_row())
         downgrade = _run_alembic(db_name, "downgrade", "-1")
         assert downgrade.returncode == 0, downgrade.stderr
         assert asyncio.run(_enum_labels(url)) == [
@@ -470,12 +537,111 @@ def test_alembic_migration_upgrade_downgrade_smoke() -> None:
             "publishing",
             "failed",
         ]
-        status_after, error_after = asyncio.run(_read_row())
-        assert status_after == "failed"
-        assert error_after
+        after = asyncio.run(_read_migration_rows(url, ids))
+        assert after[deleting_id]["status"] == "failed"
+        assert after[deleting_id]["last_error"]
+        assert after[deleting_id]["published_url"] == published_url
+        assert after[deleting_id]["published_at"] == published_at
+        assert after[ready_id]["status"] == "failed"
+        assert after[ready_id]["last_error"] == "existing ready error"
+        assert after[failed_delete_id]["status"] == "failed"
+        assert after[failed_delete_id]["last_error"]
+        assert after[failed_control_id]["status"] == "failed"
+        assert after[failed_control_id]["last_error"] == "existing failure"
+        assert after[idle_control_id]["status"] == "idle"
+        assert after[idle_control_id]["last_error"] is None
+
         reupgrade = _run_alembic(db_name, "upgrade", "head")
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert "delete_ready" in asyncio.run(_enum_labels(url))
+        current_after = _run_alembic(db_name, "current")
+        assert current_after.returncode == 0
+        assert "c3d5e7f9a1b2 (head)" in current_after.stdout
+        after_reupgrade = asyncio.run(_read_migration_rows(url, ids))
+        assert after_reupgrade[ready_id]["status"] == "failed"
+        assert after_reupgrade[ready_id]["last_error"] == "existing ready error"
+        assert after_reupgrade[idle_control_id]["status"] == "idle"
+    finally:
+        _drop_scratch_database(db_name)
+
+
+def test_alembic_upgrade_preserves_rows_from_b7e4c2d91f03() -> None:
+    """Upgrading an existing original-head DB leaves original-status rows intact."""
+    db_name = "atoms_backend_migration_upgrade_test_39"
+    _create_scratch_database(db_name)
+    url = _scratch_db_url(db_name)
+    row_ids = [str(uuid.uuid4()) for _ in range(5)]
+    published_at = datetime(2026, 12, 19, 9, 0, 0, tzinfo=UTC)
+    try:
+        baseline = _run_alembic(db_name, "upgrade", "b7e4c2d91f03")
+        assert baseline.returncode == 0, baseline.stderr
+        base_current = _run_alembic(db_name, "current")
+        assert base_current.returncode == 0
+        assert "b7e4c2d91f03" in base_current.stdout
+        assert asyncio.run(_enum_labels(url)) == [
+            "idle",
+            "queued",
+            "generating",
+            "publishing",
+            "failed",
+        ]
+        rows: list[dict[str, Any]] = [
+            {
+                "id": row_ids[0],
+                "status": SessionStatus.IDLE,
+                "last_error": None,
+                "published_url": f"https://atoms.treezh.com/p/{row_ids[0]}/",
+                "published_at": published_at,
+            },
+            {
+                "id": row_ids[1],
+                "status": SessionStatus.FAILED,
+                "last_error": "existing failure",
+                "published_url": f"https://atoms.treezh.com/p/{row_ids[1]}/",
+                "published_at": published_at,
+            },
+            {
+                "id": row_ids[2],
+                "status": SessionStatus.PUBLISHING,
+                "last_error": None,
+                "published_url": f"https://atoms.treezh.com/p/{row_ids[2]}/",
+                "published_at": published_at,
+            },
+            {
+                "id": row_ids[3],
+                "status": SessionStatus.QUEUED,
+                "last_error": None,
+            },
+            {
+                "id": row_ids[4],
+                "status": SessionStatus.GENERATING,
+                "last_error": None,
+            },
+        ]
+        asyncio.run(_seed_migration_rows(url, rows))
+        before = asyncio.run(_read_migration_rows(url, row_ids))
+        upgrade = _run_alembic(db_name, "upgrade", "head")
+        assert upgrade.returncode == 0, upgrade.stderr
+        assert "c3d5e7f9a1b2 (head)" in _run_alembic(db_name, "current").stdout
+        assert asyncio.run(_enum_labels(url)) == [
+            "idle",
+            "queued",
+            "generating",
+            "publishing",
+            "failed",
+            "deleting",
+            "delete_ready",
+            "delete_failed",
+        ]
+        after = asyncio.run(_read_migration_rows(url, row_ids))
+        assert after == before
+        assert [after[item]["status"] for item in row_ids] == [
+            "idle",
+            "failed",
+            "publishing",
+            "queued",
+            "generating",
+        ]
     finally:
         _drop_scratch_database(db_name)
 
@@ -485,7 +651,9 @@ def test_alembic_migration_upgrade_downgrade_smoke() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_post_delete_404_and_conflict_precedence() -> None:
+def test_post_delete_404_and_conflict_precedence(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
     """POST /delete returns contract 404/409 envelopes by status precedence."""
     prepare_test_database()
     app, _fake = make_ws_app()
@@ -503,7 +671,6 @@ def test_post_delete_404_and_conflict_precedence() -> None:
             (SessionStatus.QUEUED, "turn_in_progress"),
             (SessionStatus.GENERATING, "turn_in_progress"),
             (SessionStatus.PUBLISHING, "publish_in_progress"),
-            (SessionStatus.DELETING, "delete_in_progress"),
             (SessionStatus.DELETE_READY, "cleanup_already_complete"),
         )
         for status, error_code in cases:
@@ -519,6 +686,36 @@ def test_post_delete_404_and_conflict_precedence() -> None:
             row = get_session_row(sid)
             assert row["status"] == status.value
             assert row["last_error"] == "keep"
+
+        # A genuine live cleanup (tracked task) still rejects retry POSTs.
+        live = create_ws_session(client)
+        live_id = live["id"]
+        coordinator: DeletionCoordinator = app.state.deletion_coordinator
+        original_run_step = coordinator._run_step  # noqa: SLF001
+        entered = threading.Event()
+        release = threading.Event()
+
+        async def gated_step(*args: Any, **kwargs: Any) -> None:
+            entered.set()
+            await asyncio.to_thread(release.wait)
+            await original_run_step(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "_run_step", gated_step)
+        try:
+            started = client.post(f"/api/sessions/{live_id}/delete")
+            assert started.status_code == 202
+            assert entered.wait(5.0)
+            conflict = client.post(f"/api/sessions/{live_id}/delete")
+            assert conflict.status_code == 409
+            assert conflict.json()["error"]["code"] == "delete_in_progress"
+            release.set()
+            poll_until(
+                lambda: get_session(client, live_id)["status"] == "delete_ready",
+                lambda done: done,
+            )
+        finally:
+            release.set()
+            monkeypatch.setattr(coordinator, "_run_step", original_run_step)
 
         for status in (
             SessionStatus.IDLE,
@@ -981,7 +1178,7 @@ def test_deletion_failure_persist_retries_transient_db_error(
         async def flaky_persist(
             session_id: str,
             message: str,
-        ) -> dict[str, Any] | None:
+        ) -> Any:
             attempts["count"] += 1
             if attempts["count"] == 1:
                 raise RuntimeError("simulated transient DB error")
@@ -1108,6 +1305,257 @@ def test_deletion_remove_config_ambiguous_commit_is_treated_as_ready(
             assert get_session(client, sid)["status"] == "delete_ready"
 
 
+def test_admission_commit_ack_loss_recovers_and_completes(  # noqa: PLR0915
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A lost ack on POST /delete admission still starts cleanup and returns 202."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        published_at = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+        published_url = f"https://atoms.treezh.com/p/{sid}/"
+        set_session_fields(
+            sid,
+            status=SessionStatus.FAILED,
+            published_url=published_url,
+            published_at=published_at,
+            last_error="stale error",
+        )
+        paths = seed_artifacts(isolated_data_dir, sid)
+        coordinator: DeletionCoordinator = app.state.deletion_coordinator
+        original_commit = AsyncSession.commit
+        calls = {"count": 0}
+
+        async def landed_then_raise(_self: AsyncSession) -> None:
+            calls["count"] += 1
+            await original_commit(_self)
+            if calls["count"] == 1:
+                raise RuntimeError(f"{LEAK_PATH} token={LEAK_TOKEN}")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "commit", landed_then_raise)
+            with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+                assert ws.receive_json()["session"]["status"] == "failed"
+                response = client.post(f"/api/sessions/{sid}/delete")
+                assert response.status_code == 202
+                body = response.json()
+                assert body["status"] == "deleting"
+                assert body["last_error"] is None
+                assert body["published_url"] == published_url
+                assert _parse_ts(body["published_at"]) == published_at
+                _assert_no_leak(response.text)
+
+                frames = _deletion_frames_until_status(ws, "delete_ready")
+                assert [frame["type"] for frame in frames] == [
+                    "delete_progress",
+                    "session",
+                    "status",
+                    "delete_progress",
+                    "delete_progress",
+                    "delete_progress",
+                    "session",
+                    "status",
+                ]
+                progress = [
+                    frame for frame in frames if frame["type"] == "delete_progress"
+                ]
+                for frame in progress:
+                    assert_consistent_delete_progress(frame)
+                assert [frame["current_step"] for frame in progress] == [
+                    "take_site_offline",
+                    "clean_files",
+                    "remove_config",
+                    None,
+                ]
+                assert frames[1]["session"]["status"] == "deleting"
+                assert frames[1]["session"]["published_url"] == published_url
+                assert frames[-2]["session"]["status"] == "delete_ready"
+                assert frames[-2]["session"]["published_url"] is None
+                assert frames[-2]["session"]["published_at"] is None
+                assert frames[-2]["session"]["last_error"] is None
+                _assert_no_leak(json.dumps(frames))
+        assert calls["count"] >= 2
+        assert AsyncSession.commit is original_commit
+        poll_until(lambda: coordinator._tasks == {}, lambda done: done)  # noqa: SLF001
+        stored = get_session(client, sid)
+        assert stored["status"] == "delete_ready"
+        assert stored["published_url"] is None
+        assert stored["published_at"] is None
+        assert stored["last_error"] is None
+        assert all(not path.exists() for path in paths.values())
+        retry = client.post(f"/api/sessions/{sid}/delete")
+        assert retry.status_code == 409
+        assert retry.json()["error"]["code"] == "cleanup_already_complete"
+        final = client.delete(f"/api/sessions/{sid}")
+        assert final.status_code == 204
+        assert not session_exists(sid)
+
+
+def test_orphaned_deleting_row_self_heals_on_post_delete(
+    isolated_data_dir: Path,
+) -> None:
+    """A deleting row with no live cleanup task restarts cleanup on retry POST."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        published_at = datetime(2026, 12, 19, 11, 0, 0, tzinfo=UTC)
+        published_url = f"https://atoms.treezh.com/p/{sid}/"
+        set_session_fields(
+            sid,
+            status=SessionStatus.DELETING,
+            published_url=published_url,
+            published_at=published_at,
+            last_error="stale orphan error",
+        )
+        paths = seed_artifacts(isolated_data_dir, sid)
+        coordinator: DeletionCoordinator = app.state.deletion_coordinator
+        assert coordinator._tasks == {}  # noqa: SLF001
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            assert ws.receive_json()["session"]["status"] == "deleting"
+            response = client.post(f"/api/sessions/{sid}/delete")
+            assert response.status_code == 202
+            body = response.json()
+            assert body["status"] == "deleting"
+            assert body["last_error"] is None
+            assert body["published_url"] == published_url
+            assert _parse_ts(body["published_at"]) == published_at
+
+            frames = _deletion_frames_until_status(ws, "delete_ready")
+            assert [frame["type"] for frame in frames] == [
+                "delete_progress",
+                "session",
+                "status",
+                "delete_progress",
+                "delete_progress",
+                "delete_progress",
+                "session",
+                "status",
+            ]
+            progress = [frame for frame in frames if frame["type"] == "delete_progress"]
+            for frame in progress:
+                assert_consistent_delete_progress(frame)
+            assert progress[0]["current_step"] == "take_site_offline"
+            assert frames[1]["session"]["last_error"] is None
+            assert frames[-2]["session"]["status"] == "delete_ready"
+            assert frames[-2]["session"]["published_url"] is None
+        poll_until(lambda: coordinator._tasks == {}, lambda done: done)  # noqa: SLF001
+        stored = get_session(client, sid)
+        assert stored["status"] == "delete_ready"
+        assert stored["last_error"] is None
+        assert all(not path.exists() for path in paths.values())
+        final = client.delete(f"/api/sessions/{sid}")
+        assert final.status_code == 204
+        assert not session_exists(sid)
+
+
+def test_deletion_remove_config_landed_commit_with_failed_snapshot_read_stays_ready(  # noqa: PLR0915
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A landed delete_ready commit is not overwritten when observation read fails."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        insert_message(sid, "keep")
+        published_at = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
+        published_url = f"https://atoms.treezh.com/p/{sid}/"
+        set_session_fields(
+            sid,
+            status=SessionStatus.FAILED,
+            published_url=published_url,
+            published_at=published_at,
+            last_error="stale error",
+        )
+        paths = seed_artifacts(isolated_data_dir, sid)
+        coordinator: DeletionCoordinator = app.state.deletion_coordinator
+        original_ready = coordinator._persist_delete_ready  # noqa: SLF001
+        original_persist_failed = coordinator._persist_delete_failed  # noqa: SLF001
+        observed: list[Any] = []
+
+        async def landed_then_raise(session_id: str) -> dict[str, Any]:
+            await original_ready(session_id)
+            raise RuntimeError(f"{LEAK_PATH} token={LEAK_TOKEN}")
+
+        async def failed_snapshot(_session_id: str) -> dict[str, Any] | None:
+            return None
+
+        async def spy_persist_failed(session_id: str, message: str) -> Any:
+            outcome = await original_persist_failed(session_id, message)
+            observed.append(outcome)
+            return outcome
+
+        monkeypatch.setattr(coordinator, "_persist_delete_ready", landed_then_raise)
+        monkeypatch.setattr(
+            coordinator,
+            "_load_delete_ready_snapshot",
+            failed_snapshot,
+        )
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_delete_failed",
+            spy_persist_failed,
+        )
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            ws.receive_json()
+            response = client.post(f"/api/sessions/{sid}/delete")
+            assert response.status_code == 202
+            frames = _deletion_frames_until_status(ws, "delete_ready")
+            assert [frame["type"] for frame in frames] == [
+                "delete_progress",
+                "session",
+                "status",
+                "delete_progress",
+                "delete_progress",
+                "delete_progress",
+                "session",
+                "status",
+            ]
+            progress = [frame for frame in frames if frame["type"] == "delete_progress"]
+            for frame in progress:
+                assert_consistent_delete_progress(frame)
+            assert [frame["status"] for frame in progress] == [
+                "deleting",
+                "deleting",
+                "deleting",
+                "delete_ready",
+            ]
+            assert progress[-1]["current_step"] is None
+            assert frames[-2]["session"]["status"] == "delete_ready"
+            assert frames[-2]["session"]["published_url"] is None
+            assert frames[-2]["session"]["published_at"] is None
+            assert frames[-2]["session"]["last_error"] is None
+            assert all(
+                not (
+                    frame["type"] == "delete_progress"
+                    and frame["status"] == "delete_failed"
+                )
+                for frame in frames
+            )
+            assert all(
+                not (frame["type"] == "status" and frame["status"] == "delete_failed")
+                for frame in frames
+            )
+            _assert_no_leak(json.dumps(frames))
+        poll_until(lambda: coordinator._tasks == {}, lambda done: done)  # noqa: SLF001
+        assert observed
+        assert observed[0].already_ready is True
+        assert observed[0].session_json is not None
+        row = get_session_row(sid)
+        assert row["status"] == "delete_ready"
+        assert row["published_url"] is None
+        assert row["published_at"] is None
+        assert row["last_error"] is None
+        assert count_messages(sid) == 1
+        assert all(not path.exists() for path in paths.values())
+
+
 def test_deletion_remove_config_commit_failure_rolls_back_fields(
     isolated_data_dir: Path,
     monkeypatch: MonkeyPatch,
@@ -1227,11 +1675,37 @@ def test_deletion_cleanup_symlink_file_safety_and_other_sessions(
         assert get_session(client, other_id)["status"] == "idle"
 
 
-def test_deletion_cleanup_refuses_symlinked_root_and_preserves_outside(
+@pytest.mark.parametrize(
+    ("root_name", "failing_step", "fail_index", "expected_message"),
+    [
+        (
+            "published",
+            "take_site_offline",
+            0,
+            DELETE_STEP_ERROR_MESSAGES["take_site_offline"],
+        ),
+        (
+            "workspaces",
+            "clean_files",
+            1,
+            DELETE_STEP_ERROR_MESSAGES["clean_files"],
+        ),
+        (
+            "staging",
+            "clean_files",
+            1,
+            DELETE_STEP_ERROR_MESSAGES["clean_files"],
+        ),
+    ],
+)
+def test_deletion_cleanup_refuses_symlinked_root_and_preserves_outside(  # noqa: PLR0915
+    root_name: str,
+    failing_step: str,
+    fail_index: int,
+    expected_message: str,
     isolated_data_dir: Path,
-    monkeypatch: MonkeyPatch,
 ) -> None:
-    """A symlinked staging root fails the step safely without touching outside."""
+    """A symlinked data root fails safely and retry succeeds after root restore."""
     prepare_test_database()
     app, _fake = make_ws_app()
     with TestClient(app) as client:
@@ -1246,34 +1720,89 @@ def test_deletion_cleanup_refuses_symlinked_root_and_preserves_outside(
             published_at=published_at,
         )
         paths = seed_artifacts(isolated_data_dir, sid)
-        outside = isolated_data_dir.parent / "outside-root"
-        outside_sid_dir = outside / sid
-        outside_sid_dir.mkdir(parents=True)
-        (outside_sid_dir / "sentinel.txt").write_text("keep", encoding="utf-8")
-        # Replace the whole staging root with a symlink to the outside tree.
-        staging = isolated_data_dir / "staging"
-        shutil.rmtree(staging)
-        staging.symlink_to(outside)
+        outside = isolated_data_dir.parent / f"outside-root-{root_name}"
+        decoy = outside / sid
+        decoy.mkdir(parents=True)
+        (decoy / "sentinel.txt").write_text("keep", encoding="utf-8")
+        (outside / "sentinel.txt").write_text("keep", encoding="utf-8")
+        root = isolated_data_dir / root_name
+        saved_root = isolated_data_dir / f"{root_name}-saved"
+        root.rename(saved_root)
+        root.symlink_to(outside)
+        coordinator: DeletionCoordinator = app.state.deletion_coordinator
 
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
             ws.receive_json()
             response = client.post(f"/api/sessions/{sid}/delete")
             assert response.status_code == 202
             frames = _deletion_frames_until_status(ws, "delete_failed")
-            progress = [f for f in frames if f["type"] == "delete_progress"]
+            expected_types = (
+                ["delete_progress", "session", "status"]
+                + ["delete_progress"] * fail_index
+                + ["delete_progress", "session", "status"]
+            )
+            assert [frame["type"] for frame in frames] == expected_types
+            progress = [frame for frame in frames if frame["type"] == "delete_progress"]
             for frame in progress:
                 assert_consistent_delete_progress(frame)
-            assert progress[-1]["current_step"] == "clean_files"
-            assert (
-                frames[-2]["session"]["last_error"]
-                == (DELETE_STEP_ERROR_MESSAGES["clean_files"])
-            )
-        assert (outside_sid_dir / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+            assert progress[-1]["current_step"] == failing_step
+            assert progress[-1]["error"] == {
+                "step": failing_step,
+                "message": expected_message,
+            }
+            assert frames[-2]["session"]["status"] == "delete_failed"
+            assert frames[-2]["session"]["last_error"] == expected_message
+            assert frames[-2]["session"]["published_url"] == published_url
+            assert _parse_ts(frames[-2]["session"]["published_at"]) == published_at
+        poll_until(lambda: coordinator._tasks == {}, lambda done: done)  # noqa: SLF001
         row = get_session_row(sid)
         assert row["status"] == "delete_failed"
         assert row["published_url"] == published_url
-        assert not paths["published"].exists()
-        assert staging.is_symlink()
+        assert (decoy / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+        assert (outside / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+        assert root.is_symlink()
+        if root_name == "published":
+            assert (saved_root / sid / "index.html").exists()
+        else:
+            assert not paths["published"].exists()
+        if root_name == "workspaces":
+            assert (saved_root / sid).exists()
+        if root_name == "staging":
+            assert (saved_root / sid).exists()
+            assert not paths["workspace"].exists()
+
+        # Retry while the symlinked root remains is safe and preserves outside.
+        retry_failed = client.post(f"/api/sessions/{sid}/delete")
+        assert retry_failed.status_code == 202
+        poll_until(
+            lambda: (
+                get_session(client, sid)["status"] == "delete_failed"
+                and coordinator._tasks == {}  # noqa: SLF001
+            ),
+            lambda done: done,
+        )
+        assert (decoy / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+        assert (outside / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+
+        # Restoring the real root makes the next retry succeed cleanly.
+        root.unlink()
+        saved_root.rename(root)
+        final_retry = client.post(f"/api/sessions/{sid}/delete")
+        assert final_retry.status_code == 202
+        ready = poll_until(
+            lambda: get_session(client, sid),
+            lambda item: item["status"] == "delete_ready",
+        )
+        assert ready["status"] == "delete_ready"
+        assert ready["published_url"] is None
+        assert ready["published_at"] is None
+        assert ready["last_error"] is None
+        assert all(
+            not path.exists() and not path.is_symlink() for path in paths.values()
+        )
+        assert (decoy / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+        assert (outside / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+        poll_until(lambda: coordinator._tasks == {}, lambda done: done)  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
