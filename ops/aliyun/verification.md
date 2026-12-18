@@ -11,7 +11,7 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
      - `internal-gateway` and `proxy` runtime logs contain no request-header dumps: no `"headers"` request object, no `X-Api-Key`/`Authorization`/`Cookie`/`Proxy-Authorization` header lines, and no reverse-proxy abort WARN lines carrying request headers. Caddy global logging is `level ERROR` plus a `request>headers delete` filter; upstream 5xx should still log an `ERROR` line (method/URI/status) without headers.
      - no secret value from `/opt/atoms-demo/.env` (`ATOMS_BACKEND_DEEPSEEK_API_KEY`, DB/Redis passwords, `ATOMS_BACKEND_INTERNAL_TOKEN`, `ATOMS_BACKEND_WORKER_TOKEN`) appears in any compose log; print only count/names (expect zero).
      - to exercise the abort path, cancel a streaming turn (or abort a `/internal/llm/*` request from the worker network), then re-scan logs and confirm no secret/header line appeared.
-     - Docker `json-file` logs are bounded by compose (`max-size 10m`, `max-file 3`) and written root-only; never enable Caddy `log_credentials`.
+     - Docker `json-file` logs are bounded by compose (`max-size 10m`, `max-file 3`) and written `root:root` mode `0640`; never enable Caddy `log_credentials`.
 2. Check the health endpoint on the public URL from outside:
    ```bash
    curl -fsS https://atoms.treezh.com/api/health

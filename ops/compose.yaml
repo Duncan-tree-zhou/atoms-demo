@@ -33,8 +33,8 @@
 name: atoms-demo
 
 # Bounded container log retention (#32): Docker's default json-file driver has no
-# size cap. Keep last 3 x 10 MiB per service; Docker writes these files root-only
-# (mode 600) under /var/lib/docker/containers/. Never log credentials/headers.
+# size cap. Keep last 3 x 10 MiB per service; Docker writes these files as
+# root:root mode 0640 under /var/lib/docker/containers/. Never log credentials/headers.
 x-logging: &default-logging
   driver: json-file
   options:
