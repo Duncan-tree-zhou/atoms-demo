@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import io
 import json
 import os
 import shutil
@@ -746,6 +747,38 @@ class _CapabilityModel:
             return self.owners[key]
         return int(self._real_stat(key).st_uid)
 
+    def real_mode(self, path: Path) -> int:
+        """Return the real filesystem permission bits for a path."""
+        return stat.S_IMODE(self._real_lstat(path).st_mode)
+
+    def set_real_tree_modes(
+        self,
+        root: Path,
+        *,
+        dir_mode: int,
+        file_mode: int,
+    ) -> None:
+        """Set real modes on a tree bypassing the capability model (test setup)."""
+        stack = [root]
+        directories: list[Path] = []
+        files: list[Path] = []
+        while stack:
+            current = stack.pop()
+            directories.append(current)
+            with self._real_scandir(current) as entries:
+                for entry in entries:
+                    child = Path(entry.path)
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(child)
+                    elif entry.is_file(follow_symlinks=False):
+                        files.append(child)
+        for path in files:
+            self._real_chmod(path, file_mode)
+        for path in reversed(directories):
+            self._real_chmod(path, dir_mode)
+
     def patch(self, monkeypatch: MonkeyPatch) -> None:  # noqa: C901, PLR0915
         """Install the ownership/capability model on the os module."""
         model = self
@@ -1031,6 +1064,216 @@ async def test_root_branch_reclaim_handoff_and_publish_without_fowner(
     assert finalize_chmods[0] < finalize_root_chowns[-1]
 
 
+def test_capability_model_reproduces_old_handoff_before_validate_eacces(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Old ordering (handoff before validate) misclassifies app/ as missing."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert model.owner(workspace) == context.uid
+    with pytest.raises(PermissionError):
+        (workspace / "app").lstat()
+
+    log = io.BytesIO()
+    log_name = "publish-repro.log"
+    result = PublishSupervisor._validate_app_dir(  # noqa: SLF001
+        workspace / "app",
+        log,
+        str(session_id),
+        log_name,
+    )
+
+    assert result == {
+        "outcome": "failed",
+        "session_id": str(session_id),
+        "code": "build_error",
+        "message": (
+            "Publish failed: the site app directory is missing or invalid (see logs)."
+        ),
+        "log_file": log_name,
+    }
+    assert log.getvalue() == b"app directory is missing or invalid\n"
+
+
+def test_root_branch_prepare_normalizes_read_only_app_before_chown(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A read-only template copy is chmodded while supervisor-owned, then chowned."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    model = _CapabilityModel()
+    model.set_real_tree_modes(
+        workspace / "app",
+        dir_mode=0o555,
+        file_mode=0o444,
+    )
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    events_before = len(model.events)
+
+    context = prepare_session_isolation(
+        service,
+        str(session_id),
+        ensure_app_writable=True,
+    )
+
+    assert context.uid is not None
+    assert model.owner(workspace / "app") == context.uid
+    assert model.real_mode(workspace / "app") == 0o755
+    assert model.real_mode(workspace / "app" / "src") == 0o755
+    assert model.real_mode(workspace / "app" / "package.json") == 0o644
+    assert model.real_mode(workspace / "app" / ".gitignore") == 0o644
+    events = model.events[events_before:]
+    app_chmods = [
+        index
+        for index, event in enumerate(events)
+        if event[0] == "chmod" and event[1] == str(workspace / "app")
+    ]
+    app_chowns = [
+        index
+        for index, event in enumerate(events)
+        if event[0] == "chown" and event[1] == str(workspace / "app")
+    ]
+    assert app_chmods
+    assert app_chowns
+    assert max(app_chmods) < min(app_chowns)
+
+
+def test_root_branch_legacy_session_owned_read_only_app_normalized_before_turn(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The turn path reclaims/normalizes a read-only session-owned legacy app."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(
+        service,
+        str(session_id),
+        ensure_app_writable=True,
+    )
+    assert context.uid is not None
+    assert model.owner(workspace) == context.uid
+    model.set_real_tree_modes(
+        workspace / "app",
+        dir_mode=0o555,
+        file_mode=0o444,
+    )
+    assert model.real_mode(workspace / "app") == 0o555
+    with pytest.raises(PermissionError):
+        (workspace / "app" / "package.json").lstat()
+    events_before = len(model.events)
+
+    refreshed = prepare_session_isolation(
+        service,
+        str(session_id),
+        ensure_app_writable=True,
+    )
+
+    assert refreshed.uid == context.uid
+    assert model.owner(workspace) == context.uid
+    assert model.real_mode(workspace / "app") == 0o755
+    assert model.real_mode(workspace / "app" / "src") == 0o755
+    assert model.real_mode(workspace / "app" / "src" / "App.jsx") == 0o644
+    with pytest.raises(PermissionError):
+        (workspace / "app" / "package.json").lstat()
+    events = model.events[events_before:]
+    app_chmods = [
+        index
+        for index, event in enumerate(events)
+        if event[0] == "chmod" and event[1] == str(workspace / "app")
+    ]
+    reclaim_chowns = [
+        index
+        for index, event in enumerate(events)
+        if event[0] == "chown"
+        and event[1] == str(workspace)
+        and event[2] == os.geteuid()
+    ]
+    handoff_chowns = [
+        index
+        for index, event in enumerate(events)
+        if event[0] == "chown"
+        and event[1] == str(workspace)
+        and event[2] == context.uid
+    ]
+    assert app_chmods
+    assert reclaim_chowns
+    assert handoff_chowns
+    assert reclaim_chowns[0] < min(app_chmods)
+    assert max(app_chmods) < max(handoff_chowns)
+    assert events[max(handoff_chowns)] == (
+        "chown",
+        str(workspace),
+        context.uid,
+    )
+
+
+async def test_root_branch_publish_normalizes_legacy_read_only_app_before_build(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Publish reclaim normalizes read-only app/ modes before the build child."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.uid is not None
+    model.set_real_tree_modes(
+        workspace / "app",
+        dir_mode=0o555,
+        file_mode=0o444,
+    )
+    monkeypatch.setattr(
+        publish_module,
+        "subprocess_privileges",
+        lambda _ctx: SubprocessPrivileges(),
+    )
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+
+    result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "succeeded"
+    assert model.real_mode(workspace / "app") == 0o755
+    assert model.real_mode(workspace / "app" / "dist" / "index.html") == 0o644
+    assert model.owner(workspace) == context.uid
+
+
 async def test_root_branch_post_handoff_supervisor_access_requires_reclaim(
     tmp_path: Path,
     worker_settings: None,
@@ -1114,6 +1357,56 @@ async def test_root_branch_publish_rejects_missing_app_before_handoff(
         shutil.rmtree(target)
     else:
         target.unlink()
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert context.uid is not None
+    script = 'echo ran > "$1/../build-ran.txt"\n'
+    supervisor = PublishSupervisor(service, build_script=script)
+
+    result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "build_error"
+    assert result["message"] == (
+        "Publish failed: the site app directory is missing or invalid (see logs)."
+    )
+    assert isinstance(result["log_file"], str)
+    assert result["log_file"].startswith("publish-")
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "app directory is missing or invalid" in log_text
+    assert "publish finished" not in log_text
+    with pytest.raises(FileNotFoundError):
+        (workspace / "build-ran.txt").open("rb")
+    assert model.owner(workspace) == context.uid
+
+
+@pytest.mark.parametrize("invalid_kind", ["file", "symlink"])
+async def test_root_branch_publish_rejects_invalid_app_before_handoff(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+    invalid_kind: str,
+) -> None:
+    """Non-directory app/ fails before handoff with the existing contract."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    app_path = workspace / "app"
+    if invalid_kind == "file":
+        shutil.rmtree(app_path)
+        app_path.write_text("not a directory", encoding="utf-8")
+    else:
+        outside = tmp_path / "outside-app"
+        outside.mkdir()
+        shutil.rmtree(app_path)
+        app_path.symlink_to(outside, target_is_directory=True)
     model = _CapabilityModel()
     model.patch(monkeypatch)
     monkeypatch.setattr(

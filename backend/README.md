@@ -310,7 +310,15 @@ The internal API is intentionally not part of the public frontend contract.
   `index.html`), and after the build it reclaims the workspace before reading
   `app/dist/` into staging; finalize/restore likewise reclaim before touching
   `publish.json`, so the supervisor never traverses the session-owned `0700`
-  workspace without `CAP_DAC_OVERRIDE`. Handoff `chmod`s the workspace `0700`
+  workspace without `CAP_DAC_OVERRIDE`. While the supervisor owns the workspace
+  (new workspace creation, first root handoff, publish/finalize/restore reclaim,
+  and the turn path's temporary reclaim for already session-owned legacy
+  workspaces), it normalizes the copied `app/` tree to owner-writable modes
+  (directories `0755`, non-executable files `0644`, existing executable files
+  keep `0755`; symlinks are not followed) so read-only template copies from the
+  a00b0ee image (444/555) cannot break Harness turns or builds. New sessions are
+  clean and old pre-fix test sessions are normalized on their next turn/publish
+  or may be recreated. Handoff `chmod`s the workspace `0700`
   **before** chowning it to the session uid (a capability-restricted root
   supervisor without `CAP_FOWNER` cannot chmod a directory owned by the session
   uid); verify ordering with the
@@ -322,6 +330,17 @@ The internal API is intentionally not part of the public frontend contract.
   large"); cancellation is rechecked after build exit, post-build reclaim, and
   staging so a late cancel cleans staging and returns `cancelled` instead of
   `succeeded`.
+- **Known residuals for `app/` mode normalization:** every turn on an already
+  session-owned workspace performs the temporary reclaim → normalize → handoff
+  round-trip and `app/` walk even when modes are already writable (safe, no
+  correctness impact; it can be gated on a per-session marker later). If
+  normalization raises after a successful reclaim chown, the workspace can
+  remain supervisor-owned until the next prepare self-heals via the
+  `owner == supervisor_uid` branch (no untrusted child runs in that state).
+  `ensure_app_tree_writable` uses `os.walk` without `onerror`, so unreadable
+  subdirectories would be skipped, and its path-based `lstat`→`chmod` sequence
+  assumes API-level turn/publish mutual exclusion keeps session-uid processes
+  from mutating `app/` concurrently.
 - **Restart/shutdown/DB errors:** startup and graceful shutdown reconcile any
   `publishing` Session to `failed` with a short interruption error and bump
   `updated_at` (existing #16 reconciliation; startup also cleans stale staging

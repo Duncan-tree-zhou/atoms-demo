@@ -121,6 +121,42 @@ def test_create_session_workspace_ignores_node_modules_and_dist(
     assert not (app_dir / "dist").exists()
 
 
+def test_create_session_workspace_normalizes_read_only_template_modes(
+    tmp_path: Path,
+) -> None:
+    """Read-only template files/dirs become owner-writable in the session app/."""
+    template = tmp_path / "template"
+    (template / "src").mkdir(parents=True)
+    (template / "index.html").write_text("<html></html>", encoding="utf-8")
+    (template / "package.json").write_text("{}", encoding="utf-8")
+    (template / "src" / "main.jsx").write_text("console.log(1)\n", encoding="utf-8")
+    template_files = (
+        template / "index.html",
+        template / "package.json",
+        template / "src" / "main.jsx",
+    )
+    template.chmod(0o555)
+    (template / "src").chmod(0o555)
+    for file_path in template_files:
+        file_path.chmod(0o444)
+    try:
+        service = WorkspaceService(data_dir=tmp_path / "data", template_dir=template)
+        workspace = service.create_session_workspace(uuid.uuid4())
+    finally:
+        template.chmod(0o755)
+        (template / "src").chmod(0o755)
+        for file_path in template_files:
+            file_path.chmod(0o644)
+
+    app_dir = workspace / "app"
+    assert stat.S_IMODE(workspace.stat().st_mode) == 0o700
+    assert stat.S_IMODE(app_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE((app_dir / "src").stat().st_mode) == 0o755
+    assert stat.S_IMODE((app_dir / "index.html").stat().st_mode) == 0o644
+    assert stat.S_IMODE((app_dir / "package.json").stat().st_mode) == 0o644
+    assert stat.S_IMODE((app_dir / "src" / "main.jsx").stat().st_mode) == 0o644
+
+
 def test_create_session_workspace_fails_cleanly_when_template_missing(
     tmp_path: Path,
 ) -> None:
