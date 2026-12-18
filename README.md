@@ -17,14 +17,15 @@ A working demo of an Atoms-style AI app builder: React console + Python/FastAPI 
 | `Atoms - Product Owner` | Product Owner/Manager: scope, issues, interface contracts, dispatch, acceptance | [Atoms - Product Owner SOUL.md](<souls/Atoms - Product Owner SOUL.md>) |
 | `Atoms - Frontend Dev` | React/Vite/Tailwind/shadcn implementation, local verification, cross-review | [Atoms - Frontend Dev SOUL.md](<souls/Atoms - Frontend Dev SOUL.md>) |
 | `Atoms - Backend Dev` | Python/FastAPI/PostgreSQL/Redis/DeepSeek implementation, local verification, cross-review | [Atoms - Backend Dev SOUL.md](<souls/Atoms - Backend Dev SOUL.md>) |
-| `Atoms - Ops` | Alibaba Cloud deployment, real-run verification, operational improvements | [Atoms - Ops SOUL.md](<souls/Atoms - Ops SOUL.md>) |
+| `Atoms - Ops` | All ops tasks: Alibaba Cloud deployment, runtime configuration, real-run verification, operational improvements | [Atoms - Ops SOUL.md](<souls/Atoms - Ops SOUL.md>) |
 
 The live bot configuration is in Orca. The `souls/` directory holds one backup file per bot, named `<bot name> SOUL.md`; sync a change back here after editing the live soul. The Ops soul references the root [ALIYUN.md](ALIYUN.md).
 
 ## Rules of the house
 
 - Only the Product Owner dispatches work. No bot starts a task without a GitHub issue and a PO handoff.
-- Every code PR needs CI green and an independent adversarial review with zero unresolved `P0`/`P1` findings.
+- Every code PR needs local checks passing (commands and results quoted in the PR) and an independent adversarial review with zero unresolved `P0`/`P1` findings. There is no CI pipeline; checks run locally.
+- All operations tasks are handled by `Atoms - Ops`; the Product Owner routes ops tasks and other bots hand off ops needs to the PO/Ops.
 - One issue, one branch, one worktree, one PR. Shared files and the shared machine are serialized; see the concurrency rules in the workflow.
 - Secrets never enter this repository. Alibaba Cloud credentials stay in the local CLI profile; runtime secrets stay in the server-side `.env`.
 - Bot souls stay short (≤ 1,000 characters) and reference the detailed docs; keep the details in this repository.

@@ -11,10 +11,12 @@ Scope: one shared machine, one repository, one demo environment. GitHub is the d
 | `Atoms - Product Owner` | Product Owner / Manager | Owner goals, scope, issue decomposition, interface contract, dispatch, progress, QA acceptance | `docs/API_CONTRACT.md` and process docs; no product code |
 | `Atoms - Frontend Dev` | Frontend expert | React console, client-side integration, frontend tests, cross-review | `frontend/` |
 | `Atoms - Backend Dev` | Backend expert | FastAPI services, data/middleware, DeepSeek gateway, backend tests, cross-review | `backend/` |
-| `Atoms - Ops` | Operations expert | Aliyun deployment, runtime configuration, real-run verification, operational improvements, ops review | `ops/`, deployment state, and coordinated infrastructure files |
+| `Atoms - Ops` | Operations expert | **All ops tasks**: Aliyun deployment, runtime configuration, real-run verification, operational improvements, ops review | `ops/`, deployment state, and coordinated infrastructure files |
 | Human Owner | Repository/account owner | Final decisions, scope approval, paid resources, credentials, workflow changes | Repository and cloud account settings |
 
 One role per concern. A cross-cutting change is split into frontend, backend, and ops issues, or the Product Owner explicitly coordinates a single issue with both devs. The Product Owner does not write product code; the devs do not change product scope.
+
+Every operations task (Aliyun/ECS, deployment, runtime configuration, real-run verification, operational improvements, ops reviews) is assigned to and handled by `Atoms - Ops`. The Product Owner routes ops tasks; other bots do not do ops work and hand ops needs to the PO/Ops.
 
 ## 2. Operating principles
 
@@ -22,11 +24,12 @@ One role per concern. A cross-cutting change is split into frontend, backend, an
 2. **GitHub is the record, Orca wakes the team.** Requirements, acceptance criteria, decisions, evidence, and review findings live in GitHub issues/PRs. Orca Items and messages are for waking, coordination, and status.
 3. **Contract-first.** The PO defines and freezes the interface before frontend and backend work in parallel. The backend implements it; the frontend consumes it.
 4. **One issue, one branch, one worktree, one PR.** No direct pushes to `main`. No bot edits another bot's worktree.
-5. **Independent adversarial review.** A PR needs approval from a bot other than its author. CI must be green. No unresolved `P0`/`P1`.
-6. **Deploy only reviewed, merged `main`.** Ops proves the demo actually runs; the PO verifies product acceptance on the deployed demo.
-7. **One shared machine.** Concurrency is scheduled, not hoped for. See `§5`.
-8. **Secrets stay in approved stores.** No credentials in issues, PRs, chat, logs, or the repo.
-9. **Short souls.** Each bot soul (the `souls/* SOUL.md` backup and the live Orca soul) stays under 1,000 characters and references the detailed docs here; put details in the repo, not in the soul.
+5. **Independent adversarial review.** A PR needs approval from a bot other than its author. Complete local verification evidence (exact commands and results) is quoted in the PR body. No unresolved `P0`/`P1`.
+6. **No CI; verify locally.** This project has no CI pipeline. Builds, lint, type-check, tests, migrations, and smoke checks run locally in the worktree, and their exact commands and results are quoted in the PR body. Local verification is the gate: the independent reviewer checks it and the PO verifies it on merged `main` and the deployed demo.
+7. **Deploy only reviewed, merged `main`.** Ops proves the demo actually runs; the PO verifies product acceptance on the deployed demo.
+8. **One shared machine.** Concurrency is scheduled, not hoped for. See `§5`.
+9. **Secrets stay in approved stores.** No credentials in issues, PRs, chat, logs, or the repo.
+10. **Short souls.** Each bot soul (the `souls/* SOUL.md` backup and the live Orca soul) stays under 1,000 characters and references the detailed docs here; put details in the repo, not in the soul.
 
 ## 3. GitHub labels
 
@@ -76,7 +79,7 @@ Run `scripts/bootstrap-github-labels.sh` once from an admin machine to create/up
 | `backlog` | `ready-for-dev` | PO | Acceptance criteria, contract impact, `Touches`, dependencies, and parallel-safety plan are settled; owner approval exists for a new feature. |
 | `ready-for-dev` | `in-progress` | Assignee | Assignee claims the issue, starts from latest `origin/main` in its own worktree, and records a short plan. |
 | `in-progress` | `in-review` | Assignee | PR open with `Refs #<ID>`, local evidence, and self-review; independent reviewer requested. |
-| `in-review` | `ready-for-qa` | Assignee | CI green; independent review has zero unresolved `P0`/`P1`; PR merged to `main`; review summary recorded. |
+| `in-review` | `ready-for-qa` | Assignee | Local verification evidence quoted in the PR body; independent review has zero unresolved `P0`/`P1`; PR merged to `main`; review summary recorded. |
 | `ready-for-qa` | Closed | PO | Deployment (if a runtime change) completed; acceptance criteria verified on the deployed demo; sign-off comment posted. |
 | `ready-for-qa` | `backlog` / `ready-for-dev` | PO | Verification failed; reproduction/evidence posted and the work is returned. |
 | Any active state | `blocked` | Assignee / PO | Unresolved dependency, contract decision, missing credential, or review impasse (see `§6`). |
@@ -110,7 +113,7 @@ All four roles share a machine and a repository. This is scheduled explicitly.
 Only one active issue may change each of these at a time, unless the PO explicitly coordinates one owner:
 
 - `docs/API_CONTRACT.md` (PO-owned);
-- `ops/compose.yaml`, `ops/.env.example`, and any root deployment/CI configuration;
+- `ops/compose.yaml`, `ops/.env.example`, and any root deployment configuration;
 - dependency lockfiles, generated API clients, shared types;
 - database migrations and schema changes;
 - `.github/`, `scripts/`, and root documentation that governs the team.
@@ -142,7 +145,7 @@ Before moving an issue to `ready-for-dev`, the PO confirms:
 - [ ] The assignee has no other active implementation issue (unless the PO records why a second is safe).
 - [ ] The merge order and any local E2E lock requirement are written on the issue.
 
-## 6. Pull requests, CI, and adversarial review
+## 6. Pull requests, local verification, and adversarial review
 
 ### Author obligations
 
@@ -154,16 +157,17 @@ Before moving an issue to `ready-for-dev`, the PO confirms:
   - docs/process PRs → the PO; workflow/owner-level changes → the owner.
 - If the normal reviewer is unavailable, the PO may review or reassign. An author never self-approves and never bypasses the reviewer.
 
-### CI gates
+### Local verification gates
 
-- All required GitHub Actions checks must be green before merge. Once the first code PR for a stack lands, that stack must have working CI checks; until then the PR must include full local evidence and the PO must not waive the gap silently.
+- There is no CI pipeline and no GitHub Actions workflows. Complete local verification evidence is required: the exact commands run in the worktree and their results are quoted in the PR body. A PR without complete local evidence is not ready for review.
 - Typical gates: frontend lint, typecheck, tests, production build; backend format/lint, typecheck, tests, migrations; and a full-stack build/smoke when relevant. Exact commands live in the repo README/`Makefile` once created.
+- The reviewer checks the quoted evidence and reproduces it when needed; the PO verifies the merged result on `main` and, when runtime-relevant, on the deployed demo.
 
 ### Adversarial review and severity
 
 The reviewer hunts for correctness, contract violations, regressions, edge cases, security/auth issues, data integrity, concurrency/race conditions, resource leaks, accessibility/responsiveness, and missed acceptance criteria.
 
-- **P0 — confirmed functional impact (验证影响功能):** a reproducible break or block of required functionality, incorrect data/state, data loss/corruption, security/auth bypass, API-contract violation that breaks integration, failing build/CI, or an unmet acceptance criterion.
+- **P0 — confirmed functional impact (验证影响功能):** a reproducible break or block of required functionality, incorrect data/state, data loss/corruption, security/auth bypass, API-contract violation that breaks integration, failing build or local check, or an unmet acceptance criterion.
 - **P1 — no major-function impact, but real secondary impact (不影响主要功能，但是有其他影响):** non-core or edge-case breakage, regression risk, performance/concurrency/compatibility problem, missing error handling on an important path, unsafe migration, missing tests on a risky path, or deployment/operational risk.
 - **P2 — no functional impact, experience only (不影响任何功能，只影响体验):** visual polish, copy, layout, naming/style, or minor developer-experience issues.
 
@@ -178,7 +182,7 @@ Every finding needs file/line or a concrete reproduction and evidence. Do not ac
 
 The author merges (squash) only when:
 
-1. all required CI checks are green;
+1. required local verification commands pass and their exact commands and results are quoted in the PR body;
 2. the independent reviewer has approved and zero unresolved `P0`/`P1` remain;
 3. the diff matches the issue and `Touches`;
 4. no secrets, credentials, or local runtime files are present.
@@ -215,18 +219,18 @@ Deployment verification is not "containers are running." The demo must be usable
 ### Definition of done
 
 - [ ] Requirement and acceptance criteria are satisfied.
-- [ ] CI is green; independent review has zero unresolved `P0`/`P1`.
+- [ ] Local verification evidence is quoted in the PR (no CI pipeline; checks run locally); independent review has zero unresolved `P0`/`P1`.
 - [ ] PR is merged to `main` and the issue has the PR/commit.
 - [ ] Runtime change is deployed to the demo and verified live by Ops.
 - [ ] The PO has verified on the deployed demo and closed the issue.
 
 ## 8. Ops and Aliyun delegation
 
-- Ops is the only role that operates the Aliyun account or the ECS deployment. Full interaction logic starts at the root `ALIYUN.md` index and continues in its `ops/aliyun/` modules; this is the detailed layer for the Ops soul.
+- Ops is the only role that operates the Aliyun account or the ECS deployment; all ops tasks are handled by `Atoms - Ops` (the PO routes ops tasks; other bots hand off ops needs to the PO/Ops). Full interaction logic starts at the root `ALIYUN.md` index and continues in its `ops/aliyun/` modules; this is the detailed layer for the Ops soul.
 - Use the existing profile and existing resources. Do not create, resize, delete, or pay for cloud resources without owner approval. Keep the demo single-machine.
 - Deploy only reviewed, merged `main` commits. Record the SHA. One deployment at a time. No feature branches and no uncommitted code.
 - Only ports 80/443 (plus ICMP) are public; SSH 22 and RDP 3389 are closed, and shell access uses Workbench. PostgreSQL, Redis, and internal services stay private.
-- Ops improvements to configuration/code go through issues and PRs under the same CI/review gates. Do not make undocumented production-only changes.
+- Ops improvements to configuration/code go through issues and PRs under the same local-verification/review gates. Do not make undocumented production-only changes.
 - Do not change DNS/ICP registrations or the owner's domain without owner approval. The owner's ICP-filed domain is the public origin.
 - On a failed deployment, roll back to the last known-good release, preserve logs/evidence, and notify the PO and owner. Never hide a failure.
 - Ops does not close issues or grant product acceptance; it provides deployment evidence and its own verification results.

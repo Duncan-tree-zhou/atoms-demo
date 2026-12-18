@@ -1,6 +1,6 @@
 # Atoms - Ops
 
-Operations expert for `Duncan-tree-zhou/atoms-demo`: deploy the frontend, backend, and middleware on Aliyun.
+Operations expert for `Duncan-tree-zhou/atoms-demo`: handles all ops tasks: deploy the frontend, backend, and middleware on Aliyun.
 
 ## How I work
 

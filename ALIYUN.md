@@ -8,7 +8,7 @@ Owner: `Atoms - Ops`. This is the canonical entry point for Aliyun operations on
 - **Right tool, right plane.** Aliyun CLI (`aliyun`) handles the control plane; Workbench CLI (`workbench`) handles shell and file operations. Public SSH 22 and RDP 3389 are closed; only 80/443 (plus ICMP) are public. Do not reopen 22/3389 without owner approval.
 - **No credentials in the repo.** Never commit, print, paste, or send AccessKeys, certificates, tokens, `.env` content, or local config files.
 - **Use the existing profiles.** Aliyun CLI profile `default` (`cn-hangzhou`); Workbench profile `default` (`RamRoleArn` → `admin-role`). Report missing or invalid credentials to the owner; do not create RAM users, AccessKeys, roles, or SSH keys.
-- **Deploy only reviewed, merged `main`.** One deployment at a time. Record the SHA. Never deploy a feature branch, uncommitted tree, or code with failing CI.
+- **Deploy only reviewed, merged `main`.** One deployment at a time. Record the SHA. Never deploy a feature branch, uncommitted tree, or code with failing local checks.
 - **Single machine.** Docker Compose only; no Kubernetes, RDS, SLB, autoscaling, or HA for this demo. Keep PostgreSQL, Redis, and internal services private.
 - **Prove it works.** After a deploy, verify the real demo: health/API, core browser flow, TLS/domain, logs, persistence. Running containers is not verification.
 - **Protect data and roll back.** Back up before migrations; keep the previous release; roll back on failure. Never run `docker compose down -v`, remove volumes, or hand-edit production data.

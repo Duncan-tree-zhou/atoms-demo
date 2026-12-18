@@ -49,7 +49,7 @@ scripts/     Small repository maintenance scripts
 | Backend | Format/lint, typecheck, tests, migrations, stack starts, and affected endpoints exercised with real HTTP. |
 | Full stack | Relevant services built and run together; end-to-end smoke of the changed flow. |
 
-Once tooling exists, expose one documented command per stack (for example a root `Makefile`) and make the PR evidence quote exact commands and results. GitHub Actions is the final gate; a local pass does not waive a failing CI check. Do not commit build artifacts, caches, or generated files.
+Once tooling exists, expose one documented command per stack (for example a root `Makefile`) and make the PR evidence quote exact commands and results. The project has no CI pipeline: builds and checks run locally, and the PR must quote the exact local commands and results; local verification evidence checked by the reviewer and the PO is the gate. Do not commit build artifacts, caches, or generated files.
 
 ## Out of scope until the owner approves
 
