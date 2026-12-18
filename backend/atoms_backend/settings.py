@@ -2,10 +2,13 @@ import enum
 from pathlib import Path
 from tempfile import gettempdir
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from yarl import URL
 
 TEMP_DIR = Path(gettempdir())
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_TEMPLATE_DIR = REPO_ROOT / "templates" / "site-starter"
 
 
 class LogLevel(enum.StrEnum):
@@ -53,6 +56,33 @@ class Settings(BaseSettings):
     redis_pass: str | None = None
     redis_base: int | None = None
 
+    # Session workspace and template locations
+    data_dir: Path = Path("/opt/atoms-demo/data")
+    template_dir: Path = DEFAULT_TEMPLATE_DIR
+
+    # DeepSeek model and trusted model gateway (backend API only)
+    deepseek_api_key: str = Field(default="", repr=False)
+    deepseek_model: str = "deepseek-v4-flash"
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_anthropic_base_url: str | None = None
+
+    # Generation turn limits
+    max_concurrent_turns: int = Field(default=3, ge=1)
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1)
+    harness_idle_ttl_seconds: int = Field(default=300, ge=0)
+    turn_timeout_seconds: float = Field(default=900.0, gt=0)
+
+    # Internal backend <-> worker trust boundary
+    internal_token: str = Field(default="", repr=False)
+    worker_token: str = Field(default="", repr=False)
+    worker_api_base_url: str = "http://127.0.0.1:8001"
+    internal_api_base_url: str = "http://127.0.0.1:8000"
+    worker_host: str = "127.0.0.1"
+    worker_port: int = 8001
+
+    # Reserved for the manual publish pipeline (issue #17).
+    public_origin: str = "https://atoms.treezh.com"
+
     @property
     def db_url(self) -> URL:
         """
@@ -87,6 +117,34 @@ class Settings(BaseSettings):
             password=self.redis_pass,
             path=path,
         )
+
+    @property
+    def deepseek_messages_url(self) -> str:
+        """Return the upstream Anthropic-compatible Messages API URL."""
+        base = (self.deepseek_anthropic_base_url or self.deepseek_base_url).rstrip("/")
+        if self.deepseek_anthropic_base_url is None and not base.endswith("/anthropic"):
+            base = f"{base}/anthropic"
+        if base.endswith("/v1/messages"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/messages"
+        return f"{base}/v1/messages"
+
+    @property
+    def deepseek_chat_completions_url(self) -> str:
+        """Return the upstream OpenAI-compatible chat completions URL."""
+        base = self.deepseek_base_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base
+        return f"{base}/chat/completions"
+
+    @property
+    def deepseek_models_url(self) -> str:
+        """Return the upstream OpenAI-compatible models URL."""
+        base = self.deepseek_base_url.rstrip("/")
+        if base.endswith("/models"):
+            return base
+        return f"{base}/models"
 
     model_config = SettingsConfigDict(
         env_file=".env",
