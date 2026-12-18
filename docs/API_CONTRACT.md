@@ -152,7 +152,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: none (session id in path).
 - Upgrade: if the session does not exist, reject the upgrade with HTTP `404` and JSON error envelope `session_not_found` (no WebSocket opened).
 - Protocol: JSON text frames, UTF-8. Binary frames are not used.
-- **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `assistant_message`, `turn_finished`, `published`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
+- **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `assistant_message`, `turn_finished`, `published`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
 - On connect, the server sends:
   ```json
   {"type": "ready", "session": {"id": "...", "status": "idle", "...": "..."}}
@@ -179,8 +179,13 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | Turn error | 0+ optional (transient) | no | `finish_reason: "error"`, `error: {"code": "...", "message": "..."}` | no | `failed` (`last_error` set) |
 
   - The accepted user message row remains in `GET /api/sessions/{id}/messages` for every outcome (completed/cancelled/failed).
+  - Live activity frames (`thinking_delta`, `thinking_end`, `tool_call`, `tool_result`) may be sent during a `generating` turn before `assistant_message`/`turn_finished`; they are transient live progress (not persisted) and do not change the outcome table or persistence rules.
   - Frame shapes:
     - `{"type":"assistant_delta","turn_id":"<uuid>","text":"<chunk>"}` — optional, zero or more; clients must tolerate none/partial; `assistant_message` is authoritative.
+    - `{"type":"thinking_delta","turn_id":"<uuid>","step":<integer>,"text":"<chunk>"}` — optional, zero or more per step; incremental reasoning/thinking text for that turn step. Transient (never persisted, never replayed).
+    - `{"type":"thinking_end","turn_id":"<uuid>","step":<integer>}` — optional; sent after the last `thinking_delta` of a step to mark that step's reasoning segment finished (clients may also end a thinking segment on the next non-thinking frame or turn end).
+    - `{"type":"tool_call","turn_id":"<uuid>","step":<integer>,"call_id":"<string>","name":"<tool name>","arguments":"<string>"}` — emitted when the agent dispatches a tool call; `arguments` is the raw JSON string as produced by the model, bounded to 4000 characters with a `…[truncated]` marker when longer and sanitized (known secrets redacted); transient.
+    - `{"type":"tool_result","turn_id":"<uuid>","step":<integer>,"call_id":"<string>","name":"<tool name>","is_error":<boolean>,"summary":"<string>"}` — emitted when the tool call settles; `summary` is a bounded (≤1000 chars) sanitized textual summary of the tool result, with secrets redacted; transient. `call_id` pairs it with its earlier `tool_call` on the same turn.
     - `{"type":"assistant_message","turn_id":"<uuid>","message": <assistant Message>}`
     - `{"type":"turn_finished","turn_id":"<uuid>","finish_reason":"completed" | "cancelled" | "error","error"?: {"code":"agent_error" | "model_error" | "timeout" | "internal_error","message":"<text>"}}`
     - `{"type":"status","session_id":"<id>","status":"idle" | "failed"}` (or any status transition)
@@ -190,8 +195,22 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - Success: `{"type":"published","session_id":"<id>","published_url":"https://atoms.treezh.com/p/<id>/","published_at":"<ISO UTC>"}`, then `{"type":"session","session": <Session>}` (with `published_url`/`published_at` and `status: "idle"`), then `{"type":"status","session_id":"<id>","status":"idle"}`
   - Failure: `{"type":"session","session": <Session>}` (with `status: "failed"`, `last_error`), then `{"type":"status","session_id":"<id>","status":"failed"}` (previous publication fields remain if any)
 - **Concurrency rules:** at most one turn per session; at most 3 turns `generating` globally; additional accepted turns stay `queued` and start in FIFO order as generation slots free.
-- **Disconnect:** an accepted turn or publish continues to completion and is persisted. On reconnect the client recovers via `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages`; missed `assistant_delta` frames are not replayed and `ready` carries the current session state.
+- **Disconnect:** an accepted turn or publish continues to completion and is persisted. On reconnect the client recovers via `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages`; missed transient frames (`assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`) are not replayed and `ready` carries the current session state. An active turn keeps emitting future activity frames to the new connection.
 - **Errors:** protocol/validation errors use `{"type":"error","code":"invalid_request" | "turn_in_progress" | "publish_in_progress" | "internal_error","message":"..."}` and keep the connection open unless the server explicitly closes it.
+
+- **Activity streaming semantics (server):**
+  - Activity frames are produced from DeepSeek Harness session events forwarded as they arrive: committed `assistant/message` embedded compact stream `reasoning-chunks` → `thinking_delta` (per chunk) then `thinking_end` per step; `tool/call` → `tool_call`; `tool/result` → `tool_result`; `assistant/message` `text-chunks` → `assistant_delta` (existing behavior).
+  - The Harness SDK forwards committed session events (not a token-live stream), so thinking chunks may arrive as a burst when a step's model response settles, while `tool_call` arrives when the call is dispatched and `tool_result` when it completes. Ordering follows Harness event order: `tool_call` always precedes its matching `tool_result`, and every activity frame for a turn precedes that turn's `turn_finished`.
+  - `step` is the Harness step number within the turn (integer; clients treat it as opaque grouping metadata). Activity frames must not be persisted to the database or `GET /api/sessions/{id}/messages`; they are live-only like `assistant_delta`.
+  - Servers must bound/truncate `arguments` (4000 chars) and `summary` (1000 chars) and redact known secrets (API keys, internal/worker tokens, credentials) before broadcasting; a tool result summary may be truncated or reduced to a safe textual digest.
+  - Clients must tolerate missing/partial activity frames (e.g. harness emits none, a reconnect misses earlier frames) and never fail the turn because of them.
+
+- **Activity UI behavior (console):**
+  - Render each active turn's activity in arrival order inside an expandable per-turn activity panel above the final assistant answer: thinking text segments and tool-call rows.
+  - While a thinking segment is streaming (`thinking_delta` received, before `thinking_end`/next phase/turn end), show it expanded by default with a streaming indicator. On `thinking_end` (or when the segment is superseded by the next phase), collapse that thinking segment by default to a one-line summary (e.g. `思考过程 · 展开`), still expandable by click.
+  - Each `tool_call` shows a running/expanded row by default (tool `name` + short argument preview). On `tool_result`, collapse that row by default to a one-line summary showing `name`, success/error status, and a short result snippet; errors are visibly marked (`is_error: true`).
+  - While the turn is `generating`, the per-turn activity panel is expanded by default and updates live (auto-scroll to newest activity). On `turn_finished` (any outcome), the whole per-turn activity panel auto-collapses by default to a compact summary line (e.g. `思考与工具调用 · N 次工具调用 · 展开`), leaving the final assistant answer (or error) as the main visible content.
+  - Users can manually expand/collapse the panel or individual items at any time; a manual toggle is respected until the next turn. A turn with no activity frames renders no activity panel (no empty placeholder).
 
 ### POST /api/sessions/{id}/publish
 
