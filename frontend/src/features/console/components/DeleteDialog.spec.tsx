@@ -110,6 +110,12 @@ function stepRows(dialog: HTMLElement) {
   );
 }
 
+function socketAt(index: number): MockWebSocket {
+  const socket = MockWebSocket.instances[index];
+  if (!socket) throw new Error(`Missing WebSocket instance ${index}`);
+  return socket;
+}
+
 function stepRow(dialog: HTMLElement, id: string) {
   const row = dialog.querySelector<HTMLElement>(`[data-step-id="${id}"]`);
   if (!row) throw new Error(`Missing step row ${id}`);
@@ -207,6 +213,7 @@ describe('Session deletion flow', () => {
     );
     await waitFor(() => expect(startCalls).toBe(1));
     await waitFor(() => expect(startBody).toBe(''));
+    expect(MockWebSocket.instances).toHaveLength(1);
 
     const dialog = await screen.findByRole('dialog', {
       name: 'Delete session',
@@ -960,6 +967,11 @@ describe('Session deletion flow', () => {
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Keep me' }),
     ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByRole('button', { name: /^Keep me/ }),
+      ).toHaveFocus(),
+    );
   });
 
   test('Should keep the current selection when deleting a non-selected session', async () => {
@@ -1016,7 +1028,711 @@ describe('Session deletion flow', () => {
     expect(
       within(sidebar).queryByRole('button', { name: /^Other app/ }),
     ).not.toBeInTheDocument();
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const targetSocket = socketAt(1);
+    expect(targetSocket.url).toBe(
+      `ws://${location.host}/api/sessions/${OTHER_SESSION_ID}/ws`,
+    );
+    expect(targetSocket.closedByClient).toBe(true);
+    expect(MockWebSocket.instances[0]?.closedByClient).toBe(false);
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByRole('button', { name: /^Current app/ }),
+      ).toHaveFocus(),
+    );
+  });
+
+  test('Should subscribe to the target WebSocket and stream live progress for a non-selected idle session', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const other = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Other app',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    let sessions = [current, other];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
     expect(MockWebSocket.instances).toHaveLength(1);
+    let startCalls = 0;
+    let startBody: string | null = null;
+    let finalCalls = 0;
+    worker.use(
+      http.post(deleteCleanupUrl(other.id), async ({ request }) => {
+        startCalls += 1;
+        startBody = await request.text();
+        return HttpResponse.json(
+          {
+            ...other,
+            status: 'deleting',
+            updated_at: '2026-12-18T12:30:00Z',
+          },
+          { status: 202 },
+        );
+      }),
+      http.delete(sessionUrl(other.id), () => {
+        finalCalls += 1;
+        sessions = [current];
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${other.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(
+      await within(dialog).findByText('Starting cleanup…'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    const targetSocket = socketAt(1);
+    expect(targetSocket.url).toBe(
+      `ws://${location.host}/api/sessions/${other.id}/ws`,
+    );
+    expect(startCalls).toBe(0);
+    await connectSocket(targetSocket, other);
+    await waitFor(() => expect(startCalls).toBe(1));
+    await waitFor(() => expect(startBody).toBe(''));
+    expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
+    await emitFrame(targetSocket, {
+      type: 'session',
+      session: {
+        ...other,
+        status: 'deleting',
+        last_error: null,
+        updated_at: '2026-12-18T12:30:01Z',
+      },
+    });
+    await emitFrame(targetSocket, {
+      type: 'status',
+      session_id: other.id,
+      status: 'deleting',
+    });
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    const finalButton = within(dialog).getByRole('button', {
+      name: 'Final cleanup / Delete session',
+    });
+    expect(finalButton).toBeDisabled();
+
+    await emitFrame(
+      targetSocket,
+      makeDeleteProgressFrame({ session_id: other.id }),
+    );
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'active',
+      'pending',
+      'pending',
+    ]);
+    expect(stepRow(dialog, 'take_site_offline')).toHaveAttribute(
+      'aria-current',
+      'step',
+    );
+    await emitFrame(
+      targetSocket,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        status: 'deleting',
+        steps: [
+          {
+            id: 'take_site_offline',
+            label: 'Take website offline',
+            status: 'done',
+          },
+          {
+            id: 'clean_files',
+            label: 'Clean session files',
+            status: 'active',
+          },
+          {
+            id: 'remove_config',
+            label: 'Remove publication config',
+            status: 'pending',
+          },
+        ],
+        current_step: 'clean_files',
+      }),
+    );
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'done',
+      'active',
+      'pending',
+    ]);
+    expect(finalButton).toBeDisabled();
+
+    await emitFrame(
+      targetSocket,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        ...makeReadyProgress(),
+      }),
+    );
+    expect(
+      await within(dialog).findByText('Cleanup complete'),
+    ).toBeInTheDocument();
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(finalButton).toBeEnabled();
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Current app' }),
+    ).toBeInTheDocument();
+
+    await user.click(finalButton);
+    await waitFor(() => expect(finalCalls).toBe(1));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Delete session' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      within(sidebar).queryByRole('button', { name: /^Other app/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Current app' }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(targetSocket.closedByClient).toBe(true));
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
+  test('Should show live progress for viewing a non-selected deleting session', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const other = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Deleting other app',
+      status: 'deleting',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    const sessions = [current, other];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
+    let startCalls = 0;
+    worker.use(
+      http.post(deleteCleanupUrl(other.id), () => {
+        startCalls += 1;
+        return HttpResponse.json(other, { status: 202 });
+      }),
+    );
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${other.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    const targetSocket = socketAt(1);
+    expect(startCalls).toBe(0);
+    await connectSocket(targetSocket, other);
+    await emitFrame(
+      targetSocket,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        status: 'deleting',
+        steps: [
+          {
+            id: 'take_site_offline',
+            label: 'Take website offline',
+            status: 'done',
+          },
+          {
+            id: 'clean_files',
+            label: 'Clean session files',
+            status: 'active',
+          },
+          {
+            id: 'remove_config',
+            label: 'Remove publication config',
+            status: 'pending',
+          },
+        ],
+        current_step: 'clean_files',
+      }),
+    );
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'done',
+      'active',
+      'pending',
+    ]);
+    expect(stepRow(dialog, 'clean_files')).toHaveAttribute(
+      'data-step-status',
+      'active',
+    );
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Final cleanup / Delete session',
+      }),
+    ).toBeDisabled();
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Delete session' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(targetSocket.closedByClient).toBe(true);
+  });
+
+  test('Should show live error and Retry progress for a non-selected delete_failed session', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const other = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Failed other app',
+      status: 'delete_failed',
+      last_error: 'Disk full while cleaning files',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    const sessions = [current, other];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
+    let startCalls = 0;
+    worker.use(
+      http.post(deleteCleanupUrl(other.id), async ({ request }) => {
+        startCalls += 1;
+        expect(await request.text()).toBe('');
+        return HttpResponse.json(
+          {
+            ...other,
+            status: 'deleting',
+            last_error: null,
+            updated_at: `2026-12-18T12:3${startCalls}:00Z`,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${other.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(within(dialog).getByText('Deletion failed')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('Disk full while cleaning files'),
+    ).toBeInTheDocument();
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    const finalButton = within(dialog).getByRole('button', {
+      name: 'Final cleanup / Delete session',
+    });
+    expect(finalButton).toBeDisabled();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    const targetSocket = socketAt(1);
+    await connectSocket(targetSocket, other);
+
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Retry cleanup' }),
+    );
+    await waitFor(() => expect(startCalls).toBe(1));
+    expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    expect(finalButton).toBeDisabled();
+
+    await emitFrame(
+      targetSocket,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        ...makeFailedProgress(),
+      }),
+    );
+    expect(
+      await within(dialog).findByText('Deletion failed'),
+    ).toBeInTheDocument();
+    expect(stepRow(dialog, 'clean_files')).toHaveAttribute(
+      'data-step-status',
+      'error',
+    );
+    expect(stepRow(dialog, 'clean_files')).toMatchTextContent(
+      /Permission denied while removing files/,
+    );
+    expect(finalButton).toBeDisabled();
+
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Retry cleanup' }),
+    );
+    await waitFor(() => expect(startCalls).toBe(2));
+    expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
+    await emitFrame(
+      targetSocket,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        ...makeReadyProgress(),
+      }),
+    );
+    expect(
+      await within(dialog).findByText('Cleanup complete'),
+    ).toBeInTheDocument();
+    expect(finalButton).toBeEnabled();
+  });
+
+  test('Should remove a non-selected session on target WebSocket session_deleted without reconnecting', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const other = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Remote other app',
+      status: 'delete_ready',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    let sessions = [current, other];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${other.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(within(dialog).getByText('Cleanup complete')).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    const targetSocket = socketAt(1);
+    await connectSocket(targetSocket, other);
+    sessions = [current];
+
+    await act(async () => {
+      targetSocket.emitAndServerClose(makeSessionDeletedFrame(other.id));
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Delete session' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      within(sidebar).queryByRole('button', { name: /^Remote other app/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Current app' }),
+    ).toBeInTheDocument();
+    expect(targetSocket.closedByClient).toBe(true);
+    const instanceCount = MockWebSocket.instances.length;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(MockWebSocket.instances).toHaveLength(instanceCount);
+  });
+
+  test('Should clear stale target progress on dedicated socket reconnect and then accept fresh frames', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const other = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Reconnect other app',
+      status: 'deleting',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    let sessions = [current, other];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${other.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    const firstTarget = socketAt(1);
+    await connectSocket(firstTarget, other);
+    await emitFrame(
+      firstTarget,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        status: 'deleting',
+        steps: [
+          {
+            id: 'take_site_offline',
+            label: 'Take website offline',
+            status: 'done',
+          },
+          {
+            id: 'clean_files',
+            label: 'Clean session files',
+            status: 'active',
+          },
+          {
+            id: 'remove_config',
+            label: 'Remove publication config',
+            status: 'pending',
+          },
+        ],
+        current_step: 'clean_files',
+      }),
+    );
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'done',
+      'active',
+      'pending',
+    ]);
+
+    const refreshedOther = {
+      ...other,
+      status: 'delete_failed' as const,
+      last_error: 'Reconnect fallback failure',
+      updated_at: '2026-12-18T12:40:00Z',
+    };
+    sessions = [current, refreshedOther];
+    await closeSocketFromServer(firstTarget);
+    await waitFor(() =>
+      expect(stepRows(dialog).map((step) => step.status)).toEqual([
+        'pending',
+        'pending',
+        'pending',
+      ]),
+    );
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(3), {
+      timeout: 1500,
+    });
+    const secondTarget = latestSocket();
+    expect(secondTarget.url).toBe(
+      `ws://${location.host}/api/sessions/${other.id}/ws`,
+    );
+    await connectSocket(secondTarget, refreshedOther);
+    expect(
+      await within(dialog).findByText('Deletion failed'),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('Reconnect fallback failure'),
+    ).toBeInTheDocument();
+    expect(stepRows(dialog).map((step) => step.status)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Final cleanup / Delete session',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole('button', { name: 'Retry cleanup' }),
+    ).toBeEnabled();
+
+    await emitFrame(
+      secondTarget,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        ...makeFailedProgress(),
+      }),
+    );
+    expect(stepRow(dialog, 'clean_files')).toHaveAttribute(
+      'data-step-status',
+      'error',
+    );
+    await emitFrame(
+      secondTarget,
+      makeDeleteProgressFrame({
+        session_id: other.id,
+        ...makeReadyProgress(),
+      }),
+    );
+    expect(
+      await within(dialog).findByText('Cleanup complete'),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Final cleanup / Delete session',
+      }),
+    ).toBeEnabled();
+  });
+
+  test('Should close and reset the dialog when its target disappears from a list refresh', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const pending = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Vanishing app',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    const third = makeSession({
+      id: '33333333-3333-4333-8333-333333333333',
+      title: 'Third failed app',
+      status: 'delete_failed',
+      last_error: 'Third app cleanup failed',
+      updated_at: '2026-12-18T11:54:00Z',
+    });
+    let sessions = [current, pending, third];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${pending.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(
+      await within(dialog).findByText('Starting cleanup…'),
+    ).toBeInTheDocument();
+
+    sessions = [current, third];
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Delete session' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      within(sidebar).queryByRole('button', { name: /^Vanishing app/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${third.title}`,
+      }),
+    );
+    const nextDialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(within(nextDialog).getByText('Deletion failed')).toBeInTheDocument();
+    expect(
+      within(nextDialog).getByText('Third app cleanup failed'),
+    ).toBeInTheDocument();
+    expect(
+      within(nextDialog).queryByText('Starting cleanup…'),
+    ).not.toBeInTheDocument();
+  });
+
+  test('Should show refresh loading and error feedback for a non-selected deletion-status target', async () => {
+    const user = userEvent.setup();
+    const current = makeSession({ title: 'Current app' });
+    const other = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Deleting other app',
+      status: 'deleting',
+      updated_at: '2026-12-18T11:55:00Z',
+    });
+    const sessions = [current, other];
+    const { sidebar } = await openSession(user, current, {
+      getSessions: () => sessions,
+      getMessagesById: () => [],
+    });
+    let refreshCalls = 0;
+    let releaseRefresh: (() => void) | undefined;
+    worker.use(
+      http.get(sessionUrl(other.id), async () => {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          });
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'internal_error',
+                message: 'Server exploded.',
+              },
+            },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(other);
+      }),
+    );
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${other.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(
+      await within(dialog).findByText('Refreshing session state…'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(releaseRefresh).toBeDefined());
+    await act(async () => {
+      releaseRefresh?.();
+    });
+    expect(
+      await within(dialog).findByText('Could not refresh session state'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(/unexpected error/i)).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Retry refresh' }),
+    );
+    await waitFor(() => expect(refreshCalls).toBe(2));
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByText('Could not refresh session state'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
+  });
+
+  test('Should move focus to the welcome heading after final deletion of the last session', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      title: 'Last app',
+      status: 'delete_ready',
+    });
+    const { sidebar } = await openSession(user, session);
+    worker.use(
+      http.delete(
+        sessionUrl(SESSION_ID),
+        () => new HttpResponse(null, { status: 204 }),
+      ),
+    );
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: `Delete session ${session.title}`,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Delete session',
+    });
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Final cleanup / Delete session',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Delete session' }),
+      ).not.toBeInTheDocument(),
+    );
+    const heading = await screen.findByRole('heading', {
+      name: 'Build a site with Atoms',
+    });
+    await waitFor(() => expect(heading).toHaveFocus());
   });
 
   test('Should remove a session locally when DELETE returns 404', async () => {
@@ -1541,6 +2257,13 @@ describe('Session deletion flow', () => {
     expect(
       screen.queryByRole('dialog', { name: 'Sessions' }),
     ).not.toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const targetSocket = latestSocket();
+    expect(targetSocket.url).toBe(
+      `ws://${location.host}/api/sessions/${SESSION_ID}/ws`,
+    );
+    expect(startCalls).toBe(0);
+    await connectSocket(targetSocket, session);
     await waitFor(() => expect(startCalls).toBe(1));
     expect(await within(dialog).findByText('Deleting…')).toBeInTheDocument();
     expect(dialog).toHaveClass('max-h-[90dvh]');
@@ -1827,6 +2550,51 @@ describe('DeleteDialog gating and presentation', () => {
     expect(
       screen.getByRole('button', { name: 'Final cleanup / Delete session' }),
     ).toBeDisabled();
+    expect(onFinalDelete).not.toHaveBeenCalled();
+    readyView.rerender(
+      <DeleteDialog
+        finalError={null}
+        finalPending={false}
+        onClose={onClose}
+        onFinalDelete={onFinalDelete}
+        onRetryCleanup={onRetryCleanup}
+        session={makeSession({ status: 'delete_ready' })}
+        snapshot={{
+          ...makeReadyProgress(),
+          steps: [
+            {
+              id: 'take_site_offline',
+              label: 'Take website offline',
+              status: 'pending',
+            },
+            {
+              id: 'clean_files',
+              label: 'Clean session files',
+              status: 'pending',
+            },
+            {
+              id: 'remove_config',
+              label: 'Remove publication config',
+              status: 'pending',
+            },
+          ],
+          current_step: 'take_site_offline',
+        }}
+        startError={null}
+        startPending={false}
+      />,
+    );
+    const fallbackDialog = screen.getByRole('dialog', {
+      name: 'Delete session',
+    });
+    expect(stepRows(fallbackDialog).map((step) => step.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(
+      screen.getByRole('button', { name: 'Final cleanup / Delete session' }),
+    ).toBeEnabled();
     expect(onFinalDelete).not.toHaveBeenCalled();
     readyView.unmount();
   });

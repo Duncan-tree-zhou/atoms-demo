@@ -1,3 +1,4 @@
+import { isConsistentDeleteProgress } from './deletion';
 import {
   type DeleteProgress,
   type DeleteStep,
@@ -96,6 +97,7 @@ function readDeleteProgress(
   }
   const currentStep = value.current_step;
   if (currentStep !== null && !isDeleteStepId(currentStep)) return null;
+  let progress: DeleteProgress;
   if (value.error !== undefined) {
     if (!isRecord(value.error)) return null;
     if (
@@ -104,18 +106,20 @@ function readDeleteProgress(
     ) {
       return null;
     }
-    return {
+    progress = {
       status: value.status,
       steps,
       current_step: currentStep,
       error: { step: value.error.step, message: value.error.message },
     };
+  } else {
+    progress = {
+      status: value.status,
+      steps,
+      current_step: currentStep,
+    };
   }
-  return {
-    status: value.status,
-    steps,
-    current_step: currentStep,
-  };
+  return isConsistentDeleteProgress(progress) ? progress : null;
 }
 
 export function parseServerFrameObject(value: unknown): ServerFrame | null {

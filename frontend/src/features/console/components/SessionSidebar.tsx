@@ -77,6 +77,7 @@ function SessionRow({
           'flex min-w-0 flex-1 flex-col gap-1.5 rounded-lg px-3 py-2.5 text-left transition-colors outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring',
           selected ? 'bg-sidebar-accent text-sidebar-accent-foreground' : '',
         )}
+        data-session-row="true"
         onClick={() => onSelect(session.id)}
         type="button"
       >

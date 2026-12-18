@@ -33,6 +33,71 @@ export function doneDeleteSteps(): DeleteStep[] {
   }));
 }
 
+export function isConsistentDeleteProgress(progress: DeleteProgress): boolean {
+  const hasStepError = progress.steps.some(
+    (step) => step.error !== undefined && step.status !== 'error',
+  );
+  if (hasStepError) return false;
+  const errorSteps = progress.steps.filter((step) => step.status === 'error');
+
+  if (progress.status === 'delete_ready') {
+    return (
+      progress.current_step === null &&
+      progress.error === undefined &&
+      errorSteps.length === 0 &&
+      progress.steps.every((step) => step.status === 'done')
+    );
+  }
+
+  if (progress.status === 'deleting') {
+    if (progress.error !== undefined || errorSteps.length > 0) return false;
+    if (progress.current_step === null) return false;
+    const activeSteps = progress.steps.filter(
+      (step) => step.status === 'active',
+    );
+    if (
+      activeSteps.length !== 1 ||
+      activeSteps[0]?.id !== progress.current_step
+    ) {
+      return false;
+    }
+    const activeIndex = progress.steps.findIndex(
+      (step) => step.status === 'active',
+    );
+    if (activeIndex === -1) return false;
+    for (const [index, step] of progress.steps.entries()) {
+      if (index < activeIndex && step.status !== 'done') return false;
+      if (index > activeIndex && step.status !== 'pending') return false;
+    }
+    return true;
+  }
+
+  // delete_failed: exactly one failing step matching current_step and the
+  // top-level error, with completed prior steps and pending remaining steps.
+  if (progress.current_step === null) return false;
+  if (!progress.error) return false;
+  if (progress.error.message.trim() === '') return false;
+  if (progress.error.step !== progress.current_step) return false;
+  if (errorSteps.length !== 1) return false;
+  const failIndex = progress.steps.findIndex(
+    (step) => step.id === progress.current_step,
+  );
+  if (failIndex === -1) return false;
+  const failingStep = progress.steps[failIndex];
+  if (
+    failingStep?.status !== 'error' ||
+    typeof failingStep.error !== 'string' ||
+    failingStep.error.trim() === ''
+  ) {
+    return false;
+  }
+  for (const [index, step] of progress.steps.entries()) {
+    if (index < failIndex && step.status !== 'done') return false;
+    if (index > failIndex && step.status !== 'pending') return false;
+  }
+  return true;
+}
+
 export function deleteProgressFromFrame(
   frame: Extract<ServerFrame, { type: 'delete_progress' }>,
 ): DeleteProgress {
@@ -97,7 +162,10 @@ export function deriveDeleteView(
         : null;
 
   const fromSnapshot =
-    status !== null && snapshot !== null && snapshot.status === status;
+    status !== null &&
+    snapshot !== null &&
+    snapshot.status === status &&
+    isConsistentDeleteProgress(snapshot);
 
   if (status === null) {
     return {

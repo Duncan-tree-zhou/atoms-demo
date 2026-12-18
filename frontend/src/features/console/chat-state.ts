@@ -1,4 +1,8 @@
-import { deleteFailureMessage, deleteProgressFromFrame } from './deletion';
+import {
+  deleteFailureMessage,
+  deleteProgressFromFrame,
+  isConsistentDeleteProgress,
+} from './deletion';
 import { messageForErrorCode, messageForWsError } from './errors';
 import { isOlderSessionSnapshot } from './sessions-state';
 import type {
@@ -275,6 +279,7 @@ function applyDeleteProgressFrame(
   if (state.sessionDeleted) return state;
   if (!state.session || state.session.id !== frame.session_id) return state;
   const snapshot = deleteProgressFromFrame(frame);
+  if (!isConsistentDeleteProgress(snapshot)) return state;
   const status = frame.status;
   const lastError =
     status === 'delete_failed'

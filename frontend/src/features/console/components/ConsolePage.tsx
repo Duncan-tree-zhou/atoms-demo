@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { consoleApi } from '../api';
+import type { ConnectionState } from '../chat-state';
 import {
   ConsoleApiError,
   describeConsoleError,
@@ -10,6 +11,7 @@ import {
 } from '../errors';
 import { type DeleteProgress, isDeletionStatus, type Session } from '../types';
 import { useSessions } from '../useSessions';
+import { useTargetDeletionSocket } from '../useTargetDeletionSocket';
 import { AtomsMark } from './AtomsLogo';
 import { ChatView } from './ChatView';
 import { type DeleteActionError, DeleteDialog } from './DeleteDialog';
@@ -20,6 +22,8 @@ import { WelcomeScreen } from './WelcomeScreen';
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const TARGET_SOCKET_READY_TIMEOUT_MS = 1500;
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(
@@ -54,13 +58,20 @@ function ConsolePage() {
   const [deleteStartError, setDeleteStartError] =
     useState<DeleteActionError | null>(null);
   const [deleteFinalError, setDeleteFinalError] = useState<string | null>(null);
+  const [deleteRefreshPending, setDeleteRefreshPending] = useState(false);
+  const [deleteRefreshError, setDeleteRefreshError] = useState<string | null>(
+    null,
+  );
+  const [pendingStartId, setPendingStartId] = useState<string | null>(null);
   const [deleteResetKey, setDeleteResetKey] = useState(0);
 
   const deleteTargetRef = useRef<string | null>(null);
   const startRequestRef = useRef(0);
   const finalRequestRef = useRef(0);
+  const refreshRequestRef = useRef(0);
   const selectedIdRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>(sessions);
+  const targetConnectionRef = useRef<ConnectionState>('idle');
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -86,24 +97,34 @@ function ConsolePage() {
 
   const closeDeleteDialog = useCallback(() => {
     deleteTargetRef.current = null;
+    targetConnectionRef.current = 'idle';
     setDeleteTargetId(null);
     setDeleteStartPending(false);
     setDeleteFinalPending(false);
     setDeleteStartError(null);
     setDeleteFinalError(null);
+    setDeleteRefreshPending(false);
+    setDeleteRefreshError(null);
+    setPendingStartId(null);
     startRequestRef.current += 1;
     finalRequestRef.current += 1;
+    refreshRequestRef.current += 1;
   }, []);
 
   const openDeleteDialog = useCallback((sessionId: string) => {
     startRequestRef.current += 1;
     finalRequestRef.current += 1;
+    refreshRequestRef.current += 1;
     deleteTargetRef.current = sessionId;
+    targetConnectionRef.current = 'idle';
     setDeleteTargetId(sessionId);
     setDeleteStartPending(false);
     setDeleteFinalPending(false);
     setDeleteStartError(null);
     setDeleteFinalError(null);
+    setDeleteRefreshPending(false);
+    setDeleteRefreshError(null);
+    setPendingStartId(null);
   }, []);
 
   const handleSessionRemoved = useCallback(
@@ -123,20 +144,80 @@ function ConsolePage() {
     [closeDeleteDialog, removeSession],
   );
 
-  const refreshSessionState = useCallback(
-    async (sessionId: string): Promise<Session | null> => {
+  const fetchSessionSnapshot = useCallback(
+    async (
+      sessionId: string,
+    ): Promise<{ session: Session | null; error: string | null }> => {
       try {
         const session = await consoleApi.getSession(sessionId);
         applySessionSnapshot(session);
-        return session;
+        return { session, error: null };
       } catch (error) {
         if (isSessionNotFoundError(error)) {
           handleSessionRemoved(sessionId);
+          return { session: null, error: null };
         }
-        return null;
+        return { session: null, error: describeConsoleError(error) };
       }
     },
     [applySessionSnapshot, handleSessionRemoved],
+  );
+
+  const refreshSessionState = useCallback(
+    async (sessionId: string): Promise<Session | null> => {
+      const result = await fetchSessionSnapshot(sessionId);
+      return result.session;
+    },
+    [fetchSessionSnapshot],
+  );
+
+  const handleSessionDeleted = useCallback(
+    (sessionId: string) => {
+      handleSessionRemoved(sessionId);
+    },
+    [handleSessionRemoved],
+  );
+
+  const handleDeleteProgress = useCallback(
+    (sessionId: string, progress: DeleteProgress | null) => {
+      applyDeleteProgress(sessionId, progress);
+    },
+    [applyDeleteProgress],
+  );
+
+  const deletionSocketTargetId =
+    deleteTargetId !== null && deleteTargetId !== selectedId
+      ? deleteTargetId
+      : null;
+  const targetConnection = useTargetDeletionSocket({
+    targetId: deletionSocketTargetId,
+    onSessionSnapshot: applySessionSnapshot,
+    onStatus: applyStatus,
+    onDeleteProgress: handleDeleteProgress,
+    onSessionDeleted: handleSessionDeleted,
+  });
+
+  useEffect(() => {
+    targetConnectionRef.current = targetConnection;
+  }, [targetConnection]);
+
+  const refreshDeleteTarget = useCallback(
+    async (sessionId: string) => {
+      const requestId = refreshRequestRef.current + 1;
+      refreshRequestRef.current = requestId;
+      setDeleteRefreshPending(true);
+      setDeleteRefreshError(null);
+      const result = await fetchSessionSnapshot(sessionId);
+      if (
+        requestId !== refreshRequestRef.current ||
+        deleteTargetRef.current !== sessionId
+      ) {
+        return;
+      }
+      setDeleteRefreshPending(false);
+      if (result.error) setDeleteRefreshError(result.error);
+    },
+    [fetchSessionSnapshot],
   );
 
   const startCleanup = useCallback(
@@ -263,6 +344,54 @@ function ConsolePage() {
     ],
   );
 
+  const requestStartCleanup = useCallback(
+    (sessionId: string) => {
+      if (
+        selectedIdRef.current === sessionId ||
+        targetConnectionRef.current === 'connected'
+      ) {
+        setPendingStartId(null);
+        void startCleanup(sessionId);
+        return;
+      }
+      startRequestRef.current += 1;
+      applyDeleteProgress(sessionId, null);
+      setDeleteStartPending(true);
+      setDeleteStartError(null);
+      setDeleteFinalError(null);
+      setPendingStartId(sessionId);
+    },
+    [applyDeleteProgress, startCleanup],
+  );
+
+  useEffect(() => {
+    if (pendingStartId === null) return;
+    if (deleteTargetRef.current !== pendingStartId) {
+      setPendingStartId(null);
+      return;
+    }
+    if (
+      selectedIdRef.current === pendingStartId ||
+      targetConnection === 'connected'
+    ) {
+      setPendingStartId(null);
+      void startCleanup(pendingStartId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (deleteTargetRef.current !== pendingStartId) return;
+      setPendingStartId(null);
+      void startCleanup(pendingStartId);
+    }, TARGET_SOCKET_READY_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [pendingStartId, startCleanup, targetConnection]);
+
+  useEffect(() => {
+    if (deleteTargetId === null) return;
+    if (deleteTargetSession) return;
+    closeDeleteDialog();
+  }, [closeDeleteDialog, deleteTargetId, deleteTargetSession]);
+
   const handleSelect = useCallback((id: string) => {
     setSelectedId(id);
     setSidebarOpen(false);
@@ -286,27 +415,13 @@ function ConsolePage() {
       openDeleteDialog(session.id);
       if (isDeletionStatus(session.status)) {
         if (selectedIdRef.current !== session.id) {
-          void refreshSessionState(session.id);
+          void refreshDeleteTarget(session.id);
         }
         return;
       }
-      void startCleanup(session.id);
+      requestStartCleanup(session.id);
     },
-    [openDeleteDialog, refreshSessionState, startCleanup],
-  );
-
-  const handleSessionDeleted = useCallback(
-    (sessionId: string) => {
-      handleSessionRemoved(sessionId);
-    },
-    [handleSessionRemoved],
-  );
-
-  const handleDeleteProgress = useCallback(
-    (sessionId: string, progress: DeleteProgress | null) => {
-      applyDeleteProgress(sessionId, progress);
-    },
-    [applyDeleteProgress],
+    [openDeleteDialog, refreshDeleteTarget, requestStartCleanup],
   );
 
   useEffect(() => {
@@ -450,7 +565,11 @@ function ConsolePage() {
           )}
         </header>
 
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <main
+          className="flex min-h-0 min-w-0 flex-1 flex-col"
+          data-console-main="true"
+          tabIndex={-1}
+        >
           {hasMobileErrors && (
             <div className="flex flex-col gap-2 border-b border-border bg-background px-4 py-3 md:hidden">
               {createError && (
@@ -517,8 +636,13 @@ function ConsolePage() {
             void finalDelete(deleteTargetSession.id);
           }}
           onRetryCleanup={() => {
-            void startCleanup(deleteTargetSession.id);
+            requestStartCleanup(deleteTargetSession.id);
           }}
+          onRetryRefresh={() => {
+            void refreshDeleteTarget(deleteTargetSession.id);
+          }}
+          refreshError={deleteRefreshError}
+          refreshPending={deleteRefreshPending}
           session={deleteTargetSession}
           snapshot={deleteTargetSnapshot}
           startError={deleteStartError}

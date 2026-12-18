@@ -1910,4 +1910,61 @@ describe('Chat state reducer', () => {
       }),
     ).toBe(deleted);
   });
+
+  test('Should ignore inconsistent delete_progress frames and fall back to status-derived steps', () => {
+    const base = readyState(makeSession({ status: 'delete_ready' }));
+    const inconsistentFrame: ServerFrame = {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'delete_ready',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'pending',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    };
+    expect(apply(base, inconsistentFrame)).toBe(base);
+
+    const inconsistentSnapshot: DeleteProgress = {
+      status: 'delete_ready',
+      steps: inconsistentFrame.steps,
+      current_step: 'take_site_offline',
+    };
+    const view = deriveDeleteView(
+      makeSession({ status: 'delete_ready' }),
+      inconsistentSnapshot,
+    );
+    expect(view.fromSnapshot).toBe(false);
+    expect(view.status).toBe('delete_ready');
+    expect(view.steps.every((step) => step.status === 'done')).toBe(true);
+
+    const deletingView = deriveDeleteView(makeSession({ status: 'deleting' }), {
+      status: 'delete_ready',
+      steps: doneDeleteStepsFixture(),
+      current_step: null,
+    });
+    expect(deletingView.fromSnapshot).toBe(false);
+    expect(deletingView.steps.every((step) => step.status === 'pending')).toBe(
+      true,
+    );
+
+    const failedView = deriveDeleteView(
+      makeSession({ status: 'delete_failed', last_error: 'Session failure' }),
+      inconsistentSnapshot,
+    );
+    expect(failedView.fromSnapshot).toBe(false);
+    expect(failedView.steps.every((step) => step.status === 'pending')).toBe(
+      true,
+    );
+    expect(failedView.failureMessage).toBe('Session failure');
+  });
 });

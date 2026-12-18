@@ -58,10 +58,13 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   `delete_ready` and is never auto-triggered. It calls `DELETE /api/sessions/{id}` and
   removes/navigates on `204`, WS `session_deleted`, or `404`; `409 cleanup_required`
   refreshes state, `409 delete_in_progress` keeps the dialog progressing, and
-  `500`/network errors keep the session and allow retry. Conflicts on the start call
-  (`turn_in_progress`, `publish_in_progress`, `delete_in_progress`,
-  `cleanup_already_complete`) show clear messages; chat, publish and starting another
-  cleanup are disabled while the session is in a deletion status.
+  `500`/network errors keep the session and allow retry. When the dialog targets a
+  non-selected session, a dedicated WebSocket subscription streams that session's
+  deletion frames (and refreshes/falls back on reconnect) without changing the selected
+  chat; stale/contradictory delete frames are ignored and ready/failed fallbacks stay
+  status-driven. Conflicts on the start call (`turn_in_progress`, `publish_in_progress`,
+  `delete_in_progress`, `cleanup_already_complete`) show clear messages; chat, publish
+  and starting another cleanup are disabled while the session is in a deletion status.
 - **Manual publish** — Publish is available only when the session is `idle` or `failed`,
   calls `POST /api/sessions/{id}/publish` (no body), shows `publishing` feedback, and
   surfaces the published URL as an external link (`target="_blank"`,

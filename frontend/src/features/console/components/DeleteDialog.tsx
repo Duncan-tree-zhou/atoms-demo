@@ -18,6 +18,9 @@ export interface DeleteDialogProps {
   finalPending: boolean;
   startError: DeleteActionError | null;
   finalError: string | null;
+  refreshPending?: boolean;
+  refreshError?: string | null;
+  onRetryRefresh?: () => void;
   onClose: () => void;
   onRetryCleanup: () => void;
   onFinalDelete: () => void;
@@ -253,6 +256,9 @@ export function DeleteDialog({
   finalPending,
   startError,
   finalError,
+  refreshPending = false,
+  refreshError = null,
+  onRetryRefresh,
   onClose,
   onRetryCleanup,
   onFinalDelete,
@@ -303,16 +309,54 @@ export function DeleteDialog({
       }
     };
 
+    const focusIfPossible = (element: HTMLElement | null): boolean => {
+      if (!element?.isConnected) return false;
+      element.focus();
+      return document.activeElement === element;
+    };
+
+    const restoreFallback = (): boolean => {
+      const selectors = [
+        '[data-session-row][aria-current="page"]',
+        '[data-session-row]',
+        '[data-welcome-heading]',
+        '[data-console-main]',
+      ];
+      for (const selector of selectors) {
+        for (const candidate of document.querySelectorAll<HTMLElement>(
+          selector,
+        )) {
+          if (focusIfPossible(candidate)) return true;
+        }
+      }
+      return false;
+    };
+
+    const restoreFocus = () => {
+      if (previouslyFocused?.isConnected) {
+        if (document.activeElement !== previouslyFocused) {
+          previouslyFocused.focus();
+        }
+        return;
+      }
+      restoreFallback();
+    };
+
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
-      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+      restoreFocus();
+      // The trigger (or the dialog itself) can be removed in the same commit
+      // as the dialog; re-evaluate once the navigation DOM has settled.
+      queueMicrotask(restoreFocus);
     };
   }, [onClose]);
 
   const canFinalDelete =
     session.status === 'delete_ready' &&
     view.status === 'delete_ready' &&
+    view.steps.length === 3 &&
+    view.steps.every((step) => step.status === 'done') &&
     !finalPending &&
     !startPending;
   const showRetry =
@@ -321,7 +365,12 @@ export function DeleteDialog({
       view.status !== 'deleting' &&
       view.status !== 'delete_ready') ||
     (finalError !== null && view.status === null);
-  const showStatusBanner = view.status !== 'delete_failed' || startPending;
+  const showNeutralStatus =
+    view.status === null && !startPending && !refreshPending && !refreshError;
+  const showStatusBanner =
+    (view.status !== null && view.status !== 'delete_failed') ||
+    startPending ||
+    showNeutralStatus;
 
   let finalHint = 'Start cleanup and finish all steps before final deletion.';
   if (view.status === 'delete_ready') {
@@ -375,9 +424,49 @@ export function DeleteDialog({
         </div>
 
         <div
-          aria-busy={view.status === 'deleting' || startPending || finalPending}
+          aria-busy={
+            view.status === 'deleting' ||
+            startPending ||
+            finalPending ||
+            refreshPending
+          }
           className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 sm:px-5"
         >
+          {refreshPending && (
+            <div
+              aria-live="polite"
+              className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-sm text-foreground"
+              role="status"
+            >
+              <span
+                aria-hidden="true"
+                className="size-4 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
+              />
+              <span>Refreshing session state…</span>
+            </div>
+          )}
+
+          {refreshError && (
+            <div className="flex flex-col items-start gap-2">
+              <Alert variant="destructive">
+                <AlertTitle>Could not refresh session state</AlertTitle>
+                <AlertDescription>{refreshError}</AlertDescription>
+              </Alert>
+              {onRetryRefresh && (
+                <Button
+                  disabled={refreshPending}
+                  onClick={onRetryRefresh}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
+                  <RetryIcon className="size-3.5" />
+                  Retry refresh
+                </Button>
+              )}
+            </div>
+          )}
+
           {view.status === 'delete_failed' && (
             <Alert variant="destructive">
               <AlertTitle>Deletion failed</AlertTitle>
