@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from starlette.websockets import WebSocket
@@ -27,6 +27,8 @@ class HubConnection:
     queue: asyncio.Queue[str]
     sender_task: asyncio.Task[None] | None = None
     closed: bool = False
+    removed: bool = False
+    remove_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class SessionHub:
@@ -38,6 +40,11 @@ class SessionHub:
     while holding only that session's ordering lock. A stalled client can
     therefore never block another session (or another connection's) ready or
     broadcast path, and a stalled connection is removed after the timeout.
+
+    Every removal path (queue-full, send failure/timeout, disconnect, shutdown,
+    and failed setup) is serialized per connection, unregisters it, stops its
+    sender task, drains pending frames, bounded-closes the WebSocket once, and
+    evicts idle per-session locks.
     """
 
     def __init__(
@@ -53,6 +60,10 @@ class SessionHub:
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._session_lock_users: dict[str, int] = {}
         self._registry_lock = asyncio.Lock()
+        self._connecting = 0
+        self._connect_idle = asyncio.Event()
+        self._connect_idle.set()
+        self._shutting_down = False
 
     @contextlib.asynccontextmanager
     async def _session_lock_guard(
@@ -99,31 +110,60 @@ class SessionHub:
 
         The per-session lock is held while loading the ready snapshot (if a
         provider is supplied) and attaching the connection, so broadcasts for
-        this session cannot slip between snapshot load and registration.
+        this session cannot slip between snapshot load and registration. Any
+        failure closes the socket, cleans tracking/sender state, and evicts an
+        unused per-session lock.
         """
-        async with self._session_lock_guard(session_id):
-            if ready_provider is not None:
-                ready = await ready_provider()
-            elif ready_frame is not None:
-                ready = ready_frame
+        async with self._registry_lock:
+            if self._shutting_down:
+                shutting_down = True
             else:
-                raise ValueError("connect requires ready_frame or ready_provider")
-            connection = HubConnection(
-                session_id=session_id,
-                websocket=websocket,
-                queue=asyncio.Queue(maxsize=self._queue_maxsize),
-            )
+                shutting_down = False
+                self._connecting += 1
+                self._connect_idle.clear()
+        if shutting_down:
+            await self._close_quietly(websocket)
+            raise RuntimeError("SessionHub is shutting down")
+        connection: HubConnection | None = None
+        try:
+            async with self._session_lock_guard(session_id):
+                if ready_provider is not None:
+                    ready = await ready_provider()
+                elif ready_frame is not None:
+                    ready = ready_frame
+                else:
+                    raise ValueError("connect requires ready_frame or ready_provider")
+                connection = HubConnection(
+                    session_id=session_id,
+                    websocket=websocket,
+                    queue=asyncio.Queue(maxsize=self._queue_maxsize),
+                )
+                async with self._registry_lock:
+                    if self._shutting_down:
+                        raise RuntimeError("SessionHub is shutting down")
+                    self._connections.setdefault(session_id, []).append(connection)
+                    self._by_websocket[websocket] = connection
+                    connection.queue.put_nowait(encode_frame(ready))
+                    connection.sender_task = asyncio.create_task(
+                        self._sender_loop(connection),
+                        name=f"ws-sender-{session_id}",
+                    )
+        except BaseException:
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    await self._remove_connection(connection)
+            else:
+                await self._close_quietly(websocket)
+            raise
+        finally:
+            self._evict_session_lock_if_idle(session_id)
             async with self._registry_lock:
-                self._connections.setdefault(session_id, []).append(connection)
-                self._by_websocket[websocket] = connection
-            connection.queue.put_nowait(encode_frame(ready))
-            connection.sender_task = asyncio.create_task(
-                self._sender_loop(connection),
-                name=f"ws-sender-{session_id}",
-            )
+                self._connecting = max(0, self._connecting - 1)
+                if self._connecting == 0:
+                    self._connect_idle.set()
 
     async def disconnect(self, session_id: str, websocket: WebSocket) -> None:
-        """Remove a disconnected connection and cancel its sender task."""
+        """Remove a disconnected connection, stop its sender, and close it."""
         connection = self._by_websocket.get(websocket)
         if connection is None or connection.session_id != session_id:
             return
@@ -150,11 +190,13 @@ class SessionHub:
                 enqueued = self._enqueue(connection, text)
         self._evict_session_lock_if_idle(session_id)
         if fallback_direct:
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.wait_for(
                     websocket.send_text(text),
                     timeout=self._send_timeout,
                 )
+            except Exception:
+                await self._close_quietly(websocket)
             return
         if connection is not None and not enqueued:
             await self._remove_connection(connection)
@@ -195,6 +237,7 @@ class SessionHub:
             while True:
                 text = await connection.queue.get()
                 if connection.closed:
+                    await self._remove_connection(connection)
                     return
                 try:
                     await asyncio.wait_for(
@@ -205,36 +248,51 @@ class SessionHub:
                     raise
                 except Exception:
                     await self._remove_connection(connection)
-                    await self._close_quietly(connection.websocket)
                     return
         except asyncio.CancelledError:
             raise
 
     async def _remove_connection(self, connection: HubConnection) -> None:
-        """Unregister a connection and stop its sender task."""
-        connection.closed = True
-        async with self._registry_lock:
-            current = self._by_websocket.get(connection.websocket)
-            if current is connection:
-                self._by_websocket.pop(connection.websocket, None)
-            connections = self._connections.get(connection.session_id)
-            if connections is not None:
-                with contextlib.suppress(ValueError):
-                    connections.remove(connection)
-                if not connections:
-                    self._connections.pop(connection.session_id, None)
-        task = connection.sender_task
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        while not connection.queue.empty():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                connection.queue.get_nowait()
-        self._evict_session_lock_if_idle(connection.session_id)
+        """Unregister, stop sender, drain queue, and bounded-close the socket."""
+        async with connection.remove_lock:
+            if connection.removed:
+                return
+            connection.closed = True
+            async with self._registry_lock:
+                current = self._by_websocket.get(connection.websocket)
+                if current is connection:
+                    self._by_websocket.pop(connection.websocket, None)
+                connections = self._connections.get(connection.session_id)
+                if connections is not None:
+                    with contextlib.suppress(ValueError):
+                        connections.remove(connection)
+                    if not connections:
+                        self._connections.pop(connection.session_id, None)
+            task = connection.sender_task
+            if (
+                task is not None
+                and not task.done()
+                and task is not asyncio.current_task()
+            ):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            while not connection.queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    connection.queue.get_nowait()
+            self._evict_session_lock_if_idle(connection.session_id)
+            await self._close_quietly(connection.websocket)
+            connection.removed = True
 
     async def shutdown(self) -> None:
         """Deterministically cancel sender tasks and close all connections."""
+        async with self._registry_lock:
+            self._shutting_down = True
+        while True:
+            async with self._registry_lock:
+                if self._connecting == 0:
+                    break
+            await self._connect_idle.wait()
         async with self._registry_lock:
             connections = [
                 connection
@@ -243,7 +301,6 @@ class SessionHub:
             ]
         for connection in connections:
             await self._remove_connection(connection)
-            await self._close_quietly(connection.websocket)
         async with self._registry_lock:
             self._connections.clear()
             self._by_websocket.clear()
@@ -259,6 +316,6 @@ class SessionHub:
 
     @staticmethod
     async def _close_quietly(websocket: WebSocket) -> None:
-        """Best-effort bounded close for a failed connection."""
+        """Idempotent best-effort bounded close for a closing connection."""
         with contextlib.suppress(Exception):
             await asyncio.wait_for(websocket.close(), timeout=1.0)

@@ -117,7 +117,12 @@ The internal API is intentionally not part of the public frontend contract.
 - **WebSocket concurrency**: each connection has its own outgoing queue and
   sender task with a bounded send timeout (default 5 s); frames are enqueued
   once per connection in per-session order, and a stalled/dead client is
-  removed without holding the hub lock across network I/O. The turn coordinator
+  removed without holding the hub lock across network I/O. Every eviction path
+  (queue overflow, send timeout/error, disconnect, shutdown, failed connect or
+  ready enqueue) serializes per connection, unregisters it, cancels/awaits its
+  sender task, drains pending frames, bounded-closes the WebSocket once, and
+  evicts idle session locks, so a closed socket wakes the WS receive loop and
+  exits cleanly. The turn coordinator
   uses per-session locks plus a short scheduling lock only for in-memory
   queue/counter state, so a slow client on one session cannot block ready,
   broadcasts, or turns on another session. Per-session lock entries are
@@ -408,8 +413,11 @@ upgrade-time 404 handshake, global max-3 FIFO queue, internal gateway token gate
 + real-key injection with a fake upstream, worker env scrubbing, supervisor
 streaming/cancel/timeout/limits (including alive-child retention), hub
 per-connection queues/ready-provider ordering, cross-session stalled-client
-isolation, restart/shutdown reconciliation, outcome/queued-start DB-failure
-fallbacks, title provenance/auto-title-once edge cases, non-ASCII token gates,
+isolation, restart/shutdown reconciliation, outcome/queued-start/queued-cancel
+DB-failure fallbacks, FIFO admission and shutdown-during-inflight-accept
+barriers, hub shutdown/queue-full/connect-failure/send-failure eviction and
+close-once behavior (including real WS receive-loop exit and idle-lock
+eviction), title provenance/auto-title-once edge cases, non-ASCII token gates,
 gateway header hygiene, root-branch chown ordering, and Harness
 notification/result mapping.
 
