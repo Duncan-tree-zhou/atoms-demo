@@ -19,6 +19,7 @@ import {
   GlobeIcon,
   PlusIcon,
   RetryIcon,
+  TrashIcon,
 } from './Icons';
 import { SessionStatusBadge } from './StatusBadge';
 
@@ -30,6 +31,7 @@ type SessionSidebarProps = {
   creating: boolean;
   createError: string | null;
   onSelect: (id: string) => void;
+  onDeleteSession: (session: Session) => void;
   onNewSession: () => void;
   onRetry: () => void;
   onClose?: () => void;
@@ -60,10 +62,12 @@ function SessionRow({
   session,
   selected,
   onSelect,
+  onDeleteSession,
 }: {
   session: Session;
   selected: boolean;
   onSelect: (id: string) => void;
+  onDeleteSession: (session: Session) => void;
 }) {
   return (
     <li className="flex items-stretch gap-1">
@@ -99,6 +103,19 @@ function SessionRow({
           <ExternalLinkIcon className="size-3.5" />
         </a>
       )}
+      <button
+        aria-label={`Delete session ${session.title}`}
+        className="flex w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-sidebar-accent hover:text-destructive focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+        onClick={() => onDeleteSession(session)}
+        title={
+          session.status === 'deleting'
+            ? `View deletion progress for ${session.title}`
+            : `Delete session ${session.title}`
+        }
+        type="button"
+      >
+        <TrashIcon className="size-3.5" />
+      </button>
     </li>
   );
 }
@@ -111,6 +128,7 @@ export function SessionSidebar({
   creating,
   createError,
   onSelect,
+  onDeleteSession,
   onNewSession,
   onRetry,
   onClose,
@@ -199,6 +217,7 @@ export function SessionSidebar({
               {sessions.map((session) => (
                 <SessionRow
                   key={session.id}
+                  onDeleteSession={onDeleteSession}
                   onSelect={onSelect}
                   selected={session.id === selectedId}
                   session={session}

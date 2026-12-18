@@ -4,6 +4,9 @@ export const SessionStatuses = [
   'generating',
   'publishing',
   'failed',
+  'deleting',
+  'delete_ready',
+  'delete_failed',
 ] as const;
 
 export type SessionStatus = (typeof SessionStatuses)[number];
@@ -11,6 +14,50 @@ export type SessionStatus = (typeof SessionStatuses)[number];
 export const TurnFinishReasons = ['completed', 'cancelled', 'error'] as const;
 
 export type TurnFinishReason = (typeof TurnFinishReasons)[number];
+
+export const DeleteStepIds = [
+  'take_site_offline',
+  'clean_files',
+  'remove_config',
+] as const;
+
+export type DeleteStepId = (typeof DeleteStepIds)[number];
+
+export const DeleteStepStatuses = [
+  'pending',
+  'active',
+  'done',
+  'error',
+] as const;
+
+export type DeleteStepStatus = (typeof DeleteStepStatuses)[number];
+
+export const DeleteProgressStatuses = [
+  'deleting',
+  'delete_ready',
+  'delete_failed',
+] as const;
+
+export type DeleteProgressStatus = (typeof DeleteProgressStatuses)[number];
+
+export interface DeleteStep {
+  id: DeleteStepId;
+  label: string;
+  status: DeleteStepStatus;
+  error?: string;
+}
+
+export interface DeleteProgressError {
+  step: DeleteStepId;
+  message: string;
+}
+
+export interface DeleteProgress {
+  status: DeleteProgressStatus;
+  steps: DeleteStep[];
+  current_step: DeleteStepId | null;
+  error?: DeleteProgressError;
+}
 
 export interface Session {
   id: string;
@@ -80,6 +127,8 @@ export type ServerFrame =
       published_url: string;
       published_at: string;
     }
+  | ({ type: 'delete_progress'; session_id: string } & DeleteProgress)
+  | { type: 'session_deleted'; session_id: string }
   | { type: 'error'; code: string; message: string };
 
 export type ClientFrame =
@@ -99,9 +148,43 @@ export function isTurnFinishReason(value: unknown): value is TurnFinishReason {
   );
 }
 
+export function isDeleteStepId(value: unknown): value is DeleteStepId {
+  return (
+    typeof value === 'string' &&
+    (DeleteStepIds as readonly string[]).includes(value)
+  );
+}
+
+export function isDeleteStepStatus(value: unknown): value is DeleteStepStatus {
+  return (
+    typeof value === 'string' &&
+    (DeleteStepStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isDeleteProgressStatus(
+  value: unknown,
+): value is DeleteProgressStatus {
+  return (
+    typeof value === 'string' &&
+    (DeleteProgressStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isDeletionStatus(status: SessionStatus | undefined): boolean {
+  return (
+    status === 'deleting' ||
+    status === 'delete_ready' ||
+    status === 'delete_failed'
+  );
+}
+
 export function isActiveStatus(status: SessionStatus | undefined): boolean {
   return (
-    status === 'queued' || status === 'generating' || status === 'publishing'
+    status === 'queued' ||
+    status === 'generating' ||
+    status === 'publishing' ||
+    status === 'deleting'
   );
 }
 

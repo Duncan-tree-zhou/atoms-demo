@@ -44,7 +44,7 @@ async function openSession(
   renderRoutes(createRoutes, { route: '/' });
   await user.click(
     await screen.findByRole('button', {
-      name: new RegExp(session.title, 'i'),
+      name: new RegExp(`^${session.title}`, 'i'),
     }),
   );
   await waitFor(() =>
@@ -275,11 +275,12 @@ describe('Reconnect and race safety', () => {
     const rowTitles = () =>
       within(nav)
         .getAllByRole('button')
+        .filter((button) => (button.textContent ?? '').trim() !== '')
         .map((button) => button.textContent ?? '');
     expect(rowTitles()[0]).toContain('Session B');
     expect(rowTitles()[1]).toContain('Old A');
 
-    await user.click(within(nav).getByRole('button', { name: /Old A/ }));
+    await user.click(within(nav).getByRole('button', { name: /^Old A/ }));
     await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
     const socket = latestSocket();
     await connectSocket(socket, sessionAOld);
@@ -396,7 +397,7 @@ describe('Reconnect and race safety', () => {
     expect(await screen.findByText('First app history')).toBeInTheDocument();
 
     const nav = screen.getByRole('navigation', { name: 'Sessions' });
-    await user.click(within(nav).getByRole('button', { name: /Second app/ }));
+    await user.click(within(nav).getByRole('button', { name: /^Second app/ }));
 
     await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
     expect(firstSocket.closedByClient).toBe(true);
@@ -472,10 +473,10 @@ describe('Reconnect and race safety', () => {
 
     renderRoutes(createRoutes, { route: '/' });
     const nav = await screen.findByRole('navigation', { name: 'Sessions' });
-    await user.click(within(nav).getByRole('button', { name: /Slow first/ }));
+    await user.click(within(nav).getByRole('button', { name: /^Slow first/ }));
     await waitFor(() => expect(slowStarted).toBe(true));
 
-    await user.click(within(nav).getByRole('button', { name: /Fast second/ }));
+    await user.click(within(nav).getByRole('button', { name: /^Fast second/ }));
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Fast second' }),
     ).toBeInTheDocument();
@@ -523,6 +524,34 @@ describe('Reconnect and race safety', () => {
       await new Promise((resolve) => setTimeout(resolve, 120));
     });
     expect(listCalls).toBe(callsAfterIdle);
+  });
+
+  test('Should poll the session list while a session is deleting and stop after delete_ready', async () => {
+    let listCalls = 0;
+    let sessions = [makeSession({ title: 'Deleting app', status: 'deleting' })];
+    worker.use(
+      http.get(sessionsUrl, () => {
+        listCalls += 1;
+        return HttpResponse.json({ sessions });
+      }),
+    );
+
+    renderRoutes(createRoutes, { route: '/' });
+    expect(await screen.findByText('Deleting app')).toBeInTheDocument();
+
+    sessions = [
+      makeSession({ title: 'Ready to delete app', status: 'delete_ready' }),
+    ];
+    expect(
+      await screen.findByText('Ready to delete app', {}, { timeout: 1500 }),
+    ).toBeInTheDocument();
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+
+    const callsAfterReady = listCalls;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    });
+    expect(listCalls).toBe(callsAfterReady);
   });
 
   test('Should clear the polling timer on unmount', async () => {

@@ -316,4 +316,181 @@ describe('Contract frame parsing', () => {
       }),
     ).toBeNull();
   });
+
+  test('Should validate new deletion statuses on Session objects', () => {
+    for (const status of ['deleting', 'delete_ready', 'delete_failed']) {
+      expect(isSession({ ...session, status })).toBe(true);
+    }
+  });
+
+  test('Should parse valid delete_progress and session_deleted frames', () => {
+    const steps = [
+      {
+        id: 'take_site_offline',
+        label: 'Take website offline',
+        status: 'active',
+      },
+      {
+        id: 'clean_files',
+        label: 'Clean session files',
+        status: 'pending',
+      },
+      {
+        id: 'remove_config',
+        label: 'Remove publication config',
+        status: 'pending',
+      },
+    ];
+    const deleting = {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'deleting',
+      steps,
+      current_step: 'take_site_offline',
+    };
+    expect(parseServerFrame(JSON.stringify(deleting))).toEqual(deleting);
+
+    const customLabels = {
+      ...deleting,
+      steps: [
+        { ...steps[0], label: 'Server label: offline' },
+        steps[1],
+        steps[2],
+      ],
+    };
+    expect(parseServerFrameObject(customLabels)).toEqual(customLabels);
+
+    const ready = {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'delete_ready',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'done' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'done',
+        },
+      ],
+      current_step: null,
+    };
+    expect(parseServerFrame(JSON.stringify(ready))).toEqual(ready);
+
+    const failed = {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'delete_failed',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        {
+          id: 'clean_files',
+          label: 'Clean session files',
+          status: 'error',
+          error: 'Workspace files are busy',
+        },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'clean_files',
+      error: { step: 'clean_files', message: 'Workspace files are busy' },
+    };
+    expect(parseServerFrame(JSON.stringify(failed))).toEqual(failed);
+
+    const deleted = { type: 'session_deleted', session_id: 's1' };
+    expect(parseServerFrame(JSON.stringify(deleted))).toEqual(deleted);
+  });
+
+  test('Should ignore malformed delete_progress and session_deleted frames', () => {
+    const steps = [
+      {
+        id: 'take_site_offline',
+        label: 'Take website offline',
+        status: 'done',
+      },
+      {
+        id: 'clean_files',
+        label: 'Clean session files',
+        status: 'active',
+      },
+      {
+        id: 'remove_config',
+        label: 'Remove publication config',
+        status: 'pending',
+      },
+    ];
+    const base = {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'deleting',
+      steps,
+      current_step: 'clean_files',
+    };
+    expect(parseServerFrameObject(base)).toEqual(base);
+
+    const malformed = [
+      { ...base, session_id: 1 },
+      { ...base, session_id: undefined },
+      { ...base, status: 'deleted' },
+      { ...base, status: 'idle' },
+      { ...base, steps: 'not-an-array' },
+      { ...base, steps: steps.slice(0, 2) },
+      {
+        ...base,
+        steps: [{ ...steps[0], id: 'remove_config' }, steps[1], steps[2]],
+      },
+      {
+        ...base,
+        steps: [steps[0], { ...steps[1], id: 'unknown_step' }, steps[2]],
+      },
+      {
+        ...base,
+        steps: [steps[0], { ...steps[1], status: 'running' }, steps[2]],
+      },
+      {
+        ...base,
+        steps: [steps[0], { ...steps[1], label: 42 }, steps[2]],
+      },
+      {
+        ...base,
+        steps: [steps[0], { ...steps[1], error: 7 }, steps[2]],
+      },
+      { ...base, error: 'bad error' },
+      { ...base, error: null },
+      { ...base, error: { step: 'clean_files' } },
+      { ...base, error: { step: 'unknown', message: 'Boom' } },
+      { ...base, error: { step: 'clean_files', message: 5 } },
+      { ...base, current_step: 'unknown' },
+      { ...base, current_step: 2 },
+      {
+        type: 'delete_progress',
+        session_id: 's1',
+        status: 'deleting',
+        steps,
+      },
+    ];
+    for (const frame of malformed) {
+      expect(parseServerFrameObject(frame)).toBeNull();
+    }
+    expect(parseServerFrame('{"type":"delete_progress"')).toBeNull();
+
+    expect(parseServerFrameObject({ type: 'session_deleted' })).toBeNull();
+    expect(
+      parseServerFrameObject({ type: 'session_deleted', session_id: 1 }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({ type: 'session_deleted', session_id: null }),
+    ).toBeNull();
+  });
 });

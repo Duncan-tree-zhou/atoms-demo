@@ -1,13 +1,16 @@
 import {
+  applyDeleteProgressToSession,
+  applyDeleteProgressToSessions,
   isOlderSessionSnapshot,
   mergeSessionLists,
   patchSessionPublished,
   patchSessionStatus,
+  removeSessionFromList,
   sessionEquals,
   sortSessionsByUpdatedAt,
   upsertSession,
 } from './sessions-state';
-import type { Session } from './types';
+import type { DeleteProgress, Session } from './types';
 
 const session = (id: string, overrides: Partial<Session> = {}): Session => ({
   id,
@@ -131,6 +134,107 @@ describe('Session list helpers', () => {
     expect(patched[0]).toBe(sessions[0]);
     expect(patchSessionStatus(sessions, 'b', 'idle')).toBe(sessions);
     expect(patchSessionStatus(sessions, 'missing', 'failed')).toBe(sessions);
+  });
+
+  test('Should accept deletion statuses in patches and deletion progress', () => {
+    const sessions = [session('a'), session('b')];
+    for (const status of [
+      'deleting',
+      'delete_ready',
+      'delete_failed',
+    ] as const) {
+      const patched = patchSessionStatus(sessions, 'a', status);
+      expect(patched[0]?.status).toBe(status);
+    }
+  });
+
+  test('Should apply delete_progress status and failure message to one session', () => {
+    const progress: DeleteProgress = {
+      status: 'deleting',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'active',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    };
+    const sessions = [
+      session('a', { status: 'idle', last_error: 'old error' }),
+      session('b'),
+    ];
+    const patched = applyDeleteProgressToSessions(sessions, 'a', progress);
+    expect(patched[0]).toMatchObject({ status: 'deleting', last_error: null });
+    expect(patched[0]).not.toBe(sessions[0]);
+    expect(patched[1]).toBe(sessions[1]);
+    expect(applyDeleteProgressToSessions(sessions, 'missing', progress)).toBe(
+      sessions,
+    );
+
+    const failed: DeleteProgress = {
+      status: 'delete_failed',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'error',
+          error: 'Permission denied',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+      error: { step: 'take_site_offline', message: 'Permission denied' },
+    };
+    const failedSession = applyDeleteProgressToSession(session('a'), failed);
+    expect(failedSession).toMatchObject({
+      status: 'delete_failed',
+      last_error: 'Permission denied',
+    });
+    expect(applyDeleteProgressToSession(failedSession, failed)).toBe(
+      failedSession,
+    );
+
+    const ready: DeleteProgress = {
+      status: 'delete_ready',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'done' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'done',
+        },
+      ],
+      current_step: null,
+    };
+    expect(applyDeleteProgressToSession(failedSession, ready)).toMatchObject({
+      status: 'delete_ready',
+      last_error: null,
+    });
+  });
+
+  test('Should remove a deleted session from the list idempotently', () => {
+    const sessions = [session('a'), session('b')];
+    const removed = removeSessionFromList(sessions, 'a');
+    expect(removed.map((item) => item.id)).toEqual(['b']);
+    expect(removeSessionFromList(sessions, 'missing')).toBe(sessions);
+    expect(removeSessionFromList(removed, 'a')).toBe(removed);
   });
 
   test('Should patch published fields only when they change', () => {

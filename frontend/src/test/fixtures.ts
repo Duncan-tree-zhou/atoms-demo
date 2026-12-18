@@ -1,4 +1,9 @@
-import type { Message, ServerFrame, Session } from '@/features/console/types';
+import type {
+  DeleteProgress,
+  Message,
+  ServerFrame,
+  Session,
+} from '@/features/console/types';
 
 export const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 export const OTHER_SESSION_ID = '22222222-2222-4222-8222-222222222222';
@@ -72,3 +77,52 @@ export const makeToolResult = (
   summary: 'Read src/App.tsx',
   ...overrides,
 });
+
+export const DELETE_STEP_DEFAULTS = [
+  {
+    id: 'take_site_offline' as const,
+    label: 'Take website offline',
+    status: 'pending' as const,
+  },
+  {
+    id: 'clean_files' as const,
+    label: 'Clean session files',
+    status: 'pending' as const,
+  },
+  {
+    id: 'remove_config' as const,
+    label: 'Remove publication config',
+    status: 'pending' as const,
+  },
+];
+
+export function makeDeleteProgress(
+  overrides: Partial<DeleteProgress> = {},
+): DeleteProgress {
+  return {
+    status: 'deleting',
+    steps: DELETE_STEP_DEFAULTS.map((step, index) => ({
+      ...step,
+      status: index === 0 ? ('active' as const) : step.status,
+    })),
+    current_step: 'take_site_offline',
+    ...overrides,
+  };
+}
+
+export function makeDeleteProgressFrame(
+  overrides: Partial<Extract<ServerFrame, { type: 'delete_progress' }>> = {},
+): Extract<ServerFrame, { type: 'delete_progress' }> {
+  return {
+    type: 'delete_progress',
+    session_id: SESSION_ID,
+    ...makeDeleteProgress(),
+    ...overrides,
+  };
+}
+
+export function makeSessionDeletedFrame(
+  sessionId = SESSION_ID,
+): Extract<ServerFrame, { type: 'session_deleted' }> {
+  return { type: 'session_deleted', session_id: sessionId };
+}

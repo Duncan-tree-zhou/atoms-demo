@@ -7,6 +7,14 @@ const errorMessages: Record<string, string> = {
     'This session is already publishing. Wait for the current publish to finish.',
   publish_busy:
     'Another session is publishing right now. Retry after that publish finishes.',
+  session_deleting:
+    'This session is in deletion. Chat and publishing are disabled until cleanup finishes or is finalized.',
+  delete_in_progress:
+    'Staged deletion cleanup is already running for this session. Wait for it to finish or retry shortly.',
+  cleanup_required:
+    'Cleanup has not completed yet. Start or retry the staged cleanup before deleting the session.',
+  cleanup_already_complete:
+    'Cleanup is already complete. Use the Final cleanup / Delete session button to remove the session.',
   session_not_found:
     'This session no longer exists. Start a new session to continue.',
   invalid_request: 'The request was not valid. Check your input and try again.',

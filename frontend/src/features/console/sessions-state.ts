@@ -1,4 +1,5 @@
-import type { Session, SessionStatus } from './types';
+import { deleteFailureMessage } from './deletion';
+import type { DeleteProgress, Session, SessionStatus } from './types';
 
 export function sessionEquals(a: Session, b: Session): boolean {
   return (
@@ -106,6 +107,51 @@ export function patchSessionStatus(
   if (!current || current.status === status) return sessions;
   const next = sessions.slice();
   next[index] = { ...current, status };
+  return next;
+}
+
+export function removeSessionFromList(
+  sessions: Session[],
+  sessionId: string,
+): Session[] {
+  const next = sessions.filter((session) => session.id !== sessionId);
+  return next.length === sessions.length ? sessions : next;
+}
+
+/**
+ * Apply a transient delete_progress snapshot to one session: the snapshot
+ * drives the session status (and the failure message for delete_failed).
+ * Publication fields stay untouched until the session snapshot clears them.
+ */
+export function applyDeleteProgressToSession(
+  session: Session,
+  progress: DeleteProgress,
+): Session {
+  const lastError =
+    progress.status === 'delete_failed'
+      ? (deleteFailureMessage(session, progress) ?? session.last_error)
+      : progress.status === 'deleting' || progress.status === 'delete_ready'
+        ? null
+        : session.last_error;
+  if (session.status === progress.status && session.last_error === lastError) {
+    return session;
+  }
+  return { ...session, status: progress.status, last_error: lastError };
+}
+
+export function applyDeleteProgressToSessions(
+  sessions: Session[],
+  sessionId: string,
+  progress: DeleteProgress,
+): Session[] {
+  const index = sessions.findIndex((item) => item.id === sessionId);
+  if (index === -1) return sessions;
+  const current = sessions[index];
+  if (!current) return sessions;
+  const updated = applyDeleteProgressToSession(current, progress);
+  if (updated === current) return sessions;
+  const next = sessions.slice();
+  next[index] = updated;
   return next;
 }
 

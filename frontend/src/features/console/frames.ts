@@ -1,4 +1,10 @@
 import {
+  type DeleteProgress,
+  type DeleteStep,
+  DeleteStepIds,
+  isDeleteProgressStatus,
+  isDeleteStepId,
+  isDeleteStepStatus,
   isSessionStatus,
   isTurnFinishReason,
   type Message,
@@ -49,6 +55,67 @@ function readTurnError(value: unknown): TurnError | undefined {
     return undefined;
   }
   return { code: value.code, message: value.message };
+}
+
+function readDeleteStep(value: unknown): DeleteStep | null {
+  if (!isRecord(value)) return null;
+  if (
+    !isDeleteStepId(value.id) ||
+    typeof value.label !== 'string' ||
+    !isDeleteStepStatus(value.status)
+  ) {
+    return null;
+  }
+  if (value.error !== undefined && typeof value.error !== 'string') {
+    return null;
+  }
+  return {
+    id: value.id,
+    label: value.label,
+    status: value.status,
+    ...(typeof value.error === 'string' ? { error: value.error } : {}),
+  };
+}
+
+function readDeleteProgress(
+  value: Record<string, unknown>,
+): DeleteProgress | null {
+  if (
+    typeof value.session_id !== 'string' ||
+    !isDeleteProgressStatus(value.status) ||
+    !Array.isArray(value.steps)
+  ) {
+    return null;
+  }
+  if (value.steps.length !== DeleteStepIds.length) return null;
+  const steps: DeleteStep[] = [];
+  for (const [index, rawStep] of value.steps.entries()) {
+    const step = readDeleteStep(rawStep);
+    if (!step || step.id !== DeleteStepIds[index]) return null;
+    steps.push(step);
+  }
+  const currentStep = value.current_step;
+  if (currentStep !== null && !isDeleteStepId(currentStep)) return null;
+  if (value.error !== undefined) {
+    if (!isRecord(value.error)) return null;
+    if (
+      !isDeleteStepId(value.error.step) ||
+      typeof value.error.message !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      status: value.status,
+      steps,
+      current_step: currentStep,
+      error: { step: value.error.step, message: value.error.message },
+    };
+  }
+  return {
+    status: value.status,
+    steps,
+    current_step: currentStep,
+  };
 }
 
 export function parseServerFrameObject(value: unknown): ServerFrame | null {
@@ -190,6 +257,19 @@ export function parseServerFrameObject(value: unknown): ServerFrame | null {
         published_url: value.published_url,
         published_at: value.published_at,
       };
+    case 'delete_progress': {
+      const progress = readDeleteProgress(value);
+      if (!progress) return null;
+      return {
+        type: 'delete_progress',
+        session_id: value.session_id as string,
+        ...progress,
+      };
+    }
+    case 'session_deleted':
+      return typeof value.session_id === 'string'
+        ? { type: 'session_deleted', session_id: value.session_id }
+        : null;
     case 'error':
       return typeof value.code === 'string'
         ? {

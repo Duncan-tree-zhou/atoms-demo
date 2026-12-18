@@ -7,6 +7,7 @@ import {
   chatReducer,
   createInitialChatState,
 } from './chat-state';
+import { deleteProgressFromFrame } from './deletion';
 import {
   describeConsoleError,
   isAbortError,
@@ -16,6 +17,8 @@ import { parseServerFrame } from './frames';
 import { reconnectDelay } from './timing';
 import {
   type ClientFrame,
+  type DeleteProgress,
+  isDeletionStatus,
   isTurnStatus,
   type Session,
   type SessionStatus,
@@ -30,11 +33,17 @@ export interface SessionChatCallbacks {
     publishedUrl: string,
     publishedAt: string,
   ) => void;
+  onDeleteProgress?: (
+    sessionId: string,
+    progress: DeleteProgress | null,
+  ) => void;
+  onSessionDeleted?: (sessionId: string) => void;
 }
 
 export interface UseSessionChatParams extends SessionChatCallbacks {
   sessionId: string;
   api?: ConsoleApi;
+  deletionResetToken?: number;
 }
 
 export interface UseSessionChatResult {
@@ -59,6 +68,9 @@ export function useSessionChat({
   onSessionSnapshot,
   onStatus,
   onPublished,
+  onDeleteProgress,
+  onSessionDeleted,
+  deletionResetToken = 0,
   api = consoleApi,
 }: UseSessionChatParams): UseSessionChatResult {
   const [state, dispatch] = useReducer(
@@ -70,6 +82,8 @@ export function useSessionChat({
   const socketRef = useRef<WebSocket | null>(null);
   const mountedRef = useRef(true);
   const publishAbortRef = useRef<AbortController | null>(null);
+  const deleteSnapshotRef = useRef<DeleteProgress | null>(null);
+  const lastDeletionResetTokenRef = useRef(deletionResetToken);
   // Bumped for every WS frame that can change Session state. Async REST
   // snapshots (reconnect refetch, publish 202) only apply when no newer WS
   // state arrived after the request started.
@@ -78,11 +92,35 @@ export function useSessionChat({
     onSessionSnapshot,
     onStatus,
     onPublished,
+    onDeleteProgress,
+    onSessionDeleted,
   });
 
   useEffect(() => {
-    callbacksRef.current = { onSessionSnapshot, onStatus, onPublished };
-  }, [onSessionSnapshot, onStatus, onPublished]);
+    callbacksRef.current = {
+      onSessionSnapshot,
+      onStatus,
+      onPublished,
+      onDeleteProgress,
+      onSessionDeleted,
+    };
+  }, [
+    onSessionSnapshot,
+    onStatus,
+    onPublished,
+    onDeleteProgress,
+    onSessionDeleted,
+  ]);
+
+  // Clearing/retrying staged cleanup starts a new attempt: drop the previous
+  // transient snapshot so the status fallback applies until fresh frames land.
+  useEffect(() => {
+    if (lastDeletionResetTokenRef.current === deletionResetToken) return;
+    lastDeletionResetTokenRef.current = deletionResetToken;
+    deleteSnapshotRef.current = null;
+    callbacksRef.current.onDeleteProgress?.(sessionId, null);
+    dispatch({ type: 'clear_deletion' });
+  }, [deletionResetToken, sessionId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -102,8 +140,17 @@ export function useSessionChat({
     let sessionGone = false;
     let activeController: AbortController | null = null;
     wsEpochRef.current = 0;
+    deleteSnapshotRef.current = null;
 
     dispatch({ type: 'load_started' });
+
+    function clearDeletionSnapshot(notify: boolean) {
+      const hadSnapshot = deleteSnapshotRef.current !== null;
+      deleteSnapshotRef.current = null;
+      if (notify && hadSnapshot) {
+        callbacksRef.current.onDeleteProgress?.(sessionId, null);
+      }
+    }
 
     function clearReconnectTimer() {
       if (reconnectTimer !== null) {
@@ -232,7 +279,10 @@ export function useSessionChat({
         if (!frame) return;
 
         if (
-          (frame.type === 'status' || frame.type === 'published') &&
+          (frame.type === 'status' ||
+            frame.type === 'published' ||
+            frame.type === 'delete_progress' ||
+            frame.type === 'session_deleted') &&
           frame.session_id !== sessionId
         ) {
           return;
@@ -244,11 +294,24 @@ export function useSessionChat({
           return;
         }
 
+        if (frame.type === 'session_deleted') {
+          sessionGone = true;
+          needsRefreshOnReady = false;
+          clearReconnectTimer();
+          wsEpochRef.current += 1;
+          deleteSnapshotRef.current = null;
+          closeSocket();
+          dispatch({ type: 'server_frame', frame });
+          callbacksRef.current.onSessionDeleted?.(frame.session_id);
+          return;
+        }
+
         if (
           frame.type === 'ready' ||
           frame.type === 'session' ||
           frame.type === 'status' ||
           frame.type === 'published' ||
+          frame.type === 'delete_progress' ||
           frame.type === 'turn_finished'
         ) {
           wsEpochRef.current += 1;
@@ -259,10 +322,26 @@ export function useSessionChat({
           needsRefreshOnReady = false;
           hasOpenedBefore = true;
           reconnectAttempt = 0;
+          deleteSnapshotRef.current = null;
           dispatch({ type: 'server_frame', frame });
+          callbacksRef.current.onDeleteProgress?.(sessionId, null);
           callbacksRef.current.onSessionSnapshot?.(frame.session);
           if (shouldRefresh) void refreshData();
           return;
+        }
+
+        // A new cleanup attempt can announce its status before a fresh
+        // delete_progress snapshot; drop a previous attempt's snapshot.
+        if (frame.type === 'session' || frame.type === 'status') {
+          const nextStatus =
+            frame.type === 'session' ? frame.session.status : frame.status;
+          if (
+            nextStatus === 'deleting' &&
+            deleteSnapshotRef.current !== null &&
+            deleteSnapshotRef.current.status !== 'deleting'
+          ) {
+            clearDeletionSnapshot(true);
+          }
         }
 
         dispatch({ type: 'server_frame', frame });
@@ -280,6 +359,12 @@ export function useSessionChat({
               frame.published_at,
             );
             break;
+          case 'delete_progress': {
+            const snapshot = deleteProgressFromFrame(frame);
+            deleteSnapshotRef.current = snapshot;
+            callbacksRef.current.onDeleteProgress?.(sessionId, snapshot);
+            break;
+          }
           default:
             break;
         }
@@ -290,6 +375,7 @@ export function useSessionChat({
         socketRef.current = null;
         if (sessionGone) return;
         needsRefreshOnReady = true;
+        clearDeletionSnapshot(true);
         dispatch({ type: 'connection_changed', connection: 'reconnecting' });
         scheduleReconnect();
       };
@@ -336,6 +422,7 @@ export function useSessionChat({
       clearReconnectTimer();
       activeController?.abort();
       closeSocket();
+      clearDeletionSnapshot(true);
     };
   }, [api, retryToken, sessionId]);
 
@@ -353,6 +440,7 @@ export function useSessionChat({
         state.activeTurnId !== null ||
         isTurnStatus(status) ||
         status === 'publishing' ||
+        isDeletionStatus(status) ||
         !socket ||
         socket.readyState !== WebSocket.OPEN
       ) {
@@ -445,6 +533,7 @@ export function useSessionChat({
     state.connection !== 'connected' ||
     isTurnActive ||
     status === 'publishing' ||
+    isDeletionStatus(status) ||
     state.pendingSend;
   const showPublish = status === 'idle' || status === 'failed';
   const publishDisabled = state.publishPending || state.fatalError !== null;

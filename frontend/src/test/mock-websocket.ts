@@ -51,6 +51,13 @@ export class MockWebSocket {
     this.onclose?.(new CloseEvent('close', { code: 1006 }));
   }
 
+  // Mirrors the contract close race: the server sends a final frame (e.g.
+  // session_deleted) and immediately closes the connection.
+  emitAndServerClose(frame: unknown) {
+    this.emit(frame);
+    this.serverClose();
+  }
+
   send(data: string) {
     if (this.readyState !== MockWebSocket.OPEN) {
       throw new Error('WebSocket is not open');

@@ -135,4 +135,65 @@ export const sessionsHandlers = [
     session.updated_at = new Date().toISOString();
     return HttpResponse.json({ ...session }, { status: 202 });
   }),
+
+  http.post(`${sessionsUrl}/:id/delete`, ({ params }) => {
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const { session } = record;
+    if (session.status === 'queued' || session.status === 'generating') {
+      return errorResponse(
+        409,
+        'turn_in_progress',
+        'A turn is already in progress for this session.',
+      );
+    }
+    if (session.status === 'publishing') {
+      return errorResponse(
+        409,
+        'publish_in_progress',
+        'This session is already publishing.',
+      );
+    }
+    if (session.status === 'deleting') {
+      return errorResponse(
+        409,
+        'delete_in_progress',
+        'Staged deletion cleanup is already running for this session.',
+      );
+    }
+    if (session.status === 'delete_ready') {
+      return errorResponse(
+        409,
+        'cleanup_already_complete',
+        'Staged cleanup already completed; use DELETE /api/sessions/{id} to finalize.',
+      );
+    }
+    session.status = 'deleting';
+    session.last_error = null;
+    session.updated_at = new Date().toISOString();
+    return HttpResponse.json({ ...session }, { status: 202 });
+  }),
+
+  http.delete(`${sessionsUrl}/:id`, ({ params }) => {
+    const id = String(params.id);
+    const record = findRecord(id);
+    if (!record) return sessionNotFound();
+    const { session } = record;
+    if (session.status === 'deleting') {
+      return errorResponse(
+        409,
+        'delete_in_progress',
+        'Staged deletion cleanup is still running for this session.',
+      );
+    }
+    if (session.status !== 'delete_ready') {
+      return errorResponse(
+        409,
+        'cleanup_required',
+        'Staged cleanup has not completed for this session.',
+      );
+    }
+    store.delete(id);
+    return new HttpResponse(null, { status: 204 });
+  }),
 ];

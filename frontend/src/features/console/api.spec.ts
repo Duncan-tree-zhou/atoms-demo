@@ -88,11 +88,44 @@ describe('Console REST client', () => {
     expect(calls[0]?.init?.body).toBeUndefined();
   });
 
+  test('Should start staged deletion with a body-less POST and return the 202 session', async () => {
+    const deleting = { ...session, status: 'deleting' as const };
+    const { api, calls } = setupFetch(() => jsonResponse(deleting, 202));
+    await expect(api.startSessionDeletion('s/1')).resolves.toEqual(deleting);
+    expect(calls[0]?.url).toBe('/api/sessions/s%2F1/delete');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(calls[0]?.init?.body).toBeUndefined();
+    expect(calls[0]?.init?.headers).not.toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('Should finalize deletion with a body-less DELETE and accept 204', async () => {
+    const { api, calls } = setupFetch(
+      () => new Response(null, { status: 204 }),
+    );
+    await expect(api.deleteSession('s/1')).resolves.toBeUndefined();
+    expect(calls[0]?.url).toBe('/api/sessions/s%2F1');
+    expect(calls[0]?.init?.method).toBe('DELETE');
+    expect(calls[0]?.init?.body).toBeUndefined();
+  });
+
+  test('Should reject malformed staged deletion payloads', async () => {
+    const { api } = setupFetch(() => jsonResponse({ id: 'missing' }, 202));
+    await expect(api.startSessionDeletion('s1')).rejects.toMatchObject({
+      code: 'internal_error',
+    });
+  });
+
   test('Should map REST error envelopes with their status and code', async () => {
     const cases = [
       ['turn_in_progress', 409],
       ['publish_in_progress', 409],
       ['publish_busy', 409],
+      ['session_deleting', 409],
+      ['delete_in_progress', 409],
+      ['cleanup_required', 409],
+      ['cleanup_already_complete', 409],
       ['session_not_found', 404],
       ['invalid_request', 400],
       ['internal_error', 500],
