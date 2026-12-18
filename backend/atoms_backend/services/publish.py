@@ -784,6 +784,7 @@ class PublishCoordinator:
             session_json = await self._persist_success_for_swap(
                 session_id,
                 metadata,
+                previous,
             )
             commit_published_swap(swap)
             cleanup_staging_path(staging_path)
@@ -868,16 +869,31 @@ class PublishCoordinator:
         self,
         session_id: str,
         metadata: PublishMetadata,
+        previous: _PreviousPublication,
     ) -> dict[str, Any]:
-        """Persist success fields, mapping expected DB failures to contract."""
+        """Persist success fields with the previous snapshot on ambiguity.
+
+        If the success COMMIT actually landed but the API sees an exception
+        (lost acknowledgement/connection drop/post-commit error), the failure
+        handler must still write the previous ``published_url``/
+        ``published_at`` back to the Session row so it can never stay
+        ``failed`` with the failed attempt's publication fields while the old
+        published snapshot/publish.json are served.
+        """
         try:
             return await self._persist_success(session_id, metadata)
-        except _PublishFailureError:
+        except _PublishFailureError as exc:
+            if exc.previous_publication is None:
+                raise _PublishFailureError(
+                    exc.message,
+                    previous_publication=previous,
+                ) from exc
             raise
         except Exception as exc:
             logger.error("Failed to persist publish success")
             raise _PublishFailureError(
                 "Publish failed: the publish result could not be saved.",
+                previous_publication=previous,
             ) from exc
 
     async def _request_finalize(self, metadata: PublishMetadata) -> PublishBuildOutcome:
