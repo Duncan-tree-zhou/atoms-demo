@@ -66,14 +66,26 @@ The internal API is intentionally not part of the public frontend contract.
   - `GET /internal/worker/health` (liveness on the private port; also requires the internal token).
   - `POST /internal/worker/turns` with JSON
     `{"session_id":"<uuid>","turn_id":"<uuid>","prompt":"<text>"}`. Returns
-    `application/x-ndjson`: zero or more `{"type":"delta","text":"..."}` lines,
-    then exactly one terminal line:
-    `{"type":"result","outcome":"completed","final_text":"..."}`,
-    `{"type":"result","outcome":"cancelled"}`, or
-    `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
-    Validation/auth/workspace errors happen before streaming and use the JSON
-    error envelope (`400 invalid_request`, `401 unauthorized`,
-    `404 workspace_not_found`, `409 turn_in_progress|worker_busy`).
+    `application/x-ndjson`: zero or more live lines in Harness arrival order
+    (flushed per line), then exactly one terminal line:
+    - `{"type":"delta","text":"..."}` — final-answer text chunk (existing).
+    - `{"type":"thinking_delta","step":<int>,"text":"..."}` — bounded reasoning
+      chunk (issue #35).
+    - `{"type":"thinking_end","step":<int>}` — end of a step's reasoning segment.
+    - `{"type":"tool_call","step":<int>,"call_id":"<str>","name":"<str>","arguments":"<str>"}`.
+    - `{"type":"tool_result","step":<int>,"call_id":"<str>","name":"<str>","is_error":<bool>,"summary":"<str>"}`.
+    - Terminal: `{"type":"result","outcome":"completed","final_text":"..."}`,
+      `{"type":"result","outcome":"cancelled"}`, or
+      `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
+    The supervisor validates activity line shapes and relays valid lines
+    unchanged, skipping malformed or unrecognized lines. The backend engine
+    parses them into activity events and the turn coordinator broadcasts the
+    frozen public WS frames (`thinking_delta`/`thinking_end`/`tool_call`/
+    `tool_result`, adding `turn_id`) once per connected session client; activity
+    is transient and never persisted. Validation/auth/workspace errors happen
+    before streaming and use the JSON error envelope (`400 invalid_request`,
+    `401 unauthorized`, `404 workspace_not_found`,
+    `409 turn_in_progress|worker_busy`).
   - `POST /internal/worker/turns/{turn_id}/cancel` → `{"cancelled": true|false}`.
     Cancellation is cooperative over the child's stdin pipe.
   - **Publish build endpoints (issue #17, all under `/internal/worker/*` so
@@ -532,19 +544,207 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
   exposes both shapes and injects the real key. `Session.run()` is synchronous
   and streams durable notifications through `on_notification`:
   - `session.status` (`running`/`idle`), `session.event` with
-    `assistant/message` events. Streamed model text is committed inside
-    `event.data.stream` entries shaped
-    `{"type":"text-chunks","texts":[...]}` (and chunk entries). The child maps
-    each text in order to an `assistant_delta` frame.
+    `event={"type":<event_type>,"data":{...}}` (session id in payload; the child
+    subscribes to its own session's notifications). Observed event order for a
+    tool-using turn is `step/start` → `assistant/message` (step 1) →
+    `tool/call` → `tool/result` → `step/end` → `step/start` (step 2) →
+    `assistant/message` → `step/end` → `turn/end`. Activity events carry an
+    integer `turn` and `step` in `data`; the mapper validates
+    `isinstance(step, int) and not isinstance(step, bool)` and skips activity
+    lines with a missing/invalid step or `callId` safely (no turn failure).
+  - `assistant/message`: `data={"turn":...,"step":...,"message":{...},"usage":{...},"stream":[...]}`.
+    Stream entries include `{"type":"reasoning-chunks","index":0,"texts":[...]}`
+    and `{"type":"text-chunks","index":1,"texts":[...]}` plus chunk/block
+    entries and `tool-call-chunks`. All non-empty reasoning texts for that
+    `assistant/message` step are concatenated in stream order, redacted and
+    path-normalized as a whole (so a known secret or header split across
+    streamed `reasoning-chunks.texts` elements is still redacted), then split
+    into `thinking_delta` frames ≤4000 characters preserving order and all
+    reasoning text (never truncated/dropped); after all reasoning chunks for
+    that step the child emits one `thinking_end` for the step, before same-step
+    `text-chunks` deltas (multiple `reasoning-chunks` entries in one message
+    still yield one `thinking_end`). No reasoning chunks → no thinking frames
+    and no `thinking_end`. Only `text-chunks` (and text chunk entries) map to
+    existing `delta` → `assistant_delta`; `reasoning-chunks`,
+    `tool-call-chunks`, reasoning/tool chunk block entries,
+    `message.content` reasoning/tool blocks, and system messages are never
+    mapped to `assistant_delta`.
+  - `tool/call`: `data={"turn":1,"step":1,"callId":"toolu_probe_1","name":"read","arguments":"{\"file_path\": \"requirements.md\"}"}`.
+    `arguments` is the raw model-produced JSON string (may be long); the child
+    sanitizes/bounds it, uses `name` (fallback `"unknown"` when missing/empty),
+    requires a non-empty `call_id` and valid step, and tracks
+    `call_id → name` per child turn for result correlation.
+  - `tool/result`: `data={"turn":1,"step":1,"message":{"role":"tool","source":{"kind":"tool","callId":"toolu_probe_1"},"toolCallId":"toolu_probe_1","content":[{"type":"text","text":"..."}],"isError":false},"error"?:{"name":"ToolArgsError","code":"INVALID_ARGS"},"meta"?:{...}}`.
+    The child derives `call_id = message.toolCallId` when a non-empty string
+    else `message.source.callId`; `name` from the earlier `tool/call` on the same
+    turn (fallback `"unknown"`); `is_error = message.isError is True or
+    bool(data.error)`; and `summary` by concatenating only `message.content`
+    blocks that are dicts with `type == "text"` and string `text` (ignoring
+    `meta`, non-text blocks, and raw `message`/`error` objects), collapsing
+    whitespace. Missing/invalid step or call id skips the line safely.
+  - Ordering/step semantics: `tool_call` always precedes its matching
+    `tool_result`, activity frames follow Harness event order, and every
+    activity frame for a turn precedes `assistant_message`/`turn_finished`.
+    `step` is the Harness step number (opaque integer grouping metadata).
+  - SDK delivery semantics: the Harness SDK forwards committed session events,
+    not token-live fragments. Thinking chunks arrive as a burst when a step's
+    model response settles, while `tool_call` arrives when the call is
+    dispatched and `tool_result` when it completes. The child still emits and
+    flushes each NDJSON line as its notification arrives (not buffered until
+    turn end); the supervisor and backend engine stream them live.
+  - Malformed/unknown notifications (non-dict payload, missing
+    data/stream/texts/step/callId/content, non-string values, unknown event
+    types) are tolerated silently and never fail the turn; existing
+    `text-chunks` delta mapping and final result handling are unchanged.
+  - **Bounds, redaction, and path normalization (issue #35)** — applied before
+    truncation and shared by child and API via
+    `atoms_backend/services/activity_sanitize.py`:
+    - `arguments` ≤4000 chars including the `…[truncated]` marker (12 chars);
+      `summary` ≤1000 chars including the marker, whitespace collapsed;
+      `thinking_delta` frame text ≤4000 chars by splitting (no loss); tool
+      `name` ≤200 and `call_id` ≤256 (truncated with the same marker).
+    - Known secrets are replaced with `[redacted]`: the child's `secrets` tuple
+      (`gateway_token`), plus idempotent linear scanners and token patterns for
+      `Authorization` / `Proxy-Authorization` headers (quoted or unquoted
+      key/value with single/double quotes, escaped quotes/backslashes, JSON
+      object syntax, real multiline quoted values, and whitespace/newlines
+      around the separator; any scheme — `Bearer`, `Basic`, `Token`, `Digest`,
+      `AWS4-HMAC-SHA256`, custom schemes — redacts the **entire** header value
+      including Digest parameters and folded continuation lines whether the
+      fold starts after the scheme or after scheme parameters). JSON-quoted
+      header keys with non-string JSON values (`null`, booleans, numbers,
+      objects, arrays) are replaced with the quoted `"[redacted]"` so the JSON
+      stays valid and following fields are preserved; string values preserve
+      their quote style. Quoted-key Authorization with an unquoted
+      Digest/Basic/Token value consumes through the end of the line (plus
+      folded continuation lines) so parameters after commas are redacted; an
+      existing `[redacted]` marker after a quoted key is preserved unchanged,
+      keeping quoted-key summary sanitization idempotent. Standalone
+      `Bearer <token>`, `sk-...` API keys, and unquoted credential values also
+      consume folded continuation lines (a real newline or escaped JSON `\n`
+      followed by indentation) so wrapped token tails are redacted whole, and
+      unquoted credential values consume embedded quotes/apostrophes/escapes
+      (`'`, `"`, `\"`, `\'`) through the true delimiter rather than stopping at
+      an embedded quote. Quoted string contents are scoped and recursively
+      sanitized by the credential scanner preserving their enclosing quotes in
+      plain text; valid JSON documents are detected and redacted structurally
+      (credential/Authorization keys replace their whole JSON value with quoted
+      `"[redacted]"`; every JSON object key is decoded and literal
+      configured/known secrets (longest first) are replaced with `[redacted]`
+      in the decoded key and re-encoded, covering `\u`-escaped key forms and
+      nested objects/arrays; sensitivity is evaluated on both the decoded
+      original key and the literal-redacted key, so a configured secret
+      overlapping a sensitive key name (for example secret `password` with key
+      `password`/`db_password`, or `Authorization`) still replaces that key's
+      value with quoted `"[redacted]"` after literal key redaction; other
+      string values are decoded, redacted with the same scanners, and
+      re-encoded), preserving valid JSON,
+      formatting, closing quotes, and following fields for
+      assignments/headers embedded inside JSON string values. Credential
+      assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`,
+      etc.) are handled by a linear quote-aware chain scanner covering
+      quoted/unquoted keys with hyphen/case variants, camelCase names
+      (`accessToken`, `clientSecret`, `dbPassword`), CLI flag/leading-dot/dotted
+      keys (`--password=`, `---password=`, `.password=`, `x."password"=`,
+      `--api-key=`, `db.password=`), mixed qualified attributes
+      (`config["db"].password`, `arr[0].password`, `foo().password`,
+      `config["db"].apiKey`, `mod["a"].b["password"]`,
+      `foo()[0]["password"]`), optional horizontal whitespace before
+      subscripts/call groups and repeated-dot separators
+      (`config ["db"]["password"]`, `secrets [password]`,
+      `x ["a"] ["password"]`, `a..password`, `a...password`),
+      nested/unquoted subscript assignments
+      (`secrets["password"] = ...`, `config["db"]["password"] = ...`,
+      `os.environ["API_KEY"] = ...`, `secrets[password] = ...`), multiline
+      quoted values (spaces, commas, Unicode, escaped quotes/backslashes), and
+      line breaks around `:`/`=`. Complex subscript/call groups stop the chain
+      so their inner text is scanned for credential assignments; simple
+      subscript keys and simple/empty call groups are consumed as qualifiers.
+    - Sanitization pipeline order is fixed and identical in child and API:
+      valid JSON input is redacted structurally first, otherwise plain text
+      uses the linear Authorization/Bearer/sk-/credential scanners; for
+      `summary`, raw text is redacted **line-aware first** (so folded token
+      continuations and multiline quoted values are consumed while later
+      unindented diagnostic lines are preserved), then whitespace is collapsed
+      to one line, then absolute server paths are normalized, then the result
+      is truncated with the marker; for `arguments`, `thinking` text, `name`,
+      and `call_id`, redaction runs first, then path normalization, then
+      truncation/splitting (no whitespace collapse so raw JSON/reasoning
+      whitespace is preserved). Redaction and path normalization therefore
+      always happen **before** slicing, so a credential crossing the truncation
+      boundary or split by line wrapping cannot leak and the marker stays
+      within the limit. Sanitization is idempotent/two-pass-safe: existing
+      `[redacted]` markers (including an unquoted `Authorization: [redacted]`
+      or quoted-key `"Authorization": [redacted]` followed by same-line
+      diagnostics) stop before the following text and keep the same quote/marker
+      style, so the real child-sanitized summary relayed through
+      supervisor/engine/coordinator keeps later diagnostics and does not
+      re-consume them. Known conservative costs/limits: unquoted header values
+      consume the rest of the current line (and indented folded continuation
+      lines), so adjacent same-line content after an unquoted header is removed,
+      including a line-oriented Authorization header inside a plain non-JSON
+      quoted string (its closing quote is consumed as part of the header line);
+      an opening quote with no closing quote of the same type until a later
+      unrelated quote is treated as one multiline value (closed multiline
+      quotes are consumed; unclosed values fall back to the folded header line);
+      unquoted credential values stop at whitespace, comma, semicolon, `}` or
+      `]`, and their folded continuation matching requires indentation after a
+      newline, so any later same-line space-separated text is not part of the
+      value; malformed same-type nested quoting inside an outer quote (for
+      example `echo "password="S3CR3T""`) is not matched by the quote-scoped
+      recursion (escaping inner quotes or well-formed quoting is handled);
+      structural JSON key decoding and `\u`-escaped key matching apply only to
+      documents that parse as valid JSON; malformed/truncated JSON falls back
+      to plain literal replacement (plain-spelled literal secrets are still
+      redacted, but escaped spellings in invalid JSON are not decoded), and
+      changed JSON keys/values are re-encoded with `ensure_ascii=False` (lone
+      surrogate escapes remain an exotic malformed-Unicode residual); benign
+      names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
+      `public-key`, `sort_key`, `publicKey`) are also redacted by the
+      pre-existing credential-name pattern (configured literal secret values are
+      always redacted regardless of pattern names, including in decoded valid
+      JSON object keys and `\u`-escaped key forms). All scanners were audited on
+      200k-character adversarial inputs (dotted chains, hyphens, repeated
+      quotes/escapes, repeated headers/assignments, qualified chains, unclosed
+      brackets/calls, long JSON strings/arrays, JSON-object-key-heavy documents)
+      and stay linear/fast.
+    - Absolute server paths are normalized **before** truncation: the session
+      workspace path becomes `workspaces/<session_id>`, the data root
+      (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes
+      `<data>`, and `/opt/atoms-demo` becomes `<server>` (e.g.
+      `/opt/atoms-demo/data/workspaces/<id>/app/x` → `workspaces/<id>/app/x`,
+      `/opt/atoms-demo/.env` → `<server>/.env`). Prefixes only match at a path
+      boundary on both sides (`/opt/atoms-demo-other` is untouched, and a
+      path embedded inside a longer path segment is not partially replaced).
+      Each configured path's resolved form is registered too, so macOS
+      `/tmp`↔`/private/tmp` Harness tool output strips cleanly.
+    - Layering: the Harness child sanitizes and bounds activity before emitting
+      bounded internal NDJSON lines (it has Harness payloads and the gateway
+      token). The supervisor only validates shapes and relays valid lines
+      unchanged (skipping malformed ones). The backend turn coordinator
+      independently re-applies redaction, path normalization (with configured
+      `settings.deepseek_api_key`, `worker_token`, `internal_token`, `db_pass`,
+      `redis_pass`, workspace/data/server path rules), truncation, and thinking
+      frame splitting immediately before broadcasting every public WS frame, so
+      a compromised child/supervisor cannot emit unbounded or secret-bearing
+      activity. No secrets are logged. Coordinator re-sanitization is per
+      `EngineThinkingDelta` frame: the child joins/redacts a step's reasoning
+      before splitting into ≤4000-char frames, so child-visible secrets cannot
+      straddle frames; a backend-only secret (for example `deepseek_api_key`)
+      that a compromised child echoed split across a child 4000-char boundary
+      would not be re-joined by the coordinator (documented narrow residual;
+      activity frames are still broadcast live as they arrive).
   - Final authoritative text/finish reason come from `RunResult.final_response`
     and `RunResult.finish_reason` (`completed` → completed outcome; `aborted`/
     `cancelled` → cancelled; `error` → classified from the last `turn/end`
     error as `model_error` for HTTP/provider errors, `timeout` for timeouts, or
     `agent_error`; `max-tokens`/missing turn end → `agent_error`).
-  - Tool calls, tool output, system messages, and intermediate reasoning are
-    never exposed. Because the Harness emits text chunks post-commit with the
-    assistant message, deltas are grouped/bursty rather than token-live; clients
-    must treat `assistant_message` as authoritative (contract-compliant).
+  - Because the Harness emits text chunks post-commit with the assistant
+    message, deltas are grouped/bursty rather than token-live; clients must
+    treat `assistant_message` as authoritative (contract-compliant). Activity
+    frames are transient live progress (not persisted, not in
+    `GET /api/sessions/{id}/messages`, no outcome/session/status change) and
+    turns with no reasoning/tool events emit no activity frames.
   - Cancellation closes the Harness runtime (bounded shutdown in the child with
     a 5 s hard-exit watchdog); durable session state is repaired on the next
     resume. It is not mid-token cancellation. If the child is still alive after
@@ -664,7 +864,34 @@ uv run pytest -vv
 Coverage includes: session REST validation/error envelopes (400/404/405/413/500),
 title/updated_at rules, template workspace copy/publish.json/path safety, WS
 acceptance/role/outcome table, exact frame ordering and broadcast-once to
-multiple clients (sender included, other sessions excluded), completed
+multiple clients (sender included, other sessions excluded), live
+thinking/tool-call activity mapping from Harness reasoning-chunks/text-chunks/
+tool-call/tool-result payloads, split-reasoning secret redaction, quote-aware
+Authorization/credential redaction (quoted/escaped/JSON/Digest/any scheme,
+folded continuation lines after scheme or parameters), JSON non-string
+Authorization values, line-wrapped Bearer/sk-/credential values in summaries,
+arguments and thinking, multiline quoted credential/Authorization values
+(real newlines, spaces, commas, Unicode, escaped quotes), JSON-string
+closing-quote/JSON-validity preservation, known configured-secret literals in
+valid-JSON object keys (nested/array/multiple-longest-first/sensitive-key/
+`\u`-escaped key forms/configured secrets overlapping sensitive key names)
+across all four output paths and child mapper, deterministic JSON-key-mode
+fuzz, summary diagnostic preservation and
+two-pass idempotence, real child-mapper→supervisor→engine→coordinator two-pass
+pipeline test (including backend-secret JSON key), nested/camelCase/flag/
+subscript/whitespace-before-subscript/repeated-dot credential assignments,
+200k-char adversarial linear-performance regression (including
+JSON-object-key-heavy documents), post-terminal activity
+absence on cancel, activity secret redaction before truncation, server path
+normalization, activity
+bounds/marker counting, supervisor/worker API activity
+NDJSON passthrough with malformed-line skipping, engine activity
+parsing/continuation/malformed tolerance, WS activity frames broadcast once per
+client in order before `assistant_message`/`turn_finished` with messages
+persistence unchanged, multi-step ordering, mid-turn reconnect without replay
+plus future frames, shutdown during an active activity turn, activity on
+error/cancel turns, coordinator defense-in-depth sanitization (including
+DB/Redis credentials), completed
 non-empty/empty, cancelled running/queued, error codes, disconnect-continues,
 upgrade-time 404 handshake, global max-3 FIFO queue, internal gateway token gate
 + real-key injection with a fake upstream, worker env scrubbing, supervisor
