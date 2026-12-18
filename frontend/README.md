@@ -33,7 +33,9 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   `session_not_found`, `invalid_request`, `internal_error`, network failures) map to
   clear messages without losing the chat; failed status shows `last_error` and keeps the
   previous published URL visible.
-- **Responsive UI** — desktop sidebar + chat, and a mobile drawer for sessions. Includes
+- **Responsive UI** — desktop sidebar + chat, and a mobile drawer for sessions with focus
+  move/trap/restore, Escape/overlay close and ARIA wiring. Mobile-visible list/create
+  error banners appear in the main area (desktop keeps them in the sidebar). Includes
   an empty-console welcome screen, an empty-session welcome inside chat, loading
   skeletons, accessible labels/buttons, `aria-live` status/errors, visible focus states,
   Enter-to-send / Shift+Enter newline composer, and Atoms branding. No external network

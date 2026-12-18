@@ -88,18 +88,171 @@ describe('Console page', () => {
       }),
     );
     renderRoutes(createRoutes, { route: '/' });
+    const sidebar = screen.getByRole('complementary', {
+      name: 'Session sidebar',
+    });
+    const main = screen.getByRole('main');
 
     expect(
-      await screen.findByText('Could not load sessions'),
+      await within(sidebar).findByText('Could not load sessions'),
     ).toBeInTheDocument();
-    expect(screen.getByText(/unexpected error/i)).toBeInTheDocument();
+    expect(
+      within(main).getByText('Could not load sessions'),
+    ).toBeInTheDocument();
+    expect(within(main).getByText(/unexpected error/i)).toBeInTheDocument();
     expect(screen.queryByText('No sessions yet')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('Recovered session')).toBeInTheDocument();
+    await user.click(within(main).getByRole('button', { name: 'Retry' }));
     expect(
-      screen.queryByText('Could not load sessions'),
+      await within(sidebar).findByText('Recovered session'),
+    ).toBeInTheDocument();
+    expect(
+      within(sidebar).queryByText('Could not load sessions'),
     ).not.toBeInTheDocument();
+    expect(
+      within(main).queryByText('Could not load sessions'),
+    ).not.toBeInTheDocument();
+  });
+
+  test('Should surface create-session errors in the sidebar and mobile main banner and allow retrying', async () => {
+    const user = userEvent.setup();
+    const created = makeSession({
+      id: '77777777-7777-4777-8777-777777777777',
+      title: 'New session',
+    });
+    let attempts = 0;
+    worker.use(
+      http.get(sessionsUrl, () => HttpResponse.json({ sessions: [] })),
+      http.post(sessionsUrl, () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'internal_error',
+                message: 'Could not initialize workspace.',
+              },
+            },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(created, { status: 201 });
+      }),
+      ...sessionHandlers(created, []),
+    );
+    renderRoutes(createRoutes, { route: '/' });
+    const sidebar = screen.getByRole('complementary', {
+      name: 'Session sidebar',
+    });
+    const main = screen.getByRole('main');
+    expect(await screen.findByText('No sessions yet')).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Start a new session' }),
+    );
+    expect(
+      await within(main).findByText('Could not create a session'),
+    ).toBeInTheDocument();
+    expect(within(main).getByText(/unexpected error/i)).toBeInTheDocument();
+    expect(
+      within(sidebar).getByText('Could not create a session'),
+    ).toBeInTheDocument();
+    expect(attempts).toBe(1);
+
+    await user.click(
+      screen.getByRole('button', { name: 'Start a new session' }),
+    );
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'New session' }),
+    ).toBeInTheDocument();
+    expect(
+      within(main).queryByText('Could not create a session'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).queryByText('Could not create a session'),
+    ).not.toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    await connectSocket(latestSocket(), created);
+  });
+
+  test('Should open the mobile drawer with focus management, trap, Escape/overlay close, and ARIA wiring', async () => {
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/' });
+    await screen.findByText('No sessions yet');
+
+    const openButton = screen.getByRole('button', { name: 'Open sessions' });
+    expect(openButton).toHaveAttribute('aria-expanded', 'false');
+    expect(openButton).not.toHaveAttribute('aria-controls');
+
+    await user.click(openButton);
+    const dialog = await screen.findByRole('dialog', { name: 'Sessions' });
+    expect(openButton).toHaveAttribute('aria-expanded', 'true');
+    expect(openButton).toHaveAttribute('aria-controls', 'sessions-drawer');
+    expect(dialog).toHaveAttribute('id', 'sessions-drawer');
+
+    const closeButton = within(dialog).getByRole('button', {
+      name: 'Close sessions',
+    });
+    const newSessionInDrawer = within(dialog).getByRole('button', {
+      name: 'New session',
+    });
+    expect(document.activeElement).toBe(closeButton);
+
+    newSessionInDrawer.focus();
+    expect(document.activeElement).toBe(newSessionInDrawer);
+    await user.tab();
+    expect(document.activeElement).toBe(closeButton);
+
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Sessions' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(document.activeElement).toBe(openButton);
+    expect(openButton).toHaveAttribute('aria-expanded', 'false');
+    expect(openButton).not.toHaveAttribute('aria-controls');
+
+    await user.click(openButton);
+    await screen.findByRole('dialog', { name: 'Sessions' });
+    await user.click(
+      screen.getByRole('button', { name: 'Close sessions overlay' }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Sessions' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(document.activeElement).toBe(openButton);
+  });
+
+  test('Should select a session from the mobile drawer and close it', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Drawer session' });
+    worker.use(
+      http.get(sessionsUrl, () => HttpResponse.json({ sessions: [session] })),
+      ...sessionHandlers(session, makeHistory()),
+    );
+    renderRoutes(createRoutes, { route: '/' });
+    await screen.findByText('Drawer session');
+
+    const openButton = screen.getByRole('button', { name: 'Open sessions' });
+    await user.click(openButton);
+    const dialog = await screen.findByRole('dialog', { name: 'Sessions' });
+    await user.click(
+      within(dialog).getByRole('button', { name: /Drawer session/ }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Sessions' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Drawer session' }),
+    ).toBeInTheDocument();
+    expect(document.activeElement).toBe(openButton);
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    await connectSocket(latestSocket(), session);
   });
 
   test('Should create a session with POST {} and open its chat', async () => {

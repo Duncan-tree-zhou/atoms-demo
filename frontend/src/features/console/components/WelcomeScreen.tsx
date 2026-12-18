@@ -43,7 +43,7 @@ export function WelcomeScreen({
         </Button>
         {hasSessions && (
           <p className="text-sm text-muted-foreground">
-            Or pick an existing session from the sidebar.
+            Or pick an existing session from the sessions list.
           </p>
         )}
         <ul className="mt-2 grid w-full gap-2 text-left text-sm text-muted-foreground">
