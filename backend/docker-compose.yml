@@ -1,0 +1,105 @@
+# Local development compose for the atoms-demo backend only.
+# Production/main-stack composition is owned by ops/ (see ops/compose.yaml).
+#
+# Safety rules for parallel worktrees:
+# - unique compose project name (atoms-backend-4)
+# - every published port binds 127.0.0.1 only
+# - host ports are configurable and default to non-standard ports
+# - tests use the isolated database atoms_backend_test
+name: atoms-backend-4
+
+services:
+  api:
+    build:
+      context: .
+      target: dev
+      dockerfile: ./Dockerfile
+    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}
+    restart: always
+    ports:
+      # Loopback only: reachable from this host at 127.0.0.1:18084.
+      - "127.0.0.1:${ATOMS_BACKEND_API_HOST_PORT:-18084}:8000"
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    environment:
+      # 0.0.0.0 is the bind address inside the container network only; the
+      # host port above is published on 127.0.0.1.
+      ATOMS_BACKEND_HOST: 0.0.0.0
+      ATOMS_BACKEND_PORT: 8000
+      ATOMS_BACKEND_RELOAD: "False"
+      ATOMS_BACKEND_DB_HOST: atoms-backend-db
+      ATOMS_BACKEND_DB_PORT: 5432
+      ATOMS_BACKEND_DB_USER: ${ATOMS_BACKEND_DB_USER:-atoms_backend}
+      ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:-atoms_backend}
+      ATOMS_BACKEND_DB_BASE: ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
+      ATOMS_BACKEND_REDIS_HOST: atoms-backend-redis
+      ATOMS_BACKEND_REDIS_PORT: 6379
+    volumes:
+      - .:/app/src/
+
+  db:
+    image: postgres:16
+    hostname: atoms-backend-db
+    restart: always
+    ports:
+      # Loopback only; override ATOMS_BACKEND_DB_HOST_PORT if 15432 is taken.
+      - "127.0.0.1:${ATOMS_BACKEND_DB_HOST_PORT:-15432}:5432"
+    environment:
+      POSTGRES_USER: ${ATOMS_BACKEND_DB_USER:-atoms_backend}
+      POSTGRES_PASSWORD: ${ATOMS_BACKEND_DB_PASS:-atoms_backend}
+      POSTGRES_DB: ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
+    volumes:
+      - atoms-backend-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${ATOMS_BACKEND_DB_USER:-atoms_backend} -d ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  migrator:
+    build:
+      context: .
+      target: prod
+      dockerfile: ./Dockerfile
+    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}
+    restart: "no"
+    command: alembic upgrade head
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ATOMS_BACKEND_DB_HOST: atoms-backend-db
+      ATOMS_BACKEND_DB_PORT: 5432
+      ATOMS_BACKEND_DB_USER: ${ATOMS_BACKEND_DB_USER:-atoms_backend}
+      ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:-atoms_backend}
+      ATOMS_BACKEND_DB_BASE: ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
+
+  redis:
+    image: redis:7
+    hostname: atoms-backend-redis
+    restart: always
+    ports:
+      # Loopback only; override ATOMS_BACKEND_REDIS_HOST_PORT if 16379 is taken.
+      - "127.0.0.1:${ATOMS_BACKEND_REDIS_HOST_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 50
+
+volumes:
+  atoms-backend-db-data:
+    name: atoms-backend-4-db-data
