@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import type { Message, Session } from '@/features/console/types';
@@ -172,6 +172,102 @@ describe('Manual publish flow', () => {
         name: `Open published site for ${session.title}`,
       }),
     ).toHaveAttribute('href', url);
+  });
+
+  test('Should not let a stale publish 202 response overwrite newer published/status WS frames', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Fast publish app' });
+    let releasePublishResponse: (() => void) | undefined;
+    let publishStarted = false;
+    let publishReturned = false;
+
+    worker.use(
+      http.post(publishUrl(session.id), async () => {
+        publishStarted = true;
+        await new Promise<void>((resolve) => {
+          releasePublishResponse = resolve;
+        });
+        publishReturned = true;
+        // Deliberately equal updated_at with no published_url: this proves the
+        // WS-epoch guard, not only the updated_at comparison.
+        return HttpResponse.json(
+          {
+            ...session,
+            status: 'publishing',
+            updated_at: '2026-12-18T12:06:00Z',
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    const socket = await openSession(user, session);
+    const chat = screen.getByRole('region', { name: 'Session chat' });
+    await user.click(within(chat).getByRole('button', { name: 'Publish' }));
+    await waitFor(() => expect(publishStarted).toBe(true));
+
+    const url = publishedUrl(SESSION_ID);
+    await emitFrame(socket, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'publishing',
+    });
+    await emitFrame(socket, {
+      type: 'session',
+      session: { ...session, status: 'publishing' },
+    });
+    await emitFrame(socket, {
+      type: 'published',
+      session_id: SESSION_ID,
+      published_url: url,
+      published_at: '2026-12-18T12:06:00Z',
+    });
+    await emitFrame(socket, {
+      type: 'session',
+      session: {
+        ...session,
+        status: 'idle',
+        published_url: url,
+        published_at: '2026-12-18T12:06:00Z',
+        updated_at: '2026-12-18T12:06:00Z',
+      },
+    });
+    await emitFrame(socket, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'idle',
+    });
+
+    expect(
+      await screen.findByText('Ready for your next message.'),
+    ).toBeInTheDocument();
+    const panel = within(chat).getByRole('region', { name: 'Published site' });
+    expect(within(panel).getByRole('link')).toHaveAttribute('href', url);
+    expect(within(chat).getByRole('button', { name: 'Publish' })).toBeEnabled();
+
+    await act(async () => {
+      releasePublishResponse?.();
+    });
+    await waitFor(() => expect(publishReturned).toBe(true));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(
+      screen.getByText('Ready for your next message.'),
+    ).toBeInTheDocument();
+    expect(
+      within(chat).queryByText(
+        'Publishing — building and uploading your site.',
+      ),
+    ).not.toBeInTheDocument();
+    const panelAfter = within(chat).getByRole('region', {
+      name: 'Published site',
+    });
+    expect(within(panelAfter).getByRole('link')).toHaveAttribute('href', url);
+    expect(within(chat).getByRole('button', { name: 'Publish' })).toBeEnabled();
+    expect(within(chat).getByText('Idle')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();
   });
 
   test('Should keep the previous published URL and the chat when a later publish fails', async () => {

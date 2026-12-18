@@ -68,6 +68,10 @@ export function useSessionChat({
   const socketRef = useRef<WebSocket | null>(null);
   const mountedRef = useRef(true);
   const publishAbortRef = useRef<AbortController | null>(null);
+  // Bumped for every WS frame that can change Session state. Async REST
+  // snapshots (reconnect refetch, publish 202) only apply when no newer WS
+  // state arrived after the request started.
+  const wsEpochRef = useRef(0);
   const callbacksRef = useRef<SessionChatCallbacks>({
     onSessionSnapshot,
     onStatus,
@@ -95,6 +99,7 @@ export function useSessionChat({
     let needsRefreshOnReady = false;
     let sessionGone = false;
     let activeController: AbortController | null = null;
+    wsEpochRef.current = 0;
 
     dispatch({ type: 'load_started' });
 
@@ -123,15 +128,20 @@ export function useSessionChat({
     async function refreshData() {
       const controller = new AbortController();
       activeController = controller;
+      const startedEpoch = wsEpochRef.current;
       try {
         const [session, messages] = await Promise.all([
           api.getSession(sessionId, controller.signal),
           api.getMessages(sessionId, controller.signal),
         ]);
         if (disposed) return;
-        dispatch({ type: 'session_refreshed', session });
         dispatch({ type: 'messages_refreshed', messages });
-        callbacksRef.current.onSessionSnapshot?.(session);
+        // A turn/publish may have advanced over WS while this request was in
+        // flight: keep the newer WS state and only merge recovered messages.
+        if (wsEpochRef.current === startedEpoch) {
+          dispatch({ type: 'session_refreshed', session });
+          callbacksRef.current.onSessionSnapshot?.(session);
+        }
       } catch (error) {
         if (disposed || isAbortError(error)) return;
         if (isSessionNotFoundError(error)) {
@@ -155,11 +165,14 @@ export function useSessionChat({
       if (disposed || sessionGone) return;
       const controller = new AbortController();
       activeController = controller;
+      const startedEpoch = wsEpochRef.current;
       try {
         const session = await api.getSession(sessionId, controller.signal);
         if (disposed) return;
-        dispatch({ type: 'session_refreshed', session });
-        callbacksRef.current.onSessionSnapshot?.(session);
+        if (wsEpochRef.current === startedEpoch) {
+          dispatch({ type: 'session_refreshed', session });
+          callbacksRef.current.onSessionSnapshot?.(session);
+        }
       } catch (error) {
         if (disposed || isAbortError(error)) return;
         if (isSessionNotFoundError(error)) {
@@ -227,6 +240,16 @@ export function useSessionChat({
           frame.session.id !== sessionId
         ) {
           return;
+        }
+
+        if (
+          frame.type === 'ready' ||
+          frame.type === 'session' ||
+          frame.type === 'status' ||
+          frame.type === 'published' ||
+          frame.type === 'turn_finished'
+        ) {
+          wsEpochRef.current += 1;
         }
 
         if (frame.type === 'ready') {
@@ -368,13 +391,20 @@ export function useSessionChat({
     if (session.status !== 'idle' && session.status !== 'failed') return;
 
     dispatch({ type: 'publish_started' });
+    const startedEpoch = wsEpochRef.current;
     const controller = new AbortController();
     publishAbortRef.current = controller;
     try {
       const updated = await api.publishSession(session.id, controller.signal);
       if (mountedRef.current) {
-        dispatch({ type: 'publish_succeeded', session: updated });
-        callbacksRef.current.onSessionSnapshot?.(updated);
+        if (wsEpochRef.current === startedEpoch) {
+          dispatch({ type: 'publish_succeeded', session: updated });
+          callbacksRef.current.onSessionSnapshot?.(updated);
+        } else {
+          // Newer publish/status WS frames already arrived while the 202
+          // response was pending; settle the request without regressing state.
+          dispatch({ type: 'publish_settled' });
+        }
       }
     } catch (error) {
       if (mountedRef.current && !isAbortError(error)) {

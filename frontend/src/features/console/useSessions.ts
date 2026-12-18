@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { type ConsoleApi, consoleApi } from './api';
 import { describeConsoleError, isAbortError } from './errors';
 import {
+  mergeSessionLists,
   patchSessionPublished,
   patchSessionStatus,
+  sortSessionsByUpdatedAt,
   upsertSession,
 } from './sessions-state';
 import { timing } from './timing';
@@ -40,12 +42,16 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   const requestIdRef = useRef(0);
   const listAbortRef = useRef<AbortController | null>(null);
   const creatingRef = useRef(false);
+  // Bumped whenever a WS/session patch updates the local list, so an older
+  // in-flight GET /api/sessions response cannot overwrite newer WS state.
+  const patchEpochRef = useRef(0);
 
   const refresh = useCallback(
     async (options?: { silent?: boolean }) => {
       const silent = options?.silent === true;
       const requestId = requestIdRef.current + 1;
       requestIdRef.current = requestId;
+      const startedPatchEpoch = patchEpochRef.current;
 
       listAbortRef.current?.abort();
       const controller = new AbortController();
@@ -59,7 +65,11 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
       try {
         const nextSessions = await api.listSessions(controller.signal);
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
-        setSessions(nextSessions);
+        if (startedPatchEpoch === patchEpochRef.current) {
+          setSessions(sortSessionsByUpdatedAt(nextSessions));
+        } else {
+          setSessions((current) => mergeSessionLists(current, nextSessions));
+        }
         setListState('ready');
         setListError(null);
       } catch (error) {
@@ -152,11 +162,13 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   }, [api]);
 
   const applySessionSnapshot = useCallback((session: Session) => {
+    patchEpochRef.current += 1;
     setSessions((current) => upsertSession(current, session));
   }, []);
 
   const applyStatus = useCallback(
     (sessionId: string, status: SessionStatus) => {
+      patchEpochRef.current += 1;
       setSessions((current) => patchSessionStatus(current, sessionId, status));
     },
     [],
@@ -164,6 +176,7 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
 
   const applyPublished = useCallback(
     (sessionId: string, publishedUrl: string, publishedAt: string) => {
+      patchEpochRef.current += 1;
       setSessions((current) =>
         patchSessionPublished(current, sessionId, publishedUrl, publishedAt),
       );

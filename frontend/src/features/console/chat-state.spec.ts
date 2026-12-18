@@ -581,6 +581,64 @@ describe('Chat state reducer', () => {
     expect(fatal.activeTurnId).toBeNull();
   });
 
+  test('Should ignore stale REST/publish snapshots older than current session state', () => {
+    const current = makeSession({
+      title: 'Published app',
+      status: 'idle',
+      published_url: 'https://atoms.treezh.com/p/s1/',
+      published_at: '2026-12-18T12:10:00Z',
+      updated_at: '2026-12-18T12:10:00Z',
+    });
+    const state: ChatState = {
+      ...readyState(current),
+      publishPending: true,
+      publishError: 'old publish error',
+    };
+    const stale = makeSession({
+      title: 'Old app',
+      status: 'generating',
+      updated_at: '2026-12-18T12:00:00Z',
+    });
+
+    const refreshed = chatReducer(state, {
+      type: 'session_refreshed',
+      session: stale,
+    });
+    expect(refreshed.session).toEqual(current);
+
+    const staleSessionFrame = apply(state, {
+      type: 'session',
+      session: stale,
+    });
+    expect(staleSessionFrame.session).toEqual(current);
+
+    const settled = chatReducer(state, {
+      type: 'publish_succeeded',
+      session: { ...stale, status: 'publishing' },
+    });
+    expect(settled.session).toEqual(current);
+    expect(settled.publishPending).toBe(false);
+    expect(settled.publishError).toBeNull();
+
+    const newer = makeSession({
+      status: 'publishing',
+      updated_at: '2026-12-18T12:20:00Z',
+    });
+    const applied = chatReducer(state, {
+      type: 'publish_succeeded',
+      session: newer,
+    });
+    expect(applied.session?.status).toBe('publishing');
+    expect(applied.session?.updated_at).toBe('2026-12-18T12:20:00Z');
+    expect(applied.publishPending).toBe(false);
+    expect(applied.publishError).toBeNull();
+
+    const justSettled = chatReducer(state, { type: 'publish_settled' });
+    expect(justSettled.publishPending).toBe(false);
+    expect(justSettled.publishError).toBeNull();
+    expect(justSettled.session).toEqual(current);
+  });
+
   test('Should merge refreshed history without duplicates or losing live messages', () => {
     const u1 = makeMessage('u1', 'user', 'One');
     const a1 = makeMessage('a1', 'assistant', 'Answer');

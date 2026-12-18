@@ -5,6 +5,7 @@ import { createRoutes } from '@/routes';
 import {
   closeSocketFromServer,
   connectSocket,
+  emitFrame,
   installMockWebSocket,
   latestSocket,
   makeHistory,
@@ -119,6 +120,198 @@ describe('Reconnect and race safety', () => {
     expect(
       within(chat).getAllByText('I built a coffee shop page.'),
     ).toHaveLength(1);
+  });
+
+  test('Should ignore a stale reconnect session refresh that resolves after WS turn completion', async () => {
+    const user = userEvent.setup();
+    const generatingSession = makeSession({
+      title: 'Reconnect race',
+      status: 'generating',
+      updated_at: '2026-12-18T12:00:00Z',
+    });
+    const idleSession = makeSession({
+      title: 'Reconnect race',
+      status: 'idle',
+      updated_at: '2026-12-18T12:05:00Z',
+    });
+    let sessionCalls = 0;
+    let releaseStaleRefresh: (() => void) | undefined;
+    let staleRefreshStarted = false;
+    let staleRefreshReturned = false;
+
+    worker.use(
+      http.get(sessionsUrl, () =>
+        HttpResponse.json({ sessions: [generatingSession] }),
+      ),
+      http.get(sessionUrl(SESSION_ID), async () => {
+        sessionCalls += 1;
+        if (sessionCalls <= 2) {
+          return HttpResponse.json(generatingSession);
+        }
+        staleRefreshStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseStaleRefresh = resolve;
+        });
+        staleRefreshReturned = true;
+        // Deliberately use a timestamp equal to the newer WS snapshot so this
+        // proves the WS-epoch guard, not only the updated_at comparison.
+        return HttpResponse.json({
+          ...generatingSession,
+          updated_at: idleSession.updated_at,
+        });
+      }),
+      http.get(messagesUrl(SESSION_ID), () =>
+        HttpResponse.json({
+          messages: [makeMessage('u1', 'user', 'Build a race')],
+        }),
+      ),
+    );
+
+    const first = await openSession(user, generatingSession);
+    expect(
+      await screen.findByText('Generating — Atoms is building your site.'),
+    ).toBeInTheDocument();
+
+    await closeSocketFromServer(first);
+    expect(await screen.findByText('Reconnecting…')).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2), {
+      timeout: 1500,
+    });
+    const second = latestSocket();
+    await connectSocket(second, generatingSession);
+    await waitFor(() => expect(staleRefreshStarted).toBe(true));
+
+    await emitFrame(second, {
+      type: 'assistant_message',
+      turn_id: 't1',
+      message: makeMessage(
+        'a1',
+        'assistant',
+        'Finished after reconnect',
+        '2026-12-18T12:05:00Z',
+      ),
+    });
+    await emitFrame(second, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    await emitFrame(second, { type: 'session', session: idleSession });
+    await emitFrame(second, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'idle',
+    });
+
+    expect(
+      await screen.findByText('Ready for your next message.'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();
+    expect(
+      screen.queryByRole('button', { name: /Cancel/ }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      releaseStaleRefresh?.();
+    });
+    await waitFor(() => expect(staleRefreshReturned).toBe(true));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(
+      screen.getByText('Ready for your next message.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Generating — Atoms is building your site.'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();
+    expect(
+      screen.queryByRole('button', { name: /Cancel/ }),
+    ).not.toBeInTheDocument();
+    const chat = screen.getByRole('region', { name: 'Session chat' });
+    expect(within(chat).getByText('Idle')).toBeInTheDocument();
+    expect(sessionCalls).toBeGreaterThanOrEqual(3);
+  });
+
+  test('Should not let a stale session list refresh overwrite newer sidebar WS patches or order', async () => {
+    const user = userEvent.setup();
+    const sessionAOld = makeSession({
+      id: SESSION_ID,
+      title: 'Old A',
+      status: 'generating',
+      updated_at: '2026-12-18T12:00:00Z',
+    });
+    const sessionB = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Session B',
+      status: 'idle',
+      updated_at: '2026-12-18T12:05:00Z',
+    });
+    let listCalls = 0;
+    let releaseStaleList: (() => void) | undefined;
+    let staleListStarted = false;
+
+    worker.use(
+      http.get(sessionsUrl, async () => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return HttpResponse.json({ sessions: [sessionB, sessionAOld] });
+        }
+        staleListStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseStaleList = resolve;
+        });
+        return HttpResponse.json({ sessions: [sessionB, sessionAOld] });
+      }),
+      http.get(sessionUrl(SESSION_ID), () => HttpResponse.json(sessionAOld)),
+      http.get(messagesUrl(SESSION_ID), () =>
+        HttpResponse.json({ messages: [] }),
+      ),
+    );
+
+    renderRoutes(createRoutes, { route: '/' });
+    const nav = await screen.findByRole('navigation', { name: 'Sessions' });
+    const rowTitles = () =>
+      within(nav)
+        .getAllByRole('button')
+        .map((button) => button.textContent ?? '');
+    expect(rowTitles()[0]).toContain('Session B');
+    expect(rowTitles()[1]).toContain('Old A');
+
+    await user.click(within(nav).getByRole('button', { name: /Old A/ }));
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const socket = latestSocket();
+    await connectSocket(socket, sessionAOld);
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => expect(staleListStarted).toBe(true));
+
+    const sessionANew = makeSession({
+      id: SESSION_ID,
+      title: 'New A',
+      status: 'idle',
+      updated_at: '2026-12-18T12:10:00Z',
+    });
+    await emitFrame(socket, { type: 'session', session: sessionANew });
+    await waitFor(() => expect(rowTitles()[0]).toContain('New A'));
+    expect(within(nav).getByText('New A')).toBeInTheDocument();
+
+    await act(async () => {
+      releaseStaleList?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+    expect(within(nav).getByText('New A')).toBeInTheDocument();
+    expect(within(nav).queryByText('Old A')).not.toBeInTheDocument();
+    expect(rowTitles()[0]).toContain('New A');
+    expect(rowTitles()[1]).toContain('Session B');
+    expect(within(nav).getAllByText('Idle').length).toBeGreaterThanOrEqual(2);
   });
 
   test('Should stop reconnecting and show an error when the session no longer exists', async () => {

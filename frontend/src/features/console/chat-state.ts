@@ -1,4 +1,5 @@
 import { messageForErrorCode, messageForWsError } from './errors';
+import { isOlderSessionSnapshot } from './sessions-state';
 import type { Message, ServerFrame, Session, SessionStatus } from './types';
 
 export type ConnectionState =
@@ -36,6 +37,7 @@ export type ChatAction =
   | { type: 'clear_action_error' }
   | { type: 'publish_started' }
   | { type: 'publish_succeeded'; session: Session }
+  | { type: 'publish_settled' }
   | { type: 'publish_failed'; message: string }
   | { type: 'fatal_error'; message: string };
 
@@ -127,6 +129,9 @@ function isTerminalForTurn(status: SessionStatus): boolean {
 
 function applySessionSnapshot(state: ChatState, session: Session): ChatState {
   if (state.session && state.session.id !== session.id) return state;
+  if (state.session && isOlderSessionSnapshot(state.session, session)) {
+    return state;
+  }
 
   const status = session.status;
   const publishSettled = status === 'publishing' || status === 'failed';
@@ -395,14 +400,27 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         actionError: null,
       };
     case 'publish_succeeded': {
-      const base = applySessionSnapshot(state, action.session);
+      const current = state.session;
+      const appliesSnapshot =
+        !current ||
+        current.id !== action.session.id ||
+        !isOlderSessionSnapshot(current, action.session);
+      const base = appliesSnapshot
+        ? applySessionSnapshot(state, action.session)
+        : state;
       return {
         ...base,
         publishPending: false,
         publishError: null,
-        actionError: null,
+        actionError: appliesSnapshot ? null : state.actionError,
       };
     }
+    case 'publish_settled':
+      return {
+        ...state,
+        publishPending: false,
+        publishError: null,
+      };
     case 'publish_failed':
       return {
         ...state,
