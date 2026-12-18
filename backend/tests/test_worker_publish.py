@@ -1087,17 +1087,22 @@ def test_capability_model_reproduces_old_handoff_before_validate_eacces(
         (workspace / "app").lstat()
 
     log = io.BytesIO()
+    log_name = "publish-repro.log"
     result = PublishSupervisor._validate_app_dir(  # noqa: SLF001
         workspace / "app",
         log,
         str(session_id),
+        log_name,
     )
 
     assert result == {
         "outcome": "failed",
         "session_id": str(session_id),
         "code": "build_error",
-        "message": "Publish failed: the site app directory is missing (see logs).",
+        "message": (
+            "Publish failed: the site app directory is missing or invalid (see logs)."
+        ),
+        "log_file": log_name,
     }
     assert log.getvalue() == b"app directory is missing or invalid\n"
 
@@ -1333,21 +1338,68 @@ async def test_root_branch_post_handoff_supervisor_access_requires_reclaim(
     assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
 
 
-@pytest.mark.parametrize("invalid_kind", ["missing", "file", "symlink"])
+@pytest.mark.parametrize(
+    "removed",
+    ["app", "app/package.json", "app/pnpm-lock.yaml", "app/index.html"],
+)
+async def test_root_branch_publish_rejects_missing_app_before_handoff(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+    removed: str,
+) -> None:
+    """Missing app/ or required starter files fail before handoff, no build."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    target = workspace / removed
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert context.uid is not None
+    script = 'echo ran > "$1/../build-ran.txt"\n'
+    supervisor = PublishSupervisor(service, build_script=script)
+
+    result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "build_error"
+    assert result["message"] == (
+        "Publish failed: the site app directory is missing or invalid (see logs)."
+    )
+    assert isinstance(result["log_file"], str)
+    assert result["log_file"].startswith("publish-")
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "app directory is missing or invalid" in log_text
+    assert "publish finished" not in log_text
+    with pytest.raises(FileNotFoundError):
+        (workspace / "build-ran.txt").open("rb")
+    assert model.owner(workspace) == context.uid
+
+
+@pytest.mark.parametrize("invalid_kind", ["file", "symlink"])
 async def test_root_branch_publish_rejects_invalid_app_before_handoff(
     tmp_path: Path,
     worker_settings: None,
     monkeypatch: MonkeyPatch,
     invalid_kind: str,
 ) -> None:
-    """Missing/invalid app/ fails before handoff with the existing contract."""
+    """Non-directory app/ fails before handoff with the existing contract."""
     service = _make_service(tmp_path)
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
     app_path = workspace / "app"
-    if invalid_kind == "missing":
-        shutil.rmtree(app_path)
-    elif invalid_kind == "file":
+    if invalid_kind == "file":
         shutil.rmtree(app_path)
         app_path.write_text("not a directory", encoding="utf-8")
     else:
@@ -1370,24 +1422,18 @@ async def test_root_branch_publish_rejects_invalid_app_before_handoff(
 
     result = await supervisor.publish(_metadata(session_id))
 
-    assert result == {
-        "outcome": "failed",
-        "session_id": str(session_id),
-        "code": "build_error",
-        "message": "Publish failed: the site app directory is missing (see logs).",
-    }
+    assert result["outcome"] == "failed"
+    assert result["code"] == "build_error"
+    assert result["message"] == (
+        "Publish failed: the site app directory is missing or invalid (see logs)."
+    )
+    assert isinstance(result["log_file"], str)
+    assert result["log_file"].startswith("publish-")
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "app directory is missing or invalid" in log_text
+    assert "publish finished" not in log_text
     with pytest.raises(FileNotFoundError):
         (workspace / "build-ran.txt").open("rb")
-    assert model.owner(workspace) == context.uid
-    reclaim_workspace_for_supervisor(context, service)
-    try:
-        log_files = list((workspace / "logs").glob("publish-*.log"))
-        assert len(log_files) == 1
-        log_text = log_files[0].read_text(encoding="utf-8")
-        assert "app directory is missing or invalid" in log_text
-        assert "publish finished" not in log_text
-    finally:
-        handoff_workspace_to_session(context, service)
     assert model.owner(workspace) == context.uid
 
 
