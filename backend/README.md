@@ -20,8 +20,8 @@ This repository contains two entrypoints built from the **same image**:
 
 | Service | Entrypoint | Trusted? | Owns / mounts |
 |---|---|---|---|
-| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, public REST + WebSocket, internal model gateway `/internal/llm/*` |
-| Generation worker | `python -m atoms_backend.worker` (`atoms_backend.worker.application:get_app`) | No (untrusted agent tool execution) | Mounts only `data/workspaces/` (rw) and `data/staging/` (rw supervisor-only); no `.env`, no `published/`, no repo/release dirs, no PostgreSQL/Redis credentials or network route, no real DeepSeek key |
+| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, public REST + WebSocket (including `POST /api/sessions/{id}/publish`), internal model gateway `/internal/llm/*`, publish staging→published atomic swap and `publish.json` handshake |
+| Generation worker | `python -m atoms_backend.worker` (`atoms_backend.worker.application:get_app`) | No (untrusted agent tool execution) | Mounts only `data/workspaces/` (rw) and `data/staging/` (rw supervisor-only); Node 26 + pnpm 12 build toolchain; runs turns and isolated site builds as the session uid; no `.env`, no `published/`, no repo/release dirs, no PostgreSQL/Redis credentials or network route, no real DeepSeek key |
 
 The backend API **never executes agent tool code**. Turn execution is delegated
 over a private internal HTTP API to the worker; the worker reaches the model
@@ -76,10 +76,36 @@ The internal API is intentionally not part of the public frontend contract.
     `404 workspace_not_found`, `409 turn_in_progress|worker_busy`).
   - `POST /internal/worker/turns/{turn_id}/cancel` → `{"cancelled": true|false}`.
     Cancellation is cooperative over the child's stdin pipe.
+  - **Publish build endpoints (issue #17, all under `/internal/worker/*` so
+    the Ops #23 internal gateway forwards them)** — same Bearer /
+    `X-Internal-Token` internal-token gate and `401` fail-closed behavior:
+    - `POST /internal/worker/publish` with JSON
+      `{"session_id":"<uuid>","published_url":"<url>","published_at":"<ISO UTC Z>","version":"<YYYYMMDDTHHMMSSZ>"}`.
+      Runs `pnpm install --frozen-lockfile && pnpm build` as the per-session uid
+      in `workspaces/<id>/app/`, writes a secret-free timestamped log under
+      `workspaces/<id>/logs/`, validates `app/dist/index.html`, and copies
+      `dist/` to supervisor-only `staging/<id>/`. Returns `200` JSON:
+      `{"outcome":"succeeded","session_id":"...","published_url":"...","published_at":"...","version":"...","log_file":"publish-....log"}`
+      or `{"outcome":"failed","session_id":"...","code":"build_error|timeout|cancelled|missing_dist|validation_error|worker_error","message":"Publish failed: ...","log_file":"..."}`.
+      It does **not** write `publish.json`; failures leave previous
+      `publish.json`/`published/<id>/` untouched and remove staging. Precondition
+      errors use the JSON error envelope: `400 invalid_request`,
+      `404 workspace_not_found`, `409 publish_busy` (one worker build at a time).
+    - `POST /internal/worker/publish/{session_id}/finalize` with JSON
+      `{"published_url":"...","published_at":"...","version":"..."}`. The worker
+      supervisor atomically writes `workspaces/<id>/publish.json` (temp file +
+      replace) with `session_id` from the path and the supplied metadata.
+      Returns `200` `{"outcome":"ok","session_id":"...","published_url":"...","published_at":"...","version":"..."}`
+      or `{"outcome":"failed","code":"metadata_error","message":"..."}`; the
+      previous `publish.json` remains on failure.
+    - `POST /internal/worker/publish/{session_id}/cancel` →
+      `{"cancelled": true|false}`; kills the active build process group
+      (SIGTERM then SIGKILL) and returns `false` when no build is active.
+      Invalid session ids return `400 invalid_request`.
 - Backend API error codes (public `/api` endpoints) keep the frozen envelope:
   `400 invalid_request`, `404 session_not_found`, `404 not_found`,
   `405 method_not_allowed`, `409 turn_in_progress`, `409 publish_in_progress`,
-  `409 publish_busy` (reserved for #17), `413 payload_too_large`,
+  `409 publish_busy`, `413 payload_too_large`,
   `500 internal_error`, `503 service_unavailable` (not used for
   `GET /api/health`, which keeps `{"status":"ok"}` / `{"status":"error"}`).
 
@@ -140,13 +166,105 @@ The internal API is intentionally not part of the public frontend contract.
   tracked turn tasks, then reconciles; an in-flight queued start therefore
   cannot overwrite the reconcile or start a turn after shutdown.
 
-### Publish hooks (issue #17, not implemented here)
+### Manual publish pipeline (issue #17)
 
-`publishing` is part of the Session status enum; a `user_message` for a session
-whose status is `publishing` gets `{"type":"error","code":"publish_in_progress"}`.
-`publish_busy` is reserved. No publish endpoint, build pipeline, or `published`
-frame is implemented in this issue; #17 plugs into the same coordinator/hub,
-worker supervisor, and workspace layout.
+`POST /api/sessions/{id}/publish` implements the frozen contract exactly:
+
+- **Request/response:** no body; on success returns `202` immediately with the
+  updated Session (`status: "publishing"`, `last_error: null`, bumped
+  `updated_at`, other fields preserved) and runs the build asynchronously in a
+  background task. Unknown or malformed ids → `404 session_not_found`; queued or
+  generating session → `409 turn_in_progress`; already `publishing` →
+  `409 publish_in_progress`; another session's build active (global limit 1) →
+  `409 publish_busy` (checked after session existence/state checks). Allowed
+  from `idle` or `failed`. Unexpected errors → `500 internal_error`.
+- **Global publish limit:** one in-memory reservation per API process
+  (`ATOMS_BACKEND_WORKERS_COUNT=1`). The slot is reserved atomically during
+  admission, is never held as a lock across worker/build work, and is released
+  in every completion/cancellation path and on shutdown. Admission serializes
+  with the turn coordinator's per-session ordering lock, so turns and publish
+  cannot start together; while `publishing`, WS `user_message` frames get
+  `publish_in_progress` and `cancel` is a no-op.
+- **WebSocket frames (broadcast once per connected client of the session only):**
+  - Start: `{"type":"status","session_id":"<id>","status":"publishing"}` then
+    `{"type":"session","session": <Session>}`.
+  - Success: `{"type":"published","session_id":"<id>","published_url":"<PUBLIC_ORIGIN>/p/<id>/","published_at":"<ISO UTC Z>"}`
+    (exact shape), then `{"type":"session","session": <Session>}` (status
+    `idle`, publication fields set, `last_error: null`), then
+    `{"type":"status","session_id":"<id>","status":"idle"}`.
+  - Failure: `{"type":"session","session": <Session>}` (status `failed`,
+    short safe `last_error`, previous publication fields preserved), then
+    `{"type":"status","session_id":"<id>","status":"failed"}`.
+- **Worker/API handshake and failure retention:**
+  1. API generates metadata (`published_url = <ATOMS_BACKEND_PUBLIC_ORIGIN with trailing slashes stripped>/p/<id>/`,
+     `published_at` ISO 8601 UTC with `Z`, `version` UTC build timestamp
+     `YYYYMMDDTHHMMSSZ`) and calls `POST /internal/worker/publish` over the
+     internal API. The worker builds as the session uid, logs under
+     `workspaces/<id>/logs/`, validates `app/dist/index.html`, removes old
+     staging, copies `dist/` (rejecting symlinks/special files) into
+     supervisor-owned `staging/<id>/` and returns the structured result. A
+     build error, timeout, cancellation, missing `dist/index.html`, or worker
+     error leaves published files and `publish.json` untouched.
+  2. API verifies `staging/<id>/index.html`, atomically replaces
+     `published/<id>/` with the staging snapshot (previous snapshot is renamed
+     to a temp sibling and remains readable; rollback/cleanup on error), sets
+     directories `0755`/files `0644` (world-readable for Caddy), commits the
+     Session update (`published_url`, `published_at`, `status: idle`,
+     `last_error: null`, bumped `updated_at`), then calls
+     `POST /internal/worker/publish/{id}/finalize` so the **worker supervisor**
+     atomically writes `workspaces/<id>/publish.json` (`session_id`,
+     `published_url`, `published_at`, `version`; initial creation file keeps
+     the frozen nulls until first success).
+  3. Only when all steps succeed does the API delete the previous snapshot
+     backup, clean staging, and broadcast `published` → `session` → `status
+     idle`. If staging validation, swap, DB commit, or finalize fails, the API
+     restores the previous `published/<id>/` and Session publication fields,
+     cleans staging/temp, sets `status: "failed"` with a short safe
+     `last_error` (no secrets, tokens, paths, or raw command output; e.g.
+     `Publish failed: build exited with code 1 (see logs).`), broadcasts
+     `session` → `status failed`, and releases the global slot so the next
+     publish (allowed from `failed`) can proceed. Previous `publish.json` stays
+     untouched because finalize only runs after swap/DB success and writes
+     atomically (temp + replace).
+- **`publish.json` authority:** the workspace is `0700` owned by the per-session
+  uid, so the backend API never writes inside it. The worker supervisor writes
+  `publish.json` using API-supplied metadata; `published_at` is identical across
+  DB, `publish.json`, and the `published` frame, and `version` matches
+  `YYYYMMDDTHHMMSSZ`. The API owns the DB update, `published/<id>/` swap, and
+  broadcasts.
+- **Worker build job:** runs in `workspaces/<id>/app/` as the per-session uid
+  (root supervisor in production, current user in the documented non-root
+  dev fallback): `pnpm install --frozen-lockfile && pnpm build` with `CI=true`,
+  bounded by `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` (default 300), and kills
+  the whole build process group on timeout or cancel. The build subprocess gets
+  a scrubbed minimal env (inherited `PATH` for Node 26/pnpm 12, per-session
+  writable `HOME` = `workspaces/<id>/.publish-home`, `TMPDIR`, `CI`, locale,
+  and optional pnpm/npm store/cache/registry settings; never DB/Redis/DeepSeek
+  or internal/worker tokens). Logs go to
+  `workspaces/<id>/logs/publish-<UTC-timestamp>-<hex>.log` (header/footer +
+  captured build stdout/stderr, capped at 10 MiB; no env dump, no secrets). The
+  supervisor temporarily reclaims workspace ownership with `CHOWN` (top-down)
+  to open the log, write `publish.json`, and copy `dist/` to staging, then hands
+  it back to the session uid (bottom-up) before spawning/canceling/returning —
+  so the worker still needs only `SETUID`/`SETGID`/`CHOWN`/`KILL`, not
+  `DAC_OVERRIDE`.
+- **Restart/shutdown/DB errors:** startup and graceful shutdown reconcile any
+  `publishing` Session to `failed` with a short interruption error and bump
+  `updated_at` (existing #16 reconciliation; startup also cleans stale staging
+  for reconciled sessions). Shutdown cancels in-flight publish tasks, cancels
+  the worker build, cleans staging, releases the global slot, and then
+  reconciles without deadlocking. Background publish tasks catch all errors;
+  DB failures after swap roll back the swap and attempt a safe failed-status
+  update (`session` then `status failed`), never leaving stale `publishing`
+  rows when the DB recovers. Cancellation between the API swap/DB commit and
+  worker finalize rolls back the swap and DB publication fields; an abrupt
+  process kill in that tiny window can leave `publish.json` one publication
+  behind until the next successful publish (published files and DB already
+  reflect the new snapshot).
+- **URL/static serving:** `ATOMS_BACKEND_PUBLIC_ORIGIN` defaults to
+  `https://atoms.treezh.com` and trailing slashes are stripped. Published sites
+  are static snapshots under `published/<id>/` served at `/p/<id>/` without SPA
+  history fallback; the starter keeps Vite `base: './'`.
 
 ## Environment variables
 
@@ -176,7 +294,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_DATA_DIR` | `/opt/atoms-demo/data` | API/worker | Persistent data root (`workspaces/`, `staging/`, `published/`) |
 | `ATOMS_BACKEND_TEMPLATE_DIR` | repo `templates/site-starter/` | API | Site starter template copied on session creation (container example: `/app/templates/site-starter`) |
 | `ATOMS_BACKEND_DEEPSEEK_API_KEY` | unset/empty | API only | Real DeepSeek API key; never passed to worker or logs; no default secret |
-| `ATOMS_BACKEND_DEEPSEEK_MODEL` | `deepseek-v4-flash` | API/worker | Harness model id |
+| `ATOMS_BACKEND_DEEPSEEK_MODEL` | `deepseek-flash` | API/worker | Harness model id (verified against DeepSeek `GET /models` on 2026-12-18: `deepseek-flash`, `deepseek-v4-pro`; Ops compose uses `deepseek-flash`) |
 | `ATOMS_BACKEND_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API | OpenAI-compatible upstream base |
 | `ATOMS_BACKEND_DEEPSEEK_ANTHROPIC_BASE_URL` | unset (derives `<base>/anthropic`) | API | Anthropic-compatible Messages upstream base |
 | `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` | `3` | API/worker | Global max `generating` turns; extra accepted turns stay `queued` FIFO |
@@ -189,7 +307,8 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_INTERNAL_API_BASE_URL` | `http://127.0.0.1:8000` | Worker | Worker → backend internal gateway base URL (Harness `base_url` = this + `/internal/llm/v1`) |
 | `ATOMS_BACKEND_WORKER_HOST` | `127.0.0.1` | Worker | Worker uvicorn bind host (`0.0.0.0` in containers) |
 | `ATOMS_BACKEND_WORKER_PORT` | `8001` | Worker | Worker uvicorn port |
-| `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | Reserved | Published URL origin for issue #17 |
+| `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | API | Published URL origin: `<origin>/p/<session-id>/` (trailing slashes stripped) |
+| `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` | `300` | API/worker | Bounded publish build timeout in seconds; worker kills the build process group on timeout; set the same value on API and worker |
 
 The `ATOMS_BACKEND_DB_PASS` default inside `settings.py` is the template's local
 development placeholder; do not use it outside local dev. No real `.env`,
@@ -233,9 +352,21 @@ export ATOMS_BACKEND_WORKER_PORT=8001
 export ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://127.0.0.1:8000
 export ATOMS_BACKEND_INTERNAL_TOKEN='<same internal token as API>'
 export ATOMS_BACKEND_WORKER_TOKEN='<same worker token as API>'
-export ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-v4-flash
+export ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-flash
+export ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=300
+# Local publish builds use the real Node 26 + pnpm 12 toolchain on PATH and a
+# writable pnpm store/cache (production images already provide Node/pnpm):
+#   export PATH=/tmp/atoms-tools/node/bin:/tmp/atoms-tools/pnpm/bin:$PATH
+#   export PNPM_STORE_DIR=/tmp/atoms-publish-pnpm-store
+#   export XDG_CACHE_HOME=/tmp/atoms-publish-pnpm-cache
+#   export XDG_DATA_HOME=/tmp/atoms-publish-pnpm-data
 uv run python -m atoms_backend.worker
 ```
+
+For a local end-to-end publish, also set `ATOMS_BACKEND_PUBLIC_ORIGIN` and a
+writable `ATOMS_BACKEND_DATA_DIR` on the API, then `POST /api/sessions/{id}/publish`
+and inspect `<data>/published/<id>/index.html` and
+`<data>/workspaces/<id>/publish.json`.
 
 On macOS or a non-root host the worker cannot drop per-session uids/chown; in
 `dev`/`local`/`test`/`pytest` environments it uses the documented **non-root
@@ -419,7 +550,14 @@ barriers, hub shutdown/queue-full/connect-failure/send-failure eviction and
 close-once behavior (including real WS receive-loop exit and idle-lock
 eviction), title provenance/auto-title-once edge cases, non-ASCII token gates,
 gateway header hygiene, root-branch chown ordering, and Harness
-notification/result mapping.
+notification/result mapping, manual publish success/failure retention,
+staging→published atomic swap/rollback and world-readable modes, `publish.json`
+contents/initial nulls, worker build env scrubbing/logs without secrets,
+build/timeout/cancel process-group kill and worker staging copy, worker
+`/internal/worker/publish*` auth/path/validation/cancel, publish 409 conflicts
+(`turn_in_progress`/`publish_in_progress`/`publish_busy`) and 404/500 envelopes,
+WS frame ordering/broadcast-once to multiple clients, global slot release,
+DB-failure fallbacks, and startup/shutdown reconciliation cleanup.
 
 ## Migrations
 
@@ -443,7 +581,9 @@ uv run alembic downgrade base    # revert all migrations
 uv run alembic revision --autogenerate -m "message"
 ```
 
-The target database must exist before running migrations.
+The target database must exist before running migrations. Issue #17 adds no
+schema migration: the `sessions.published_url`, `published_at`, `status`
+(`publishing`), and `last_error` columns/types already exist from #16.
 
 ## Local Docker Compose
 
@@ -484,6 +624,19 @@ docker compose down
   `security_opt: [no-new-privileges:true]`. The local compose worker sets
   `ATOMS_BACKEND_ENVIRONMENT` (default `dev`); production Ops must set a
   non-development value so a non-root worker refuses the unsafe fallback.
+- The API and worker both receive `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS`
+  (default `300`); the worker enforces the timeout and kills the build process
+  group. The API defaults `ATOMS_BACKEND_PUBLIC_ORIGIN` to
+  `https://atoms.treezh.com`. Ops #19/#23 must keep `/internal/worker/*`
+  forwarded by the internal gateway and ensure Node 26 + pnpm 12 are on the
+  worker image `PATH` (the `Dockerfile` copies them from `node:26-trixie-slim`
+  with `pnpm@12.29.0`). The worker supervisor needs no `DAC_OVERRIDE`: it
+  reclaims workspace ownership via `CHOWN` only for trusted log/staging/
+  `publish.json` steps and hands it back to the session uid; the API runs as
+  root with `DAC_OVERRIDE`/`FOWNER`/`CHOWN` (as in Ops #23) to swap staging
+  into `published/` and chmod it `0755`/`0644` for Caddy. Staging, workspaces,
+  and published must share the same data filesystem so the rename swap is
+  atomic.
 - `ATOMS_BACKEND_HOST: 0.0.0.0` / worker `0.0.0.0` are in-container bind
   addresses only; published ports remain loopback-only.
 - Tests still target `atoms_backend_test` (created/dropped by fixtures), not the

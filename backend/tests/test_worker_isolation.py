@@ -112,7 +112,7 @@ def test_parse_child_config_and_markers(tmp_path: Path) -> None:
         "type": "start",
         "session_id": "11111111-1111-4111-8111-111111111111",
         "prompt": "hello",
-        "model": "deepseek-v4-flash",
+        "model": "deepseek-flash",
         "workspace_path": str(tmp_path / "ws"),
         "gateway_base_url": "http://api:8000/internal/llm/v1",
         "gateway_token": "worker-token",
@@ -664,3 +664,23 @@ def test_gateway_base_url_uses_internal_api_setting(monkeypatch: MonkeyPatch) ->
     from atoms_backend.worker.isolation import gateway_base_url
 
     assert gateway_base_url() == "http://api:8000/internal/llm/v1"
+
+
+def test_settings_defaults_for_publish_and_verified_model(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Defaults align with Ops-verified deepseek-flash and publish settings."""
+    import os
+
+    from atoms_backend.settings import Settings
+
+    for key in list(os.environ):
+        if key.startswith("ATOMS_BACKEND_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    defaults = Settings()
+    assert defaults.deepseek_model == "deepseek-flash"
+    assert defaults.publish_timeout_seconds == 300.0
+    assert defaults.public_origin == "https://atoms.treezh.com"
+    assert defaults.published_url_for("abc") == "https://atoms.treezh.com/p/abc/"

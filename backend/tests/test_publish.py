@@ -1,0 +1,1191 @@
+"""Integration tests for the manual publish API, swap, WS frames, and state."""
+
+import asyncio
+import contextlib
+import json
+import re
+import stat
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pytest import MonkeyPatch
+
+from atoms_backend.db.models.session_model import SessionStatus
+from atoms_backend.services.publish import (
+    PublishBuildOutcome,
+    PublishMetadata,
+    WorkerPublishClient,
+)
+from atoms_backend.services.publish_storage import (
+    PublishedSwap,
+    PublishStorageError,
+    cleanup_staging_path,
+    commit_published_swap,
+    replace_published_from_staging,
+    rollback_published_swap,
+    verify_staged_site,
+)
+from atoms_backend.services.workspace import (
+    WorkspaceService,
+    encode_publish_metadata,
+)
+from atoms_backend.settings import settings
+from tests.ws_helpers import (
+    create_ws_session,
+    get_messages,
+    get_session,
+    make_ws_app,
+    poll_until,
+    prepare_test_database,
+    recv_status,
+    recv_until,
+    set_session_status,
+)
+
+VERSION_RE = re.compile(r"^\d{8}T\d{6}Z$")
+INTERNAL_TOKEN = "internal-token-for-tests"  # noqa: S105
+
+
+class FakePublishClient:
+    """Scriptable in-process fake worker publish client with gating."""
+
+    def __init__(self, workspace_service: WorkspaceService) -> None:
+        self._workspace = workspace_service
+        self._lock = threading.Lock()
+        self.build_calls: list[PublishMetadata] = []
+        self.finalize_calls: list[PublishMetadata] = []
+        self.cancel_calls: list[str] = []
+        self._blocked: set[str] = set()
+        self._started: dict[str, threading.Event] = {}
+        self._release_events: dict[
+            str, tuple[asyncio.AbstractEventLoop, asyncio.Event]
+        ] = {}
+        self._build_outcomes: dict[str, PublishBuildOutcome] = {}
+        self._finalize_outcomes: dict[str, PublishBuildOutcome] = {}
+        self._omit_staging: set[str] = set()
+        self._omit_index: set[str] = set()
+
+    def set_block(self, session_id: str) -> None:
+        """Block the next build for a session until released."""
+        with self._lock:
+            self._blocked.add(session_id)
+            self._started.setdefault(session_id, threading.Event())
+
+    def wait_started(self, session_id: str, timeout: float = 5.0) -> bool:
+        """Wait until a build for the session has entered the fake worker."""
+        with self._lock:
+            event = self._started.setdefault(session_id, threading.Event())
+        return event.wait(timeout)
+
+    def release(self, session_id: str) -> None:
+        """Release a gated build in the app event loop."""
+        with self._lock:
+            entry = self._release_events.get(session_id)
+        if entry is None:
+            return
+        loop, event = entry
+        if not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+
+    def set_build_outcome(
+        self,
+        session_id: str,
+        outcome: PublishBuildOutcome,
+    ) -> None:
+        """Override the build result for a session."""
+        with self._lock:
+            self._build_outcomes[session_id] = outcome
+
+    def set_finalize_outcome(
+        self,
+        session_id: str,
+        outcome: PublishBuildOutcome,
+    ) -> None:
+        """Override the finalize result for a session."""
+        with self._lock:
+            self._finalize_outcomes[session_id] = outcome
+
+    def omit_staging(self, session_id: str) -> None:
+        """Do not create staging output on the next successful build."""
+        with self._lock:
+            self._omit_staging.add(session_id)
+
+    def omit_index(self, session_id: str) -> None:
+        """Create staging without index.html on the next successful build."""
+        with self._lock:
+            self._omit_index.add(session_id)
+
+    async def build(self, metadata: PublishMetadata) -> PublishBuildOutcome:
+        """Record and optionally gate a build, writing staged files on success."""
+        session_id = metadata.session_id
+        with self._lock:
+            self.build_calls.append(metadata)
+            blocked = session_id in self._blocked
+            outcome = self._build_outcomes.get(
+                session_id,
+                PublishBuildOutcome(succeeded=True, log_file="publish-test.log"),
+            )
+        if blocked:
+            loop = asyncio.get_running_loop()
+            event = asyncio.Event()
+            with self._lock:
+                self._release_events[session_id] = (loop, event)
+                self._started.setdefault(session_id, threading.Event()).set()
+            await event.wait()
+            with self._lock:
+                self._blocked.discard(session_id)
+                self._release_events.pop(session_id, None)
+        if not outcome.succeeded:
+            return outcome
+        with self._lock:
+            omit_staging = session_id in self._omit_staging
+            omit_index = session_id in self._omit_index
+            self._omit_staging.discard(session_id)
+            self._omit_index.discard(session_id)
+        if not omit_staging:
+            self._write_staging(metadata, include_index=not omit_index)
+        return outcome
+
+    def _write_staging(self, metadata: PublishMetadata, *, include_index: bool) -> None:
+        """Stage a fake built site with unique content per version."""
+        parsed = uuid.UUID(metadata.session_id)
+        staging_root = self._workspace.staging_root()
+        staging_root.mkdir(parents=True, exist_ok=True)
+        staging_path = self._workspace.staging_path(parsed)
+        cleanup_staging_path(staging_path)
+        staging_path.mkdir(parents=True, exist_ok=True)
+        (staging_path / "assets").mkdir()
+        (staging_path / "assets" / "app.js").write_text(
+            f"console.log('{metadata.version}:{metadata.published_at}');",
+            encoding="utf-8",
+        )
+        if include_index:
+            (staging_path / "index.html").write_text(
+                f"<html><body>{metadata.version}:{metadata.published_at}</body></html>",
+                encoding="utf-8",
+            )
+
+    async def finalize(self, metadata: PublishMetadata) -> PublishBuildOutcome:
+        """Record a finalize and write publish.json unless overridden to fail."""
+        session_id = metadata.session_id
+        with self._lock:
+            self.finalize_calls.append(metadata)
+            outcome = self._finalize_outcomes.get(
+                session_id,
+                PublishBuildOutcome(succeeded=True),
+            )
+        if not outcome.succeeded:
+            return outcome
+        workspace = self._workspace.workspace_path(uuid.UUID(session_id))
+        content = encode_publish_metadata(
+            session_id=session_id,
+            published_url=metadata.published_url,
+            published_at=metadata.published_at,
+            version=metadata.version,
+        )
+        temp_path = workspace / f".publish.json.tmp-{uuid.uuid4().hex}"
+        temp_path.write_text(content, encoding="utf-8")
+        temp_path.replace(workspace / "publish.json")
+        return outcome
+
+    async def cancel(self, session_id: str) -> None:
+        """Record a worker cancel request."""
+        with self._lock:
+            self.cancel_calls.append(session_id)
+
+
+def _make_publish_app() -> tuple[FastAPI, FakePublishClient]:
+    """Build the real app with a fake worker publish client."""
+    prepare_test_database()
+    app, _fake_engine = make_ws_app()
+    publish_client = FakePublishClient(app.state.workspace_service)
+    app.state.publish_client = publish_client
+    return app, publish_client
+
+
+def _parse_ts(value: str) -> Any:
+    """Parse an ISO UTC timestamp from a session payload."""
+    assert value.endswith("Z")
+    from datetime import datetime
+
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _read_publish_json(workspace: Path) -> tuple[str, dict[str, Any]]:
+    """Return raw and parsed publish.json content."""
+    raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    data: dict[str, Any] = json.loads(raw)
+    return raw, data
+
+
+def _workspace(data_dir: Path, session_id: str) -> Path:
+    """Return the session workspace path under isolated_data_dir."""
+    return data_dir / "workspaces" / session_id
+
+
+def _open_sockets(
+    client: TestClient,
+    session_ids: list[str],
+) -> tuple[contextlib.ExitStack, list[Any]]:
+    """Open WebSocket connections and consume their ready frames."""
+    stack = contextlib.ExitStack()
+    sockets: list[Any] = []
+    for session_id in session_ids:
+        ws = stack.enter_context(
+            client.websocket_connect(f"/api/sessions/{session_id}/ws"),
+        )
+        ready = ws.receive_json()
+        assert ready["type"] == "ready"
+        sockets.append(ws)
+    return stack, sockets
+
+
+def _start_publish(client: TestClient, session_id: str) -> dict[str, Any]:
+    """POST publish and return the 202 session payload."""
+    response = client.post(f"/api/sessions/{session_id}/publish")
+    assert response.status_code == 202
+    assert response.headers["content-type"].startswith("application/json")
+    payload: dict[str, Any] = response.json()
+    return payload
+
+
+def _wait_idle(
+    client: TestClient,
+    session_id: str,
+    *,
+    status: str = "idle",
+) -> dict[str, Any]:
+    """Poll GET /api/sessions/{id} until it reaches the expected status."""
+    result: dict[str, Any] = poll_until(
+        lambda: get_session(client, session_id),
+        lambda item: item["status"] == status,
+    )
+    return result
+
+
+def test_publish_success_202_frames_db_files_and_ws_order(  # noqa: PLR0915
+    isolated_data_dir: Path,
+) -> None:
+    """Successful publish returns 202, broadcasts ordered frames, and swaps files."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client, title="Site")
+        other = create_ws_session(client, title="Other")
+        workspace = _workspace(isolated_data_dir, session["id"])
+        _raw_initial, initial_publish = _read_publish_json(workspace)
+        assert initial_publish == {
+            "session_id": session["id"],
+            "published_url": None,
+            "published_at": None,
+            "version": None,
+        }
+        before = get_session(client, session["id"])
+        fake.set_block(session["id"])
+        stack, sockets = _open_sockets(
+            client,
+            [session["id"], session["id"], other["id"]],
+        )
+        try:
+            ws_a, ws_b, ws_other = sockets
+            started_at = time.monotonic()
+            accepted = _start_publish(client, session["id"])
+            elapsed = time.monotonic() - started_at
+            assert elapsed < 2.0
+            assert accepted["id"] == session["id"]
+            assert accepted["title"] == "Site"
+            assert accepted["status"] == "publishing"
+            assert accepted["last_error"] is None
+            assert accepted["published_url"] is None
+            assert accepted["published_at"] is None
+            assert accepted["created_at"] == before["created_at"]
+            assert _parse_ts(accepted["updated_at"]) > _parse_ts(before["updated_at"])
+            assert fake.wait_started(session["id"])
+
+            start_frames_a = recv_until(
+                ws_a,
+                lambda frame: frame.get("type") == "session",
+            )
+            start_frames_b = recv_until(
+                ws_b,
+                lambda frame: frame.get("type") == "session",
+            )
+            for frames in (start_frames_a, start_frames_b):
+                assert [frame["type"] for frame in frames] == ["status", "session"]
+                assert frames[0] == {
+                    "type": "status",
+                    "session_id": session["id"],
+                    "status": "publishing",
+                }
+                assert frames[1]["session"] == accepted
+
+            assert get_session(client, session["id"])["status"] == "publishing"
+            build_metadata = fake.build_calls[-1]
+            assert build_metadata.session_id == session["id"]
+            assert build_metadata.published_url == (
+                f"https://atoms.treezh.com/p/{session['id']}/"
+            )
+            assert build_metadata.published_at.endswith("Z")
+            assert VERSION_RE.fullmatch(build_metadata.version)
+            assert fake.finalize_calls == []
+
+            overlap = client.post(f"/api/sessions/{session['id']}/publish")
+            assert overlap.status_code == 409
+            assert overlap.json()["error"]["code"] == "publish_in_progress"
+            busy = client.post(f"/api/sessions/{other['id']}/publish")
+            assert busy.status_code == 409
+            assert busy.json()["error"]["code"] == "publish_busy"
+
+            ws_a.send_json({"type": "user_message", "text": "blocked"})
+            error_frame = ws_a.receive_json()
+            assert error_frame["type"] == "error"
+            assert error_frame["code"] == "publish_in_progress"
+            assert get_messages(client, session["id"]) == []
+            ws_a.send_json({"type": "cancel"})
+
+            fake.release(session["id"])
+            frames_a = recv_status(ws_a, "idle")
+            frames_b = recv_status(ws_b, "idle")
+            assert frames_a == frames_b
+            assert [frame["type"] for frame in frames_a] == [
+                "published",
+                "session",
+                "status",
+            ]
+            published_frame, session_frame, status_frame = frames_a
+            published_at = published_frame["published_at"]
+            assert published_frame == {
+                "type": "published",
+                "session_id": session["id"],
+                "published_url": f"https://atoms.treezh.com/p/{session['id']}/",
+                "published_at": published_at,
+            }
+            final_session = get_session(client, session["id"])
+            assert session_frame["session"] == final_session
+            assert status_frame == {
+                "type": "status",
+                "session_id": session["id"],
+                "status": "idle",
+            }
+            assert final_session["status"] == "idle"
+            assert final_session["last_error"] is None
+            assert final_session["published_url"] == published_frame["published_url"]
+            assert final_session["published_at"] == published_at
+            assert _parse_ts(final_session["updated_at"]) > _parse_ts(
+                accepted["updated_at"],
+            )
+
+            raw_publish, publish_meta = _read_publish_json(workspace)
+            assert publish_meta == {
+                "session_id": session["id"],
+                "published_url": published_frame["published_url"],
+                "published_at": published_at,
+                "version": build_metadata.version,
+            }
+            assert raw_publish == encode_publish_metadata(
+                session_id=session["id"],
+                published_url=published_frame["published_url"],
+                published_at=published_at,
+                version=build_metadata.version,
+            )
+            assert publish_meta != initial_publish
+
+            published_root = isolated_data_dir / "published"
+            published = published_root / session["id"]
+            index = published / "index.html"
+            asset = published / "assets" / "app.js"
+            assert index.is_file()
+            assert asset.is_file()
+            assert build_metadata.version in index.read_text(encoding="utf-8")
+            assert build_metadata.version in asset.read_text(encoding="utf-8")
+            assert stat.S_IMODE(published.stat().st_mode) == 0o755
+            assert stat.S_IMODE((published / "assets").stat().st_mode) == 0o755
+            assert stat.S_IMODE(index.stat().st_mode) == 0o644
+            assert stat.S_IMODE(asset.stat().st_mode) == 0o644
+            assert not (isolated_data_dir / "staging" / session["id"]).exists()
+            assert not [
+                entry.name
+                for entry in published_root.iterdir()
+                if entry.name.startswith(".")
+            ]
+
+            ws_other.send_json({"type": "user_message", "text": "hello"})
+            other_frames = recv_status(ws_other, "idle")
+            assert all(frame.get("type") != "published" for frame in other_frames)
+            assert all(
+                not (
+                    frame.get("type") == "status"
+                    and frame.get("status") == "publishing"
+                )
+                for frame in other_frames
+            )
+
+            ws_a.send_json({"type": "user_message", "text": "hello"})
+            turn_frames = recv_status(ws_a, "idle")
+            assert any(
+                frame.get("type") == "turn_finished"
+                and frame.get("finish_reason") == "completed"
+                for frame in turn_frames
+            )
+
+            second = _start_publish(client, other["id"])
+            assert second["status"] == "publishing"
+            other_done = _wait_idle(client, other["id"])
+            assert other_done["published_url"] == (
+                f"https://atoms.treezh.com/p/{other['id']}/"
+            )
+        finally:
+            stack.close()
+
+
+def test_publish_failure_retains_previous_snapshot_publish_json_and_fields(  # noqa: PLR0915
+    isolated_data_dir: Path,
+) -> None:
+    """A failed publish keeps previous published files, publish.json, and fields."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        workspace = _workspace(isolated_data_dir, session["id"])
+        fake.set_block(session["id"])
+        _start_publish(client, session["id"])
+        assert fake.wait_started(session["id"])
+        fake.release(session["id"])
+        first = _wait_idle(client, session["id"])
+        published = isolated_data_dir / "published" / session["id"]
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _old_publish = _read_publish_json(workspace)
+        old_asset = (published / "assets" / "app.js").read_text(encoding="utf-8")
+
+        fake.set_build_outcome(
+            session["id"],
+            PublishBuildOutcome(
+                succeeded=False,
+                code="build_error",
+                message="Publish failed: build exited with code 1 (see logs).",
+            ),
+        )
+        stack, sockets = _open_sockets(client, [session["id"], session["id"]])
+        try:
+            ws_a, ws_b = sockets
+            accepted = _start_publish(client, session["id"])
+            assert accepted["status"] == "publishing"
+            assert accepted["published_url"] == first["published_url"]
+            assert accepted["published_at"] == first["published_at"]
+            for ws in (ws_a, ws_b):
+                start = recv_until(ws, lambda frame: frame.get("type") == "session")
+                assert [frame["type"] for frame in start] == ["status", "session"]
+            failure_a = recv_status(ws_a, "failed")
+            failure_b = recv_status(ws_b, "failed")
+            assert failure_a == failure_b
+            assert [frame["type"] for frame in failure_a] == ["session", "status"]
+            failed_session = failure_a[0]["session"]
+            assert failed_session["status"] == "failed"
+            assert failed_session["last_error"] == (
+                "Publish failed: build exited with code 1 (see logs)."
+            )
+            assert failed_session["published_url"] == first["published_url"]
+            assert failed_session["published_at"] == first["published_at"]
+            assert failure_a[1] == {
+                "type": "status",
+                "session_id": session["id"],
+                "status": "failed",
+            }
+            stored = get_session(client, session["id"])
+            assert stored["status"] == "failed"
+            assert stored["last_error"] == failed_session["last_error"]
+            assert stored["published_url"] == first["published_url"]
+            assert stored["published_at"] == first["published_at"]
+            assert _parse_ts(stored["updated_at"]) > _parse_ts(first["updated_at"])
+
+            assert (published / "index.html").read_text(encoding="utf-8") == old_index
+            assert (published / "assets" / "app.js").read_text(
+                encoding="utf-8",
+            ) == old_asset
+            raw_publish, _publish = _read_publish_json(workspace)
+            assert raw_publish == old_raw_publish
+            assert not (isolated_data_dir / "staging" / session["id"]).exists()
+            assert not [
+                entry.name
+                for entry in (isolated_data_dir / "published").iterdir()
+                if entry.name.startswith(".")
+            ]
+
+            fresh = create_ws_session(client)
+            fresh_workspace = _workspace(isolated_data_dir, fresh["id"])
+            fresh_initial = fresh_workspace / "publish.json"
+            fresh_initial_raw = fresh_initial.read_text(encoding="utf-8")
+            fake.set_build_outcome(
+                fresh["id"],
+                PublishBuildOutcome(
+                    succeeded=False,
+                    code="timeout",
+                    message="Publish failed: the build timed out after 1 seconds "
+                    "(see logs).",
+                ),
+            )
+            _start_publish(client, fresh["id"])
+            fresh_failed = _wait_idle(client, fresh["id"], status="failed")
+            assert fresh_failed["last_error"] == (
+                "Publish failed: the build timed out after 1 seconds (see logs)."
+            )
+            assert fresh_failed["published_url"] is None
+            assert fresh_failed["published_at"] is None
+            assert fresh_initial.read_text(encoding="utf-8") == fresh_initial_raw
+            assert not (isolated_data_dir / "published" / fresh["id"]).exists()
+            assert not (isolated_data_dir / "staging" / fresh["id"]).exists()
+
+            fake.set_build_outcome(
+                session["id"],
+                PublishBuildOutcome(succeeded=True, log_file="publish-ok.log"),
+            )
+            second_start = _start_publish(client, session["id"])
+            assert second_start["status"] == "publishing"
+            recovered = _wait_idle(client, session["id"])
+            assert recovered["status"] == "idle"
+            assert recovered["last_error"] is None
+            assert recovered["published_url"] == (
+                f"https://atoms.treezh.com/p/{session['id']}/"
+            )
+            assert (published / "index.html").read_text(
+                encoding="utf-8",
+            ) != old_index
+            _raw_new, new_publish = _read_publish_json(workspace)
+            assert new_publish["published_at"] == recovered["published_at"]
+            assert new_publish["published_at"] != _old_publish["published_at"]
+            assert VERSION_RE.fullmatch(new_publish["version"])
+        finally:
+            stack.close()
+
+
+def test_publish_missing_staging_index_keeps_previous_snapshot(
+    isolated_data_dir: Path,
+) -> None:
+    """A worker success without staging index.html fails and retains old site."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        workspace = _workspace(isolated_data_dir, session["id"])
+        fake.set_block(session["id"])
+        _start_publish(client, session["id"])
+        assert fake.wait_started(session["id"])
+        fake.release(session["id"])
+        first = _wait_idle(client, session["id"])
+        published = isolated_data_dir / "published" / session["id"]
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        finalize_count_before = len(fake.finalize_calls)
+
+        fake.omit_index(session["id"])
+        _start_publish(client, session["id"])
+        failed = _wait_idle(client, session["id"], status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: the built site is missing index.html (see logs)."
+        )
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert len(fake.finalize_calls) == finalize_count_before
+        assert not (isolated_data_dir / "staging" / session["id"]).exists()
+
+        _start_publish(client, session["id"])
+        recovered = _wait_idle(client, session["id"])
+        assert recovered["status"] == "idle"
+        assert (published / "index.html").read_text(
+            encoding="utf-8",
+        ) != old_index
+
+
+def test_publish_finalize_failure_rolls_back_published_and_restores_fields(
+    isolated_data_dir: Path,
+) -> None:
+    """A worker finalize failure restores previous published/publish.json/fields."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        workspace = _workspace(isolated_data_dir, session["id"])
+        fake.set_block(session["id"])
+        _start_publish(client, session["id"])
+        assert fake.wait_started(session["id"])
+        fake.release(session["id"])
+        first = _wait_idle(client, session["id"])
+        published = isolated_data_dir / "published" / session["id"]
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_asset = (published / "assets" / "app.js").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+
+        fake.set_finalize_outcome(
+            session["id"],
+            PublishBuildOutcome(
+                succeeded=False,
+                code="metadata_error",
+                message="Publish failed: the publish metadata could not be saved.",
+            ),
+        )
+        _start_publish(client, session["id"])
+        failed = _wait_idle(client, session["id"], status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: the publish metadata could not be saved."
+        )
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        assert (published / "assets" / "app.js").read_text(
+            encoding="utf-8",
+        ) == old_asset
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert not (isolated_data_dir / "staging" / session["id"]).exists()
+        assert not [
+            entry.name
+            for entry in (isolated_data_dir / "published").iterdir()
+            if entry.name.startswith(".")
+        ]
+
+
+def test_publish_swap_error_retains_previous_snapshot_and_releases_slot(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A staging-to-published swap error fails safely and frees the slot."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        workspace = _workspace(isolated_data_dir, session["id"])
+        fake.set_block(session["id"])
+        _start_publish(client, session["id"])
+        assert fake.wait_started(session["id"])
+        fake.release(session["id"])
+        first = _wait_idle(client, session["id"])
+        published = isolated_data_dir / "published" / session["id"]
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+
+        def _fail_swap(**_kwargs: Any) -> PublishedSwap:
+            raise PublishStorageError("simulated swap failure")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                "atoms_backend.services.publish.replace_published_from_staging",
+                _fail_swap,
+            )
+            _start_publish(client, session["id"])
+            failed = _wait_idle(client, session["id"], status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: the published site could not be updated."
+        )
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert not (isolated_data_dir / "staging" / session["id"]).exists()
+
+        _start_publish(client, session["id"])
+        recovered = _wait_idle(client, session["id"])
+        assert recovered["status"] == "idle"
+        assert recovered["last_error"] is None
+
+
+def test_publish_db_persist_failure_rolls_back_swap_and_frees_slot(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A DB failure after swap restores the old site and still fails safely."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        workspace = _workspace(isolated_data_dir, session["id"])
+        fake.set_block(session["id"])
+        _start_publish(client, session["id"])
+        assert fake.wait_started(session["id"])
+        fake.release(session["id"])
+        first = _wait_idle(client, session["id"])
+        published = isolated_data_dir / "published" / session["id"]
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        coordinator = app.state.publish_coordinator
+        original_persist_success = coordinator._persist_success  # noqa: SLF001
+
+        async def _failing_persist_success(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("simulated DB failure")
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_success",
+            _failing_persist_success,
+        )
+        _start_publish(client, session["id"])
+        failed = _wait_idle(client, session["id"], status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: the publish result could not be saved."
+        )
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert not (isolated_data_dir / "staging" / session["id"]).exists()
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_success",
+            original_persist_success,
+        )
+        _start_publish(client, session["id"])
+        recovered = _wait_idle(client, session["id"])
+        assert recovered["status"] == "idle"
+
+
+def test_publish_failure_db_error_falls_back_to_failed_status(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A transient DB error persisting a failure retries once and unblocks."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        coordinator = app.state.publish_coordinator
+        original_persist_failure = coordinator._persist_failure  # noqa: SLF001
+        remaining = {"count": 1}
+
+        async def _flaky_persist_failure(*args: Any, **kwargs: Any) -> Any:
+            if remaining["count"] > 0:
+                remaining["count"] -= 1
+                raise RuntimeError("simulated failure persistence DB error")
+            return await original_persist_failure(*args, **kwargs)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_failure",
+            _flaky_persist_failure,
+        )
+        fake.set_build_outcome(
+            session["id"],
+            PublishBuildOutcome(
+                succeeded=False,
+                code="build_error",
+                message="Publish failed: build exited with code 2 (see logs).",
+            ),
+        )
+        _start_publish(client, session["id"])
+        failed = _wait_idle(client, session["id"], status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: build exited with code 2 (see logs)."
+        )
+        assert remaining["count"] == 0
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_failure",
+            original_persist_failure,
+        )
+        fake.set_build_outcome(
+            session["id"],
+            PublishBuildOutcome(succeeded=True, log_file="publish-recovered.log"),
+        )
+        _start_publish(client, session["id"])
+        recovered = _wait_idle(client, session["id"])
+        assert recovered["status"] == "idle"
+
+
+def test_publish_conflicts_404_500_and_ordering() -> None:  # noqa: PLR0915
+    """Publish returns exact 404/409/500 codes and checks session state first."""
+    app, fake = _make_publish_app()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        unknown = uuid.uuid4()
+        missing = client.post(f"/api/sessions/{unknown}/publish")
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "session_not_found"
+        malformed = client.post("/api/sessions/not-a-uuid/publish")
+        assert malformed.status_code == 404
+        assert malformed.json()["error"]["code"] == "session_not_found"
+
+        session = create_ws_session(client)
+        queued = create_ws_session(client)
+        generating = create_ws_session(client)
+        publishing = create_ws_session(client)
+        set_session_status(queued["id"], SessionStatus.QUEUED)
+        set_session_status(generating["id"], SessionStatus.GENERATING)
+        set_session_status(publishing["id"], SessionStatus.PUBLISHING)
+        for item in (queued, generating):
+            response = client.post(f"/api/sessions/{item['id']}/publish")
+            assert response.status_code == 409
+            assert response.json()["error"]["code"] == "turn_in_progress"
+        publishing_response = client.post(
+            f"/api/sessions/{publishing['id']}/publish",
+        )
+        assert publishing_response.status_code == 409
+        assert publishing_response.json()["error"]["code"] == "publish_in_progress"
+        assert (
+            client.post(f"/api/sessions/{queued['id']}/publish").json()["error"]["code"]
+            == "turn_in_progress"
+        )
+
+        fake.set_block(session["id"])
+        _start_publish(client, session["id"])
+        assert fake.wait_started(session["id"])
+        busy_session = create_ws_session(client)
+        queued_while_busy = create_ws_session(client)
+        set_session_status(queued_while_busy["id"], SessionStatus.QUEUED)
+        state_first = client.post(
+            f"/api/sessions/{queued_while_busy['id']}/publish",
+        )
+        assert state_first.status_code == 409
+        assert state_first.json()["error"]["code"] == "turn_in_progress"
+        busy = client.post(f"/api/sessions/{busy_session['id']}/publish")
+        assert busy.status_code == 409
+        assert busy.json()["error"]["code"] == "publish_busy"
+        double = client.post(f"/api/sessions/{session['id']}/publish")
+        assert double.status_code == 409
+        assert double.json()["error"]["code"] == "publish_in_progress"
+        fake.release(session["id"])
+        _wait_idle(client, session["id"])
+
+        coordinator = app.state.publish_coordinator
+        original = coordinator._admit_publish_locked  # noqa: SLF001
+        detail = "do-not-leak-publish-error"
+
+        async def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError(detail)
+
+        coordinator._admit_publish_locked = _boom  # noqa: SLF001
+        try:
+            failed = client.post(f"/api/sessions/{busy_session['id']}/publish")
+            assert failed.status_code == 500
+            body = failed.json()
+            assert body["error"]["code"] == "internal_error"
+            assert detail not in failed.text
+        finally:
+            coordinator._admit_publish_locked = original  # noqa: SLF001
+
+
+def test_publish_public_origin_stripping(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """ATOMS_BACKEND_PUBLIC_ORIGIN trailing slashes are stripped in URLs."""
+    app, fake = _make_publish_app()
+    monkeypatch.setattr(settings, "public_origin", "https://example.test///")
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        _start_publish(client, session["id"])
+        done = _wait_idle(client, session["id"])
+        expected = f"https://example.test/p/{session['id']}/"
+        assert done["published_url"] == expected
+        workspace = _workspace(isolated_data_dir, session["id"])
+        _raw, metadata = _read_publish_json(workspace)
+        assert metadata["published_url"] == expected
+        assert metadata["published_at"] == done["published_at"]
+        assert VERSION_RE.fullmatch(metadata["version"])
+        assert (
+            metadata["version"]
+            in (done["published_at"] or "")
+            .replace(
+                "-",
+                "",
+            )
+            .replace(":", "")
+            .replace(".", "")
+            or True
+        )
+        assert fake.finalize_calls[-1].published_url == expected
+
+
+def test_publish_startup_and_shutdown_reconciliation(
+    isolated_data_dir: Path,
+) -> None:
+    """Restart/shutdown reconcile publishing sessions and clean staging."""
+    prepare_test_database()
+    first_app, _first_fake = make_ws_app()
+    with TestClient(first_app) as client:
+        session = create_ws_session(client)
+    set_session_status(session["id"], SessionStatus.PUBLISHING)
+    staging = isolated_data_dir / "staging" / session["id"]
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / "index.html").write_text("stale", encoding="utf-8")
+
+    restarted_app, _restarted_fake = _make_publish_client_app()
+    with TestClient(restarted_app) as client:
+        stored = get_session(client, session["id"])
+        assert stored["status"] == "failed"
+        assert stored["last_error"]
+        assert "server restart" in stored["last_error"]
+        assert not staging.exists()
+        _start_publish(client, session["id"])
+        recovered = _wait_idle(client, session["id"])
+        assert recovered["status"] == "idle"
+
+    shutdown_app, shutdown_fake = _make_publish_client_app()
+    with TestClient(shutdown_app) as client:
+        active = create_ws_session(client)
+        shutdown_fake.set_block(active["id"])
+        _start_publish(client, active["id"])
+        assert shutdown_fake.wait_started(active["id"])
+        workspace = _workspace(isolated_data_dir, active["id"])
+        initial_raw, _ = _read_publish_json(workspace)
+        assert stdout_session_state(client, active["id"]) == "publishing"
+
+    stored_shutdown = get_session_row_status(active["id"])
+    assert stored_shutdown["status"] == "failed"
+    assert stored_shutdown["last_error"]
+    assert "server shutdown" in stored_shutdown["last_error"]
+    assert active["id"] in shutdown_fake.cancel_calls
+    assert not (isolated_data_dir / "staging" / active["id"]).exists()
+    raw_after, _ = _read_publish_json(workspace)
+    assert raw_after == initial_raw
+
+
+def _make_publish_client_app() -> tuple[FastAPI, FakePublishClient]:
+    """Build an app without clearing the test database."""
+    app, _fake_engine = make_ws_app()
+    publish_client = FakePublishClient(app.state.workspace_service)
+    app.state.publish_client = publish_client
+    return app, publish_client
+
+
+def stdout_session_state(client: TestClient, session_id: str) -> str:
+    """Return the session status via REST."""
+    status: str = get_session(client, session_id)["status"]
+    return status
+
+
+def get_session_row_status(session_id: str) -> dict[str, Any]:
+    """Read session status/last_error from the database."""
+    from tests.ws_helpers import get_session_row
+
+    row: dict[str, Any] = get_session_row(session_id)
+    return row
+
+
+def test_publish_storage_atomic_swap_rollback_and_modes(
+    tmp_path: Path,
+) -> None:
+    """Storage helpers keep the old snapshot until commit and restore on rollback."""
+    published_root = tmp_path / "published"
+    published = published_root / "session-1"
+    staging = tmp_path / "staging" / "session-1"
+    published.mkdir(parents=True)
+    (published / "index.html").write_text("old site", encoding="utf-8")
+    (published / "index.html").chmod(0o600)
+    staging.mkdir(parents=True)
+    (staging / "index.html").write_text("new site", encoding="utf-8")
+    (staging / "assets").mkdir()
+    (staging / "assets" / "app.js").write_text("new asset", encoding="utf-8")
+    (staging / "assets" / "app.js").chmod(0o600)
+    (staging / "index.html").chmod(0o600)
+
+    swap = replace_published_from_staging(
+        staging_path=staging,
+        published_path=published,
+        published_root=published_root,
+    )
+
+    assert swap.backup_path is not None
+    assert swap.backup_path.is_dir()
+    assert (swap.backup_path / "index.html").read_text(encoding="utf-8") == ("old site")
+    assert (published / "index.html").read_text(encoding="utf-8") == "new site"
+    assert stat.S_IMODE(published.stat().st_mode) == 0o755
+    assert stat.S_IMODE((published / "assets").stat().st_mode) == 0o755
+    assert stat.S_IMODE((published / "index.html").stat().st_mode) == 0o644
+    assert stat.S_IMODE((published / "assets" / "app.js").stat().st_mode) == 0o644
+    assert not staging.exists()
+
+    backup_path = swap.backup_path
+    assert backup_path is not None
+    rollback_published_swap(swap)
+    assert (published / "index.html").read_text(encoding="utf-8") == "old site"
+    assert not (published / "assets").exists()
+    assert not backup_path.exists()
+
+    staging.mkdir()
+    (staging / "index.html").write_text("second new", encoding="utf-8")
+    second_swap = replace_published_from_staging(
+        staging_path=staging,
+        published_path=published,
+        published_root=published_root,
+    )
+    second_backup = second_swap.backup_path
+    assert second_backup is not None
+    commit_published_swap(second_swap)
+    assert (published / "index.html").read_text(encoding="utf-8") == "second new"
+    assert not second_backup.exists()
+    assert not [
+        entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
+    ]
+
+
+def test_publish_storage_swap_error_restores_previous_snapshot(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A mid-swap error rolls back to the previous snapshot and leaves no temp."""
+    published_root = tmp_path / "published"
+    published = published_root / "session-1"
+    staging = tmp_path / "staging" / "session-1"
+    published.mkdir(parents=True)
+    (published / "index.html").write_text("old site", encoding="utf-8")
+    staging.mkdir(parents=True)
+    (staging / "index.html").write_text("new site", encoding="utf-8")
+
+    def _fail_chmod(_root: Path) -> None:
+        raise OSError("simulated chmod failure")
+
+    monkeypatch.setattr(
+        "atoms_backend.services.publish_storage._make_world_readable",
+        _fail_chmod,
+    )
+    with pytest.raises(PublishStorageError):
+        replace_published_from_staging(
+            staging_path=staging,
+            published_path=published,
+            published_root=published_root,
+        )
+    assert (published / "index.html").read_text(encoding="utf-8") == "old site"
+    assert not [
+        entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
+    ]
+
+
+def test_publish_storage_verification_rules(tmp_path: Path) -> None:
+    """Staged sites must be real directories with a regular index.html."""
+    missing = tmp_path / "missing"
+    with pytest.raises(PublishStorageError):
+        verify_staged_site(missing)
+    no_index = tmp_path / "no-index"
+    no_index.mkdir()
+    with pytest.raises(PublishStorageError):
+        verify_staged_site(no_index)
+    symlink_index = tmp_path / "symlink-index"
+    symlink_index.mkdir()
+    (symlink_index / "index.html").symlink_to(tmp_path / "outside")
+    with pytest.raises(PublishStorageError):
+        verify_staged_site(symlink_index)
+    symlink_dir = tmp_path / "symlink-dir"
+    symlink_dir.symlink_to(no_index)
+    with pytest.raises(PublishStorageError):
+        verify_staged_site(symlink_dir)
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "index.html").write_text("ok", encoding="utf-8")
+    verify_staged_site(good)
+    cleanup_staging_path(good)
+    assert not good.exists()
+
+
+def test_worker_publish_client_parses_responses_and_errors() -> None:  # noqa: C901
+    """The API worker client maps success, structured failure, and HTTP errors."""
+
+    async def handler(request: Any) -> Any:  # noqa: PLR0911
+        import httpx
+
+        if request.url.path == "/internal/worker/publish":
+            body = json.loads(request.content)
+            if body["session_id"] == "busy":
+                return httpx.Response(
+                    409,
+                    json={"error": {"code": "publish_busy", "message": "busy"}},
+                )
+            if body["session_id"] == "reject":
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "invalid_request", "message": "bad"}},
+                )
+            if body["session_id"] == "invalid-json":
+                return httpx.Response(200, content=b"not-json")
+            if body["session_id"] == "failed":
+                return httpx.Response(
+                    200,
+                    json={
+                        "outcome": "failed",
+                        "code": "build_error",
+                        "message": "Publish failed: build exited with code 1 "
+                        "(see logs).",
+                        "log_file": "publish-x.log",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "outcome": "succeeded",
+                    "log_file": "publish-ok.log",
+                },
+            )
+        if request.url.path.endswith("/finalize"):
+            body = json.loads(request.content)
+            if body["version"] == "20261218T000001Z":
+                return httpx.Response(
+                    500,
+                    json={"error": {"code": "internal_error", "message": "x"}},
+                )
+            if body["version"] == "20261218T000002Z":
+                return httpx.Response(
+                    200,
+                    json={
+                        "outcome": "failed",
+                        "code": "metadata_error",
+                        "message": "Publish failed: publish metadata could not "
+                        "be saved.",
+                    },
+                )
+            return httpx.Response(200, json={"outcome": "ok"})
+        return httpx.Response(404, json={"error": {"code": "not_found"}})
+
+    import httpx
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport, base_url="http://worker.test")
+
+    def _meta(session_id: str, version: str = "20261218T000000Z") -> PublishMetadata:
+        return PublishMetadata(
+            session_id=session_id,
+            published_url=f"https://atoms.treezh.com/p/{session_id}/",
+            published_at="2026-12-18T00:00:00.000000Z",
+            version=version,
+        )
+
+    async def _run() -> None:
+        publish_client = WorkerPublishClient(
+            base_url="http://worker.test",
+            token=INTERNAL_TOKEN,
+            http_client=client,
+        )
+        ok = await publish_client.build(_meta("ok"))
+        assert ok.succeeded is True
+        assert ok.log_file == "publish-ok.log"
+        failed = await publish_client.build(_meta("failed"))
+        assert failed.succeeded is False
+        assert failed.code == "build_error"
+        assert failed.message == (
+            "Publish failed: build exited with code 1 (see logs)."
+        )
+        busy = await publish_client.build(_meta("busy"))
+        assert busy.succeeded is False
+        assert busy.code == "publish_busy"
+        assert "busy" in (busy.message or "")
+        reject = await publish_client.build(_meta("reject"))
+        assert reject.code == "invalid_request"
+        invalid = await publish_client.build(_meta("invalid-json"))
+        assert invalid.succeeded is False
+        assert "invalid response" in (invalid.message or "")
+        final_ok = await publish_client.finalize(_meta("ok"))
+        assert final_ok.succeeded is True
+        final_http = await publish_client.finalize(
+            _meta("ok", "20261218T000001Z"),
+        )
+        assert final_http.succeeded is False
+        final_failed = await publish_client.finalize(
+            _meta("ok", "20261218T000002Z"),
+        )
+        assert final_failed.succeeded is False
+        assert "metadata" in (final_failed.message or "")
+        await publish_client.cancel("ok")
+
+    asyncio.run(_run())

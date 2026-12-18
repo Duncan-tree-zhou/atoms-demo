@@ -39,7 +39,7 @@ def worker_settings(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "internal_api_base_url", "http://api.internal:8000")
     monkeypatch.setattr(settings, "worker_token", "worker-env-token")
     monkeypatch.setattr(settings, "internal_token", "internal-api-token")
-    monkeypatch.setattr(settings, "deepseek_model", "deepseek-v4-flash")
+    monkeypatch.setattr(settings, "deepseek_model", "deepseek-flash")
     monkeypatch.setenv("ATOMS_BACKEND_DEEPSEEK_API_KEY", "real-key-should-not-leak")
     monkeypatch.setenv("ATOMS_BACKEND_DB_PASS", "db-pass-should-not-leak")
     monkeypatch.setenv("ATOMS_BACKEND_REDIS_PASS", "redis-pass-should-not-leak")
