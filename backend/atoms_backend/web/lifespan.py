@@ -50,6 +50,7 @@ async def lifespan_setup(
 
     yield
     await app.state.publish_coordinator.shutdown()
+    await app.state.deletion_coordinator.shutdown()
     await app.state.turn_coordinator.shutdown()
     await app.state.session_hub.shutdown()
     await app.state.db_engine.dispose()

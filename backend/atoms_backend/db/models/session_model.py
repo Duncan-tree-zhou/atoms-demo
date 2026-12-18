@@ -20,6 +20,9 @@ class SessionStatus(enum.StrEnum):
     GENERATING = "generating"
     PUBLISHING = "publishing"
     FAILED = "failed"
+    DELETING = "deleting"
+    DELETE_READY = "delete_ready"
+    DELETE_FAILED = "delete_failed"
 
 
 class MessageRole(enum.StrEnum):
