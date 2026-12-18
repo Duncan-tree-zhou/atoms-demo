@@ -20,22 +20,40 @@ TRUNCATION_MARKER = "…[truncated]"
 REDACTED = "[redacted]"
 SERVER_ROOT_PREFIX = "/opt/atoms-demo"
 
-_AUTHORIZATION_RE = re.compile(
-    r"(?i)\b(authorization[ \t]*[:=][ \t]*)(?:(bearer|basic|token)[ \t]+)?+"
-    r"(?!\[redacted\])([^\s\"',;}\]]+)",
+_DOUBLE_QUOTED_VALUE = r'"(?:\\.|[^"\\\n])*"'
+_SINGLE_QUOTED_VALUE = r"'(?:\\.|[^'\\\n])*'"
+_QUOTED_VALUE = rf"(?:{_DOUBLE_QUOTED_VALUE}|{_SINGLE_QUOTED_VALUE})"
+# Header value: a quoted string, a scheme word followed by folded continuation
+# lines, or the rest of the line (including Digest parameters with commas/quotes).
+_AUTHORIZATION_BARE_VALUE = (
+    r"(?:[A-Za-z][A-Za-z0-9+#._-]*[ \t]*(?:\n[ \t]+[^\n]*)+|[^\n]*)"
+)
+_AUTHORIZATION_VALUE = rf"(?P<value>{_QUOTED_VALUE}|{_AUTHORIZATION_BARE_VALUE})"
+_AUTHORIZATION_QUOTED_KEY_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(?P<keyquote>["'])"""
+    r"""(?P<key>(?:proxy-)?authorization)(?P=keyquote)"""
+    r"""(?P<sep>\s*[:=]\s*)""" + _AUTHORIZATION_VALUE,
+)
+_AUTHORIZATION_UNQUOTED_KEY_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(?P<key>(?:proxy-)?authorization)"""
+    r"""(?![A-Za-z0-9_-])(?P<sep>\s*[:=]\s*)""" + _AUTHORIZATION_VALUE,
 )
 _BEARER_RE = re.compile(
-    r"(?i)\bBearer[ \t]+(?!\[redacted\])[A-Za-z0-9._~+/=-]{4,}",
+    r"(?i)\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{4,}",
 )
 _API_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}",
 )
+_CREDENTIAL_KEY = (
+    r"(?:[A-Za-z0-9_-]+[_-]KEY|"
+    r"(?:[A-Za-z0-9_-]+[_-])?"
+    r"(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|PASS|PWD))"
+)
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(["']?)"""
-    r"((?:[A-Za-z0-9_-]+[_-]KEY|"
-    ""
-    r"(?:[A-Za-z0-9_-]+[_-])?(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|PASS|PWD)))"
-    r"""\1([ \t]*[:=][ \t]*)(?!\[redacted\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)""",
+    r"""(?i)(?<![A-Za-z0-9_-])(?P<keyquote>["']?)"""
+    rf"""(?P<key>{_CREDENTIAL_KEY})"""
+    r"""(?P=keyquote)(?![A-Za-z0-9_-])(?P<sep>\s*[:=]\s*)"""
+    rf"""(?P<value>{_QUOTED_VALUE}|\[redacted\]|[^\s,;}}\]]+)""",
 )
 _NON_TEXT_BLOCK_TYPES = frozenset(
     {"reasoning", "tool", "tool_use", "tool-call", "tool_call"},
@@ -129,21 +147,40 @@ def is_non_text_stream_entry(value: dict[str, object]) -> bool:
     return isinstance(entry_type, str) and entry_type.lower() in _NON_TEXT_CHUNK_TYPES
 
 
+def _replacement_for_value(value: str) -> str:
+    """Return REDACTED preserving the original quote style, or unchanged."""
+    if value in (f'"{REDACTED}"', f"'{REDACTED}'", REDACTED):
+        return value
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        quote = value[0]
+        return f"{quote}{REDACTED}{quote}"
+    return REDACTED
+
+
 def _replace_authorization(match: re.Match[str]) -> str:
-    """Redact an Authorization header value while keeping the scheme."""
-    prefix = match.group(1)
-    scheme = match.group(2)
-    if scheme:
-        return f"{prefix}{scheme} {REDACTED}"
-    return f"{prefix}{REDACTED}"
+    """Redact a complete Authorization header value, preserving quoting."""
+    keyquote = match.groupdict().get("keyquote", "")
+    key = match.group("key")
+    separator = match.group("sep")
+    value = match.group("value")
+    if not value.strip() or value.strip() in {
+        REDACTED,
+        f'"{REDACTED}"',
+        f"'{REDACTED}'",
+    }:
+        return match.group(0)
+    return f"{keyquote}{key}{keyquote}{separator}{_replacement_for_value(value)}"
 
 
 def _replace_credential(match: re.Match[str]) -> str:
     """Redact one credential assignment value while keeping the key."""
-    quote = match.group(1)
-    key = match.group(2)
-    separator = match.group(3)
-    return f"{quote}{key}{quote}{separator}{REDACTED}"
+    keyquote = match.group("keyquote")
+    key = match.group("key")
+    separator = match.group("sep")
+    value = match.group("value")
+    if value in {REDACTED, f'"{REDACTED}"', f"'{REDACTED}'"}:
+        return match.group(0)
+    return f"{keyquote}{key}{keyquote}{separator}{_replacement_for_value(value)}"
 
 
 def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
@@ -152,7 +189,8 @@ def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     for secret in secrets:
         if secret:
             result = result.replace(secret, REDACTED)
-    result = _AUTHORIZATION_RE.sub(_replace_authorization, result)
+    result = _AUTHORIZATION_QUOTED_KEY_RE.sub(_replace_authorization, result)
+    result = _AUTHORIZATION_UNQUOTED_KEY_RE.sub(_replace_authorization, result)
     result = _BEARER_RE.sub(f"Bearer {REDACTED}", result)
     result = _API_KEY_RE.sub(REDACTED, result)
     return _CREDENTIAL_ASSIGNMENT_RE.sub(_replace_credential, result)
@@ -207,8 +245,8 @@ class ActivitySanitizer:
     path_rules: tuple[tuple[str, str], ...] = ()
 
     def clean(self, text: str) -> str:
-        """Normalize paths and redact secrets before any truncation."""
-        return redact_text(normalize_paths(text, self.path_rules), self.secrets)
+        """Redact secrets then normalize paths before any truncation."""
+        return normalize_paths(redact_text(text, self.secrets), self.path_rules)
 
     def thinking_frames(self, text: str) -> list[str]:
         """Return bounded thinking delta frames preserving all reasoning text."""
@@ -219,9 +257,9 @@ class ActivitySanitizer:
         return truncate_with_marker(self.clean(text), MAX_ARGUMENTS_CHARS)
 
     def tool_summary(self, text: str) -> str:
-        """Return bounded single-line sanitized tool result summary."""
-        single_line = " ".join(self.clean(text).split())
-        return truncate_with_marker(single_line, MAX_SUMMARY_CHARS)
+        """Collapse, redact, normalize paths, then bound a tool result summary."""
+        collapsed = " ".join(text.split())
+        return truncate_with_marker(self.clean(collapsed), MAX_SUMMARY_CHARS)
 
     def tool_name(self, text: str) -> str:
         """Return a bounded sanitized tool name."""

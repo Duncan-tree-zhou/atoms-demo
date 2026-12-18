@@ -1,6 +1,7 @@
 """WebSocket activity streaming integration tests with real PostgreSQL."""
 
 import json
+from typing import Any
 
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
@@ -16,6 +17,7 @@ from tests.ws_helpers import (
     create_ws_session,
     get_messages,
     get_session,
+    get_session_row,
     make_ws_app,
     prepare_test_database,
     recv_status,
@@ -253,12 +255,25 @@ def test_ws_activity_error_and_cancel_turns() -> None:
 
             ws.send_json({"type": "cancel"})
             rest = recv_status(ws, "idle")
+            assert [frame["type"] for frame in rest] == [
+                "turn_finished",
+                "session",
+                "status",
+            ]
             finished = next(frame for frame in rest if frame["type"] == "turn_finished")
             assert finished == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
                 "finish_reason": "cancelled",
             }
+            activity_after_terminal = [
+                frame
+                for index, frame in enumerate(rest)
+                if index > rest.index(finished)
+                and frame["type"]
+                in {"thinking_delta", "thinking_end", "tool_call", "tool_result"}
+            ]
+            assert activity_after_terminal == []
             assert "assistant_message" not in [frame["type"] for frame in rest]
             assert turn_id in fake.cancel_calls
             assert [m["role"] for m in get_messages(client, cancelled["id"])] == [
@@ -267,81 +282,339 @@ def test_ws_activity_error_and_cancel_turns() -> None:
             assert get_session(client, cancelled["id"])["status"] == "idle"
 
 
-def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
-    monkeypatch: MonkeyPatch,
-) -> None:
-    """Coordinator re-sanitizes/bounds activity from an untrusted engine."""
-    monkeypatch.setattr(settings, "deepseek_api_key", ACTIVITY_BACKEND_SECRETS[0])
-    monkeypatch.setattr(settings, "worker_token", ACTIVITY_BACKEND_SECRETS[1])
-    monkeypatch.setattr(settings, "internal_token", ACTIVITY_BACKEND_SECRETS[2])
+def test_ws_activity_multi_step_ordering() -> None:
+    """Multi-step/multi-chunk activity keeps exact arrival order."""
     prepare_test_database()
     app, _fake = make_ws_app()
     with TestClient(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-secret"})
+            ws.send_json({"type": "user_message", "text": "activity-multistep"})
             frames = recv_status(ws, "idle")
-            turn_id = frames[0]["turn_id"]
-
-            thinking = [frame for frame in frames if frame["type"] == "thinking_delta"]
-            assert len(thinking) >= 2
-            for frame in thinking:
-                assert frame["turn_id"] == turn_id
-                assert frame["step"] == 1
-                assert 0 < len(frame["text"]) <= 4000
-            joined_thinking = "".join(frame["text"] for frame in thinking)
-            assert joined_thinking.startswith("T" * 3990)
-            assert "TAIL" in joined_thinking
-            assert "[redacted]" in joined_thinking
-            for secret in ACTIVITY_BACKEND_SECRETS:
-                assert secret not in joined_thinking
-            assert "/opt/atoms-demo" not in joined_thinking
-
-            ends = [frame for frame in frames if frame["type"] == "thinking_end"]
-            assert ends == [
-                {"type": "thinking_end", "turn_id": turn_id, "step": 1},
+            assert [frame["type"] for frame in frames] == [
+                "user_message",
+                "session",
+                "status",
+                "thinking_delta",
+                "thinking_delta",
+                "thinking_end",
+                "tool_call",
+                "tool_result",
+                "thinking_delta",
+                "thinking_end",
+                "tool_call",
+                "tool_result",
+                "assistant_delta",
+                "assistant_message",
+                "turn_finished",
+                "session",
+                "status",
             ]
-
-            tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
-            assert tool_call["step"] == 1
-            assert tool_call["call_id"] == "toolu_secret"
-            assert tool_call["name"] == "read"
-            arguments = tool_call["arguments"]
-            assert len(arguments) == MAX_ARGUMENTS_CHARS
-            assert arguments.endswith(TRUNCATION_MARKER)
-            workspace_relative = f"workspaces/{session['id']}/app/src/main.tsx"
-            assert workspace_relative in arguments
-            assert "/opt/atoms-demo" not in arguments
-            for secret in ACTIVITY_BACKEND_SECRETS:
-                assert secret not in arguments
-
-            tool_result = next(
-                frame for frame in frames if frame["type"] == "tool_result"
-            )
-            assert tool_result["step"] == 1
-            assert tool_result["call_id"] == "toolu_secret"
-            assert tool_result["name"] == "read"
-            assert tool_result["is_error"] is True
-            summary = tool_result["summary"]
-            assert len(summary) == MAX_SUMMARY_CHARS
-            assert summary.endswith(TRUNCATION_MARKER)
-            assert workspace_relative in summary
-            assert "<server>/.env" in summary
-            assert "/opt/atoms-demo" not in summary
-            for secret in ACTIVITY_BACKEND_SECRETS:
-                assert secret not in summary
-
-            raw_frames = json.dumps(frames)
-            for secret in ACTIVITY_BACKEND_SECRETS:
-                assert secret not in raw_frames
-
+            turn_id = frames[0]["turn_id"]
+            activity = frames[3:12]
+            assert activity == [
+                {
+                    "type": "thinking_delta",
+                    "turn_id": turn_id,
+                    "step": 1,
+                    "text": "step one ",
+                },
+                {
+                    "type": "thinking_delta",
+                    "turn_id": turn_id,
+                    "step": 1,
+                    "text": "think",
+                },
+                {"type": "thinking_end", "turn_id": turn_id, "step": 1},
+                {
+                    "type": "tool_call",
+                    "turn_id": turn_id,
+                    "step": 1,
+                    "call_id": "toolu_a",
+                    "name": "read",
+                    "arguments": '{"file_path": "a"}',
+                },
+                {
+                    "type": "tool_result",
+                    "turn_id": turn_id,
+                    "step": 1,
+                    "call_id": "toolu_a",
+                    "name": "read",
+                    "is_error": False,
+                    "summary": "a text",
+                },
+                {
+                    "type": "thinking_delta",
+                    "turn_id": turn_id,
+                    "step": 2,
+                    "text": "step two think",
+                },
+                {"type": "thinking_end", "turn_id": turn_id, "step": 2},
+                {
+                    "type": "tool_call",
+                    "turn_id": turn_id,
+                    "step": 2,
+                    "call_id": "toolu_b",
+                    "name": "bash",
+                    "arguments": '{"command": "ls"}',
+                },
+                {
+                    "type": "tool_result",
+                    "turn_id": turn_id,
+                    "step": 2,
+                    "call_id": "toolu_b",
+                    "name": "bash",
+                    "is_error": True,
+                    "summary": "oops",
+                },
+            ]
             messages = get_messages(client, session["id"])
             assert [message["role"] for message in messages] == [
                 "user",
                 "assistant",
             ]
             assert [message["content"] for message in messages] == [
-                "activity-secret",
-                "Done",
+                "activity-multistep",
+                "Final answer",
             ]
+
+
+def test_ws_activity_redaction_shapes_in_public_frames() -> None:
+    """P1 credential shapes are redacted in broadcast arguments/summary."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    secret_values = (
+        "dXNlcjpwYXNz",
+        "token-abc-123",
+        "Mufasa",
+        "deadbeef",
+        "pw-abc",
+        "def-tail",
+        "sk-live-secret123456",
+        "wrapped-bearer-token",
+        "token-wrapped-123",
+        "wrapped-password",
+        "value-tail",
+    )
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "activity-redaction"})
+            frames = recv_status(ws, "idle")
+            raw_frames = json.dumps(frames)
+            for leaked in secret_values:
+                assert leaked not in raw_frames
+            tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
+            assert len(tool_call["arguments"]) <= MAX_ARGUMENTS_CHARS
+            assert "[redacted]" in tool_call["arguments"]
+            assert "P" * 100 not in tool_call["arguments"]
+            tool_result = next(
+                frame for frame in frames if frame["type"] == "tool_result"
+            )
+            summary = tool_result["summary"]
+            assert 0 < len(summary) <= MAX_SUMMARY_CHARS
+            assert "[redacted]" in summary
+            assert "\n" not in summary
+            assert "\t" not in summary
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+
+
+def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
+    """Reconnect mid-turn misses past activity and receives future frames."""
+    prepare_test_database()
+    app, fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws_one:
+            ws_one.receive_json()
+            ws_one.send_json({"type": "user_message", "text": "gate-activity"})
+            initial = recv_status(ws_one, "generating")
+            turn_id = initial[0]["turn_id"]
+            assert fake.wait_started("gate-activity")
+            past = recv_until(
+                ws_one,
+                lambda frame: frame.get("type") == "tool_result",
+            )
+            assert [frame["type"] for frame in past] == [
+                "assistant_delta",
+                "thinking_delta",
+                "thinking_end",
+                "tool_call",
+                "tool_result",
+            ]
+
+        row = get_session_row(session["id"])
+        assert row["status"] == "generating"
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws_two:
+            ready = ws_two.receive_json()
+            assert ready["type"] == "ready"
+            assert ready["session"]["status"] == "generating"
+            fake.release("gate-activity")
+            frames = recv_status(ws_two, "idle")
+            assert [frame["type"] for frame in frames] == [
+                "thinking_delta",
+                "thinking_end",
+                "assistant_delta",
+                "assistant_message",
+                "turn_finished",
+                "session",
+                "status",
+            ]
+            assert frames[0] == {
+                "type": "thinking_delta",
+                "turn_id": turn_id,
+                "step": 2,
+                "text": "after reconnect",
+            }
+            assert frames[1] == {
+                "type": "thinking_end",
+                "turn_id": turn_id,
+                "step": 2,
+            }
+            assert frames[2] == {
+                "type": "assistant_delta",
+                "turn_id": turn_id,
+                "text": "done",
+            }
+            assert frames[4] == {
+                "type": "turn_finished",
+                "turn_id": turn_id,
+                "finish_reason": "completed",
+            }
+            assert all(
+                frame.get("type") not in {"tool_call", "tool_result"}
+                and frame.get("step") != 1
+                for frame in frames
+            )
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+            assert messages[-1]["content"] == "Released: gate-activity"
+
+
+def test_ws_activity_shutdown_during_active_turn() -> None:
+    """Shutdown during an activity-emitting turn fails the session cleanly."""
+    prepare_test_database()
+    app, fake = make_ws_app()
+    session_id = ""
+    turn_id = ""
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        session_id = session["id"]
+        with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "gate-activity"})
+            initial = recv_status(ws, "generating")
+            turn_id = initial[0]["turn_id"]
+            assert fake.wait_started("gate-activity")
+            activity = recv_until(
+                ws,
+                lambda frame: frame.get("type") == "tool_result",
+            )
+            assert [frame["type"] for frame in activity] == [
+                "assistant_delta",
+                "thinking_delta",
+                "thinking_end",
+                "tool_call",
+                "tool_result",
+            ]
+            assert [m["role"] for m in get_messages(client, session_id)] == [
+                "user",
+            ]
+        assert get_session_row(session_id)["status"] == "generating"
+
+    row = get_session_row(session_id)
+    assert row["status"] == "failed"
+    assert row["last_error"]
+    assert "server shutdown" in row["last_error"]
+    assert turn_id in fake.cancel_calls
+
+
+def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Coordinator re-sanitizes/bounds activity from an untrusted engine."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        frames: list[dict[str, Any]] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "deepseek_api_key", ACTIVITY_BACKEND_SECRETS[0])
+            patch.setattr(settings, "worker_token", ACTIVITY_BACKEND_SECRETS[1])
+            patch.setattr(settings, "internal_token", ACTIVITY_BACKEND_SECRETS[2])
+            patch.setattr(settings, "db_pass", ACTIVITY_BACKEND_SECRETS[3])
+            patch.setattr(settings, "redis_pass", ACTIVITY_BACKEND_SECRETS[4])
+            with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+                ws.receive_json()
+                ws.send_json({"type": "user_message", "text": "activity-secret"})
+                frames = recv_status(ws, "idle")
+        turn_id = frames[0]["turn_id"]
+
+        thinking = [frame for frame in frames if frame["type"] == "thinking_delta"]
+        assert len(thinking) >= 2
+        for frame in thinking:
+            assert frame["turn_id"] == turn_id
+            assert frame["step"] == 1
+            assert 0 < len(frame["text"]) <= 4000
+        joined_thinking = "".join(frame["text"] for frame in thinking)
+        assert joined_thinking.startswith("T" * 3990)
+        assert "TAIL" in joined_thinking
+        assert "[redacted]" in joined_thinking
+        for secret in ACTIVITY_BACKEND_SECRETS:
+            assert secret not in joined_thinking
+        assert "/opt/atoms-demo" not in joined_thinking
+
+        ends = [frame for frame in frames if frame["type"] == "thinking_end"]
+        assert ends == [
+            {"type": "thinking_end", "turn_id": turn_id, "step": 1},
+        ]
+
+        tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
+        assert tool_call["step"] == 1
+        assert tool_call["call_id"] == "toolu_secret"
+        assert tool_call["name"] == "read"
+        arguments = tool_call["arguments"]
+        assert len(arguments) == MAX_ARGUMENTS_CHARS
+        assert arguments.endswith(TRUNCATION_MARKER)
+        workspace_relative = f"workspaces/{session['id']}/app/src/main.tsx"
+        assert workspace_relative in arguments
+        assert "/opt/atoms-demo" not in arguments
+        for secret in ACTIVITY_BACKEND_SECRETS:
+            assert secret not in arguments
+
+        tool_result = next(frame for frame in frames if frame["type"] == "tool_result")
+        assert tool_result["step"] == 1
+        assert tool_result["call_id"] == "toolu_secret"
+        assert tool_result["name"] == "read"
+        assert tool_result["is_error"] is True
+        summary = tool_result["summary"]
+        assert len(summary) == MAX_SUMMARY_CHARS
+        assert summary.endswith(TRUNCATION_MARKER)
+        assert workspace_relative in summary
+        assert "<server>/.env" in summary
+        assert "/opt/atoms-demo" not in summary
+        for secret in ACTIVITY_BACKEND_SECRETS:
+            assert secret not in summary
+
+        raw_frames = json.dumps(frames)
+        for secret in ACTIVITY_BACKEND_SECRETS:
+            assert secret not in raw_frames
+
+        messages = get_messages(client, session["id"])
+        assert [message["role"] for message in messages] == [
+            "user",
+            "assistant",
+        ]
+        assert [message["content"] for message in messages] == [
+            "activity-secret",
+            "Done",
+        ]

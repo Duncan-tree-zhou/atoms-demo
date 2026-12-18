@@ -24,6 +24,8 @@ ACTIVITY_BACKEND_SECRETS = (
     "deepseek-secret-value-xyz",
     "worker-token-secret-xyz",
     "internal-token-secret-xyz",
+    "db-pass-secret-xyz",
+    "redis-pass-secret-xyz",
 )
 
 
@@ -128,6 +130,8 @@ class FakeEngine:
             "activity": self._script_activity,
             "activity-error": self._script_activity_error,
             "activity-secret": lambda: self._script_activity_secret(request),
+            "activity-redaction": self._script_activity_redaction,
+            "activity-multistep": self._script_activity_multistep,
         }
         if prompt in exact:
             return exact[prompt]()
@@ -255,6 +259,42 @@ class FakeEngine:
         yield EngineToolResult(1, "toolu_secret", "read", True, summary)
         yield EngineCompleted("Done")
 
+    async def _script_activity_redaction(self) -> AsyncIterator[EngineEvent]:
+        """Emit P1 redaction shapes in arguments and summary."""
+        arguments = (
+            '{"Authorization": "Basic dXNlcjpwYXNz", '
+            '"Proxy-Authorization": "Token token-abc-123", '
+            '"digest": "Authorization: Digest username=\\"Mufasa\\", '
+            'response=\\"deadbeef\\"", '
+            '"password": "pw-abc\\"def-tail", '
+            '"api_key": "sk-live-secret123456", '
+            f'"pad": "{"P" * 4100}"}}'
+        )
+        summary = (
+            "Bearer\n  wrapped-bearer-token\n"
+            "Authorization: Basic\n  dXNlcjpwYXNz\n"
+            "Authorization: Token\n\ttoken-wrapped-123\n"
+            "password\n=wrapped-password\n"
+            '{"password": "escaped\\"value-tail"}\n' + "S" * 1200
+        )
+        yield EngineToolCall(1, "toolu_red", "bash", arguments)
+        yield EngineToolResult(1, "toolu_red", "bash", False, summary)
+        yield EngineCompleted("Done")
+
+    async def _script_activity_multistep(self) -> AsyncIterator[EngineEvent]:
+        """Emit two ordered activity steps with interleaved tool frames."""
+        yield EngineThinkingDelta(1, "step one ")
+        yield EngineThinkingDelta(1, "think")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(1, "toolu_a", "read", '{"file_path": "a"}')
+        yield EngineToolResult(1, "toolu_a", "read", False, "a text")
+        yield EngineThinkingDelta(2, "step two think")
+        yield EngineThinkingEnd(2)
+        yield EngineToolCall(2, "toolu_b", "bash", '{"command": "ls"}')
+        yield EngineToolResult(2, "toolu_b", "bash", True, "oops")
+        yield EngineDelta("Final ")
+        yield EngineCompleted("Final answer")
+
     async def _script_gate_activity(
         self,
         release_event: asyncio.Event,
@@ -288,6 +328,8 @@ class FakeEngine:
         if cancel_event.is_set():
             yield EngineCancelled()
         else:
+            yield EngineThinkingDelta(2, "after reconnect")
+            yield EngineThinkingEnd(2)
             yield EngineDelta("done")
             yield EngineCompleted("Released: gate-activity")
 

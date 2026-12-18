@@ -555,17 +555,20 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
   - `assistant/message`: `data={"turn":...,"step":...,"message":{...},"usage":{...},"stream":[...]}`.
     Stream entries include `{"type":"reasoning-chunks","index":0,"texts":[...]}`
     and `{"type":"text-chunks","index":1,"texts":[...]}` plus chunk/block
-    entries and `tool-call-chunks`. Each non-empty reasoning text in order maps
-    to `thinking_delta` line(s), split into frames ≤4000 characters preserving
-    order and all reasoning text (never truncated/dropped); after all reasoning
-    chunks for that `assistant/message` step the child emits one `thinking_end`
-    for the step, before same-step `text-chunks` deltas (multiple
-    `reasoning-chunks` entries in one message still yield one
-    `thinking_end`). No reasoning chunks → no thinking frames and no
-    `thinking_end`. Only `text-chunks` (and text chunk entries) map to existing
-    `delta` → `assistant_delta`; `reasoning-chunks`, `tool-call-chunks`,
-    reasoning/tool chunk block entries, `message.content` reasoning/tool blocks,
-    and system messages are never mapped to `assistant_delta`.
+    entries and `tool-call-chunks`. All non-empty reasoning texts for that
+    `assistant/message` step are concatenated in stream order, redacted and
+    path-normalized as a whole (so a known secret or header split across
+    streamed `reasoning-chunks.texts` elements is still redacted), then split
+    into `thinking_delta` frames ≤4000 characters preserving order and all
+    reasoning text (never truncated/dropped); after all reasoning chunks for
+    that step the child emits one `thinking_end` for the step, before same-step
+    `text-chunks` deltas (multiple `reasoning-chunks` entries in one message
+    still yield one `thinking_end`). No reasoning chunks → no thinking frames
+    and no `thinking_end`. Only `text-chunks` (and text chunk entries) map to
+    existing `delta` → `assistant_delta`; `reasoning-chunks`,
+    `tool-call-chunks`, reasoning/tool chunk block entries,
+    `message.content` reasoning/tool blocks, and system messages are never
+    mapped to `assistant_delta`.
   - `tool/call`: `data={"turn":1,"step":1,"callId":"toolu_probe_1","name":"read","arguments":"{\"file_path\": \"requirements.md\"}"}`.
     `arguments` is the raw model-produced JSON string (may be long); the child
     sanitizes/bounds it, uses `name` (fallback `"unknown"` when missing/empty),
@@ -601,14 +604,27 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       `thinking_delta` frame text ≤4000 chars by splitting (no loss); tool
       `name` ≤200 and `call_id` ≤256 (truncated with the same marker).
     - Known secrets are replaced with `[redacted]`: the child's `secrets` tuple
-      (`gateway_token`), plus idempotent patterns for `Authorization` header
-      values (`Bearer`/`Basic`/`token`), standalone `Bearer <token>`,
-      `sk-...` API keys, and credential assignments (`*_TOKEN=`, `*_KEY=`,
-      `*PASSWORD=`, `*_PASS=`, `*_SECRET=`, etc., including quoted JSON keys).
-      Path normalization and redaction both happen **before** slicing (paths
-      normalized first, then secrets/patterns redacted) so a secret crossing
-      the truncation boundary cannot leak and the marker stays within the
-      limit.
+      (`gateway_token`), plus idempotent patterns for `Authorization` /
+      `Proxy-Authorization` headers (quoted or unquoted key/value with
+      single/double quotes, escaped quotes/backslashes, JSON object syntax, and
+      whitespace/newlines around the separator; any scheme — `Bearer`, `Basic`,
+      `Token`, `Digest`, `AWS4-HMAC-SHA256`, custom schemes — redacts the
+      **entire** header value including Digest parameters and folded
+      continuation lines), standalone `Bearer <token>` (including whitespace
+      across line breaks), `sk-...` API keys, and credential assignments
+      (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`, etc.,
+      quoted/unquoted keys with hyphen/case variants, escaped quotes and
+      backslashes in quoted values, and line breaks around `:`/`=`).
+    - Sanitization pipeline order is fixed and identical in child and API:
+      for `summary`, whitespace is collapsed to one line **first**, then secrets
+      and credential patterns are redacted, then absolute server paths are
+      normalized, then the result is truncated with the marker; for
+      `arguments`, `thinking` text, `name`, and `call_id`, redaction runs first,
+      then path normalization, then truncation/splitting (no whitespace
+      collapse so raw JSON/reasoning whitespace is preserved). Redaction and
+      path normalization therefore always happen **before** slicing, so a
+      credential crossing the truncation boundary or split by line wrapping
+      cannot leak and the marker stays within the limit.
     - Absolute server paths are normalized **before** truncation: the session
       workspace path becomes `workspaces/<session_id>`, the data root
       (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes
@@ -761,13 +777,18 @@ title/updated_at rules, template workspace copy/publish.json/path safety, WS
 acceptance/role/outcome table, exact frame ordering and broadcast-once to
 multiple clients (sender included, other sessions excluded), live
 thinking/tool-call activity mapping from Harness reasoning-chunks/text-chunks/
-tool-call/tool-result payloads, activity secret redaction before truncation,
-server path normalization, activity bounds/marker counting, supervisor/worker
-API activity NDJSON passthrough with malformed-line skipping, engine activity
+tool-call/tool-result payloads, split-reasoning secret redaction, quote-aware
+Authorization/credential redaction (quoted/escaped/JSON/Digest/any scheme),
+line-wrapped credential collapse-before-redaction, post-terminal activity
+absence on cancel, activity secret redaction before truncation, server path
+normalization, activity bounds/marker counting, supervisor/worker API activity
+NDJSON passthrough with malformed-line skipping, engine activity
 parsing/continuation/malformed tolerance, WS activity frames broadcast once per
 client in order before `assistant_message`/`turn_finished` with messages
-persistence unchanged, activity on error/cancel turns, coordinator
-defense-in-depth sanitization, completed
+persistence unchanged, multi-step ordering, mid-turn reconnect without replay
+plus future frames, shutdown during an active activity turn, activity on
+error/cancel turns, coordinator defense-in-depth sanitization (including
+DB/Redis credentials), completed
 non-empty/empty, cancelled running/queued, error codes, disconnect-continues,
 upgrade-time 404 handshake, global max-3 FIFO queue, internal gateway token gate
 + real-key injection with a fake upstream, worker env scrubbing, supervisor

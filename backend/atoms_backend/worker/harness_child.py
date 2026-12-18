@@ -198,18 +198,16 @@ class HarnessActivityMapper:
         step = valid_step(data.get("step"))
         reasoning_texts = _assistant_message_reasoning_texts(data)
         if step is not None and reasoning_texts:
-            emitted = False
-            for raw_text in reasoning_texts:
-                for frame_text in self._sanitizer.thinking_frames(raw_text):
-                    lines.append(
-                        {
-                            "type": "thinking_delta",
-                            "step": step,
-                            "text": frame_text,
-                        },
-                    )
-                    emitted = True
-            if emitted:
+            frames = self._sanitizer.thinking_frames("".join(reasoning_texts))
+            for frame_text in frames:
+                lines.append(
+                    {
+                        "type": "thinking_delta",
+                        "step": step,
+                        "text": frame_text,
+                    },
+                )
+            if frames:
                 lines.append({"type": "thinking_end", "step": step})
         for text in _assistant_message_texts(data):
             lines.append({"type": "delta", "text": text})

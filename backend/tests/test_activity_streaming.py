@@ -95,7 +95,7 @@ def _tool_result_payload(
 def test_redaction_patterns_and_idempotence() -> None:
     """Known secrets and credential patterns are redacted idempotently."""
     secret = "gateway-secret-token"  # noqa: S105
-    raw = " ".join(
+    raw = "\n".join(
         (
             f"token={secret}",
             "Authorization: Bearer abc.def-123",
@@ -123,6 +123,124 @@ def test_redaction_patterns_and_idempotence() -> None:
     assert redact_text(redacted, (secret,)) == redacted
     # Benign identifiers that merely contain "key" are left alone.
     assert redact_text("monkey=banana key=value") == "monkey=banana key=value"
+
+
+def test_redaction_authorization_quotes_digest_and_escaped_values() -> None:
+    """Quote-aware Authorization and escaped credential values stay redacted."""
+    cases: list[tuple[str, tuple[str, ...]]] = [
+        (
+            '"Authorization": "Basic dXNlcjpwYXNz"',
+            ("dXNlcjpwYXNz", "Basic"),
+        ),
+        (
+            "'Authorization': 'Token abcdef123'",
+            ("abcdef123", "Token"),
+        ),
+        (
+            'Authorization: Digest username="Mufasa", response="deadbeef"',
+            ("Mufasa", "deadbeef"),
+        ),
+        (
+            'Authorization: Digest username="Mufasa", response="deadbeef", qop=auth',
+            ("Mufasa", "deadbeef"),
+        ),
+        (
+            (
+                '{"Authorization": "Digest username=\\"Mufasa\\", '
+                'response=\\"deadbeef\\""}'
+            ),
+            ("Mufasa", "deadbeef"),
+        ),
+        (
+            "Authorization: CustomScheme opaque-secret-123",
+            ("opaque-secret-123",),
+        ),
+        (
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123, Signature=deadbeef",
+            ("AKIA123", "deadbeef"),
+        ),
+        (
+            'Authorization: Digest\n  username="Mufasa", response="deadbeef"',
+            ("Mufasa", "deadbeef"),
+        ),
+        (
+            "Authorization:\n  Basic dXNlcjpwYXNz",
+            ("dXNlcjpwYXNz",),
+        ),
+        (
+            "Authorization: Bearer\n  eyJhbGciOiJIUzI1NiJ9.sig",
+            ("eyJhbGciOiJIUzI1NiJ9.sig",),
+        ),
+        (
+            '{"password": "abc\\"def"}',
+            ("abc", "def"),
+        ),
+        (
+            "{'secret': 'abc\\'def'}",
+            ("abc", "def"),
+        ),
+        (
+            '{"x-api-key": "abc\\\\def", "next": "keep"}',
+            ("abc", "def"),
+        ),
+        (
+            '{"password"\n:\n"abc\\"def"}',
+            ("abc", "def"),
+        ),
+        (
+            "password=abc\\\\def",
+            ("abc", "def"),
+        ),
+    ]
+    for raw, leaked_values in cases:
+        redacted = redact_text(raw)
+        for leaked in leaked_values:
+            assert leaked not in redacted, f"{leaked!r} leaked in {redacted!r}"
+        assert REDACTED in redacted
+        assert redact_text(redacted) == redacted
+    assert redact_text('{"Authorization": "Basic abc", "x": 1}') == (
+        '{"Authorization": "[redacted]", "x": 1}'
+    )
+    assert redact_text('{"password": "abc\\"def", "x": 1}') == (
+        '{"password": "[redacted]", "x": 1}'
+    )
+    assert redact_text("monkey=banana key=value basic example") == (
+        "monkey=banana key=value basic example"
+    )
+
+
+def test_tool_summary_collapses_whitespace_before_redaction() -> None:
+    """Line-wrapped credentials cannot survive summary whitespace collapse."""
+    sanitizer = ActivitySanitizer()
+    cases = [
+        ("Bearer\nabcdef123", "abcdef123"),
+        (
+            "Authorization: Bearer\n  eyJhbGciOiJIUzI1NiJ9.sig",
+            "eyJhbGciOiJIUzI1NiJ9.sig",
+        ),
+        ("Authorization: Basic\n  dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("Authorization: Token\n\tabcdef123", "abcdef123"),
+        ("password\n=abc123", "abc123"),
+        ("api_key=\n  secret123", "secret123"),
+        (
+            'Authorization:\n  Digest username="Mufasa", response="deadbeef"',
+            "deadbeef",
+        ),
+        ('{"password":\n  "abc\\"def"}', "def"),
+    ]
+    for raw, leaked in cases:
+        summary = sanitizer.tool_summary(raw)
+        assert leaked not in summary, f"{leaked!r} leaked in {summary!r}"
+        assert REDACTED in summary
+        assert "\n" not in summary
+        assert "\t" not in summary
+        assert sanitizer.tool_summary(summary) == summary
+    assert (
+        sanitizer.tool_arguments(
+            "Authorization: Bearer\n  eyJhbGciOiJIUzI1NiJ9.sig",
+        )
+        == "Authorization: [redacted]"
+    )
 
 
 def test_truncation_bounds_markers_and_redaction_before_slicing() -> None:
@@ -309,8 +427,7 @@ def test_harness_mapper_orders_reasoning_before_text_and_ignores_tool_chunks() -
         ],
     )
     assert mapper.lines_for("session.event", payload) == [
-        {"type": "thinking_delta", "step": 1, "text": "First thought"},
-        {"type": "thinking_delta", "step": 1, "text": " second thought"},
+        {"type": "thinking_delta", "step": 1, "text": "First thought second thought"},
         {"type": "thinking_end", "step": 1},
         {"type": "delta", "text": "Answer "},
         {"type": "delta", "text": "text"},
@@ -338,23 +455,19 @@ def test_harness_mapper_multiple_reasoning_chunks_long_and_malformed_steps() -> 
     assert [line["type"] for line in lines] == [
         "thinking_delta",
         "thinking_delta",
-        "thinking_delta",
-        "thinking_delta",
         "thinking_end",
         "delta",
     ]
-    assert lines[:2] == [
-        {"type": "thinking_delta", "step": 2, "text": "first"},
-        {"type": "thinking_delta", "step": 2, "text": "second"},
-    ]
-    long_frames = lines[2:4]
+    long_frames = lines[:2]
     assert all(
         0 < len(cast(str, frame["text"])) <= MAX_THINKING_FRAME_CHARS
         for frame in long_frames
     )
-    assert "".join(cast(str, frame["text"]) for frame in long_frames) == long_reasoning
-    assert lines[4] == {"type": "thinking_end", "step": 2}
-    assert lines[5] == {"type": "delta", "text": "final"}
+    assert "".join(cast(str, frame["text"]) for frame in long_frames) == (
+        "firstsecond" + long_reasoning
+    )
+    assert lines[2] == {"type": "thinking_end", "step": 2}
+    assert lines[3] == {"type": "delta", "text": "final"}
 
     # No reasoning chunks -> no thinking frames or thinking_end.
     no_reasoning = _reasoning_payload(
@@ -393,6 +506,27 @@ def test_harness_mapper_multiple_reasoning_chunks_long_and_malformed_steps() -> 
         {"type": "thinking_delta", "step": 1, "text": "ok"},
         {"type": "thinking_end", "step": 1},
         {"type": "delta", "text": "t"},
+    ]
+
+
+def test_harness_mapper_redacts_secret_split_across_reasoning_chunks() -> None:
+    """Reasoning chunks are joined before redaction so split secrets do not leak."""
+    secret = "gateway-token-secret-xyz"  # noqa: S105
+    mapper = HarnessActivityMapper(secrets=(secret,))
+    payload = _reasoning_payload(
+        step=1,
+        stream=[
+            {
+                "type": "reasoning-chunks",
+                "texts": ["prefix gateway-token-sec", "ret-xyz suffix"],
+            },
+            {"type": "text-chunks", "texts": ["answer"]},
+        ],
+    )
+    assert mapper.lines_for("session.event", payload) == [
+        {"type": "thinking_delta", "step": 1, "text": "prefix [redacted] suffix"},
+        {"type": "thinking_end", "step": 1},
+        {"type": "delta", "text": "answer"},
     ]
 
 
