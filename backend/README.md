@@ -108,8 +108,9 @@ The internal API is intentionally not part of the public frontend contract.
       metadata `{"published_url":"...","published_at":"...","version":"..."}`.
       Called by the API only to reconcile an ambiguous finalize outcome
       (timeout/transport failure/cancel/structured failure), with bounded
-      retries (`3` attempts, `50 ms` backoff) and an uninterruptible shield on
-      cancellation before rollback: if the snapshot matches the supplied
+      retries (`3` attempts, `50 ms` backoff) and a shielded task on
+      cancellation (waited up to `RESTORE_CANCEL_WAIT_SECONDS`, 12 s, before
+      rollback): if the snapshot matches the supplied
       metadata, the supervisor atomically restores the previous `publish.json`
       bytes (or removes it if it did not exist) and removes the snapshot;
       returns `200`
@@ -227,50 +228,63 @@ The internal API is intentionally not part of the public frontend contract.
   2. API verifies `staging/<id>/index.html`, atomically replaces
      `published/<id>/` with the staging snapshot (previous snapshot is renamed
      to a temp sibling and remains readable; rollback/cleanup on error), sets
-     directories `0755`/files `0644` (world-readable for Caddy), commits the
-     Session update (`published_url`, `published_at`, `status: idle`,
-     `last_error: null`, bumped `updated_at`), then calls
+     directories `0755`/files `0644` (world-readable for Caddy), then calls
      `POST /internal/worker/publish/{id}/finalize` so the **worker supervisor**
      snapshots and atomically writes `workspaces/<id>/publish.json`
      (`session_id`, `published_url`, `published_at`, `version`; initial
-     creation file keeps the frozen nulls until first success).
-  3. Only when finalize returns success does the API delete the previous
-     published snapshot backup, clean staging, and broadcast `published` →
-     `session` → `status idle`. If staging validation, swap, DB commit, or
-     finalize fails, the API restores the previous `published/<id>/` and
-     Session publication fields, cleans staging/temp, sets `status: "failed"`
+     creation file keeps the frozen nulls until first success). The Session row
+     intentionally stays `status: "publishing"` with its **previous**
+     `published_url`/`published_at` throughout swap/finalize — admission only
+     sets `publishing` and clears `last_error`.
+  3. Only after worker finalize returns success does the API commit the
+     Session success fields (`published_url`, `published_at`, `status: "idle"`,
+     `last_error: null`, bumped `updated_at`), delete the previous published
+     snapshot backup, clean staging, and broadcast `published` → `session` →
+     `status idle`. If staging validation, swap, finalize, or the post-finalize
+     DB commit fails, the API restores the previous `published/<id>/` (the old
+     snapshot remains served), cleans staging/temp, persists `status: "failed"`
      with a short safe `last_error` (no secrets, tokens, paths, or raw command
-     output; e.g. `Publish failed: build exited with code 1 (see logs).`),
-     broadcasts `session` → `status failed`, and releases the global slot so
-     the next publish (allowed from `failed`) can proceed. **Ambiguous
-     finalize rule:** any non-success finalize outcome (timeout, transport
-     error, cancellation, invalid response, or structured failure) makes the
-     API call `POST /internal/worker/publish/{id}/restore` with the failed
-     attempt's metadata before rolling back `published/<id>/` and DB fields;
-     the worker restores the previous `publish.json` bytes (or confirms no
-     snapshot exists), so `published/<id>/`, `publish.json`, DB publication
-     fields, and broadcasts all remain consistent with the previous successful
-     publication. Restore runs in a shielded task (waited to completion before
-     rollback), retries boundedly (`3` attempts, `50 ms` backoff), and never
-     swallows `CancelledError`; shutdown cancellation during restore finishes
-     `publish.json` reconciliation before DB/published rollback and re-raises.
-     A successful finalize commits the new publication consistently.
-     Cancellation during the post-swap `_persist_success`/finalize window also
-     rolls back the swap, restores DB publication fields, and reconciles
-     `publish.json` before re-raising; cancellation during failure persistence
-     after a failed finalize uses a shielded restore of the previous
-     publication fields / `publishing` status so shutdown reconciliation cannot
-     leave the row `idle` with a failed attempt's `published_at`. Only after
-     finalize success is the swap backup removed and the publish committed.
-     **Double-failure residual:** if the worker is unreachable such that
-     restore itself fails after all retries (e.g. finalize timeout followed by
-     worker outage), the API still rolls back `published/<id>/` and DB fields
-     and marks `failed`, logs the restore failure, and `publish.json` can remain
-     one publication ahead until the next finalize/publish overwrites it (and
-     re-baselines the snapshot). Worker finalize/restore share a metadata lock;
-     a stale snapshot left by an unreconciled failure can otherwise be reused
-     as "previous" on the next ambiguous finalize until a successful publish
-     re-baselines it.
+     output; e.g. `Publish failed: build exited with code 1 (see logs).`) and
+     the pre-existing publication fields, broadcasts `session` → `status
+     failed` whenever the DB write succeeds (session frame included), and
+     releases the global slot so the next publish (allowed from `failed`) can
+     proceed. **Structural invariant:** Session success/idle fields are never
+     committed before finalize succeeds, so a DB outage, non-cancellation
+     exception, or cancellation during failure persistence leaves the row
+     `publishing` with its previous publication fields (never `idle` or
+     `failed` with a failed attempt's `published_at`); startup/shutdown
+     reconciliation resolves that row to `failed` with the previous publication
+     fields intact. Cleanup errors during failure handling are logged and
+     best-effort and do not skip failure persistence/session-frame broadcast;
+     any unexpected exception from `_apply_failure_locked` falls through
+     `_backstop_failure` on the still-`publishing` row, preserving previous
+     fields. **Ambiguous finalize rule:** any non-success finalize outcome
+     (timeout, transport error, cancellation, invalid response, or structured
+     failure) makes the API call `POST /internal/worker/publish/{id}/restore`
+     with the failed attempt's metadata before rolling back `published/<id>/`
+     and DB fields; the worker restores the previous `publish.json` bytes (or
+     confirms no snapshot exists), so `published/<id>/`, `publish.json`, DB
+     publication fields, and broadcasts remain consistent with the previous
+     successful publication. Restore runs in a shielded task, retries boundedly
+     (`3` attempts, `50 ms` backoff), and never swallows `CancelledError`;
+     shutdown cancellation during restore waits up to
+     `RESTORE_CANCEL_WAIT_SECONDS` (`12 s`, shorter than the full 3×10 s retry
+     budget) for the restore task to finish before re-raising. If that bounded
+     wait itself times out, the inner restore task is cancelled/awaited,
+     rollback proceeds with the previous `published/<id>/` and DB publication
+     fields, and `publish.json` may stay one publication ahead (double-failure
+     residual, logged). Cancellation during swap → finalize → post-finalize DB
+     commit rolls back the swap, restores DB publication fields/`publishing`,
+     and reconciles `publish.json` before re-raising. **Double-failure
+     residual:** if the worker is unreachable such that restore itself fails
+     after all retries or exceeds the cancel-wait budget, the API still rolls
+     back `published/<id>/` and DB fields and marks the row `failed` (or leaves
+     it `publishing` for reconciliation if the DB write also fails), logs the
+     restore failure, and `publish.json` can remain one publication ahead until
+     the next finalize/publish overwrites it (and re-baselines the snapshot).
+     Worker finalize/restore share a metadata lock; a stale snapshot left by an
+     unreconciled failure can otherwise be reused as "previous" on the next
+     ambiguous finalize until a successful publish re-baselines it.
 - **`publish.json` authority:** the workspace is `0700` owned by the per-session
   uid, so the backend API never writes inside it. The worker supervisor writes
   `publish.json` using API-supplied metadata; `published_at` is identical across
@@ -305,26 +319,27 @@ The internal API is intentionally not part of the public frontend contract.
 - **Restart/shutdown/DB errors:** startup and graceful shutdown reconcile any
   `publishing` Session to `failed` with a short interruption error and bump
   `updated_at` (existing #16 reconciliation; startup also cleans stale staging
-  for reconciled sessions). Shutdown cancels in-flight publish tasks, cancels
-  the worker build, cleans staging, releases the global slot, and then
-  reconciles without deadlocking. Background publish tasks catch all errors;
-  DB failures after swap roll back the swap and attempt a safe failed-status
-  update (`session` then `status failed`) with a bounded retry (3 attempts,
-  50 ms backoff). If the DB stays unavailable beyond those bounded retries,
-  the session row can remain `publishing` until startup/shutdown reconciliation
-  after the DB recovers; only the `status failed` frame is broadcast in that
-  degraded path (no `session` snapshot). Graceful cancellation during swap →
-  DB persist → finalize rolls back the published snapshot, restores DB
-  publication fields, and reconciles `publish.json` (see ambiguous finalize
-  rule above). **Residual crash window:** an abrupt API/worker process kill
-  after the DB success commit but before finalize/restore completes can still
-  leave `publish.json` or the snapshot backup momentarily out of sync; normal
-  failures/timeouts/cancellations are reconciled (including cancellation
-  during restore and failure persistence), while the double-failure case where
-  restore itself cannot reach the worker after all retries leaves
-  `publish.json` ahead until the next finalize/publish. The next publish
-  overwrites any stale backup and re-baselines metadata. This is documented
-  honestly rather than claimed as crash-proof.
+  for reconciled sessions), preserving the row's previous publication fields.
+  Shutdown cancels in-flight publish tasks, cancels the worker build, cleans
+  staging, releases the global slot, and then reconciles without deadlocking.
+  Background publish tasks catch all errors; failure persistence retries
+  boundedly (`3` attempts, `50 ms` backoff). Because Session success/idle is
+  committed only after finalize succeeds, a DB outage during failure
+  persistence leaves the row `publishing` with its pre-existing
+  `published_url`/`published_at` (not `idle`/failed with failed-attempt
+  fields); startup/shutdown reconciliation resolves it to `failed` with the
+  previous publication fields when the DB recovers. In the degraded path where
+  the DB write fails entirely, only the `status failed` frame is broadcast (no
+  `session` snapshot) until reconciliation broadcasts `session` + `status
+  failed`. **Residual abrupt-kill window:** an abrupt API/worker process kill
+  after worker finalize succeeds but before the post-finalize DB success commit
+  / backup removal can leave `published/<id>/` + `publish.json` at the new
+  publication while the row is still `publishing` (reconciled on restart to
+  `failed` with previous DB fields) or can leave a stored old-snapshot backup
+  temp file; normal failures/timeouts/cancellations are reconciled, while the
+  double-failure/restore-timeout cases above can leave `publish.json` ahead
+  until the next finalize/publish. This is documented honestly rather than
+  claimed as crash-proof.
 - **URL/static serving:** `ATOMS_BACKEND_PUBLIC_ORIGIN` defaults to
   `https://atoms.treezh.com` and trailing slashes are stripped. Published sites
   are static snapshots under `published/<id>/` served at `/p/<id>/` without SPA
@@ -632,7 +647,11 @@ retries, shutdown cancellation during metadata restore and during post-failed-
 finalize failure persistence, bounded restore retries + honest double-failure
 residual, absent-`publish.json` restore, root-branch restore capability
 ordering, and serialized concurrent worker finalize/restore metadata
-operations.
+operations, success ordering that keeps the Session `publishing` with previous
+publication fields until finalize succeeds, DB outage during failed-finalize
+failure persistence remaining reconcilable, non-cancellation failure-persistence
+and cleanup exceptions retaining previous fields with session-frame broadcast,
+and the bounded restore-cancel-wait timeout residual.
 
 ## Migrations
 

@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.publish_storage import (
+    PublishedSwap,
     PublishStorageError,
     cleanup_staging_path,
     commit_published_swap,
@@ -719,7 +721,14 @@ class PublishCoordinator:
         session_id: str,
         metadata: PublishMetadata,
     ) -> dict[str, Any]:
-        """Verify staging, swap published, update DB, and write publish.json."""
+        """Swap, finalize publish.json, then commit DB success/idle fields.
+
+        The Session row intentionally stays ``publishing`` with its previous
+        ``published_url``/``published_at`` until worker finalize succeeds, so
+        a failure or DB outage during post-swap/finalize handling can never
+        leave the row ``idle`` (or failed) with a failed attempt's publication
+        fields while the old published snapshot/publish.json are served.
+        """
         parsed = uuid.UUID(session_id)
         staging_path = self._workspace.staging_path(parsed)
         published_path = self._workspace.published_path(parsed)
@@ -741,13 +750,26 @@ class PublishCoordinator:
             raise _PublishFailureError(
                 "Publish failed: the published site could not be updated.",
             ) from exc
+        return await self._run_finalize_and_commit(
+            session_id,
+            metadata,
+            swap,
+            staging_path,
+            previous,
+        )
+
+    async def _run_finalize_and_commit(
+        self,
+        session_id: str,
+        metadata: PublishMetadata,
+        swap: PublishedSwap,
+        staging_path: Path,
+        previous: _PreviousPublication,
+    ) -> dict[str, Any]:
+        """Run worker finalize then commit DB success/idle and remove backup."""
         finalize_started = False
         reconcile_state = _ReconcileState()
         try:
-            session_json = await self._persist_success_for_swap(
-                session_id,
-                metadata,
-            )
             finalize_started = True
             outcome = await self._request_finalize(metadata)
             if not outcome.succeeded:
@@ -759,39 +781,64 @@ class PublishCoordinator:
                     ),
                     previous_publication=previous,
                 )
+            session_json = await self._persist_success_for_swap(
+                session_id,
+                metadata,
+            )
             commit_published_swap(swap)
             cleanup_staging_path(staging_path)
             return session_json
         except asyncio.CancelledError:
-            if finalize_started:
+            if finalize_started and not reconcile_state.completed:
                 await self._reconcile_finalize_during_cancel(
                     metadata,
                     reconcile_state,
                 )
-            rollback_published_swap(swap)
-            cleanup_staging_path(staging_path)
+            self._rollback_swap(swap, staging_path)
             await self._restore_publication_after_cancel_shielded(
                 session_id,
                 previous,
             )
             raise
         except _PublishFailureError:
-            rollback_published_swap(swap)
-            cleanup_staging_path(staging_path)
+            await self._reconcile_for_failure(
+                metadata,
+                finalize_started,
+                reconcile_state,
+            )
+            self._rollback_swap(swap, staging_path)
             raise
         except Exception as exc:
-            if finalize_started:
-                await self._reconcile_finalize_during_cancel(
-                    metadata,
-                    reconcile_state,
-                )
-            rollback_published_swap(swap)
-            cleanup_staging_path(staging_path)
+            await self._reconcile_for_failure(
+                metadata,
+                finalize_started,
+                reconcile_state,
+            )
+            self._rollback_swap(swap, staging_path)
             logger.error("Unexpected publish success finalization error")
             raise _PublishFailureError(
                 "Publish failed: the publish result could not be saved.",
                 previous_publication=previous,
             ) from exc
+
+    async def _reconcile_for_failure(
+        self,
+        metadata: PublishMetadata,
+        finalize_started: bool,
+        reconcile_state: _ReconcileState,
+    ) -> None:
+        """Finish publish.json reconciliation before rolling back a failure."""
+        if finalize_started and not reconcile_state.completed:
+            await self._reconcile_finalize_during_cancel(
+                metadata,
+                reconcile_state,
+            )
+
+    @staticmethod
+    def _rollback_swap(swap: PublishedSwap, staging_path: Path) -> None:
+        """Roll back the published snapshot and clean staging/temp."""
+        rollback_published_swap(swap)
+        cleanup_staging_path(staging_path)
 
     async def _load_previous_publication(
         self,
@@ -1054,7 +1101,12 @@ class PublishCoordinator:
     ) -> None:
         """Clean staging, persist failed status, and broadcast failure frames."""
         safe_message = sanitize_publish_error(message)
-        await self._cleanup_staging_async(session_id)
+        try:
+            await self._cleanup_staging_async(session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error("Failed to clean publish staging during failure handling")
         session_json = await self._persist_failure_with_retry(
             session_id,
             safe_message,
