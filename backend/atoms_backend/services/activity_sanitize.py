@@ -768,7 +768,7 @@ def _redact_json_key_entry(
     key_token = token
     if redacted_key != decoded_key:
         key_token = json.dumps(redacted_key, ensure_ascii=False)
-    if _is_sensitive_json_key(redacted_key):
+    if _is_sensitive_json_key(decoded_key) or _is_sensitive_json_key(redacted_key):
         span = _json_sensitive_value_span(text, colon_pos + 1)
         if span is not None:
             value_start, value_end = span

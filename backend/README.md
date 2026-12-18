@@ -631,10 +631,14 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       (credential/Authorization keys replace their whole JSON value with quoted
       `"[redacted]"`; every JSON object key is decoded and literal
       configured/known secrets (longest first) are replaced with `[redacted]`
-      in the decoded key and re-encoded, covering `\u`-escaped key forms,
-      nested objects/arrays, and sensitive key names containing a literal
-      secret before their values are replaced; other string values are decoded,
-      redacted with the same scanners, and re-encoded), preserving valid JSON,
+      in the decoded key and re-encoded, covering `\u`-escaped key forms and
+      nested objects/arrays; sensitivity is evaluated on both the decoded
+      original key and the literal-redacted key, so a configured secret
+      overlapping a sensitive key name (for example secret `password` with key
+      `password`/`db_password`, or `Authorization`) still replaces that key's
+      value with quoted `"[redacted]"` after literal key redaction; other
+      string values are decoded, redacted with the same scanners, and
+      re-encoded), preserving valid JSON,
       formatting, closing quotes, and following fields for
       assignments/headers embedded inside JSON string values. Credential
       assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`,
@@ -689,7 +693,13 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       value; malformed same-type nested quoting inside an outer quote (for
       example `echo "password="S3CR3T""`) is not matched by the quote-scoped
       recursion (escaping inner quotes or well-formed quoting is handled);
-      benign names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
+      structural JSON key decoding and `\u`-escaped key matching apply only to
+      documents that parse as valid JSON; malformed/truncated JSON falls back
+      to plain literal replacement (plain-spelled literal secrets are still
+      redacted, but escaped spellings in invalid JSON are not decoded), and
+      changed JSON keys/values are re-encoded with `ensure_ascii=False` (lone
+      surrogate escapes remain an exotic malformed-Unicode residual); benign
+      names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
       `public-key`, `sort_key`, `publicKey`) are also redacted by the
       pre-existing credential-name pattern (configured literal secret values are
       always redacted regardless of pattern names, including in decoded valid
@@ -864,8 +874,9 @@ arguments and thinking, multiline quoted credential/Authorization values
 (real newlines, spaces, commas, Unicode, escaped quotes), JSON-string
 closing-quote/JSON-validity preservation, known configured-secret literals in
 valid-JSON object keys (nested/array/multiple-longest-first/sensitive-key/
-`\u`-escaped key forms) across all four output paths and child mapper,
-deterministic JSON-key-mode fuzz, summary diagnostic preservation and
+`\u`-escaped key forms/configured secrets overlapping sensitive key names)
+across all four output paths and child mapper, deterministic JSON-key-mode
+fuzz, summary diagnostic preservation and
 two-pass idempotence, real child-mapper→supervisor→engine→coordinator two-pass
 pipeline test (including backend-secret JSON key), nested/camelCase/flag/
 subscript/whitespace-before-subscript/repeated-dot credential assignments,

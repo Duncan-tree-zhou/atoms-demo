@@ -632,6 +632,73 @@ def test_known_secret_literals_in_json_object_keys() -> None:
     assert '"\\u006bey"' in redact_text(mixed_escaped, secrets)
 
 
+def test_overlapping_known_secret_sensitive_json_keys() -> None:
+    """Configured secrets overlapping sensitive key names still redact values."""
+    cases: list[tuple[tuple[str, ...], str, tuple[str, ...], dict[str, str]]] = [
+        (
+            ("password",),
+            json.dumps({"password": "hunter2"}),
+            ("hunter2",),
+            {"[redacted]": "[redacted]"},
+        ),
+        (
+            ("password",),
+            json.dumps({"db_password": "hunter2"}),
+            ("hunter2",),
+            {"db_[redacted]": "[redacted]"},
+        ),
+        (
+            ("key",),
+            json.dumps({"api_key": "hunter2"}),
+            ("hunter2",),
+            {"api_[redacted]": "[redacted]"},
+        ),
+        (
+            ("token",),
+            json.dumps({"auth_token": "hunter2"}),
+            ("hunter2",),
+            {"auth_[redacted]": "[redacted]"},
+        ),
+        (
+            ("Authorization",),
+            json.dumps({"Authorization": "Basic dXNlcjpwYXNz"}),
+            ("Basic", "dXNlcjpwYXNz"),
+            {"[redacted]": "[redacted]"},
+        ),
+        (
+            ("Authorization",),
+            json.dumps(
+                {
+                    "Authorization": ('Digest username="u", response="deadbeef"'),
+                },
+            ),
+            ("Digest", "username", "deadbeef"),
+            {"[redacted]": "[redacted]"},
+        ),
+    ]
+    for secret_values, raw, leaked_values, expected in cases:
+        sanitizer = ActivitySanitizer(secrets=secret_values)
+        outputs = [
+            redact_text(raw, secret_values),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            for leaked in (*secret_values, *leaked_values):
+                assert leaked not in output
+            assert json.loads(output) == expected
+            assert redact_text(output, secret_values) == output
+        assert sanitizer.tool_summary(sanitizer.tool_summary(raw)) == (
+            sanitizer.tool_summary(raw)
+        )
+        assert sanitizer.tool_arguments(sanitizer.tool_arguments(raw)) == (
+            sanitizer.tool_arguments(raw)
+        )
+        joined = "".join(sanitizer.thinking_frames(raw))
+        assert "".join(sanitizer.thinking_frames(joined)) == joined
+
+
 def test_known_secret_literal_in_json_key_child_mapper(tmp_path: Path) -> None:
     """Child Harness mapper redacts a known secret used as a JSON object key."""
     known_marker = "KNOWN-CHILD-SECRET-XYZ"
@@ -667,6 +734,76 @@ def test_known_secret_literal_in_json_key_child_mapper(tmp_path: Path) -> None:
         assert lines[0]["type"] == "tool_result"
         summary = cast(str, lines[0]["summary"])
         assert known_marker not in summary
+        assert json.loads(summary) == expected
+
+
+def test_overlapping_known_secret_sensitive_json_key_child_mapper(
+    tmp_path: Path,
+) -> None:
+    """Child mapper redacts sensitive values when secrets overlap key names."""
+    session_id = str(uuid.uuid4())
+    cases: list[tuple[tuple[str, ...], dict[str, str], tuple[str, ...], object]] = [
+        (
+            ("password",),
+            {"password": "hunter2"},
+            ("hunter2",),
+            {"[redacted]": "[redacted]"},
+        ),
+        (
+            ("password",),
+            {"db_password": "hunter2"},
+            ("hunter2",),
+            {"db_[redacted]": "[redacted]"},
+        ),
+        (
+            ("key",),
+            {"api_key": "hunter2"},
+            ("hunter2",),
+            {"api_[redacted]": "[redacted]"},
+        ),
+        (
+            ("token",),
+            {"auth_token": "hunter2"},
+            ("hunter2",),
+            {"auth_[redacted]": "[redacted]"},
+        ),
+        (
+            ("Authorization",),
+            {"Authorization": "Basic dXNlcjpwYXNz"},
+            ("Basic", "dXNlcjpwYXNz"),
+            {"[redacted]": "[redacted]"},
+        ),
+        (
+            ("Authorization",),
+            {
+                "Authorization": ('Digest username="u", response="deadbeef"'),
+            },
+            ("Digest", "username", "deadbeef"),
+            {"[redacted]": "[redacted]"},
+        ),
+    ]
+    for secret_values, document, leaked_values, expected in cases:
+        mapper = HarnessActivityMapper(
+            workspace_path=tmp_path / "data" / "workspaces" / session_id,
+            session_id=session_id,
+            secrets=secret_values,
+        )
+        payload = _tool_result_payload(
+            message={
+                "role": "tool",
+                "toolCallId": "toolu_overlap",
+                "content": [
+                    {"type": "text", "text": json.dumps(document)},
+                ],
+                "isError": False,
+            },
+        )
+        lines = mapper.lines_for("session.event", payload)
+        assert len(lines) == 1
+        assert lines[0]["type"] == "tool_result"
+        summary = cast(str, lines[0]["summary"])
+        for leaked in (*secret_values, *leaked_values):
+            assert leaked not in summary
         assert json.loads(summary) == expected
 
 
