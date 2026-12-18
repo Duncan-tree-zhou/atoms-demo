@@ -1,97 +1,168 @@
 # atoms-demo frontend
 
-React console for `atoms-demo`, an Atoms-style AI app builder. This app is seeded from the
-`marcoturi/react-redux-boilerplate` template (v2.0.34) and adapted to the repository conventions
-in [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
+React console for `atoms-demo`, an Atoms-style AI app builder. The console lets a user
+create a session, chat with the Atoms agent while it builds a Vite + React site, watch
+live status and streaming output, and manually publish the site to a public URL. There
+are no accounts or login screens: the session UUID is the capability token and the
+console talks to the same-origin `/api` contract.
 
-The template demo slices and pages (Home, Subscriptions, user, settings) are kept as placeholder
-initial content. No atoms-demo feature is implemented in this scaffold yet.
+The HTTP and WebSocket interface is defined by [`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md);
+the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
+
+## What the console does
+
+- **Session sidebar** — loads `GET /api/sessions` on mount, shows each session's title,
+  status (`idle`, `queued`, `generating`, `publishing`, `failed`) and a published-link
+  indicator, and opens the selected chat. "New session" creates a session with
+  `POST /api/sessions` (`{}`) and opens it. Loading skeletons, an empty state, and an
+  error state with Retry are included. The list refreshes on window focus/visibility and
+  polls while any session is active (`queued`/`generating`/`publishing`).
+- **Live chat** — loads session state and message history, then connects to
+  WebSocket `/api/sessions/{id}/ws` (derived from the page origin and API base). It
+  handles `ready`, `user_message`, `session`, `status`, `assistant_delta`,
+  `assistant_message`, `turn_finished`, `published` and `error` frames, renders history +
+  live messages in order without duplicates, shows streaming assistant text, supports
+  best-effort Cancel while a turn is active, and reconnects with bounded backoff
+  (1s → 2s → 4s, capped) while re-fetching session + messages to recover missed state.
+  Session switches close the old socket and ignore stale events/loads.
+- **Manual publish** — Publish is available only when the session is `idle` or `failed`,
+  calls `POST /api/sessions/{id}/publish` (no body), shows `publishing` feedback, and
+  surfaces the published URL as an external link (`target="_blank"`,
+  `rel="noopener noreferrer"`) with a Copy button (clipboard failure is handled
+  gracefully). REST errors (`turn_in_progress`, `publish_in_progress`, `publish_busy`,
+  `session_not_found`, `invalid_request`, `internal_error`, network failures) map to
+  clear messages without losing the chat; failed status shows `last_error` and keeps the
+  previous published URL visible.
+- **Responsive UI** — desktop sidebar + chat, and a mobile drawer for sessions. Includes
+  an empty-console welcome screen, an empty-session welcome inside chat, loading
+  skeletons, accessible labels/buttons, `aria-live` status/errors, visible focus states,
+  Enter-to-send / Shift+Enter newline composer, and Atoms branding. No external network
+  assets/fonts, analytics, or secrets are used.
 
 ## Tech stack
 
 - React 19 + React Compiler, Vite 8, TypeScript 7
-- Redux Toolkit 2 with RTK Query, React Router 8 (data mode, client-side SPA)
-- Tailwind CSS 4 + shadcn/ui (Radix primitives) + Biome
-- Vitest 5 + Testing Library (Node and Chromium browser mode), Cucumber + Playwright E2E
-- MSW 3 for API mocking (browser and tests), Sentry for error tracking
+- Tailwind CSS 4 + shadcn/ui Base primitives (`src/UI/Base`)
+- React Router 8 (client-side memory/browser router)
+- Local hooks + a pure reducer for console state (no global store needed)
+- Vitest 5 + Testing Library (Node and Chromium browser projects), Playwright Chromium
+- MSW 3 REST handlers + a fake `WebSocket` test harness, Biome
 
-## Origin
+## Template adaptations
 
-- Template: [`marcoturi/react-redux-boilerplate`](https://github.com/marcoturi/react-redux-boilerplate) v2.0.34
-- Template license: MIT, preserved in [`LICENSE`](./LICENSE)
+This app was seeded from the `marcoturi/react-redux-boilerplate` template (v2.0.34) and
+has been adapted to the atoms-demo console:
 
-Adaptations made for atoms-demo: package metadata (`name`, `description`, `author`, `version`
-`0.0.0`), atoms-demo branding and page titles, `VITE_API_URL=/api`, and removal of the template
-repository automation and docs (`CHANGELOG.md`, `.releaserc`, `renovate.json`, template
-`.github/`, template `AGENTS.md`/`.agents`/`doc`).
+- Replaced the template demo pages, slices, header and mocks (Home/Subscriptions demo,
+  Subscriptions/User/Settings features, "Hello Marco T." widget, navigation menu,
+  template MSW handlers and tests) and removed the template Cucumber/Playwright E2E demo
+  and its scripts.
+- Removed the template Redux store/settings persistence and Sentry wiring; the console
+  uses the contract REST endpoints, WebSocket, local state/reducer hooks, and no
+  third-party telemetry. Reusable Tailwind/shadcn base primitives remain in `src/UI`.
+- Replaced the Vite template favicon with Atoms branding.
+- Added the console implementation, MSW session handlers, fake WebSocket harness, unit +
+  browser tests, and updated env/README docs.
+
+Template origin/license: [`marcoturi/react-redux-boilerplate`](https://github.com/marcoturi/react-redux-boilerplate)
+v2.0.34, MIT, preserved in [`LICENSE`](./LICENSE).
 
 ## Requirements
 
 - Node.js 26.x (`.nvmrc`)
 - pnpm 12.x (pinned in `package.json` `packageManager`)
 
-The script `pnpm install` fails on other Node/pnpm majors because `engines` is enforced by
+`pnpm install` fails on other Node/pnpm majors because `engines` is enforced by
 `engineStrict` in `pnpm-workspace.yaml`.
 
 ## Setup
 
 ```bash
 pnpm install
-pnpm create:env                              # creates .env from .env.example
-pnpm exec playwright install chromium        # Chromium for Vitest browser tests and E2E
+pnpm create:env                              # optional: creates .env from .env.example
+pnpm exec playwright install chromium        # Chromium for Vitest browser tests
 pnpm dev                                     # http://localhost:5173
 ```
 
-Never commit `.env`; it is ignored by `.gitignore`.
+Never commit `.env`; it is ignored by `.gitignore`. `.env` is optional for the console:
+the API base defaults to `/api` without it.
 
 ### Environment variables
 
-| Variable           | Required | Description                                                               |
-| ------------------ | -------- | ------------------------------------------------------------------------- |
-| `VITE_API_URL`     | Yes      | API base URL, inlined at build time. Defaults to `/api` in `.env.example` |
-| `VITE_API_MOCKING` | No       | `true` serves API responses from the MSW handlers on the dev server       |
-| `VITE_SENTRY_DSN`  | No       | Sentry DSN; only production builds report, and only when the DSN is set   |
+| Variable         | Required | Description                                                                                                                                      |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `VITE_API_URL`   | No       | Non-secret API base, inlined at build time. Defaults to `/api` (same-origin).                                                                    |
+| `DEV_API_TARGET` | No       | Dev-server-only target for the `/api` HTTP + WebSocket proxy in `pnpm dev` (default `http://127.0.0.1:8000`). Not inlined into the client build. |
 
-The app stops at startup with a clear error when `VITE_API_URL` is missing.
+The WebSocket URL is derived from the page origin and API base: for a relative `/api` it
+is `${ws|wss}://<location.host>/api/sessions/<id>/ws`; an absolute `http(s)` API base is
+converted to `ws(s)` with `/sessions/<id>/ws` appended. No localhost URL is hardcoded in
+the client.
 
 ## Commands
 
-| Command              | Description                                                  |
-| -------------------- | ------------------------------------------------------------ |
-| `pnpm dev`           | Start the Vite dev server with HMR                           |
-| `pnpm build`         | Type-check + production build (output in `dist/`)            |
-| `pnpm preview`       | Preview the production build locally                         |
-| `pnpm check`         | Biome lint/format check + TypeScript type check              |
-| `pnpm check:fix`     | Auto-fix Biome issues, then type-check                       |
-| `pnpm check:ci`      | `pnpm check` for CI, with Biome annotations on pull requests |
-| `pnpm format`        | Format all files with Biome                                  |
-| `pnpm lint`          | Lint all files with Biome (`pnpm lint:fix` applies fixes)    |
-| `pnpm type:check`    | TypeScript type check only                                   |
-| `pnpm test`          | Run unit and component tests (Vitest)                        |
-| `pnpm test:coverage` | Run tests with V8 coverage and thresholds                    |
-| `pnpm e2e:local`     | Run Cucumber/Playwright E2E tests (start `pnpm dev` first)   |
-| `pnpm e2e`           | Run E2E tests with retries and parallel workers              |
-| `pnpm e2e:debug`     | Run only `@only`-tagged E2E scenarios with `--fail-fast`     |
+| Command              | Description                                                              |
+| -------------------- | ------------------------------------------------------------------------ |
+| `pnpm dev`           | Start the Vite dev server with HMR (proxies `/api` to the local backend) |
+| `pnpm build`         | Type-check + production build (output in `dist/`)                        |
+| `pnpm preview`       | Preview the production build locally                                     |
+| `pnpm check`         | Biome lint/format check + TypeScript type check                          |
+| `pnpm check:fix`     | Auto-fix Biome issues, then type-check                                   |
+| `pnpm check:ci`      | `pnpm check` with Biome annotations / CI formatting                      |
+| `pnpm format`        | Format all files with Biome                                              |
+| `pnpm lint`          | Lint all files with Biome (`pnpm lint:fix` applies fixes)                |
+| `pnpm type:check`    | TypeScript type check only                                               |
+| `pnpm test`          | Run unit and browser component tests (Vitest)                            |
+| `pnpm test:coverage` | Run tests with V8 coverage and thresholds                                |
+
+## Local development and deployment
+
+In production the console is served as static `dist/` files on the same public origin as
+the API, and the reverse proxy routes `/api` (including WebSocket upgrade) to the
+backend. `pnpm dev` proxies `/api` HTTP requests and WebSocket upgrades to
+`DEV_API_TARGET` (default `http://127.0.0.1:8000`, matching the backend README) so the
+browser still talks to the same-origin `/api` base without CORS.
+
+## Testing and mocking notes
+
+- `pnpm test` runs two Vitest projects: `unit` (`src/**/*.spec.ts`, Node environment) for
+  pure logic/URLs/error mapping/reducer/API client tests, and `browser`
+  (`src/**/*.spec.tsx`, headless Chromium via Playwright) for component/integration tests.
+  Install Chromium once with `pnpm exec playwright install chromium`.
+- REST is mocked with MSW 3 handlers (`src/mocks/handlers/sessions.ts`) through the
+  browser service worker in tests; tests override handlers per scenario to return
+  fixtures, 409/500 envelopes, deferred responses, etc. No real backend is required.
+- WebSocket behavior is tested deterministically with `MockWebSocket`
+  (`src/test/mock-websocket.ts`), a fake `WebSocket` installed with `vi.stubGlobal` that
+  records sent frames and lets tests emit contract frames, simulate server closes, and
+  assert reconnect/cleanup behavior.
+- Shared fixtures and helpers live in `src/test/fixtures.ts` and
+  `src/test/console-test-utils.tsx`; reconnect/polling timings are mocked to small values
+  in reconnect tests.
 
 ## Structure
 
 ```text
 src/
-├── main.tsx           → entry point (MSW in development, settings restore, router, Sentry)
-├── AppProvider.tsx    → Redux + Router providers
-├── assets/            → static assets
-├── routes/            → data router and pages (Home, Subscriptions, NotFound)
-├── features/          → vertical feature slices (subscriptions, user, settings)
-├── shared/            → config, helpers and Redux store setup
-├── UI/                → shadcn/ui Base, Elements and Layout components
-├── mocks/             → MSW handlers, mock data, browser worker and Node server
-└── test/              → test helpers and Vitest setup files
-e2e/                   → Cucumber features, steps, page objects and support code
+├── main.tsx                 → entry point (router, styles, preload error handling)
+├── AppProvider.tsx          → router provider
+├── assets/images/logo.svg   → Atoms favicon
+├── features/console/
+│   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts
+│   ├── chat-state.ts        → pure chat/WebSocket frame reducer
+│   ├── sessions-state.ts    → pure session list helpers
+│   ├── useSessions.ts       → session list/create/poll/focus hook
+│   ├── useSessionChat.ts    → session load/WebSocket/reconnect/publish hook
+│   └── components/          → ConsolePage, SessionSidebar, ChatView, Composer, PublishPanel…
+├── routes/                  → `/` console and `*` NotFound route
+├── mocks/                   → MSW handlers, browser worker
+├── shared/                  → config env, preload error helper
+├── UI/                      → shadcn/ui Base, Elements (Container, ErrorFallback, Text)
+└── test/                    → Vitest setup, render helpers, MSW unhandled check, mock WebSocket, fixtures
 ```
 
-See the template's documentation for the architecture rationale; the repository-level baseline is
-[`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md). Frontend changes in this repository are verified
-with `pnpm check`, `pnpm test`, `pnpm build`, and a browser check of affected flows.
+Frontend changes in this repository are verified with `pnpm check`, `pnpm test`,
+`pnpm build`, and a real browser check of affected flows (there is no CI pipeline).
 
 ## License
 
