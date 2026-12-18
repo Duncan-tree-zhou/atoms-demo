@@ -93,11 +93,27 @@ The internal API is intentionally not part of the public frontend contract.
       `404 workspace_not_found`, `409 publish_busy` (one worker build at a time).
     - `POST /internal/worker/publish/{session_id}/finalize` with JSON
       `{"published_url":"...","published_at":"...","version":"..."}`. The worker
-      supervisor atomically writes `workspaces/<id>/publish.json` (temp file +
-      replace) with `session_id` from the path and the supplied metadata.
-      Returns `200` `{"outcome":"ok","session_id":"...","published_url":"...","published_at":"...","version":"..."}`
-      or `{"outcome":"failed","code":"metadata_error","message":"..."}`; the
-      previous `publish.json` remains on failure.
+      supervisor snapshots the current `publish.json` bytes to supervisor-only
+      `staging/.publish-backups/<id>.json` (keeping the prior content for
+      rollback), then atomically writes `workspaces/<id>/publish.json` (temp
+      file + replace) with `session_id` from the path and the supplied
+      metadata. Retrying finalize with the same metadata is idempotent (keeps
+      the original backup snapshot). Returns `200`
+      `{"outcome":"ok","session_id":"...","published_url":"...","published_at":"...","version":"..."}`
+      or structured `{"outcome":"failed","code":"metadata_error","message":"..."}`
+      (including workspace reclaim/snapshot errors instead of a FastAPI `500`);
+      the previous `publish.json` remains on failure.
+    - `POST /internal/worker/publish/{session_id}/restore` with the same JSON
+      metadata `{"published_url":"...","published_at":"...","version":"..."}`.
+      Called by the API only to reconcile an ambiguous finalize outcome
+      (timeout/transport failure/cancel/structured failure): if the snapshot
+      matches the supplied metadata, the supervisor atomically restores the
+      previous `publish.json` bytes (or removes it if it did not exist) and
+      removes the snapshot; returns `200`
+      `{"outcome":"ok","session_id":"...","restored":true|false,"published_url":"...","published_at":"...","version":"..."}`
+      (`restored:false` when no matching snapshot was recorded). Mismatched
+      snapshots return `{"outcome":"failed","code":"metadata_error",...}`.
+      Preconditions use the same `400`/`401`/`404` envelope.
     - `POST /internal/worker/publish/{session_id}/cancel` →
       `{"cancelled": true|false}`; kills the active build process group
       (SIGTERM then SIGKILL) and returns `false` when no build is active.
@@ -212,20 +228,31 @@ The internal API is intentionally not part of the public frontend contract.
      Session update (`published_url`, `published_at`, `status: idle`,
      `last_error: null`, bumped `updated_at`), then calls
      `POST /internal/worker/publish/{id}/finalize` so the **worker supervisor**
-     atomically writes `workspaces/<id>/publish.json` (`session_id`,
-     `published_url`, `published_at`, `version`; initial creation file keeps
-     the frozen nulls until first success).
-  3. Only when all steps succeed does the API delete the previous snapshot
-     backup, clean staging, and broadcast `published` → `session` → `status
-     idle`. If staging validation, swap, DB commit, or finalize fails, the API
-     restores the previous `published/<id>/` and Session publication fields,
-     cleans staging/temp, sets `status: "failed"` with a short safe
-     `last_error` (no secrets, tokens, paths, or raw command output; e.g.
-     `Publish failed: build exited with code 1 (see logs).`), broadcasts
-     `session` → `status failed`, and releases the global slot so the next
-     publish (allowed from `failed`) can proceed. Previous `publish.json` stays
-     untouched because finalize only runs after swap/DB success and writes
-     atomically (temp + replace).
+     snapshots and atomically writes `workspaces/<id>/publish.json`
+     (`session_id`, `published_url`, `published_at`, `version`; initial
+     creation file keeps the frozen nulls until first success).
+  3. Only when finalize returns success does the API delete the previous
+     published snapshot backup, clean staging, and broadcast `published` →
+     `session` → `status idle`. If staging validation, swap, DB commit, or
+     finalize fails, the API restores the previous `published/<id>/` and
+     Session publication fields, cleans staging/temp, sets `status: "failed"`
+     with a short safe `last_error` (no secrets, tokens, paths, or raw command
+     output; e.g. `Publish failed: build exited with code 1 (see logs).`),
+     broadcasts `session` → `status failed`, and releases the global slot so
+     the next publish (allowed from `failed`) can proceed. **Ambiguous
+     finalize rule:** any non-success finalize outcome (timeout, transport
+     error, cancellation, invalid response, or structured failure) makes the
+     API call `POST /internal/worker/publish/{id}/restore` with the failed
+     attempt's metadata before rolling back `published/<id>/` and DB fields;
+     the worker restores the previous `publish.json` bytes (or confirms no
+     snapshot exists), so `published/<id>/`, `publish.json`, DB publication
+     fields, and broadcasts all remain consistent with the previous successful
+     publication. A successful finalize commits the new publication
+     consistently. Cancellation during the post-swap
+     `_persist_success`/finalize window also rolls back the swap, restores DB
+     publication fields, and reconciles `publish.json` before re-raising; only
+     after finalize success is the swap backup removed and the publish
+     committed.
 - **`publish.json` authority:** the workspace is `0700` owned by the per-session
   uid, so the backend API never writes inside it. The worker supervisor writes
   `publish.json` using API-supplied metadata; `published_at` is identical across
@@ -244,10 +271,19 @@ The internal API is intentionally not part of the public frontend contract.
   `workspaces/<id>/logs/publish-<UTC-timestamp>-<hex>.log` (header/footer +
   captured build stdout/stderr, capped at 10 MiB; no env dump, no secrets). The
   supervisor temporarily reclaims workspace ownership with `CHOWN` (top-down)
-  to open the log, write `publish.json`, and copy `dist/` to staging, then hands
-  it back to the session uid (bottom-up) before spawning/canceling/returning —
-  so the worker still needs only `SETUID`/`SETGID`/`CHOWN`/`KILL`, not
-  `DAC_OVERRIDE`.
+  to open the log, write `publish.json`, and copy `dist/` to staging, then
+  hands it back to the session uid (bottom-up) before spawning/canceling/
+  returning. Handoff `chmod`s the workspace `0700` **before** chowning it to the
+  session uid (a capability-restricted root supervisor without `CAP_FOWNER`
+  cannot chmod a directory owned by the session uid); verify ordering with the
+  capability-model root tests. The worker still needs only
+  `SETUID`/`SETGID`/`CHOWN`/`KILL`, not `DAC_OVERRIDE`. Staging copy, cleanup,
+  and dist validation run off the event loop via worker threads (`asyncio.
+  to_thread`/shield), reject symlinks/special files, and enforce a bounded
+  output cap (`100 MiB`/`2000` files → `validation_error` "build output is too
+  large"); cancellation is rechecked after build exit, post-build reclaim, and
+  staging so a late cancel cleans staging and returns `cancelled` instead of
+  `succeeded`.
 - **Restart/shutdown/DB errors:** startup and graceful shutdown reconcile any
   `publishing` Session to `failed` with a short interruption error and bump
   `updated_at` (existing #16 reconciliation; startup also cleans stale staging
@@ -255,12 +291,19 @@ The internal API is intentionally not part of the public frontend contract.
   the worker build, cleans staging, releases the global slot, and then
   reconciles without deadlocking. Background publish tasks catch all errors;
   DB failures after swap roll back the swap and attempt a safe failed-status
-  update (`session` then `status failed`), never leaving stale `publishing`
-  rows when the DB recovers. Cancellation between the API swap/DB commit and
-  worker finalize rolls back the swap and DB publication fields; an abrupt
-  process kill in that tiny window can leave `publish.json` one publication
-  behind until the next successful publish (published files and DB already
-  reflect the new snapshot).
+  update (`session` then `status failed`) with a bounded retry (3 attempts,
+  50 ms backoff). If the DB stays unavailable beyond those bounded retries,
+  the session row can remain `publishing` until startup/shutdown reconciliation
+  after the DB recovers; only the `status failed` frame is broadcast in that
+  degraded path (no `session` snapshot). Graceful cancellation during swap →
+  DB persist → finalize rolls back the published snapshot, restores DB
+  publication fields, and reconciles `publish.json` (see ambiguous finalize
+  rule above). **Residual crash window:** an abrupt API/worker process kill
+  after the DB success commit but before finalize/restore completes can still
+  leave `publish.json` or the snapshot backup momentarily out of sync; normal
+  failures/timeouts/cancellations are fully reconciled, and the next publish
+  overwrites any stale backup. This is documented honestly rather than
+  claimed as crash-proof.
 - **URL/static serving:** `ATOMS_BACKEND_PUBLIC_ORIGIN` defaults to
   `https://atoms.treezh.com` and trailing slashes are stripped. Published sites
   are static snapshots under `published/<id>/` served at `/p/<id>/` without SPA
@@ -554,10 +597,17 @@ notification/result mapping, manual publish success/failure retention,
 staging→published atomic swap/rollback and world-readable modes, `publish.json`
 contents/initial nulls, worker build env scrubbing/logs without secrets,
 build/timeout/cancel process-group kill and worker staging copy, worker
-`/internal/worker/publish*` auth/path/validation/cancel, publish 409 conflicts
+`/internal/worker/publish*` (build/finalize/restore/cancel) auth/path/validation, publish 409 conflicts
 (`turn_in_progress`/`publish_in_progress`/`publish_busy`) and 404/500 envelopes,
 WS frame ordering/broadcast-once to multiple clients, global slot release,
-DB-failure fallbacks, and startup/shutdown reconciliation cleanup.
+DB-failure fallbacks, startup/shutdown reconciliation cleanup, root-branch
+capability-model reclaim/handoff without `CAP_FOWNER`, graceful-shutdown
+cancellation during swap/DB persist/finalize with publish.json restore,
+ambiguous finalize timeout/transport reconciliation, worker finalize
+snapshot/idempotency/restore + structured `metadata_error`, worker cancel
+racing reclaim/staging, off-loop staging responsiveness, dist size cap,
+simultaneous publish/turn admission races, and bounded failure-persistence
+retries.
 
 ## Migrations
 

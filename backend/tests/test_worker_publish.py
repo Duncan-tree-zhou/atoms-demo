@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,18 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 
-from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.services.workspace import WorkspaceError, WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
+from atoms_backend.worker import isolation as isolation_module
+from atoms_backend.worker import publish as publish_module
 from atoms_backend.worker.application import get_app as get_worker_app
-from atoms_backend.worker.isolation import build_publish_env
+from atoms_backend.worker.isolation import (
+    SubprocessPrivileges,
+    build_publish_env,
+    handoff_workspace_to_session,
+    prepare_session_isolation,
+    reclaim_workspace_for_supervisor,
+)
 from atoms_backend.worker.publish import (
     DEFAULT_BUILD_SCRIPT,
     PublishMetadata,
@@ -600,3 +609,491 @@ async def test_worker_http_publish_cancel_route_cancels_active_build(
         )
         assert second.status_code == 200
         assert second.json() == {"cancelled": False}
+
+
+class _CapabilityModel:
+    """Simulated capability-restricted root filesystem ownership model.
+
+    chown only updates modeled ownership; chmod succeeds only when the caller
+    owns the path (modeling a root supervisor without CAP_FOWNER).
+    """
+
+    def __init__(self) -> None:
+        self.owners: dict[Path, int] = {}
+        self.events: list[tuple[str, str, int]] = []
+        self._real_stat = os.stat
+        self._real_lstat = os.lstat
+        self._real_chmod = os.chmod
+
+    @staticmethod
+    def _key(path: Any) -> Path:
+        return Path(os.fspath(path))
+
+    def owner(self, path: Path) -> int:
+        """Return the modeled owner uid for a path."""
+        key = self._key(path)
+        if key in self.owners:
+            return self.owners[key]
+        return int(self._real_stat(key).st_uid)
+
+    def patch(self, monkeypatch: MonkeyPatch) -> None:  # noqa: C901
+        """Install the ownership/capability model on the os module."""
+        model = self
+        real_stat = self._real_stat
+        real_lstat = self._real_lstat
+        real_chmod = self._real_chmod
+
+        def _replace_owner(result: os.stat_result, owner: int) -> os.stat_result:
+            return os.stat_result(
+                (
+                    result.st_mode,
+                    result.st_ino,
+                    result.st_dev,
+                    result.st_nlink,
+                    owner,
+                    result.st_gid,
+                    result.st_size,
+                    result.st_atime,
+                    result.st_mtime,
+                    result.st_ctime,
+                ),
+            )
+
+        def fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if isinstance(path, int):
+                return real_stat(path)
+            result = real_stat(path, *args, **kwargs)
+            key = model._key(path)
+            owner = model.owners.get(key)
+            if owner is None:
+                return result
+            return _replace_owner(result, owner)
+
+        def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if isinstance(path, int):
+                raise TypeError("fd lstat is not supported by test model")
+            result = real_lstat(path, *args, **kwargs)
+            key = model._key(path)
+            owner = model.owners.get(key)
+            if owner is None:
+                return result
+            return _replace_owner(result, owner)
+
+        def fake_chown(
+            path: Any,
+            uid: int,
+            gid: int,
+            *,
+            follow_symlinks: bool = True,
+            dir_fd: Any = None,
+        ) -> None:
+            if isinstance(path, int):
+                return
+            key = model._key(path)
+            model.owners[key] = uid
+            model.events.append(("chown", str(key), uid))
+
+        def fake_chmod(
+            path: Any,
+            mode: int,
+            *,
+            follow_symlinks: bool = True,
+            dir_fd: Any = None,
+        ) -> None:
+            if isinstance(path, int):
+                real_chmod(path, mode)
+                return
+            key = model._key(path)
+            if model.owner(key) != os.geteuid():
+                raise PermissionError(1, "Operation not permitted", str(key))
+            model.events.append(("chmod", str(key), mode))
+            real_chmod(path, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "stat", fake_stat)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        monkeypatch.setattr(os, "chown", fake_chown)
+        monkeypatch.setattr(os, "chmod", fake_chmod)
+
+
+async def test_root_branch_reclaim_handoff_and_publish_without_fowner(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root-branch reclaim/handoff chmods before chown (no CAP_FOWNER)."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert context.uid is not None
+    assert model.owner(workspace) == context.uid
+
+    events_before = len(model.events)
+    reclaim_workspace_for_supervisor(context, service)
+    assert model.owner(workspace) == os.geteuid()
+    assert model.owner(workspace / "app") == os.geteuid()
+    handoff_workspace_to_session(context, service)
+    assert model.owner(workspace) == context.uid
+    assert model.owner(workspace / "app") == context.uid
+    handoff_events = model.events[events_before:]
+    chmod_indices = [
+        index
+        for index, event in enumerate(handoff_events)
+        if event[0] == "chmod" and event[1] == str(workspace)
+    ]
+    root_chown_indices = [
+        index
+        for index, event in enumerate(handoff_events)
+        if event[0] == "chown"
+        and event[1] == str(workspace)
+        and event[2] == context.uid
+    ]
+    assert chmod_indices
+    assert root_chown_indices
+    assert chmod_indices[0] < root_chown_indices[-1]
+
+    monkeypatch.setattr(
+        publish_module,
+        "subprocess_privileges",
+        lambda _ctx: SubprocessPrivileges(),
+    )
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    metadata = _metadata(session_id)
+    result = await supervisor.publish(metadata)
+    assert result["outcome"] == "succeeded"
+    assert model.owner(workspace) == context.uid
+    assert model.owner(workspace / "app" / "dist" / "index.html") == context.uid
+    assert (service.staging_path(session_id) / "index.html").is_file()
+
+    events_before_finalize = len(model.events)
+    finalized = await supervisor.finalize(str(session_id), metadata)
+    assert finalized["outcome"] == "ok"
+    assert model.owner(workspace) == context.uid
+    finalize_events = model.events[events_before_finalize:]
+    finalize_chmods = [
+        index
+        for index, event in enumerate(finalize_events)
+        if event[0] == "chmod" and event[1] == str(workspace)
+    ]
+    finalize_root_chowns = [
+        index
+        for index, event in enumerate(finalize_events)
+        if event[0] == "chown"
+        and event[1] == str(workspace)
+        and event[2] == context.uid
+    ]
+    assert finalize_chmods
+    assert finalize_root_chowns
+    assert finalize_chmods[0] < finalize_root_chowns[-1]
+
+
+async def test_worker_finalize_snapshot_restore_and_structured_failure(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Finalize snapshots/restores publish.json and reports metadata errors."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    first = _metadata(session_id)
+    assert (await supervisor.finalize(str(session_id), first))["outcome"] == "ok"
+    first_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    assert first_raw != initial_raw
+
+    idempotent = await supervisor.finalize(str(session_id), first)
+    assert idempotent["outcome"] == "ok"
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == first_raw
+    backup_dir = service.staging_root() / publish_module.PUBLISH_BACKUP_DIRNAME
+    assert (backup_dir / f"{session_id}.json").is_file()
+
+    mismatched = await supervisor.restore(
+        str(session_id),
+        _metadata(session_id, origin="https://other.example"),
+    )
+    assert mismatched["outcome"] == "failed"
+    assert mismatched["code"] == "metadata_error"
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == first_raw
+
+    restored = await supervisor.restore(str(session_id), first)
+    assert restored["outcome"] == "ok"
+    assert restored["restored"] is True
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+    again = await supervisor.restore(str(session_id), first)
+    assert again["outcome"] == "ok"
+    assert again["restored"] is False
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+
+    second = PublishMetadata(
+        session_id=str(session_id),
+        published_url=first.published_url,
+        published_at="2026-12-18T13:00:00.000000Z",
+        version="20261218T130000Z",
+    )
+    assert (await supervisor.finalize(str(session_id), second))["outcome"] == "ok"
+    second_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    assert second_raw != initial_raw
+
+    def _broken_reclaim(*_args: Any, **_kwargs: Any) -> None:
+        raise WorkspaceError("simulated reclaim failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            publish_module,
+            "reclaim_workspace_for_supervisor",
+            _broken_reclaim,
+        )
+        failed = await supervisor.finalize(str(session_id), first)
+    assert failed["outcome"] == "failed"
+    assert failed["code"] == "metadata_error"
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == second_raw
+
+
+async def test_worker_http_restore_route_auth_validation_and_response(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Restore stays under /internal/worker, requires auth, and returns JSON."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    app = get_worker_app()
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    app.state.publish_supervisor = supervisor
+    auth = {"Authorization": f"Bearer {settings.internal_token}"}
+    metadata = _metadata(session_id)
+    payload = {
+        "published_url": metadata.published_url,
+        "published_at": metadata.published_at,
+        "version": metadata.version,
+    }
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    finalized = await supervisor.finalize(str(session_id), metadata)
+    assert finalized["outcome"] == "ok"
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        unauth = await client.post(
+            f"/internal/worker/publish/{session_id}/restore",
+            json=payload,
+        )
+        assert unauth.status_code == 401
+        assert unauth.json()["error"]["code"] == "unauthorized"
+        wrong_token = await client.post(
+            f"/internal/worker/publish/{session_id}/restore",
+            json=payload,
+            headers={"Authorization": "Bearer wrong"},
+        )
+        assert wrong_token.status_code == 401
+        wrong_prefix = await client.post(
+            f"/publish/{session_id}/restore",
+            json=payload,
+            headers=auth,
+        )
+        assert wrong_prefix.status_code == 404
+        bad_id = await client.post(
+            "/internal/worker/publish/not-a-uuid/restore",
+            json=payload,
+            headers=auth,
+        )
+        assert bad_id.status_code == 400
+        assert bad_id.json()["error"]["code"] == "invalid_request"
+        bad_metadata = await client.post(
+            f"/internal/worker/publish/{session_id}/restore",
+            json={**payload, "version": "bad"},
+            headers=auth,
+        )
+        assert bad_metadata.status_code == 400
+        unknown = await client.post(
+            f"/internal/worker/publish/{uuid.uuid4()}/restore",
+            json=payload,
+            headers=auth,
+        )
+        assert unknown.status_code == 404
+        assert unknown.json()["error"]["code"] == "workspace_not_found"
+        restored = await client.post(
+            f"/internal/worker/publish/{session_id}/restore",
+            json=payload,
+            headers=auth,
+        )
+        assert restored.status_code == 200
+        body = restored.json()
+        assert body["outcome"] == "ok"
+        assert body["restored"] is True
+        assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+        second = await client.post(
+            f"/internal/worker/publish/{session_id}/restore",
+            json=payload,
+            headers=auth,
+        )
+        assert second.status_code == 200
+        assert second.json()["restored"] is False
+
+
+async def test_worker_http_finalize_reclaim_error_is_structured(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A finalize reclaim WorkspaceError returns 200 metadata_error, not 500."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    app = get_worker_app()
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    app.state.publish_supervisor = supervisor
+    metadata = _metadata(session_id)
+
+    def _broken_reclaim(*_args: Any, **_kwargs: Any) -> None:
+        raise WorkspaceError("simulated reclaim failure")
+
+    monkeypatch.setattr(
+        publish_module,
+        "reclaim_workspace_for_supervisor",
+        _broken_reclaim,
+    )
+    auth = {"Authorization": f"Bearer {settings.internal_token}"}
+    payload = {
+        "published_url": metadata.published_url,
+        "published_at": metadata.published_at,
+        "version": metadata.version,
+    }
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        response = await client.post(
+            f"/internal/worker/publish/{session_id}/finalize",
+            json=payload,
+            headers=auth,
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "failed"
+    assert body["code"] == "metadata_error"
+
+
+async def test_worker_cancel_during_reclaim_returns_cancelled_and_cleans(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancel landing during post-build reclaim returns cancelled and cleans."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    supervisor = PublishSupervisor(
+        service,
+        build_script=SUCCESS_SCRIPT,
+        timeout_seconds=20.0,
+        exit_grace_seconds=0.2,
+        kill_grace_seconds=0.2,
+    )
+    calls = {"count": 0}
+    entered = threading.Event()
+    release = threading.Event()
+    original_reclaim = publish_module.reclaim_workspace_for_supervisor
+
+    def _gated_reclaim(*args: Any, **kwargs: Any) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            entered.set()
+            release.wait(5.0)
+        original_reclaim(*args, **kwargs)
+
+    monkeypatch.setattr(
+        publish_module,
+        "reclaim_workspace_for_supervisor",
+        _gated_reclaim,
+    )
+    task = asyncio.create_task(supervisor.publish(_metadata(session_id)))
+    for _ in range(300):
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered.is_set()
+    assert await supervisor.cancel(str(session_id)) is True
+    release.set()
+    result = await asyncio.wait_for(task, timeout=5.0)
+    assert result["outcome"] == "failed"
+    assert result["code"] == "cancelled"
+    assert not service.staging_path(session_id).exists()
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+
+
+async def test_worker_cancel_during_staging_is_off_loop_and_cleans(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Staging runs off the event loop and cancel during staging cleans up."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    supervisor = PublishSupervisor(
+        service,
+        build_script=SUCCESS_SCRIPT,
+        timeout_seconds=20.0,
+        exit_grace_seconds=0.2,
+        kill_grace_seconds=0.2,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original_stage = supervisor._stage_build_sync  # noqa: SLF001
+
+    def _gated_stage(parsed: uuid.UUID, target_workspace: Path) -> None:
+        entered.set()
+        release.wait(5.0)
+        original_stage(parsed, target_workspace)
+
+    monkeypatch.setattr(supervisor, "_stage_build_sync", _gated_stage)
+    task = asyncio.create_task(supervisor.publish(_metadata(session_id)))
+    for _ in range(300):
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered.is_set()
+    await asyncio.wait_for(asyncio.sleep(0.01), timeout=0.5)
+    assert await supervisor.cancel(str(session_id)) is True
+    release.set()
+    result = await asyncio.wait_for(task, timeout=5.0)
+    assert result["outcome"] == "failed"
+    assert result["code"] == "cancelled"
+    assert not service.staging_path(session_id).exists()
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+
+
+async def test_worker_dist_size_cap_rejects_large_output(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A dist exceeding the configured size cap fails validation safely."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    script = 'cd -- "$1"\nmkdir -p dist\nprintf "%0200d" 0 > dist/index.html\n'
+    monkeypatch.setattr(publish_module, "PUBLISH_DIST_MAX_BYTES", 32)
+    supervisor = PublishSupervisor(service, build_script=script)
+    result = await supervisor.publish(_metadata(session_id))
+    assert result["outcome"] == "failed"
+    assert result["code"] == "validation_error"
+    assert result["message"] == (
+        "Publish failed: the build output is too large (see logs)."
+    )
+    assert not service.staging_path(session_id).exists()
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
