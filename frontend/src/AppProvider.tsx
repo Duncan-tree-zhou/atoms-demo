@@ -1,22 +1,15 @@
-import { Provider } from 'react-redux';
 import type { ClientOnErrorFunction } from 'react-router';
 import { RouterProvider } from 'react-router/dom';
 import type { createAppRouter } from '@/routes';
-import { captureError } from '@/shared/helpers/error-tracking.service';
-import { store } from '@/shared/store';
 
 type AppProviderProps = {
   router: ReturnType<typeof createAppRouter>;
 };
 
-const reportRouteError: ClientOnErrorFunction = (error, { errorInfo }) => {
-  if (!errorInfo) captureError(error, 'Route error');
+const reportRouteError: ClientOnErrorFunction = (error) => {
+  console.error(error);
 };
 
 export function AppProvider({ router }: AppProviderProps) {
-  return (
-    <Provider store={store}>
-      <RouterProvider onError={reportRouteError} router={router} />
-    </Provider>
-  );
+  return <RouterProvider onError={reportRouteError} router={router} />;
 }

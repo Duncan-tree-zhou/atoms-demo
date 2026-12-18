@@ -1,45 +1,30 @@
 import { act, type RenderOptions, render } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import { Provider } from 'react-redux';
-import { createMemoryRouter, type RouteObject } from 'react-router';
-import { RouterProvider } from 'react-router/dom';
-import { setupStore } from '@/shared/store';
-import type { AppStore, RootState } from '@/shared/store/types';
+import {
+  createMemoryRouter,
+  type RouteObject,
+  RouterProvider,
+} from 'react-router';
 
-// The providers come from these helpers: callers cannot replace the wrapper
-type RenderOptionsWithProviders = Omit<RenderOptions, 'queries' | 'wrapper'> & {
-  preloadedState?: Partial<RootState>;
+type RenderOptionsWithRouter = Omit<RenderOptions, 'queries' | 'wrapper'> & {
   // Initial URL of the in-memory router
   route?: string;
 };
 
 export function renderRoutes(
-  createRoutes: (store: AppStore) => RouteObject[],
-  {
-    preloadedState,
-    route = '/',
-    ...renderOptions
-  }: RenderOptionsWithProviders = {},
+  createRoutes: () => RouteObject[],
+  { route = '/', ...renderOptions }: RenderOptionsWithRouter = {},
 ) {
-  const store = setupStore(preloadedState);
-  const router = createMemoryRouter(createRoutes(store), {
+  const router = createMemoryRouter(createRoutes(), {
     initialEntries: [route],
   });
 
-  return {
-    store,
-    ...render(
-      <Provider store={store}>
-        <RouterProvider router={router} />
-      </Provider>,
-      renderOptions,
-    ),
-  };
+  return render(<RouterProvider router={router} />, renderOptions);
 }
 
 export function renderWithProviders(
   ui: ReactElement,
-  options?: RenderOptionsWithProviders,
+  options?: RenderOptionsWithRouter,
 ) {
   return renderRoutes(() => [{ path: '*', element: ui }], options);
 }

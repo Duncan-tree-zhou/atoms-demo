@@ -1,0 +1,123 @@
+const UNKNOWN_ERROR_MESSAGE = 'Something went wrong. Please try again.';
+
+const errorMessages: Record<string, string> = {
+  turn_in_progress:
+    'A turn is already in progress for this session. Wait for it to finish or cancel it.',
+  publish_in_progress:
+    'This session is already publishing. Wait for the current publish to finish.',
+  publish_busy:
+    'Another session is publishing right now. Retry after that publish finishes.',
+  session_not_found:
+    'This session no longer exists. Start a new session to continue.',
+  invalid_request: 'The request was not valid. Check your input and try again.',
+  internal_error: 'The Atoms server hit an unexpected error. Please try again.',
+  not_found: 'The requested resource was not found.',
+  method_not_allowed: 'That action is not allowed.',
+  payload_too_large: 'The request was too large. Shorten it and try again.',
+  service_unavailable:
+    'The Atoms service is temporarily unavailable. Please try again.',
+  network_error:
+    'Could not reach the Atoms server. Check your connection and try again.',
+  unknown_error: UNKNOWN_ERROR_MESSAGE,
+};
+
+export function messageForErrorCode(
+  code: string | null | undefined,
+  fallback?: string | null,
+): string {
+  const known = code ? errorMessages[code] : undefined;
+  if (known !== undefined) return known;
+  const serverMessage = fallback?.trim();
+  return serverMessage ? serverMessage : UNKNOWN_ERROR_MESSAGE;
+}
+
+export class ConsoleApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly serverMessage: string | null;
+
+  constructor(
+    code: string,
+    message: string,
+    status = 0,
+    serverMessage: string | null = null,
+  ) {
+    super(message);
+    this.name = 'ConsoleApiError';
+    this.code = code;
+    this.status = status;
+    this.serverMessage = serverMessage;
+  }
+}
+
+export interface ErrorEnvelope {
+  code: string | null;
+  message: string | null;
+}
+
+export function extractErrorEnvelope(payload: unknown): ErrorEnvelope {
+  if (typeof payload !== 'object' || payload === null) {
+    return { code: null, message: null };
+  }
+  const error = (payload as { error?: unknown }).error;
+  if (typeof error !== 'object' || error === null) {
+    return { code: null, message: null };
+  }
+  const record = error as { code?: unknown; message?: unknown };
+  return {
+    code: typeof record.code === 'string' ? record.code : null,
+    message: typeof record.message === 'string' ? record.message : null,
+  };
+}
+
+export function errorFromEnvelope(
+  payload: unknown,
+  status: number,
+): ConsoleApiError {
+  const { code, message } = extractErrorEnvelope(payload);
+  const resolvedCode = code ?? 'internal_error';
+  return new ConsoleApiError(
+    resolvedCode,
+    messageForErrorCode(code, message),
+    status,
+    message,
+  );
+}
+
+export function networkError(): ConsoleApiError {
+  return new ConsoleApiError(
+    'network_error',
+    messageForErrorCode('network_error'),
+    0,
+  );
+}
+
+export function isAbortError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'AbortError') return true;
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+export function isSessionNotFoundError(error: unknown): boolean {
+  return error instanceof ConsoleApiError && error.code === 'session_not_found';
+}
+
+export function describeConsoleError(error: unknown): string {
+  if (error instanceof ConsoleApiError && error.message.trim() !== '') {
+    return error.message;
+  }
+  return UNKNOWN_ERROR_MESSAGE;
+}
+
+export function messageForWsError(frame: {
+  code: string;
+  message: string;
+}): string {
+  const serverMessage = frame.message?.trim();
+  if (serverMessage) return serverMessage;
+  return messageForErrorCode(frame.code);
+}

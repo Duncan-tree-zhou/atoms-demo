@@ -1,0 +1,135 @@
+import { env } from '@/shared/config/env';
+import {
+  ConsoleApiError,
+  errorFromEnvelope,
+  isAbortError,
+  messageForErrorCode,
+  networkError,
+} from './errors';
+import { isMessage, isSession } from './frames';
+import type { Message, Session } from './types';
+import { buildApiUrl } from './urls';
+
+export interface ConsoleApi {
+  listSessions: (signal?: AbortSignal) => Promise<Session[]>;
+  createSession: (signal?: AbortSignal) => Promise<Session>;
+  getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
+  getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
+  publishSession: (id: string, signal?: AbortSignal) => Promise<Session>;
+}
+
+const defaultFetch: typeof fetch = (input, init) =>
+  globalThis.fetch(input, init);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function malformedResponseError(): ConsoleApiError {
+  return new ConsoleApiError(
+    'internal_error',
+    messageForErrorCode('internal_error'),
+    200,
+  );
+}
+
+export function createConsoleApi(
+  apiBase: string = env.API_URL,
+  fetchImpl: typeof fetch = defaultFetch,
+): ConsoleApi {
+  const url = (path: string) => buildApiUrl(apiBase, path);
+
+  async function request(
+    path: string,
+    init: RequestInit = {},
+  ): Promise<unknown> {
+    let response: Response;
+    try {
+      response = await fetchImpl(url(path), {
+        ...init,
+        headers: {
+          Accept: 'application/json',
+          ...(init.body === undefined
+            ? {}
+            : { 'Content-Type': 'application/json' }),
+          ...(init.headers ?? {}),
+        },
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw networkError();
+    }
+
+    const text = await response.text();
+    let payload: unknown = null;
+    if (text !== '') {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+    }
+
+    if (!response.ok) {
+      throw errorFromEnvelope(payload, response.status);
+    }
+    if (text !== '' && payload === null) {
+      throw malformedResponseError();
+    }
+    return payload;
+  }
+
+  return {
+    async listSessions(signal) {
+      const payload = await request('/sessions', { signal });
+      if (!isRecord(payload) || !Array.isArray(payload.sessions)) {
+        throw malformedResponseError();
+      }
+      const sessions = payload.sessions;
+      if (!sessions.every(isSession)) throw malformedResponseError();
+      return sessions;
+    },
+
+    async createSession(signal) {
+      const payload = await request('/sessions', {
+        method: 'POST',
+        body: '{}',
+        signal,
+      });
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
+    },
+
+    async getSession(id, signal) {
+      const payload = await request(`/sessions/${encodeURIComponent(id)}`, {
+        signal,
+      });
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
+    },
+
+    async getMessages(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/messages`,
+        { signal },
+      );
+      if (!isRecord(payload) || !Array.isArray(payload.messages)) {
+        throw malformedResponseError();
+      }
+      const messages = payload.messages;
+      if (!messages.every(isMessage)) throw malformedResponseError();
+      return messages;
+    },
+
+    async publishSession(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/publish`,
+        { method: 'POST', signal },
+      );
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
+    },
+  };
+}
+
+export const consoleApi = createConsoleApi();

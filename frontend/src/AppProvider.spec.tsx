@@ -1,16 +1,10 @@
 import { render, screen } from '@testing-library/react';
 import { createMemoryRouter } from 'react-router';
-import { captureError } from '@/shared/helpers/error-tracking.service';
+import { ErrorFallback } from '@/UI/Elements/ErrorFallback';
 import { AppProvider } from './AppProvider';
-
-vi.mock('@/shared/helpers/error-tracking.service');
 
 function Page() {
   return <p>Page</p>;
-}
-
-function RouteError() {
-  return <p>Route failed</p>;
 }
 
 function CrashingPage(): never {
@@ -18,34 +12,28 @@ function CrashingPage(): never {
 }
 
 describe('AppProvider', () => {
-  test('Should report a loader error', async () => {
-    const error = new Error('Loader failed');
+  test('Should render the configured route', () => {
+    const router = createMemoryRouter([
+      { path: '/', Component: Page },
+      { path: '/missing', Component: Page },
+    ]);
+    render(<AppProvider router={router} />);
+    expect(screen.getByText('Page')).toBeInTheDocument();
+  });
+
+  test('Should show the error fallback when a route crashes', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     const router = createMemoryRouter([
       {
         path: '/',
-        loader: () => {
-          throw error;
-        },
-        Component: Page,
-        HydrateFallback: () => null,
-        ErrorBoundary: RouteError,
+        Component: CrashingPage,
+        ErrorBoundary: ErrorFallback,
       },
     ]);
     render(<AppProvider router={router} />);
-
-    expect(await screen.findByText('Route failed')).toBeInTheDocument();
-    expect(captureError).toHaveBeenCalledExactlyOnceWith(error, 'Route error');
-  });
-
-  test('Should leave render errors to the React root callbacks', async () => {
-    // React logs the error that the boundary caught
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const router = createMemoryRouter([
-      { path: '/', Component: CrashingPage, ErrorBoundary: RouteError },
-    ]);
-    render(<AppProvider router={router} />);
-
-    expect(await screen.findByText('Route failed')).toBeInTheDocument();
-    expect(captureError).not.toHaveBeenCalled();
+    expect(await screen.findByRole('alert')).toMatchTextContent(
+      /something went wrong/i,
+    );
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
   });
 });

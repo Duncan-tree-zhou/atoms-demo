@@ -9,8 +9,15 @@ export function failUnhandledFrame({
 }) {
   const request =
     frame instanceof HttpNetworkFrame ? frame.data.request : undefined;
-  if (request && new URL(request.url).origin === globalThis.location?.origin) {
-    return;
+  if (request) {
+    const url = new URL(request.url);
+    // Let the app shell, dev-server modules and MSW worker pass quietly
+    if (
+      url.origin === globalThis.location?.origin &&
+      !url.pathname.startsWith('/api/')
+    ) {
+      return;
+    }
   }
   const description = request
     ? `${request.method} ${request.url}`
