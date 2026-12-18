@@ -1097,3 +1097,140 @@ async def test_worker_dist_size_cap_rejects_large_output(
     )
     assert not service.staging_path(session_id).exists()
     assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+
+
+async def test_worker_restore_absent_publish_json_removes_file(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Finalize snapshots an absent publish.json; restore removes the new file."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    publish_path = workspace / "publish.json"
+    publish_path.unlink()
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    metadata = _metadata(session_id)
+
+    finalized = await supervisor.finalize(str(session_id), metadata)
+    assert finalized["outcome"] == "ok"
+    assert publish_path.is_file()
+    backup_path = (
+        service.staging_root()
+        / publish_module.PUBLISH_BACKUP_DIRNAME
+        / f"{session_id}.json"
+    )
+    backup_data = json.loads(backup_path.read_text(encoding="utf-8"))
+    assert backup_data["previous_existed"] is False
+    assert backup_data["previous_b64"] is None
+
+    restored = await supervisor.restore(str(session_id), metadata)
+    assert restored["outcome"] == "ok"
+    assert restored["restored"] is True
+    assert not publish_path.exists()
+    assert not backup_path.exists()
+    second = await supervisor.restore(str(session_id), metadata)
+    assert second["outcome"] == "ok"
+    assert second["restored"] is False
+    assert not publish_path.exists()
+
+
+async def test_root_branch_restore_chmods_before_chown_without_fowner(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root-branch restore reclaim/handoff ordering works without CAP_FOWNER."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    model = _CapabilityModel()
+    model.patch(monkeypatch)
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    context = prepare_session_isolation(service, str(session_id))
+    assert context.is_root_uid_isolation
+    assert context.uid is not None
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    metadata = _metadata(session_id)
+
+    finalized = await supervisor.finalize(str(session_id), metadata)
+    assert finalized["outcome"] == "ok"
+    assert model.owner(workspace) == context.uid
+    events_before = len(model.events)
+    restored = await supervisor.restore(str(session_id), metadata)
+    assert restored["outcome"] == "ok"
+    assert restored["restored"] is True
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+    assert model.owner(workspace) == context.uid
+    restore_events = model.events[events_before:]
+    chmod_indices = [
+        index
+        for index, event in enumerate(restore_events)
+        if event[0] == "chmod" and event[1] == str(workspace)
+    ]
+    root_chown_indices = [
+        index
+        for index, event in enumerate(restore_events)
+        if event[0] == "chown"
+        and event[1] == str(workspace)
+        and event[2] == context.uid
+    ]
+    assert chmod_indices
+    assert root_chown_indices
+    assert chmod_indices[0] < root_chown_indices[-1]
+
+
+async def test_worker_finalize_and_restore_are_serialized(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A concurrent restore waits for the in-flight finalize metadata lock."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    supervisor = PublishSupervisor(service, build_script=SUCCESS_SCRIPT)
+    metadata = _metadata(session_id)
+    entered = threading.Event()
+    release = threading.Event()
+    original_finalize_sync = supervisor._finalize_sync  # noqa: SLF001
+
+    def _gated_finalize_sync(
+        parsed: uuid.UUID,
+        target_workspace: Path,
+        validated: PublishMetadata,
+    ) -> None:
+        entered.set()
+        release.wait(5.0)
+        original_finalize_sync(parsed, target_workspace, validated)
+
+    monkeypatch.setattr(
+        supervisor,
+        "_finalize_sync",
+        _gated_finalize_sync,
+    )
+    finalize_task = asyncio.create_task(
+        supervisor.finalize(str(session_id), metadata),
+    )
+    for _ in range(300):
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered.is_set()
+    restore_task = asyncio.create_task(
+        supervisor.restore(str(session_id), metadata),
+    )
+    await asyncio.sleep(0.05)
+    assert not restore_task.done()
+    release.set()
+    finalized, restored = await asyncio.gather(finalize_task, restore_task)
+    assert finalized["outcome"] == "ok"
+    assert restored["outcome"] == "ok"
+    assert restored["restored"] is True
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw

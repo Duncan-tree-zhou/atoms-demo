@@ -85,6 +85,12 @@ class FakePublishClient:
             str, tuple[asyncio.AbstractEventLoop, asyncio.Event]
         ] = {}
         self._publish_backups: dict[str, tuple[dict[str, str], str | None]] = {}
+        self._restore_blocked: set[str] = set()
+        self._restore_started: dict[str, threading.Event] = {}
+        self._restore_release: dict[
+            str, tuple[asyncio.AbstractEventLoop, asyncio.Event]
+        ] = {}
+        self._restore_outcomes: list[PublishBuildOutcome] = []
 
     def set_block(self, session_id: str) -> None:
         """Block the next build for a session until released."""
@@ -149,6 +155,34 @@ class FakePublishClient:
         if not loop.is_closed():
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(event.set)
+
+    def set_restore_block(self, session_id: str) -> None:
+        """Block the next restore call until released."""
+        with self._lock:
+            self._restore_blocked.add(session_id)
+            self._restore_started.setdefault(session_id, threading.Event())
+
+    def wait_restore_started(self, session_id: str, timeout: float = 5.0) -> bool:
+        """Wait until a restore call has entered the fake worker."""
+        with self._lock:
+            event = self._restore_started.setdefault(session_id, threading.Event())
+        return event.wait(timeout)
+
+    def release_restore(self, session_id: str) -> None:
+        """Release a gated fake restore call."""
+        with self._lock:
+            entry = self._restore_release.get(session_id)
+        if entry is None:
+            return
+        loop, event = entry
+        if not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+
+    def queue_restore_outcomes(self, *outcomes: PublishBuildOutcome) -> None:
+        """Queue restore results returned before the default success behavior."""
+        with self._lock:
+            self._restore_outcomes.extend(outcomes)
 
     def omit_staging(self, session_id: str) -> None:
         """Do not create staging output on the next successful build."""
@@ -259,6 +293,25 @@ class FakePublishClient:
         session_id = metadata.session_id
         with self._lock:
             self.restore_calls.append(metadata)
+            outcome = (
+                self._restore_outcomes.pop(0)
+                if self._restore_outcomes
+                else PublishBuildOutcome(succeeded=True)
+            )
+            blocked = session_id in self._restore_blocked
+        if outcome.succeeded and blocked:
+            loop = asyncio.get_running_loop()
+            event = asyncio.Event()
+            with self._lock:
+                self._restore_release[session_id] = (loop, event)
+                self._restore_started.setdefault(session_id, threading.Event()).set()
+            await event.wait()
+            with self._lock:
+                self._restore_blocked.discard(session_id)
+                self._restore_release.pop(session_id, None)
+        if not outcome.succeeded:
+            return outcome
+        with self._lock:
             backup = self._publish_backups.get(session_id)
         fields = {
             "published_url": metadata.published_url,
@@ -1431,6 +1484,209 @@ def test_publish_cancel_during_finalize_reconciles_publish_json(
     assert not [
         entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
     ]
+
+
+def test_publish_cancel_during_restore_completes_publish_json_restore(
+    isolated_data_dir: Path,
+) -> None:
+    """Shutdown cancellation during restore still completes publish.json restore."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        published_root = isolated_data_dir / "published"
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        fake.set_restore_block(sid)
+        _start_publish(client, sid)
+        assert fake.wait_restore_started(sid, timeout=5.0)
+        advanced_raw, _ = _read_publish_json(workspace)
+        assert advanced_raw != old_raw_publish
+        timer = threading.Timer(0.2, fake.release_restore, args=(sid,))
+        timer.daemon = True
+        timer.start()
+        # Exiting TestClient triggers lifespan shutdown cancellation while the
+        # restore call is still in flight; the timer releases the gated restore.
+
+    timer.join()
+    row = get_session_row(sid)
+    assert row["status"] == "failed"
+    assert row["last_error"]
+    assert "server shutdown" in row["last_error"]
+    assert row["published_url"] == first["published_url"]
+    assert row["published_at"] == _parse_ts(first["published_at"])
+    assert (published / "index.html").read_text(encoding="utf-8") == old_index
+    raw_publish, _ = _read_publish_json(workspace)
+    assert raw_publish == old_raw_publish
+    assert len(fake.restore_calls) == 1
+    assert fake.restore_calls[0].session_id == sid
+    assert sid in fake.cancel_calls
+    assert not (isolated_data_dir / "staging" / sid).exists()
+    assert not [
+        entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
+    ]
+
+
+def test_publish_cancel_during_failure_persist_restores_previous_publication(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown cancellation during post-finalize failure DB write rolls back."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        published_root = isolated_data_dir / "published"
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        coordinator = app.state.publish_coordinator
+        entered = threading.Event()
+
+        async def _gated_persist_failure(*_args: Any, **_kwargs: Any) -> Any:
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_failure",
+            _gated_persist_failure,
+        )
+        _start_publish(client, sid)
+        assert poll_until(entered.is_set, bool, timeout=5.0)
+        mid = get_session(client, sid)
+        assert mid["status"] == "idle"
+        assert mid["published_at"] != first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+
+    row = get_session_row(sid)
+    assert row["status"] == "failed"
+    assert row["last_error"]
+    assert "server shutdown" in row["last_error"]
+    assert row["published_url"] == first["published_url"]
+    assert row["published_at"] == _parse_ts(first["published_at"])
+    assert (published / "index.html").read_text(encoding="utf-8") == old_index
+    raw_publish, _ = _read_publish_json(workspace)
+    assert raw_publish == old_raw_publish
+    assert len(fake.restore_calls) == 1
+    assert sid in fake.cancel_calls
+    assert not (isolated_data_dir / "staging" / sid).exists()
+    assert not [
+        entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
+    ]
+
+
+def test_publish_restore_retries_then_recovers(
+    isolated_data_dir: Path,
+) -> None:
+    """Restore timeout/failure retries boundedly before succeeding."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        failure = PublishBuildOutcome(
+            succeeded=False,
+            code="restore_timeout",
+            message="Publish failed: the publish metadata restore timed out.",
+        )
+        fake.queue_restore_outcomes(failure, failure)
+        _start_publish(client, sid)
+        failed = _wait_idle(client, sid, status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: the publish metadata update timed out."
+        )
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert len(fake.restore_calls) == 3
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+
+
+def test_publish_restore_double_failure_residual_is_honest(
+    isolated_data_dir: Path,
+) -> None:
+    """If restore itself keeps failing, publish.json can stay ahead (documented)."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, old_publish = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        failure = PublishBuildOutcome(
+            succeeded=False,
+            code="restore_timeout",
+            message="Publish failed: the publish metadata restore timed out.",
+        )
+        fake.queue_restore_outcomes(failure, failure, failure)
+        _start_publish(client, sid)
+        failed = _wait_idle(client, sid, status="failed")
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert len(fake.restore_calls) == 3
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, publish_meta = _read_publish_json(workspace)
+        assert raw_publish != old_raw_publish
+        failed_attempt = fake.build_calls[-1]
+        assert publish_meta["published_at"] == failed_attempt.published_at
+        assert publish_meta["version"] == failed_attempt.version
+        assert old_publish["published_at"] == first["published_at"]
+
+        fake.set_finalize_outcome(sid, PublishBuildOutcome(succeeded=True))
+        _start_publish(client, sid)
+        recovered = _wait_idle(client, sid)
+        assert recovered["status"] == "idle"
+        _raw_new, new_publish = _read_publish_json(workspace)
+        assert new_publish["published_at"] == recovered["published_at"]
 
 
 def test_publish_failure_db_outage_retries_then_reconciles(

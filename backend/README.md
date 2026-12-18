@@ -102,14 +102,17 @@ The internal API is intentionally not part of the public frontend contract.
       `{"outcome":"ok","session_id":"...","published_url":"...","published_at":"...","version":"..."}`
       or structured `{"outcome":"failed","code":"metadata_error","message":"..."}`
       (including workspace reclaim/snapshot errors instead of a FastAPI `500`);
-      the previous `publish.json` remains on failure.
+      the previous `publish.json` remains on failure. Finalize and restore
+      metadata operations are serialized by a worker metadata lock.
     - `POST /internal/worker/publish/{session_id}/restore` with the same JSON
       metadata `{"published_url":"...","published_at":"...","version":"..."}`.
       Called by the API only to reconcile an ambiguous finalize outcome
-      (timeout/transport failure/cancel/structured failure): if the snapshot
-      matches the supplied metadata, the supervisor atomically restores the
-      previous `publish.json` bytes (or removes it if it did not exist) and
-      removes the snapshot; returns `200`
+      (timeout/transport failure/cancel/structured failure), with bounded
+      retries (`3` attempts, `50 ms` backoff) and an uninterruptible shield on
+      cancellation before rollback: if the snapshot matches the supplied
+      metadata, the supervisor atomically restores the previous `publish.json`
+      bytes (or removes it if it did not exist) and removes the snapshot;
+      returns `200`
       `{"outcome":"ok","session_id":"...","restored":true|false,"published_url":"...","published_at":"...","version":"..."}`
       (`restored:false` when no matching snapshot was recorded). Mismatched
       snapshots return `{"outcome":"failed","code":"metadata_error",...}`.
@@ -247,12 +250,27 @@ The internal API is intentionally not part of the public frontend contract.
      the worker restores the previous `publish.json` bytes (or confirms no
      snapshot exists), so `published/<id>/`, `publish.json`, DB publication
      fields, and broadcasts all remain consistent with the previous successful
-     publication. A successful finalize commits the new publication
-     consistently. Cancellation during the post-swap
-     `_persist_success`/finalize window also rolls back the swap, restores DB
-     publication fields, and reconciles `publish.json` before re-raising; only
-     after finalize success is the swap backup removed and the publish
-     committed.
+     publication. Restore runs in a shielded task (waited to completion before
+     rollback), retries boundedly (`3` attempts, `50 ms` backoff), and never
+     swallows `CancelledError`; shutdown cancellation during restore finishes
+     `publish.json` reconciliation before DB/published rollback and re-raises.
+     A successful finalize commits the new publication consistently.
+     Cancellation during the post-swap `_persist_success`/finalize window also
+     rolls back the swap, restores DB publication fields, and reconciles
+     `publish.json` before re-raising; cancellation during failure persistence
+     after a failed finalize uses a shielded restore of the previous
+     publication fields / `publishing` status so shutdown reconciliation cannot
+     leave the row `idle` with a failed attempt's `published_at`. Only after
+     finalize success is the swap backup removed and the publish committed.
+     **Double-failure residual:** if the worker is unreachable such that
+     restore itself fails after all retries (e.g. finalize timeout followed by
+     worker outage), the API still rolls back `published/<id>/` and DB fields
+     and marks `failed`, logs the restore failure, and `publish.json` can remain
+     one publication ahead until the next finalize/publish overwrites it (and
+     re-baselines the snapshot). Worker finalize/restore share a metadata lock;
+     a stale snapshot left by an unreconciled failure can otherwise be reused
+     as "previous" on the next ambiguous finalize until a successful publish
+     re-baselines it.
 - **`publish.json` authority:** the workspace is `0700` owned by the per-session
   uid, so the backend API never writes inside it. The worker supervisor writes
   `publish.json` using API-supplied metadata; `published_at` is identical across
@@ -301,9 +319,12 @@ The internal API is intentionally not part of the public frontend contract.
   rule above). **Residual crash window:** an abrupt API/worker process kill
   after the DB success commit but before finalize/restore completes can still
   leave `publish.json` or the snapshot backup momentarily out of sync; normal
-  failures/timeouts/cancellations are fully reconciled, and the next publish
-  overwrites any stale backup. This is documented honestly rather than
-  claimed as crash-proof.
+  failures/timeouts/cancellations are reconciled (including cancellation
+  during restore and failure persistence), while the double-failure case where
+  restore itself cannot reach the worker after all retries leaves
+  `publish.json` ahead until the next finalize/publish. The next publish
+  overwrites any stale backup and re-baselines metadata. This is documented
+  honestly rather than claimed as crash-proof.
 - **URL/static serving:** `ATOMS_BACKEND_PUBLIC_ORIGIN` defaults to
   `https://atoms.treezh.com` and trailing slashes are stripped. Published sites
   are static snapshots under `published/<id>/` served at `/p/<id>/` without SPA
@@ -606,8 +627,12 @@ cancellation during swap/DB persist/finalize with publish.json restore,
 ambiguous finalize timeout/transport reconciliation, worker finalize
 snapshot/idempotency/restore + structured `metadata_error`, worker cancel
 racing reclaim/staging, off-loop staging responsiveness, dist size cap,
-simultaneous publish/turn admission races, and bounded failure-persistence
-retries.
+simultaneous publish/turn admission races, bounded failure-persistence
+retries, shutdown cancellation during metadata restore and during post-failed-
+finalize failure persistence, bounded restore retries + honest double-failure
+residual, absent-`publish.json` restore, root-branch restore capability
+ordering, and serialized concurrent worker finalize/restore metadata
+operations.
 
 ## Migrations
 
