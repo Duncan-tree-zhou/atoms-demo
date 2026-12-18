@@ -1377,8 +1377,9 @@ def test_publish_cancel_during_persist_restores_previous_snapshot(
         entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
     ]
     assert not (isolated_data_dir / "staging" / sid).exists()
-    assert len(fake.finalize_calls) == 1
-    assert fake.restore_calls == []
+    assert len(fake.finalize_calls) == 2
+    assert len(fake.restore_calls) == 1
+    assert fake.restore_calls[0].session_id == sid
     assert sid in fake.cancel_calls
 
 
@@ -1488,6 +1489,7 @@ def test_publish_cancel_during_finalize_reconciles_publish_json(
 
 def test_publish_cancel_during_restore_completes_publish_json_restore(
     isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
 ) -> None:
     """Shutdown cancellation during restore still completes publish.json restore."""
     app, fake = _make_publish_app()
@@ -1510,17 +1512,37 @@ def test_publish_cancel_during_restore_completes_publish_json_restore(
             ),
         )
         fake.set_restore_block(sid)
+        coordinator = app.state.publish_coordinator
+        wait_called = threading.Event()
+        original_wait = coordinator._wait_task_after_cancel  # noqa: SLF001
+
+        async def _marked_wait(task: Any) -> None:
+            wait_called.set()
+            await original_wait(task)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_wait_task_after_cancel",
+            _marked_wait,
+        )
         _start_publish(client, sid)
         assert fake.wait_restore_started(sid, timeout=5.0)
         advanced_raw, _ = _read_publish_json(workspace)
         assert advanced_raw != old_raw_publish
-        timer = threading.Timer(0.2, fake.release_restore, args=(sid,))
-        timer.daemon = True
-        timer.start()
-        # Exiting TestClient triggers lifespan shutdown cancellation while the
-        # restore call is still in flight; the timer releases the gated restore.
 
-    timer.join()
+        def _release_after_cancel() -> None:
+            assert wait_called.wait(timeout=5.0)
+            fake.release_restore(sid)
+
+        release_thread = threading.Thread(target=_release_after_cancel, daemon=True)
+        release_thread.start()
+        # Exiting TestClient triggers lifespan shutdown cancellation while the
+        # restore call is still in flight; the helper thread releases restore
+        # only after the cancellation/shield wait path is observed.
+
+    release_thread.join(timeout=5.0)
+    assert not release_thread.is_alive()
+    assert wait_called.is_set()
     row = get_session_row(sid)
     assert row["status"] == "failed"
     assert row["last_error"]
@@ -1578,8 +1600,9 @@ def test_publish_cancel_during_failure_persist_restores_previous_publication(
         _start_publish(client, sid)
         assert poll_until(entered.is_set, bool, timeout=5.0)
         mid = get_session(client, sid)
-        assert mid["status"] == "idle"
-        assert mid["published_at"] != first["published_at"]
+        assert mid["status"] == "publishing"
+        assert mid["published_url"] == first["published_url"]
+        assert mid["published_at"] == first["published_at"]
         assert (published / "index.html").read_text(encoding="utf-8") == old_index
 
     row = get_session_row(sid)
@@ -1687,6 +1710,325 @@ def test_publish_restore_double_failure_residual_is_honest(
         assert recovered["status"] == "idle"
         _raw_new, new_publish = _read_publish_json(workspace)
         assert new_publish["published_at"] == recovered["published_at"]
+
+
+def test_publish_keeps_session_publishing_until_finalize_succeeds(
+    isolated_data_dir: Path,
+) -> None:
+    """DB never exposes idle/new publication fields before finalize succeeds."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        fake.set_finalize_block(sid)
+        _start_publish(client, sid)
+        assert fake.wait_finalize_started(sid, timeout=5.0)
+        mid = get_session(client, sid)
+        assert mid["status"] == "publishing"
+        assert mid["published_url"] == first["published_url"]
+        assert mid["published_at"] == first["published_at"]
+        assert mid["last_error"] is None
+        mid_row = get_session_row(sid)
+        assert mid_row["status"] == "publishing"
+        assert mid_row["published_url"] == first["published_url"]
+        assert mid_row["published_at"] == _parse_ts(first["published_at"])
+        assert mid_row["last_error"] is None
+        fake.release_finalize(sid)
+        final = _wait_idle(client, sid)
+        assert final["status"] == "idle"
+        assert final["last_error"] is None
+        assert final["published_at"] != first["published_at"]
+        assert final["published_url"] == first["published_url"]
+        _raw, meta = _read_publish_json(workspace)
+        assert meta["published_at"] == final["published_at"]
+
+
+def test_publish_failed_finalize_db_outage_remains_reconcilable(  # noqa: PLR0915
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """DB outage during failure persistence leaves publishing + previous fields."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        published_root = isolated_data_dir / "published"
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        coordinator = app.state.publish_coordinator
+        attempts = {"count": 0}
+
+        async def _always_fail(*_args: Any, **_kwargs: Any) -> Any:
+            attempts["count"] += 1
+            raise RuntimeError("simulated prolonged DB outage")
+
+        monkeypatch.setattr(coordinator, "_persist_failure", _always_fail)
+        stack, sockets = _open_sockets(client, [sid])
+        try:
+            ws = sockets[0]
+            _start_publish(client, sid)
+            start = recv_until(ws, lambda frame: frame.get("type") == "session")
+            assert [frame["type"] for frame in start] == ["status", "session"]
+            failure = recv_until(
+                ws,
+                lambda frame: (
+                    frame.get("type") == "status" and frame.get("status") == "failed"
+                ),
+            )
+            assert failure == [
+                {
+                    "type": "status",
+                    "session_id": sid,
+                    "status": "failed",
+                },
+            ]
+            assert attempts["count"] == 3
+            mid = get_session(client, sid)
+            assert mid["status"] == "publishing"
+            assert mid["published_url"] == first["published_url"]
+            assert mid["published_at"] == first["published_at"]
+            assert mid["last_error"] is None
+            assert (published / "index.html").read_text(
+                encoding="utf-8",
+            ) == old_index
+            raw_publish, _ = _read_publish_json(workspace)
+            assert raw_publish == old_raw_publish
+            assert not (isolated_data_dir / "staging" / sid).exists()
+            assert not [
+                entry.name
+                for entry in published_root.iterdir()
+                if entry.name.startswith(".")
+            ]
+        finally:
+            stack.close()
+
+    row = get_session_row(sid)
+    assert row["status"] == "failed"
+    assert row["last_error"]
+    assert "server shutdown" in row["last_error"]
+    assert row["published_url"] == first["published_url"]
+    assert row["published_at"] == _parse_ts(first["published_at"])
+    assert (published / "index.html").read_text(encoding="utf-8") == old_index
+    raw_publish, _ = _read_publish_json(workspace)
+    assert raw_publish == old_raw_publish
+
+    restarted_app, _restarted_fake = _make_publish_client_app()
+    with TestClient(restarted_app) as restarted:
+        stored = get_session(restarted, sid)
+        assert stored["status"] == "failed"
+        assert stored["published_url"] == first["published_url"]
+        assert stored["published_at"] == first["published_at"]
+
+
+def test_publish_failure_persist_exception_backstop_retains_previous_fields(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A non-cancellation failure-persistence error falls back with old fields."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        published_root = isolated_data_dir / "published"
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        coordinator = app.state.publish_coordinator
+        original_retry = coordinator._persist_failure_with_retry  # noqa: SLF001
+        calls = {"count": 0}
+
+        async def _flaky_retry(*args: Any, **kwargs: Any) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("simulated failure persistence exception")
+            return await original_retry(*args, **kwargs)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_failure_with_retry",
+            _flaky_retry,
+        )
+        stack, sockets = _open_sockets(client, [sid])
+        try:
+            ws = sockets[0]
+            _start_publish(client, sid)
+            start = recv_until(ws, lambda frame: frame.get("type") == "session")
+            assert [frame["type"] for frame in start] == ["status", "session"]
+            failure = recv_status(ws, "failed")
+            assert [frame["type"] for frame in failure] == ["session", "status"]
+            session_frame = failure[0]["session"]
+            assert session_frame["status"] == "failed"
+            assert session_frame["last_error"] == (
+                "Publish failed: an unexpected error occurred."
+            )
+            assert session_frame["published_url"] == first["published_url"]
+            assert session_frame["published_at"] == first["published_at"]
+            assert failure[1] == {
+                "type": "status",
+                "session_id": sid,
+                "status": "failed",
+            }
+            assert calls["count"] == 2
+        finally:
+            stack.close()
+        stored = get_session(client, sid)
+        assert stored["status"] == "failed"
+        assert stored["last_error"] == ("Publish failed: an unexpected error occurred.")
+        assert stored["published_url"] == first["published_url"]
+        assert stored["published_at"] == first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert not (isolated_data_dir / "staging" / sid).exists()
+        assert not [
+            entry.name
+            for entry in published_root.iterdir()
+            if entry.name.startswith(".")
+        ]
+
+
+def test_publish_failure_cleanup_exception_still_persists_and_broadcasts(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A cleanup exception during failure handling does not skip failed persist."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        coordinator = app.state.publish_coordinator
+        original_cleanup = coordinator._cleanup_staging_async  # noqa: SLF001
+        calls = {"count": 0}
+
+        async def _flaky_cleanup(session_id: str) -> None:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("simulated cleanup exception")
+            await original_cleanup(session_id)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_cleanup_staging_async",
+            _flaky_cleanup,
+        )
+        stack, sockets = _open_sockets(client, [sid])
+        try:
+            ws = sockets[0]
+            _start_publish(client, sid)
+            start = recv_until(ws, lambda frame: frame.get("type") == "session")
+            assert [frame["type"] for frame in start] == ["status", "session"]
+            failure = recv_status(ws, "failed")
+            assert [frame["type"] for frame in failure] == ["session", "status"]
+            session_frame = failure[0]["session"]
+            assert session_frame["status"] == "failed"
+            assert session_frame["last_error"] == (
+                "Publish failed: the publish metadata update timed out."
+            )
+            assert session_frame["published_url"] == first["published_url"]
+            assert session_frame["published_at"] == first["published_at"]
+            assert calls["count"] == 1
+        finally:
+            stack.close()
+        stored = get_session(client, sid)
+        assert stored["status"] == "failed"
+        assert stored["published_url"] == first["published_url"]
+        assert stored["published_at"] == first["published_at"]
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+
+
+def test_publish_restore_cancel_wait_timeout_documented_residual(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bounded cancel wait can time out on an unresponsive restore (residual)."""
+    app, fake = _make_publish_app()
+    monkeypatch.setattr(
+        "atoms_backend.services.publish.RESTORE_CANCEL_WAIT_SECONDS",
+        0.1,
+    )
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        published_root = isolated_data_dir / "published"
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        fake.set_restore_block(sid)
+        with caplog.at_level("ERROR", logger="atoms_backend.services.publish"):
+            _start_publish(client, sid)
+            assert fake.wait_restore_started(sid, timeout=5.0)
+
+    row = get_session_row(sid)
+    assert row["status"] == "failed"
+    assert row["last_error"]
+    assert "server shutdown" in row["last_error"]
+    assert row["published_url"] == first["published_url"]
+    assert row["published_at"] == _parse_ts(first["published_at"])
+    assert (published / "index.html").read_text(encoding="utf-8") == old_index
+    raw_publish, publish_meta = _read_publish_json(workspace)
+    assert raw_publish != old_raw_publish
+    failed_attempt = fake.build_calls[-1]
+    assert publish_meta["published_at"] == failed_attempt.published_at
+    assert len(fake.restore_calls) == 1
+    assert not (isolated_data_dir / "staging" / sid).exists()
+    assert not [
+        entry.name for entry in published_root.iterdir() if entry.name.startswith(".")
+    ]
+    assert "Timed out waiting for publish metadata restore after cancel" in caplog.text
 
 
 def test_publish_failure_db_outage_retries_then_reconciles(
