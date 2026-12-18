@@ -15,12 +15,18 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
-import type { Session, SessionStatus } from '../types';
+import type { DeleteProgress, Session, SessionStatus } from '../types';
 import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
 import { ChatMessage, StreamingMessage, TypingIndicator } from './ChatMessage';
 import { Composer } from './Composer';
-import { CloseIcon, RetryIcon, SparkleIcon, UploadIcon } from './Icons';
+import {
+  CloseIcon,
+  RetryIcon,
+  SparkleIcon,
+  TrashIcon,
+  UploadIcon,
+} from './Icons';
 import { PublishPanel } from './PublishPanel';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
 
@@ -28,6 +34,7 @@ type ChatViewProps = {
   sessionId: string;
   titleFallback?: string;
   creating?: boolean;
+  deletionResetToken?: number;
   onSessionSnapshot: (session: Session) => void;
   onStatus: (sessionId: string, status: SessionStatus) => void;
   onPublished: (
@@ -35,11 +42,17 @@ type ChatViewProps = {
     publishedUrl: string,
     publishedAt: string,
   ) => void;
+  onDeleteProgress?: (
+    sessionId: string,
+    progress: DeleteProgress | null,
+  ) => void;
+  onSessionDeleted?: (sessionId: string) => void;
+  onDeleteSession: (session: Session) => void;
   onNewSession?: () => void;
 };
 
 const statusBannerConfig: Record<
-  Exclude<SessionStatus, 'failed'>,
+  Exclude<SessionStatus, 'failed' | 'delete_failed'>,
   { text: string; className: string; dotClass: string }
 > = {
   idle: {
@@ -61,6 +74,16 @@ const statusBannerConfig: Record<
     text: 'Publishing — building and uploading your site.',
     className: 'border-primary/20 bg-primary/5 text-foreground',
     dotClass: 'bg-primary',
+  },
+  deleting: {
+    text: 'Deleting — taking the site offline and cleaning up files.',
+    className: 'border-warning/30 bg-warning/10 text-foreground',
+    dotClass: 'bg-warning',
+  },
+  delete_ready: {
+    text: 'Cleanup complete — ready for final deletion.',
+    className: 'border-success/30 bg-success/5 text-foreground',
+    dotClass: 'bg-success',
   },
 };
 
@@ -104,9 +127,13 @@ export function ChatView({
   sessionId,
   titleFallback,
   creating = false,
+  deletionResetToken = 0,
   onSessionSnapshot,
   onStatus,
   onPublished,
+  onDeleteProgress,
+  onSessionDeleted,
+  onDeleteSession,
   onNewSession,
 }: ChatViewProps) {
   const {
@@ -125,7 +152,10 @@ export function ChatView({
     toggleActivityPanel,
     toggleActivityItem,
   } = useSessionChat({
+    deletionResetToken,
+    onDeleteProgress,
     onPublished,
+    onSessionDeleted,
     onSessionSnapshot,
     onStatus,
     sessionId,
@@ -156,6 +186,8 @@ export function ChatView({
     if (!element) return;
     element.scrollTop = element.scrollHeight;
   }, [messageCount, status, streamingText, activityScrollKey]);
+
+  if (state.sessionDeleted) return null;
 
   if (state.loading && !session) {
     return <LoadingChat titleFallback={titleFallback} />;
@@ -244,6 +276,14 @@ export function ChatView({
     composerHint = 'Disconnected from the session.';
   } else if (currentStatus === 'publishing') {
     composerHint = 'Wait for publishing to finish.';
+  } else if (currentStatus === 'deleting') {
+    composerHint = 'Deletion cleanup is in progress.';
+  } else if (currentStatus === 'delete_ready') {
+    composerHint =
+      'Cleanup complete — confirm final deletion to remove this session.';
+  } else if (currentStatus === 'delete_failed') {
+    composerHint =
+      'Deletion cleanup failed. Retry cleanup from the delete dialog.';
   } else if (isTurnActive) {
     composerHint = 'Cancel the active turn to send another message.';
   } else if (state.pendingSend) {
@@ -257,7 +297,7 @@ export function ChatView({
           <h1 className="truncate text-base font-semibold">{session.title}</h1>
           <SessionStatusBadge status={currentStatus} />
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           <ConnectionBadge connection={state.connection} />
           {showPublish && (
             <Button
@@ -272,16 +312,33 @@ export function ChatView({
               {state.publishPending ? 'Publishing…' : 'Publish'}
             </Button>
           )}
+          <Button
+            aria-label={`Delete session ${session.title}`}
+            onClick={() => onDeleteSession(session)}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            <TrashIcon className="size-3.5" />
+            Delete
+          </Button>
         </div>
       </header>
 
-      {currentStatus === 'failed' ? (
+      {currentStatus === 'failed' || currentStatus === 'delete_failed' ? (
         <div className="px-4 pt-3 sm:px-6">
           <Alert variant="destructive">
-            <AlertTitle>Last action failed</AlertTitle>
+            <AlertTitle>
+              {currentStatus === 'delete_failed'
+                ? 'Deletion failed'
+                : 'Last action failed'}
+            </AlertTitle>
             <AlertDescription>
-              {session.last_error ??
-                'The last turn or publish failed. You can send another message or publish again.'}
+              {currentStatus === 'delete_failed'
+                ? (session.last_error ??
+                  'The deletion cleanup failed. Retry cleanup from the delete dialog.')
+                : (session.last_error ??
+                  'The last turn or publish failed. You can send another message or publish again.')}
             </AlertDescription>
           </Alert>
         </div>
@@ -302,7 +359,8 @@ export function ChatView({
                 statusBannerConfig[currentStatus].dotClass,
                 (currentStatus === 'queued' ||
                   currentStatus === 'generating' ||
-                  currentStatus === 'publishing') &&
+                  currentStatus === 'publishing' ||
+                  currentStatus === 'deleting') &&
                   'motion-safe:animate-pulse',
               )}
             />

@@ -3,8 +3,11 @@ import type { Session } from '@/features/console/types';
 import { worker } from '@/mocks/browser';
 import { env } from '@/shared/config/env';
 import {
+  makeDeleteProgress,
+  makeDeleteProgressFrame,
   makeMessage,
   makeSession,
+  makeSessionDeletedFrame,
   makeThinkingDelta,
   makeThinkingEnd,
   makeToolCall,
@@ -16,8 +19,11 @@ import {
 import { MockWebSocket } from './mock-websocket';
 
 export {
+  makeDeleteProgress,
+  makeDeleteProgressFrame,
   makeMessage,
   makeSession,
+  makeSessionDeletedFrame,
   makeThinkingDelta,
   makeThinkingEnd,
   makeToolCall,
@@ -34,6 +40,8 @@ export const messagesUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/messages`;
 export const publishUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/publish`;
+export const deleteCleanupUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/delete`;
 
 export function installMockWebSocket() {
   MockWebSocket.reset();

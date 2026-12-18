@@ -16,6 +16,8 @@ export interface ConsoleApi {
   getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
   publishSession: (id: string, signal?: AbortSignal) => Promise<Session>;
+  startSessionDeletion: (id: string, signal?: AbortSignal) => Promise<Session>;
+  deleteSession: (id: string, signal?: AbortSignal) => Promise<void>;
 }
 
 const defaultFetch: typeof fetch = (input, init) =>
@@ -128,6 +130,22 @@ export function createConsoleApi(
       );
       if (!isSession(payload)) throw malformedResponseError();
       return payload;
+    },
+
+    async startSessionDeletion(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/delete`,
+        { method: 'POST', signal },
+      );
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
+    },
+
+    async deleteSession(id, signal) {
+      await request(`/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        signal,
+      });
     },
   };
 }

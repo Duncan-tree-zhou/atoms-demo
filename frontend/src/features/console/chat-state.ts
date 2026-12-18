@@ -1,6 +1,12 @@
+import {
+  deleteFailureMessage,
+  deleteProgressFromFrame,
+  isConsistentDeleteProgress,
+} from './deletion';
 import { messageForErrorCode, messageForWsError } from './errors';
 import { isOlderSessionSnapshot } from './sessions-state';
 import type {
+  DeleteProgress,
   Message,
   ServerFrame,
   Session,
@@ -69,6 +75,9 @@ export interface ChatState {
   streamingByTurn: Record<string, string>;
   activity: TurnActivity | null;
   finishedTurnIds: string[];
+  /** Transient latest delete_progress snapshot for the current cleanup. */
+  deletion: DeleteProgress | null;
+  sessionDeleted: boolean;
   connection: ConnectionState;
   loading: boolean;
   loadError: string | null;
@@ -98,6 +107,7 @@ export type ChatAction =
   | { type: 'publish_settled' }
   | { type: 'publish_failed'; message: string }
   | { type: 'fatal_error'; message: string }
+  | { type: 'clear_deletion' }
   | { type: 'toggle_activity_panel' }
   | { type: 'toggle_activity_item'; itemId: string };
 
@@ -111,6 +121,8 @@ export function createInitialChatState(): ChatState {
     streamingByTurn: {},
     activity: null,
     finishedTurnIds: [],
+    deletion: null,
+    sessionDeleted: false,
     connection: 'idle',
     loading: true,
     loadError: null,
@@ -184,21 +196,54 @@ function clearActiveTurn(
   };
 }
 
+function isPublishSettled(status: SessionStatus): boolean {
+  return (
+    status === 'publishing' ||
+    status === 'failed' ||
+    status === 'deleting' ||
+    status === 'delete_ready' ||
+    status === 'delete_failed'
+  );
+}
+
 function isTerminalForTurn(status: SessionStatus): boolean {
-  return status === 'idle' || status === 'failed' || status === 'publishing';
+  return (
+    status === 'idle' ||
+    status === 'failed' ||
+    status === 'publishing' ||
+    status === 'deleting' ||
+    status === 'delete_ready' ||
+    status === 'delete_failed'
+  );
+}
+
+function nextDeletionForSessionSnapshot(
+  state: ChatState,
+  status: SessionStatus,
+): DeleteProgress | null {
+  if (
+    status === 'deleting' &&
+    state.deletion !== null &&
+    state.deletion.status !== 'deleting'
+  ) {
+    return null;
+  }
+  return state.deletion;
 }
 
 function applySessionSnapshot(state: ChatState, session: Session): ChatState {
+  if (state.sessionDeleted) return state;
   if (state.session && state.session.id !== session.id) return state;
   if (state.session && isOlderSessionSnapshot(state.session, session)) {
     return state;
   }
 
   const status = session.status;
-  const publishSettled = status === 'publishing' || status === 'failed';
+  const publishSettled = isPublishSettled(status);
   const base: ChatState = {
     ...state,
     session,
+    deletion: nextDeletionForSessionSnapshot(state, status),
     pendingSend:
       status === 'queued' || status === 'generating'
         ? false
@@ -216,13 +261,68 @@ function applyStatusFrame(
   sessionId: string,
   status: SessionStatus,
 ): ChatState {
+  if (state.sessionDeleted) return state;
   if (!state.session || state.session.id !== sessionId) return state;
-  const publishSettled = status === 'publishing' || status === 'failed';
+  const publishSettled = isPublishSettled(status);
   const base = applySessionSnapshot(state, { ...state.session, status });
   return {
     ...base,
     publishPending: publishSettled ? false : base.publishPending,
     publishError: publishSettled ? null : base.publishError,
+  };
+}
+
+function applyDeleteProgressFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'delete_progress' }>,
+): ChatState {
+  if (state.sessionDeleted) return state;
+  if (!state.session || state.session.id !== frame.session_id) return state;
+  const snapshot = deleteProgressFromFrame(frame);
+  if (!isConsistentDeleteProgress(snapshot)) return state;
+  const status = frame.status;
+  const lastError =
+    status === 'delete_failed'
+      ? (deleteFailureMessage(state.session, snapshot) ??
+        state.session.last_error)
+      : null;
+  const publishSettled = isPublishSettled(status);
+  const base: ChatState = {
+    ...state,
+    session: { ...state.session, status, last_error: lastError },
+    deletion: snapshot,
+    publishPending: publishSettled ? false : state.publishPending,
+    publishError: publishSettled ? null : state.publishError,
+  };
+  if (!isTerminalForTurn(status)) return base;
+  return clearActiveTurn(base);
+}
+
+function applySessionDeletedFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'session_deleted' }>,
+): ChatState {
+  if (state.sessionDeleted) return state;
+  if (!state.session || state.session.id !== frame.session_id) return state;
+  return {
+    ...state,
+    session: null,
+    messages: [],
+    activeTurnId: null,
+    streamingByTurn: {},
+    activity: null,
+    finishedTurnIds: [],
+    deletion: null,
+    sessionDeleted: true,
+    connection: 'disconnected',
+    loading: false,
+    loadError: null,
+    fatalError: null,
+    actionError: null,
+    publishError: null,
+    publishPending: false,
+    pendingSend: false,
+    cancelRequested: false,
   };
 }
 
@@ -611,10 +711,12 @@ function applyReadyFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'ready' }>,
 ): ChatState {
+  if (state.sessionDeleted) return state;
   if (state.session && state.session.id !== frame.session.id) return state;
   return {
     ...state,
     session: frame.session,
+    deletion: null,
     connection: 'connected',
     loading: false,
     loadError: null,
@@ -631,6 +733,7 @@ export function applyServerFrame(
   state: ChatState,
   frame: ServerFrame,
 ): ChatState {
+  if (state.sessionDeleted) return state;
   switch (frame.type) {
     case 'ready':
       return applyReadyFrame(state, frame);
@@ -656,6 +759,10 @@ export function applyServerFrame(
       return applyTurnFinishedFrame(state, frame);
     case 'published':
       return applyPublishedFrame(state, frame);
+    case 'delete_progress':
+      return applyDeleteProgressFrame(state, frame);
+    case 'session_deleted':
+      return applySessionDeletedFrame(state, frame);
     case 'error':
       return applyErrorFrame(state, frame);
   }
@@ -667,6 +774,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return {
         ...state,
         loading: true,
+        sessionDeleted: false,
+        deletion: null,
         connection: 'connecting',
         loadError: null,
         fatalError: null,
@@ -679,6 +788,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         session: action.session,
         messages: action.messages,
+        deletion: null,
+        sessionDeleted: false,
         loading: false,
         loadError: null,
         fatalError: null,
@@ -694,16 +805,24 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'session_refreshed':
       return applySessionSnapshot(state, action.session);
     case 'messages_refreshed':
+      if (state.sessionDeleted) return state;
       return {
         ...state,
         messages: mergeMessages(state.messages, action.messages),
       };
+    case 'clear_deletion':
+      return state.deletion === null ? state : { ...state, deletion: null };
     case 'server_frame':
       return applyServerFrame(state, action.frame);
     case 'connection_changed':
       return action.connection === 'reconnecting' ||
         action.connection === 'disconnected'
-        ? { ...state, connection: action.connection, activity: null }
+        ? {
+            ...state,
+            connection: action.connection,
+            activity: null,
+            deletion: null,
+          }
         : { ...state, connection: action.connection };
     case 'message_sent':
       return {
@@ -766,6 +885,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         activeTurnId: null,
         streamingByTurn: {},
         activity: null,
+        deletion: null,
         pendingSend: false,
         cancelRequested: false,
       };

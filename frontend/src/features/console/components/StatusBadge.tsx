@@ -36,6 +36,24 @@ const statusConfig: Record<
     dotClass: 'bg-destructive',
     pulse: false,
   },
+  deleting: {
+    label: 'Deleting',
+    badgeClass: 'bg-warning/15 text-foreground',
+    dotClass: 'bg-warning',
+    pulse: true,
+  },
+  delete_ready: {
+    label: 'Ready to delete',
+    badgeClass: 'bg-success/10 text-success',
+    dotClass: 'bg-success',
+    pulse: false,
+  },
+  delete_failed: {
+    label: 'Delete failed',
+    badgeClass: 'bg-destructive/10 text-destructive',
+    dotClass: 'bg-destructive',
+    pulse: false,
+  },
 };
 
 export function SessionStatusBadge({

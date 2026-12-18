@@ -56,7 +56,7 @@ async function openSession(
   renderRoutes(createRoutes, { route: '/' });
   await user.click(
     await screen.findByRole('button', {
-      name: new RegExp(session.title, 'i'),
+      name: new RegExp(`^${session.title}`, 'i'),
     }),
   );
   await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));

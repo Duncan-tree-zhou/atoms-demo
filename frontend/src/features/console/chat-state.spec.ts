@@ -9,7 +9,18 @@ import {
   mergeMessages,
   upsertMessage,
 } from './chat-state';
-import type { Message, MessageRole, ServerFrame, Session } from './types';
+import {
+  DEFAULT_DELETE_FAILURE_MESSAGE,
+  deleteFailureMessage,
+  deriveDeleteView,
+} from './deletion';
+import type {
+  DeleteProgress,
+  Message,
+  MessageRole,
+  ServerFrame,
+  Session,
+} from './types';
 
 const makeSession = (overrides: Partial<Session> = {}): Session => ({
   id: 's1',
@@ -65,6 +76,26 @@ function activeTurnState(
     session_id: session.id,
     status: session.status,
   });
+}
+
+function doneDeleteStepsFixture() {
+  return [
+    {
+      id: 'take_site_offline' as const,
+      label: 'Take website offline',
+      status: 'done' as const,
+    },
+    {
+      id: 'clean_files' as const,
+      label: 'Clean session files',
+      status: 'done' as const,
+    },
+    {
+      id: 'remove_config' as const,
+      label: 'Remove publication config',
+      status: 'done' as const,
+    },
+  ];
 }
 
 describe('Chat state reducer', () => {
@@ -1388,5 +1419,552 @@ describe('Chat state reducer', () => {
     });
     expect(duplicate.activity).toBe(withActivity.activity);
     expect(duplicate.messages).toHaveLength(1);
+  });
+
+  test('Should track delete_progress snapshots and update session status', () => {
+    const base = activeTurnState();
+    const started = apply(base, {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'deleting',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'active',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    });
+    expect(started.session?.status).toBe('deleting');
+    expect(started.session?.last_error).toBeNull();
+    expect(started.activeTurnId).toBeNull();
+    expect(started.streamingByTurn).toEqual({});
+    expect(started.deletion).toEqual({
+      status: 'deleting',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'active',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    });
+
+    const otherSession = apply(started, {
+      type: 'delete_progress',
+      session_id: 'other',
+      status: 'delete_ready',
+      steps: doneDeleteStepsFixture(),
+      current_step: null,
+    });
+    expect(otherSession).toBe(started);
+
+    const ready = apply(started, {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'delete_ready',
+      steps: doneDeleteStepsFixture(),
+      current_step: null,
+    });
+    expect(ready.session?.status).toBe('delete_ready');
+    expect(ready.deletion?.status).toBe('delete_ready');
+    expect(ready.deletion?.current_step).toBeNull();
+
+    const failed = apply(started, {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'delete_failed',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        {
+          id: 'clean_files',
+          label: 'Clean session files',
+          status: 'error',
+          error: 'Permission denied',
+        },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'clean_files',
+      error: { step: 'clean_files', message: 'Workspace cleanup failed' },
+    });
+    expect(failed.session?.status).toBe('delete_failed');
+    expect(failed.session?.last_error).toBe('Workspace cleanup failed');
+    expect(failed.deletion?.error).toEqual({
+      step: 'clean_files',
+      message: 'Workspace cleanup failed',
+    });
+  });
+
+  test('Should derive failure messages from snapshot errors or session last_error', () => {
+    const failedSession = makeSession({
+      status: 'delete_failed',
+      last_error: 'Session last error',
+    });
+    expect(deleteFailureMessage(failedSession, null)).toBe(
+      'Session last error',
+    );
+    expect(deleteFailureMessage(makeSession(), null)).toBeNull();
+
+    const stepOnly: DeleteProgress = {
+      status: 'delete_failed',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'error',
+          error: 'Step error detail',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    };
+    expect(deleteFailureMessage(failedSession, stepOnly)).toBe(
+      'Step error detail',
+    );
+
+    const topLevel: DeleteProgress = {
+      ...stepOnly,
+      error: { step: 'take_site_offline', message: 'Top level detail' },
+    };
+    expect(deleteFailureMessage(failedSession, topLevel)).toBe(
+      'Top level detail',
+    );
+    expect(
+      deleteFailureMessage(failedSession, { ...topLevel, error: undefined }),
+    ).toBe('Step error detail');
+  });
+
+  test('Should fall back deterministically from session status without a snapshot', () => {
+    const deleting = deriveDeleteView(
+      makeSession({ status: 'deleting' }),
+      null,
+    );
+    expect(deleting.status).toBe('deleting');
+    expect(deleting.fromSnapshot).toBe(false);
+    expect(deleting.currentStep).toBeNull();
+    expect(deleting.steps.map((step) => step.status)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    expect(deleting.steps.map((step) => step.label)).toEqual([
+      'Take website offline',
+      'Clean session files',
+      'Remove publication config',
+    ]);
+
+    const ready = deriveDeleteView(
+      makeSession({ status: 'delete_ready' }),
+      null,
+    );
+    expect(ready.status).toBe('delete_ready');
+    expect(ready.fromSnapshot).toBe(false);
+    expect(ready.currentStep).toBeNull();
+    expect(ready.steps.every((step) => step.status === 'done')).toBe(true);
+
+    const failedSession = makeSession({
+      status: 'delete_failed',
+      last_error: 'Disk full',
+    });
+    const failed = deriveDeleteView(failedSession, null);
+    expect(failed.status).toBe('delete_failed');
+    expect(failed.fromSnapshot).toBe(false);
+    expect(failed.failureMessage).toBe('Disk full');
+    expect(failed.steps.every((step) => step.status === 'pending')).toBe(true);
+    expect(failed.currentStep).toBeNull();
+
+    const failedWithoutError = deriveDeleteView(
+      makeSession({ status: 'delete_failed', last_error: null }),
+      null,
+    );
+    expect(failedWithoutError.failureMessage).toBeNull();
+
+    const snapshot: DeleteProgress = {
+      status: 'delete_failed',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        {
+          id: 'clean_files',
+          label: 'Clean session files',
+          status: 'error',
+          error: 'Busy',
+        },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'clean_files',
+      error: { step: 'clean_files', message: 'Busy' },
+    };
+    const withSnapshot = deriveDeleteView(failedSession, snapshot);
+    expect(withSnapshot.fromSnapshot).toBe(true);
+    expect(withSnapshot.steps[1]?.status).toBe('error');
+    expect(withSnapshot.steps[1]?.error).toBe('Busy');
+    expect(withSnapshot.failureMessage).toBe('Busy');
+    expect(withSnapshot.currentStep).toBe('clean_files');
+
+    const deletingSnapshot: DeleteProgress = {
+      status: 'deleting',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'active' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'clean_files',
+    };
+    const live = deriveDeleteView(
+      makeSession({ status: 'deleting' }),
+      deletingSnapshot,
+    );
+    expect(live.fromSnapshot).toBe(true);
+    expect(live.currentStep).toBe('clean_files');
+    expect(live.steps[1]?.status).toBe('active');
+
+    // A stale snapshot from another status is ignored in favor of fallback.
+    const readyWithStaleSnapshot = deriveDeleteView(
+      makeSession({ status: 'delete_ready' }),
+      deletingSnapshot,
+    );
+    expect(readyWithStaleSnapshot.fromSnapshot).toBe(false);
+    expect(
+      readyWithStaleSnapshot.steps.every((step) => step.status === 'done'),
+    ).toBe(true);
+
+    const idleView = deriveDeleteView(makeSession(), null);
+    expect(idleView.status).toBeNull();
+    expect(idleView.steps.every((step) => step.status === 'pending')).toBe(
+      true,
+    );
+    expect(DEFAULT_DELETE_FAILURE_MESSAGE).toMatch(/retry/i);
+  });
+
+  test('Should clear a prior deletion attempt snapshot on retry and stale session statuses', () => {
+    const failedSnapshot: DeleteProgress = {
+      status: 'delete_failed',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        {
+          id: 'clean_files',
+          label: 'Clean session files',
+          status: 'error',
+          error: 'Busy',
+        },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'clean_files',
+      error: { step: 'clean_files', message: 'Busy' },
+    };
+    const failedState = apply(
+      readyState(makeSession({ status: 'delete_failed', last_error: 'Busy' })),
+      {
+        type: 'delete_progress',
+        session_id: 's1',
+        ...failedSnapshot,
+      },
+    );
+    expect(failedState.deletion).toEqual(failedSnapshot);
+
+    const clearedExplicitly = chatReducer(failedState, {
+      type: 'clear_deletion',
+    });
+    expect(clearedExplicitly.deletion).toBeNull();
+    expect(clearedExplicitly.session?.status).toBe('delete_failed');
+    expect(chatReducer(clearedExplicitly, { type: 'clear_deletion' })).toBe(
+      clearedExplicitly,
+    );
+
+    const retrySnapshot: DeleteProgress = {
+      status: 'deleting',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'active',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    };
+    const retried = apply(failedState, {
+      type: 'status',
+      session_id: 's1',
+      status: 'deleting',
+    });
+    expect(retried.deletion).toBeNull();
+    expect(retried.session?.status).toBe('deleting');
+    const retriedSessionFrame = apply(failedState, {
+      type: 'session',
+      session: makeSession({
+        status: 'deleting',
+        updated_at: '2026-12-18T12:05:00Z',
+      }),
+    });
+    expect(retriedSessionFrame.deletion).toBeNull();
+
+    const progressFirst = apply(failedState, {
+      type: 'delete_progress',
+      session_id: 's1',
+      ...retrySnapshot,
+    });
+    expect(progressFirst.deletion).toEqual(retrySnapshot);
+    const sessionAfterProgress = apply(progressFirst, {
+      type: 'session',
+      session: makeSession({
+        status: 'deleting',
+        updated_at: '2026-12-18T12:05:00Z',
+      }),
+    });
+    expect(sessionAfterProgress.deletion).toEqual(retrySnapshot);
+  });
+
+  test('Should clear transient deletion snapshots on ready and reconnecting boundaries', () => {
+    const snapshot: DeleteProgress = {
+      status: 'deleting',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'done',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'active' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'clean_files',
+    };
+    const live = apply(readyState(makeSession({ status: 'deleting' })), {
+      type: 'delete_progress',
+      session_id: 's1',
+      ...snapshot,
+    });
+    expect(live.deletion).toEqual(snapshot);
+
+    const reconnecting = chatReducer(live, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    expect(reconnecting.deletion).toBeNull();
+
+    const reconnected = apply(live, {
+      type: 'ready',
+      session: makeSession({ status: 'deleting' }),
+    });
+    expect(reconnected.deletion).toBeNull();
+    expect(reconnected.session?.status).toBe('deleting');
+
+    const readyWithSnapshot = apply(
+      apply(readyState(makeSession({ status: 'delete_ready' })), {
+        type: 'delete_progress',
+        session_id: 's1',
+        ...snapshot,
+      }),
+      {
+        type: 'ready',
+        session: makeSession({ status: 'delete_ready' }),
+      },
+    );
+    expect(readyWithSnapshot.deletion).toBeNull();
+    const view = deriveDeleteView(
+      readyWithSnapshot.session,
+      readyWithSnapshot.deletion,
+    );
+    expect(view.status).toBe('delete_ready');
+    expect(view.steps.every((step) => step.status === 'done')).toBe(true);
+  });
+
+  test('Should remove session, messages, activity and deletion state on session_deleted', () => {
+    const base = readyState(makeSession({ status: 'deleting' }));
+    const withMessages = chatReducer(base, {
+      type: 'messages_refreshed',
+      messages: [makeMessage('u1'), makeMessage('a1', 'assistant')],
+    });
+    const withActivityAndDeletion = apply(
+      apply(withMessages, {
+        type: 'delete_progress',
+        session_id: 's1',
+        status: 'deleting',
+        steps: [
+          {
+            id: 'take_site_offline',
+            label: 'Take website offline',
+            status: 'active',
+          },
+          {
+            id: 'clean_files',
+            label: 'Clean session files',
+            status: 'pending',
+          },
+          {
+            id: 'remove_config',
+            label: 'Remove publication config',
+            status: 'pending',
+          },
+        ],
+        current_step: 'take_site_offline',
+      }),
+      {
+        type: 'assistant_delta',
+        turn_id: 't1',
+        text: 'partial',
+      },
+    );
+    expect(withActivityAndDeletion.messages).toHaveLength(2);
+    expect(withActivityAndDeletion.deletion).not.toBeNull();
+
+    const mismatch = apply(withActivityAndDeletion, {
+      type: 'session_deleted',
+      session_id: 'other',
+    });
+    expect(mismatch).toBe(withActivityAndDeletion);
+
+    const deleted = apply(withActivityAndDeletion, {
+      type: 'session_deleted',
+      session_id: 's1',
+    });
+    expect(deleted.session).toBeNull();
+    expect(deleted.messages).toEqual([]);
+    expect(deleted.activity).toBeNull();
+    expect(deleted.finishedTurnIds).toEqual([]);
+    expect(deleted.streamingByTurn).toEqual({});
+    expect(deleted.activeTurnId).toBeNull();
+    expect(deleted.deletion).toBeNull();
+    expect(deleted.sessionDeleted).toBe(true);
+    expect(deleted.connection).toBe('disconnected');
+    expect(deleted.pendingSend).toBe(false);
+    expect(deleted.cancelRequested).toBe(false);
+
+    expect(
+      apply(deleted, {
+        type: 'ready',
+        session: makeSession({ status: 'delete_ready' }),
+      }),
+    ).toBe(deleted);
+    expect(
+      apply(deleted, {
+        type: 'status',
+        session_id: 's1',
+        status: 'idle',
+      }),
+    ).toBe(deleted);
+    expect(
+      chatReducer(deleted, {
+        type: 'messages_refreshed',
+        messages: [makeMessage('later')],
+      }),
+    ).toBe(deleted);
+  });
+
+  test('Should ignore inconsistent delete_progress frames and fall back to status-derived steps', () => {
+    const base = readyState(makeSession({ status: 'delete_ready' }));
+    const inconsistentFrame: ServerFrame = {
+      type: 'delete_progress',
+      session_id: 's1',
+      status: 'delete_ready',
+      steps: [
+        {
+          id: 'take_site_offline',
+          label: 'Take website offline',
+          status: 'pending',
+        },
+        { id: 'clean_files', label: 'Clean session files', status: 'pending' },
+        {
+          id: 'remove_config',
+          label: 'Remove publication config',
+          status: 'pending',
+        },
+      ],
+      current_step: 'take_site_offline',
+    };
+    expect(apply(base, inconsistentFrame)).toBe(base);
+
+    const inconsistentSnapshot: DeleteProgress = {
+      status: 'delete_ready',
+      steps: inconsistentFrame.steps,
+      current_step: 'take_site_offline',
+    };
+    const view = deriveDeleteView(
+      makeSession({ status: 'delete_ready' }),
+      inconsistentSnapshot,
+    );
+    expect(view.fromSnapshot).toBe(false);
+    expect(view.status).toBe('delete_ready');
+    expect(view.steps.every((step) => step.status === 'done')).toBe(true);
+
+    const deletingView = deriveDeleteView(makeSession({ status: 'deleting' }), {
+      status: 'delete_ready',
+      steps: doneDeleteStepsFixture(),
+      current_step: null,
+    });
+    expect(deletingView.fromSnapshot).toBe(false);
+    expect(deletingView.steps.every((step) => step.status === 'pending')).toBe(
+      true,
+    );
+
+    const failedView = deriveDeleteView(
+      makeSession({ status: 'delete_failed', last_error: 'Session failure' }),
+      inconsistentSnapshot,
+    );
+    expect(failedView.fromSnapshot).toBe(false);
+    expect(failedView.steps.every((step) => step.status === 'pending')).toBe(
+      true,
+    );
+    expect(failedView.failureMessage).toBe('Session failure');
   });
 });

@@ -2,19 +2,27 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { type ConsoleApi, consoleApi } from './api';
 import { describeConsoleError, isAbortError } from './errors';
 import {
+  applyDeleteProgressToSessions,
   mergeSessionLists,
   patchSessionPublished,
   patchSessionStatus,
+  removeSessionFromList,
   sortSessionsByUpdatedAt,
   upsertSession,
 } from './sessions-state';
 import { timing } from './timing';
-import { isActiveStatus, type Session, type SessionStatus } from './types';
+import {
+  type DeleteProgress,
+  isActiveStatus,
+  type Session,
+  type SessionStatus,
+} from './types';
 
 export type SessionListState = 'loading' | 'ready' | 'error';
 
 export interface UseSessionsResult {
   sessions: Session[];
+  deleteSnapshots: Record<string, DeleteProgress>;
   listState: SessionListState;
   listError: string | null;
   creating: boolean;
@@ -29,10 +37,18 @@ export interface UseSessionsResult {
     publishedUrl: string,
     publishedAt: string,
   ) => void;
+  applyDeleteProgress: (
+    sessionId: string,
+    progress: DeleteProgress | null,
+  ) => void;
+  removeSession: (sessionId: string) => void;
 }
 
 export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [deleteSnapshots, setDeleteSnapshots] = useState<
+    Record<string, DeleteProgress>
+  >({});
   const [listState, setListState] = useState<SessionListState>('loading');
   const [listError, setListError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -45,6 +61,9 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   // Bumped whenever a WS/session patch updates the local list, so an older
   // in-flight GET /api/sessions response cannot overwrite newer WS state.
   const patchEpochRef = useRef(0);
+  // Sessions removed after a final delete must never be resurrected by an
+  // older in-flight list response.
+  const removedIdsRef = useRef<Set<string>>(new Set());
 
   const refresh = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -63,8 +82,11 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
       }
 
       try {
-        const nextSessions = await api.listSessions(controller.signal);
+        const fetchedSessions = await api.listSessions(controller.signal);
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
+        const nextSessions = fetchedSessions.filter(
+          (session) => !removedIdsRef.current.has(session.id),
+        );
         if (startedPatchEpoch === patchEpochRef.current) {
           setSessions(sortSessionsByUpdatedAt(nextSessions));
         } else {
@@ -162,12 +184,14 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   }, [api]);
 
   const applySessionSnapshot = useCallback((session: Session) => {
+    if (removedIdsRef.current.has(session.id)) return;
     patchEpochRef.current += 1;
     setSessions((current) => upsertSession(current, session));
   }, []);
 
   const applyStatus = useCallback(
     (sessionId: string, status: SessionStatus) => {
+      if (removedIdsRef.current.has(sessionId)) return;
       patchEpochRef.current += 1;
       setSessions((current) => patchSessionStatus(current, sessionId, status));
     },
@@ -176,6 +200,7 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
 
   const applyPublished = useCallback(
     (sessionId: string, publishedUrl: string, publishedAt: string) => {
+      if (removedIdsRef.current.has(sessionId)) return;
       patchEpochRef.current += 1;
       setSessions((current) =>
         patchSessionPublished(current, sessionId, publishedUrl, publishedAt),
@@ -184,10 +209,47 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
     [],
   );
 
+  const applyDeleteProgress = useCallback(
+    (sessionId: string, progress: DeleteProgress | null) => {
+      if (removedIdsRef.current.has(sessionId)) return;
+      if (progress === null) {
+        setDeleteSnapshots((current) => {
+          if (!(sessionId in current)) return current;
+          const next = { ...current };
+          delete next[sessionId];
+          return next;
+        });
+        return;
+      }
+      patchEpochRef.current += 1;
+      setDeleteSnapshots((current) => ({
+        ...current,
+        [sessionId]: progress,
+      }));
+      setSessions((current) =>
+        applyDeleteProgressToSessions(current, sessionId, progress),
+      );
+    },
+    [],
+  );
+
+  const removeSession = useCallback((sessionId: string) => {
+    removedIdsRef.current.add(sessionId);
+    patchEpochRef.current += 1;
+    setDeleteSnapshots((current) => {
+      if (!(sessionId in current)) return current;
+      const next = { ...current };
+      delete next[sessionId];
+      return next;
+    });
+    setSessions((current) => removeSessionFromList(current, sessionId));
+  }, []);
+
   const clearCreateError = useCallback(() => setCreateError(null), []);
 
   return {
     sessions,
+    deleteSnapshots,
     listState,
     listError,
     creating,
@@ -198,5 +260,7 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
     applySessionSnapshot,
     applyStatus,
     applyPublished,
+    applyDeleteProgress,
+    removeSession,
   };
 }

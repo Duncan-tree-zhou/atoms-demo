@@ -12,20 +12,22 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 ## What the console does
 
 - **Session sidebar** — loads `GET /api/sessions` on mount, shows each session's title,
-  status (`idle`, `queued`, `generating`, `publishing`, `failed`) and a published-link
-  indicator, and opens the selected chat. "New session" creates a session with
+  status (`idle`, `queued`, `generating`, `publishing`, `failed`, `deleting`,
+  `delete_ready`, `delete_failed`), a published-link indicator and a per-session delete
+  control, and opens the selected chat. "New session" creates a session with
   `POST /api/sessions` (`{}`) and opens it. Loading skeletons, an empty state, and an
   error state with Retry are included. The list refreshes on window focus/visibility and
-  polls while any session is active (`queued`/`generating`/`publishing`).
+  polls while any session is active (`queued`/`generating`/`publishing`/`deleting`).
 - **Live chat** — loads session state and message history, then connects to
   WebSocket `/api/sessions/{id}/ws` (derived from the page origin and API base). It
   handles `ready`, `user_message`, `session`, `status`, `assistant_delta`,
   `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `assistant_message`,
-  `turn_finished`, `published` and `error` frames, renders history + live messages in
-  order without duplicates, shows streaming assistant text, supports best-effort Cancel
-  while a turn is active, and reconnects with bounded backoff (1s → 2s → 4s, capped)
-  while re-fetching session + messages to recover missed state. Session switches close
-  the old socket and ignore stale events/loads.
+  `turn_finished`, `published`, `delete_progress`, `session_deleted` and `error`
+  frames, renders history + live messages in order without duplicates, shows streaming
+  assistant text, supports best-effort Cancel while a turn is active, and reconnects
+  with bounded backoff (1s → 2s → 4s, capped) while re-fetching session + messages to
+  recover missed state. Session switches close the old socket and ignore stale
+  events/loads; `session_deleted` removes that session's state and never reconnects.
 - **Collapsible live activity** — transient live-only thinking segments and tool calls
   render in arrival order above the final assistant answer inside a per-turn expandable
   activity panel. While a turn is generating the panel is expanded and auto-scrolls,
@@ -41,6 +43,28 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   turns with no activity frames render no panel, and activity frames never enter the
   message history. Toggles are real accessible buttons with
   `aria-expanded`/`aria-controls`, keyboard support and a polite live status.
+- **Staged session deletion** — the sidebar row and chat header expose an accessible
+  delete action (`Delete session <title>`). Starting cleanup calls
+  `POST /api/sessions/{id}/delete` (no body) and opens an accessible modal flowchart
+  dialog showing the fixed ordered steps (`take_site_offline` → `clean_files` →
+  `remove_config`) as connected nodes with `pending` / `active` / `done` / `error` states
+  updating live from `delete_progress` (server-supplied labels preserved). Without a
+  transient snapshot (for example after reconnect/open), the dialog derives its view
+  deterministically from session status: `delete_ready` shows all steps done, `deleting`
+  shows a generic active "Deleting…" state with pending steps, and `delete_failed` shows
+  a banner from `session.last_error` with neutral/pending steps. `delete_failed` offers
+  Retry cleanup (`POST /delete` again, resetting the prior snapshot); the distinct
+  **Final cleanup / Delete session** button is enabled only when the session status is
+  `delete_ready` and is never auto-triggered. It calls `DELETE /api/sessions/{id}` and
+  removes/navigates on `204`, WS `session_deleted`, or `404`; `409 cleanup_required`
+  refreshes state, `409 delete_in_progress` keeps the dialog progressing, and
+  `500`/network errors keep the session and allow retry. When the dialog targets a
+  non-selected session, a dedicated WebSocket subscription streams that session's
+  deletion frames (and refreshes/falls back on reconnect) without changing the selected
+  chat; stale/contradictory delete frames are ignored and ready/failed fallbacks stay
+  status-driven. Conflicts on the start call (`turn_in_progress`, `publish_in_progress`,
+  `delete_in_progress`, `cleanup_already_complete`) show clear messages; chat, publish
+  and starting another cleanup are disabled while the session is in a deletion status.
 - **Manual publish** — Publish is available only when the session is `idle` or `failed`,
   calls `POST /api/sessions/{id}/publish` (no body), shows `publishing` feedback, and
   surfaces the published URL as an external link (`target="_blank"`,
@@ -50,8 +74,10 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   clear messages without losing the chat; failed status shows `last_error` and keeps the
   previous published URL visible.
 - **Responsive UI** — desktop sidebar + chat, and a mobile drawer for sessions with focus
-  move/trap/restore, Escape/overlay close and ARIA wiring. Mobile-visible list/create
-  error banners appear in the main area (desktop keeps them in the sidebar). Includes
+  move/trap/restore, Escape/overlay close and ARIA wiring; the delete flowchart dialog is
+  a scrollable, viewport-fitting modal with focus trap/restore, Escape/overlay close and
+  `role="dialog"`/`aria-modal` labelling. Mobile-visible list/create error banners appear
+  in the main area (desktop keeps them in the sidebar). Includes
   an empty-console welcome screen, an empty-session welcome inside chat, loading
   skeletons, accessible labels/buttons, `aria-live` status/errors, visible focus states,
   Enter-to-send / Shift+Enter newline composer, and Atoms branding. No external network
@@ -159,7 +185,11 @@ browser still talks to the same-origin `/api` base without CORS.
   `Activity.spec.tsx` covers the streaming/collapse/manual-override/reconnect UX.
 - Shared fixtures and helpers live in `src/test/fixtures.ts` and
   `src/test/console-test-utils.tsx`; reconnect/polling timings are mocked to small values
-  in reconnect tests.
+  in reconnect tests. Deletion fixtures (`makeDeleteProgress`,
+  `makeDeleteProgressFrame`, `makeSessionDeletedFrame`) support
+  `DeleteDialog.spec.tsx`, which covers the live flowchart, final-button gating, conflict
+  paths, Retry, dialog close/reopen/switch, removal/navigation, reconnect fallback,
+  focus/ARIA/keyboard and mobile drawer delete affordance.
 
 ## Structure
 
@@ -170,11 +200,12 @@ src/
 ├── assets/images/logo.svg   → Atoms favicon
 ├── features/console/
 │   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts
+│   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
 │   ├── sessions-state.ts    → pure session list helpers
 │   ├── useSessions.ts       → session list/create/poll/focus hook
 │   ├── useSessionChat.ts    → session load/WebSocket/reconnect/publish hook
-│   └── components/          → ConsolePage, SessionSidebar, ChatView, Composer, PublishPanel…
+│   └── components/          → ConsolePage, SessionSidebar, ChatView, Composer, PublishPanel, DeleteDialog…
 ├── routes/                  → `/` console and `*` NotFound route
 ├── mocks/                   → MSW handlers, browser worker
 ├── shared/                  → config env, preload error helper

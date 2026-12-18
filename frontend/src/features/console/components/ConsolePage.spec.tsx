@@ -240,7 +240,7 @@ describe('Console page', () => {
     await user.click(openButton);
     const dialog = await screen.findByRole('dialog', { name: 'Sessions' });
     await user.click(
-      within(dialog).getByRole('button', { name: /Drawer session/ }),
+      within(dialog).getByRole('button', { name: /^Drawer session/ }),
     );
     await waitFor(() =>
       expect(
@@ -352,7 +352,7 @@ describe('Console page', () => {
     expect(publishedLink).toHaveAttribute('rel', 'noopener noreferrer');
 
     await user.click(
-      within(nav).getByRole('button', { name: /Published shop/ }),
+      within(nav).getByRole('button', { name: /^Published shop/ }),
     );
 
     expect(
@@ -389,7 +389,7 @@ describe('Console page', () => {
     renderRoutes(createRoutes, { route: '/' });
 
     await user.click(
-      await screen.findByRole('button', { name: /Coffee shop/ }),
+      await screen.findByRole('button', { name: /^Coffee shop/ }),
     );
     await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
     const socket = latestSocket();
@@ -562,7 +562,7 @@ describe('Console page', () => {
     renderRoutes(createRoutes, { route: '/' });
 
     await user.click(
-      await screen.findByRole('button', { name: /Running app/ }),
+      await screen.findByRole('button', { name: /^Running app/ }),
     );
     await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
     const socket = latestSocket();
@@ -611,7 +611,7 @@ describe('Console page', () => {
     );
     renderRoutes(createRoutes, { route: '/' });
 
-    await user.click(await screen.findByRole('button', { name: /Flaky app/ }));
+    await user.click(await screen.findByRole('button', { name: /^Flaky app/ }));
     await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
     const socket = latestSocket();
     await connectSocket(socket, session);

@@ -25,6 +25,19 @@ describe('Console error messages', () => {
     expect(messageForErrorCode('session_not_found')).toMatch(
       /no longer exists/i,
     );
+    expect(messageForErrorCode('session_deleting')).toMatch(/in deletion/i);
+    expect(messageForErrorCode('delete_in_progress')).toMatch(
+      /already running/i,
+    );
+    expect(messageForErrorCode('cleanup_required')).toMatch(
+      /cleanup has not completed/i,
+    );
+    expect(messageForErrorCode('cleanup_already_complete')).toMatch(
+      /cleanup is already complete/i,
+    );
+    expect(messageForErrorCode('cleanup_already_complete')).toMatch(
+      /Final cleanup \/ Delete session/i,
+    );
     expect(messageForErrorCode('invalid_request')).toMatch(/not valid/i);
     expect(messageForErrorCode('internal_error')).toMatch(/unexpected error/i);
     expect(messageForErrorCode('network_error')).toMatch(/could not reach/i);

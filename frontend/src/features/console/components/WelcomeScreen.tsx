@@ -24,7 +24,11 @@ export function WelcomeScreen({
           <AtomsMark className="size-8" />
         </div>
         <div className="flex flex-col gap-2">
-          <h1 className="text-3xl font-semibold tracking-tight text-balance">
+          <h1
+            className="text-3xl font-semibold tracking-tight text-balance outline-none"
+            data-welcome-heading="true"
+            tabIndex={-1}
+          >
             Build a site with Atoms
           </h1>
           <p className="text-base leading-relaxed text-pretty text-muted-foreground">
