@@ -7,6 +7,11 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
 1. Check service status and logs (through Workbench):
    - `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ps` shows `proxy`, `frontend`, `internal-gateway`, `backend`, `worker`, `postgres`, `redis` running/healthy and `migrator` exited 0;
    - `docker compose ... logs --tail=100` contains no startup errors or crash loops.
+   - **Log hygiene / secret scan** (required after any deploy touching gateway/proxy, any token rotation, and any incident): scan all service logs without printing values. Expect:
+     - `internal-gateway` and `proxy` runtime logs contain no request-header dumps: no `"headers"` request object, no `X-Api-Key`/`Authorization`/`Cookie`/`Proxy-Authorization` header lines, and no reverse-proxy abort WARN lines carrying request headers. Caddy global logging is `level ERROR` plus a `request>headers delete` filter; upstream 5xx should still log an `ERROR` line (method/URI/status) without headers.
+     - no secret value from `/opt/atoms-demo/.env` (`ATOMS_BACKEND_DEEPSEEK_API_KEY`, DB/Redis passwords, `ATOMS_BACKEND_INTERNAL_TOKEN`, `ATOMS_BACKEND_WORKER_TOKEN`) appears in any compose log; print only count/names (expect zero).
+     - to exercise the abort path, cancel a streaming turn (or abort a `/internal/llm/*` request from the worker network), then re-scan logs and confirm no secret/header line appeared.
+     - Docker `json-file` logs are bounded by compose (`max-size 10m`, `max-file 3`) and written root-only; never enable Caddy `log_credentials`.
 2. Check the health endpoint on the public URL from outside:
    ```bash
    curl -fsS https://atoms.treezh.com/api/health
@@ -72,7 +77,7 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
        'cat /opt/atoms-demo/.env 2>&1 | head -1; ls /opt/atoms-demo/data/workspaces/B 2>&1 | head -1; touch /opt/atoms-demo/data/staging/x 2>&1'
      # expect: .env not found; B permission denied; staging permission denied.
      ```
-   - **Internal gateway**: unauthenticated `curl` on the private network to `http://backend:8000/internal/llm/v1/models` returns 401; with the worker token it returns model metadata; public `/internal/*` is 404.
+   - **Internal gateway**: unauthenticated `curl` on the private network to `http://backend:8000/internal/llm/v1/models` returns 401; with the current worker token from `/opt/atoms-demo/.env` (never echo it) `http://internal-gateway:8080/internal/llm/v1/models` returns 200 model metadata; public `/internal/*` is 404. After rotating `ATOMS_BACKEND_WORKER_TOKEN`, verify the new token returns 200, while unauthenticated and the previous token return 401, and the log secret scan stays at zero.
 10. Post evidence on each affected issue (and in Orca): deployed SHA, URL, timestamp, commands run, observed results, and any caveats. Set the issue to `ready-for-qa` for the PO's product acceptance; Ops does not close it.
 
 If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md).

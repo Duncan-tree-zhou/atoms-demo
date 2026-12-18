@@ -9,6 +9,23 @@
 # HTTPS is terminated on 443 with automatic ACME certificates; HTTP 80 redirects
 # to HTTPS. Only 80/443 are published by compose.
 
+{
+	admin localhost:2019
+	# Defense in depth (#32): never dump request headers (Authorization, Cookie,
+	# X-Api-Key, etc.) in public edge runtime logs. Keep ERROR-level upstream/5xx
+	# visibility without the headers object; WARN-level reverse_proxy abort lines
+	# that include request headers are suppressed.
+	log {
+		level ERROR
+		format filter {
+			fields {
+				request>headers delete
+			}
+			wrap json
+		}
+	}
+}
+
 {$ATOMS_DOMAIN} {
 	encode zstd gzip
 
