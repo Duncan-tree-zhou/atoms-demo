@@ -1746,6 +1746,195 @@ def test_publish_keeps_session_publishing_until_finalize_succeeds(
         assert meta["published_at"] == final["published_at"]
 
 
+def test_publish_committed_then_raised_persist_failure_restores_previous(  # noqa: PLR0915
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A landed success commit plus lost ack still fails with previous fields."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        published_root = isolated_data_dir / "published"
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        coordinator = app.state.publish_coordinator
+        original_persist_success = coordinator._persist_success  # noqa: SLF001
+
+        async def _commit_then_raise(
+            session_id: str,
+            metadata: PublishMetadata,
+        ) -> dict[str, Any]:
+            await original_persist_success(session_id, metadata)
+            raise RuntimeError("simulated lost commit acknowledgement")
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_success",
+            _commit_then_raise,
+        )
+        stack, sockets = _open_sockets(client, [sid, sid])
+        try:
+            ws_a, ws_b = sockets
+            _start_publish(client, sid)
+            start_a = recv_until(ws_a, lambda frame: frame.get("type") == "session")
+            start_b = recv_until(ws_b, lambda frame: frame.get("type") == "session")
+            assert [frame["type"] for frame in start_a] == ["status", "session"]
+            assert [frame["type"] for frame in start_b] == ["status", "session"]
+            failure_a = recv_status(ws_a, "failed")
+            failure_b = recv_status(ws_b, "failed")
+            assert failure_a == failure_b
+            assert [frame["type"] for frame in failure_a] == ["session", "status"]
+            failure_session = failure_a[0]["session"]
+            assert failure_session["status"] == "failed"
+            assert failure_session["last_error"] == (
+                "Publish failed: the publish result could not be saved."
+            )
+            assert failure_session["published_url"] == first["published_url"]
+            assert failure_session["published_at"] == first["published_at"]
+            assert failure_a[1] == {
+                "type": "status",
+                "session_id": sid,
+                "status": "failed",
+            }
+        finally:
+            stack.close()
+        stored = get_session(client, sid)
+        assert stored["status"] == "failed"
+        assert stored["last_error"] == (
+            "Publish failed: the publish result could not be saved."
+        )
+        assert stored["published_url"] == first["published_url"]
+        assert stored["published_at"] == first["published_at"]
+        row = get_session_row(sid)
+        assert row["status"] == "failed"
+        assert row["published_url"] == first["published_url"]
+        assert row["published_at"] == _parse_ts(first["published_at"])
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert len(fake.restore_calls) == 1
+        assert not (isolated_data_dir / "staging" / sid).exists()
+        assert not [
+            entry.name
+            for entry in published_root.iterdir()
+            if entry.name.startswith(".")
+        ]
+
+
+def test_publish_cancel_after_landed_success_commit_restores_previous_fields(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancellation after a landed success commit restores previous fields."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        coordinator = app.state.publish_coordinator
+        original_persist_success = coordinator._persist_success  # noqa: SLF001
+
+        async def _commit_then_cancel(
+            session_id: str,
+            metadata: PublishMetadata,
+        ) -> dict[str, Any]:
+            await original_persist_success(session_id, metadata)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_success",
+            _commit_then_cancel,
+        )
+        _start_publish(client, sid)
+        failed = _wait_idle(client, sid, status="failed")
+        assert failed["last_error"] == "Publish failed: the publish was cancelled."
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        row = get_session_row(sid)
+        assert row["status"] == "failed"
+        assert row["published_url"] == first["published_url"]
+        assert row["published_at"] == _parse_ts(first["published_at"])
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert len(fake.restore_calls) == 1
+        assert not (isolated_data_dir / "staging" / sid).exists()
+
+
+def test_publish_failure_persist_commit_landed_ack_loss_keeps_previous_fields(
+    isolated_data_dir: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A landed failure-persist commit plus lost ack stays failed/previous."""
+    app, fake = _make_publish_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        workspace = _workspace(isolated_data_dir, sid)
+        _start_publish(client, sid)
+        first = _wait_idle(client, sid)
+        published = isolated_data_dir / "published" / sid
+        old_index = (published / "index.html").read_text(encoding="utf-8")
+        old_raw_publish, _ = _read_publish_json(workspace)
+        fake.set_finalize_outcome(
+            sid,
+            PublishBuildOutcome(
+                succeeded=False,
+                code="finalize_timeout",
+                message="Publish failed: the publish metadata update timed out.",
+            ),
+        )
+        coordinator = app.state.publish_coordinator
+        original_persist_failure = coordinator._persist_failure  # noqa: SLF001
+        calls = {"count": 0}
+
+        async def _commit_then_lose_ack(
+            session_id: str,
+            message: str,
+            previous: Any,
+        ) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                await original_persist_failure(session_id, message, previous)
+                raise RuntimeError("simulated lost failure commit acknowledgement")
+            raise RuntimeError("simulated subsequent DB outage")
+
+        monkeypatch.setattr(
+            coordinator,
+            "_persist_failure",
+            _commit_then_lose_ack,
+        )
+        _start_publish(client, sid)
+        assert poll_until(lambda: calls["count"] >= 3, bool, timeout=5.0)
+        failed = _wait_idle(client, sid, status="failed")
+        assert failed["last_error"] == (
+            "Publish failed: the publish metadata update timed out."
+        )
+        assert failed["published_url"] == first["published_url"]
+        assert failed["published_at"] == first["published_at"]
+        assert calls["count"] == 3
+        row = get_session_row(sid)
+        assert row["status"] == "failed"
+        assert row["published_url"] == first["published_url"]
+        assert row["published_at"] == _parse_ts(first["published_at"])
+        assert (published / "index.html").read_text(encoding="utf-8") == old_index
+        raw_publish, _ = _read_publish_json(workspace)
+        assert raw_publish == old_raw_publish
+        assert len(fake.restore_calls) == 1
+        assert not (isolated_data_dir / "staging" / sid).exists()
+
+
 def test_publish_failed_finalize_db_outage_remains_reconcilable(  # noqa: PLR0915
     isolated_data_dir: Path,
     monkeypatch: MonkeyPatch,

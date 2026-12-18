@@ -328,18 +328,35 @@ The internal API is intentionally not part of the public frontend contract.
   persistence leaves the row `publishing` with its pre-existing
   `published_url`/`published_at` (not `idle`/failed with failed-attempt
   fields); startup/shutdown reconciliation resolves it to `failed` with the
-  previous publication fields when the DB recovers. In the degraded path where
-  the DB write fails entirely, only the `status failed` frame is broadcast (no
-  `session` snapshot) until reconciliation broadcasts `session` + `status
-  failed`. **Residual abrupt-kill window:** an abrupt API/worker process kill
-  after worker finalize succeeds but before the post-finalize DB success commit
-  / backup removal can leave `published/<id>/` + `publish.json` at the new
-  publication while the row is still `publishing` (reconciled on restart to
-  `failed` with previous DB fields) or can leave a stored old-snapshot backup
-  temp file; normal failures/timeouts/cancellations are reconciled, while the
-  double-failure/restore-timeout cases above can leave `publish.json` ahead
-  until the next finalize/publish. This is documented honestly rather than
-  claimed as crash-proof.
+  previous publication fields when the DB recovers. A post-finalize success
+  COMMIT that lands but whose acknowledgement is lost/post-commit error is
+  wrapped with the loaded previous snapshot, so failure persistence rewrites
+  the previous `published_url`/`published_at` and the `session` frame carries
+  previous fields. In the degraded path where the DB write fails entirely,
+  only the `status failed` frame is broadcast (no `session` snapshot) until
+  reconciliation broadcasts `session` + `status failed`; a failure-persistence
+  COMMIT that lands while its ack is lost leaves the row already `failed` with
+  previous fields (subsequent retries are idempotent) though the `session`
+  frame may be skipped in that double-failure case. Startup/shutdown
+  reconciliation ack loss similarly leaves the row `failed` with previous
+  fields but can skip the broadcast (clients recover via GET/`ready`).
+  **Residual abrupt-kill windows (broadened):** an abrupt API/worker process
+  kill between `replace_published_from_staging` and worker finalize leaves
+  `published/<id>/` at the **new** build while `publish.json` and DB
+  publication fields stay previous (restart reconciliation marks the row
+  `failed` with previous DB fields; republish recovers); an abrupt kill after
+  worker finalize succeeds but before the post-finalize DB success commit /
+  backup removal leaves `published/<id>/` + `publish.json` at the new
+  publication while the row is still `publishing` (restart reconciles to
+  `failed` with previous DB fields) and may leave an old-snapshot backup temp
+  file. Cancellation normally rolls back the swap and reconciles `publish.json`
+  / DB fields; if the DB is itself unavailable during the shielded
+  cancellation rollback of a landed post-finalize success commit, the row can
+  remain `idle` with the new fields while old published/publish.json are
+  restored (double-failure residual; republish after DB recovery re-baselines
+  it). The restore double-failure/timeout cases above can leave `publish.json`
+  ahead until the next finalize/publish. These are documented honestly rather
+  than claimed as crash-proof.
 - **URL/static serving:** `ATOMS_BACKEND_PUBLIC_ORIGIN` defaults to
   `https://atoms.treezh.com` and trailing slashes are stripped. Published sites
   are static snapshots under `published/<id>/` served at `/p/<id>/` without SPA
@@ -651,7 +668,9 @@ operations, success ordering that keeps the Session `publishing` with previous
 publication fields until finalize succeeds, DB outage during failed-finalize
 failure persistence remaining reconcilable, non-cancellation failure-persistence
 and cleanup exceptions retaining previous fields with session-frame broadcast,
-and the bounded restore-cancel-wait timeout residual.
+the bounded restore-cancel-wait timeout residual, and a landed post-finalize
+success commit plus lost acknowledgement restoring previous fields and session
+frame.
 
 ## Migrations
 
