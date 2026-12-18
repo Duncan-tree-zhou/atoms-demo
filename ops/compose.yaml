@@ -32,12 +32,22 @@
 # Never run `docker compose down -v`, `docker volume prune`, or `docker system prune`.
 name: atoms-demo
 
+# Bounded container log retention (#32): Docker's default json-file driver has no
+# size cap. Keep last 3 x 10 MiB per service; Docker writes these files root-only
+# (mode 600) under /var/lib/docker/containers/. Never log credentials/headers.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   proxy:
     build:
       context: ..
       dockerfile: ops/proxy/Dockerfile
     image: atoms-demo-proxy:${ATOMS_DEMO_VERSION:-local}
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       backend:
@@ -71,6 +81,7 @@ services:
       context: ..
       dockerfile: ops/frontend/Dockerfile
     image: atoms-demo-frontend:${ATOMS_DEMO_VERSION:-local}
+    logging: *default-logging
     restart: unless-stopped
     networks:
       - edge
@@ -94,6 +105,7 @@ services:
       context: ..
       dockerfile: ops/gateway/Dockerfile
     image: atoms-demo-internal-gateway:${ATOMS_DEMO_VERSION:-local}
+    logging: *default-logging
     restart: unless-stopped
     networks:
       - worker-control
@@ -114,6 +126,7 @@ services:
       context: ..
       dockerfile: ops/backend/Dockerfile
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
+    logging: *default-logging
     restart: unless-stopped
     # Trusted API: root inside the container with only filesystem capabilities
     # needed to create/inspect session workspaces (including dirs owned by
@@ -189,6 +202,7 @@ services:
       context: ..
       dockerfile: ops/backend/Dockerfile
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
+    logging: *default-logging
     restart: unless-stopped
     # Root supervisor inside the container only. CAP_KILL is needed to signal a
     # cancelled/timed-out per-session child process group (approved by PO, see
@@ -254,6 +268,7 @@ services:
       context: ..
       dockerfile: ops/backend/Dockerfile
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
+    logging: *default-logging
     restart: "no"
     command: ["alembic", "upgrade", "head"]
     working_dir: /app/backend
@@ -273,6 +288,7 @@ services:
 
   postgres:
     image: postgres:16-alpine
+    logging: *default-logging
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${ATOMS_BACKEND_DB_USER:?set ATOMS_BACKEND_DB_USER in /opt/atoms-demo/.env}
@@ -295,6 +311,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    logging: *default-logging
     restart: unless-stopped
     # Password is passed via env inside the container, not as a CLI argument.
     command:

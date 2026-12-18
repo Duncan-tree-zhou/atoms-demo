@@ -5,6 +5,22 @@
 {
 	admin localhost:2019
 	auto_https off
+	# This sidecar forwards requests carrying worker credentials (X-Api-Key /
+	# Authorization). Caddy's reverse_proxy logs request headers on aborted
+	# streams (WARN) and on upstream/5xx errors (ERROR); the default redaction
+	# does not cover custom headers such as X-Api-Key. Keep error visibility
+	# (method/URI/status/error) but suppress WARN-level header dumps and drop
+	# the entire request.headers object from every remaining runtime log line so
+	# credentials can never be written to container logs (#32).
+	log {
+		level ERROR
+		format filter {
+			fields {
+				request>headers delete
+			}
+			wrap json
+		}
+	}
 }
 
 # Worker-facing listener: only /internal/* is forwarded to the backend API.
