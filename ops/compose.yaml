@@ -115,6 +115,8 @@ services:
       # Inside-container coordinates and container layout overrides.
       ATOMS_BACKEND_HOST: 0.0.0.0
       ATOMS_BACKEND_PORT: 8000
+      # Single API process: the in-memory turn coordinator/WS hub assume one worker.
+      ATOMS_BACKEND_WORKERS_COUNT: 1
       ATOMS_BACKEND_ENVIRONMENT: production
       ATOMS_BACKEND_DB_HOST: postgres
       ATOMS_BACKEND_DB_PORT: 5432
