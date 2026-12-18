@@ -1,7 +1,11 @@
-# atoms-demo backend runtime image (owned by Atoms - Ops).
+# atoms-demo backend/worker runtime image (owned by Atoms - Ops).
+# One image is used for the backend API (`python -m atoms_backend`), the
+# generation worker (`python -m atoms_backend.worker`), and the migrator.
 # Contains: Python 3.12 + locked backend deps, Node.js 26.x, pnpm 12.x, and
 # deepseek-harness-sdk (Linux x64; provides the `dsh` runtime for generation).
-# Runs as non-root uid/gid 10001; only /opt/atoms-demo/data is mounted writable.
+# Image default user is non-root uid/gid 10001 (used by the migrator); compose
+# runs backend/worker as root with restricted capability sets for the trust
+# boundary described in ops/compose.yaml and docs/ARCHITECTURE.md.
 # Build context: repository root (see ops/compose.yaml).
 
 FROM node:26-trixie-slim AS node

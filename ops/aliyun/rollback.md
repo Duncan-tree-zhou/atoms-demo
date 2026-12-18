@@ -2,7 +2,7 @@
 
 Part of the [Aliyun operations index](../../ALIYUN.md). Deployment context: [Deployment](deployment.md). Verification: [Verification](verification.md). Stack details: [Runtime stack](runtime.md).
 
-- Failure signals: unhealthy containers, failed health check, 5xx errors, failed core browser flow, a migration error, data corruption, or a broken domain/TLS path.
+- Failure signals: unhealthy containers (proxy/frontend/backend/worker/postgres/redis), failed health check, 5xx errors, failed core browser flow, a migration error, data corruption, a broken domain/TLS path, a public `/internal/*` leak, or a worker isolation regression.
 - Do not delete data. Stop the rollout, keep logs and command output, and roll back to the last known-good release. Images are tagged with each release's SHA, so the previous release still runs its own images:
 
   ```bash
@@ -12,7 +12,8 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Deployment context: [Dep
      ATOMS_DEMO_VERSION=$PREVIOUS_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
   ```
 
-- Named volumes (`atoms-demo_postgres_data`, `atoms-demo_redis_data`, `atoms-demo_caddy_data`, `atoms-demo_caddy_config`) and `/opt/atoms-demo/data` are preserved across rollback. Never run `docker compose down -v` or prune volumes.
-- If the previous release is not compatible with the current database schema, stop and escalate immediately to the owner/PO; do not hand-edit production data. This is why a pre-migration backup and a rollback plan are required.
+- Named volumes (`atoms-demo_postgres_data`, `atoms-demo_redis_data`, `atoms-demo_caddy_data`, `atoms-demo_caddy_config`) and `/opt/atoms-demo/data` (workspaces, staging, published) are preserved across rollback. Never run `docker compose down -v` or prune volumes. Do not revert host data permissions; the layout is part of the stack contract.
+- If the previous release is not compatible with the current database schema or data layout (for example rolling back from the worker split to the pre-worker layout after workspace ownership changed), stop and escalate immediately to the owner/PO; do not hand-edit production data. This is why a pre-migration backup and a rollback plan are required.
+- On any isolation incident (worker can read `.env`/other session, write `staging`/`published`, reach PostgreSQL/Redis, or `/internal/*` is publicly routable), treat it as a failed deploy: roll back or stop the stack, preserve logs/evidence, and escalate to the owner/PO immediately.
 - Re-run the verification in [Verification](verification.md) on the rolled-back release. If the rollback also fails, escalate to the owner immediately; do not keep retrying blindly.
 - Open or update a blocking GitHub issue with the timeline, commands, evidence, and impact. Notify the PO and owner in Orca. Never hide or silently retry a failed deploy.

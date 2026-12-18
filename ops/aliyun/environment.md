@@ -26,7 +26,7 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Read the key rules there
 | Local Workbench CLI | `workbench` v1.0.6; profile `default` (`RamRoleArn` → `admin-role`); shell commands run as `root` |
 | Host Docker | `moby` 29.5.1 + `docker-compose-plugin` 2.26.1 installed and enabled on 2026-12-18; registry mirror `https://docker.m.daocloud.io` configured (Docker Hub is unreachable from the ECS) |
 
-Verified on 2026-12-18: `aliyun sts GetCallerIdentity`, `aliyun ecs DescribeInstances`, and Workbench `list`/`exec`/`upload` succeed. The instance is running; `dnf` is available; outbound access to `mirrors.aliyun.com`, PyPI, and the npm registry works; Docker/Compose are installed and the runtime stack is defined in `ops/compose.yaml` (see [Runtime stack](runtime.md)). The owner's existing `treezh.com` `@`/`www`/MX records are unrelated to this demo and must not be changed; `treezh.cn` is out of scope.
+Verified on 2026-12-18: `aliyun sts GetCallerIdentity`, `aliyun ecs DescribeInstances`, and Workbench `list`/`exec`/`upload` succeed. The instance is running; `dnf` is available; outbound access to `mirrors.aliyun.com`, PyPI, and the npm registry works; Docker/Compose are installed and the seven-service runtime stack (proxy, frontend, trusted backend API, isolated worker, migrator, PostgreSQL, Redis) is defined in `ops/compose.yaml` (see [Runtime stack](runtime.md)). The owner's existing `treezh.com` `@`/`www`/MX records are unrelated to this demo and must not be changed; `treezh.cn` is out of scope.
 
 Normal shell access is **Workbench only**; see [Access and credentials](access.md).
 
@@ -95,5 +95,6 @@ Before the first deploy, Ops confirms:
 - [ ] Workbench CLI access works (`workbench exec ...`) and public SSH 22 stays closed.
 - [ ] The ICP-filed public subdomain `atoms.treezh.com` resolves to the ECS.
 - [ ] The security group has only 80/443 (plus ICMP) public; 22 and 3389 are closed.
-- [ ] Server-side `.env` variable names verified against `ops/.env.example`; values set only on the server.
+- [ ] Server-side `.env` variable names verified against `ops/.env.example` (including internal/worker tokens); values set only on the server.
 - [ ] Docker/Compose installed and daemon registry mirror configured; first deployment SHA and the last known-good release (if any) recorded.
+- [ ] Data layout owned by `root:root` (`workspaces` 711, `staging` 700, `published` 755); worker mounts only workspaces+staging and has restricted caps; `/internal/*` returns 404 publicly.

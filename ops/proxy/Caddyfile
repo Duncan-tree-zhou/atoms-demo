@@ -1,14 +1,22 @@
 # atoms-demo public edge (Caddy 2).
 # Routes:
-#   /api/*  -> backend:8000 (REST + WebSocket upgrade, long turn timeouts)
-#   /p/*    -> /srv/published/<session-id>/ (static published site, no listing)
-#   /*      -> /srv/console (built frontend SPA, history fallback)
+#   /internal/* -> 404 (internal backend-worker API/model gateway is never public)
+#   /api/*      -> backend:8000 (REST + WebSocket upgrade, long turn timeouts)
+#   /p/*        -> /srv/published/<session-id>/ (plain static files, no listing,
+#                  no SPA history fallback)
+#   /*          -> frontend:8080 (built console SPA with history fallback)
 #
 # HTTPS is terminated on 443 with automatic ACME certificates; HTTP 80 redirects
 # to HTTPS. Only 80/443 are published by compose.
 
 {$ATOMS_DOMAIN} {
 	encode zstd gzip
+
+	# Internal backend <-> worker API and model gateway must never be public.
+	@internal path /internal /internal/*
+	handle @internal {
+		respond 404
+	}
 
 	# Redirect /p/<id> to /p/<id>/ so relative asset paths resolve inside the site.
 	@published_no_slash path_regexp ^/p/[^/]+$
@@ -27,51 +35,19 @@
 		}
 	}
 
-	# Published session sites: /p/<session-id>/... -> data/published/<session-id>/...
+	# Published session sites: static files only (no history fallback, no listing).
 	handle_path /p/* {
 		root * /srv/published
-
-		@existing_file file
 		@assets path */assets/*
-		handle @existing_file {
-			file_server {
-				browse off
-			}
-		}
-
-		# Missing paths fall back to that session's own index.html (SPA routes);
-		# unknown session ids still return 404, never a directory listing.
-		handle {
-			@session path_regexp session ^/([^/]+)(?:/.*)?$
-			rewrite @session /{re.session.1}/index.html
-			file_server {
-				browse off
-			}
-		}
-
 		header Cache-Control "no-cache"
 		header @assets Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			browse off
+		}
 	}
 
-	# Console SPA (built frontend).
+	# Console SPA served by the internal frontend service.
 	handle {
-		root * /srv/console
-
-		@console_file file
-		@console_assets path /assets/*
-		handle @console_file {
-			file_server {
-				browse off
-			}
-		}
-		handle {
-			rewrite * /index.html
-			file_server {
-				browse off
-			}
-		}
-
-		header Cache-Control "no-cache"
-		header @console_assets Cache-Control "public, max-age=31536000, immutable"
+		reverse_proxy frontend:8080
 	}
 }

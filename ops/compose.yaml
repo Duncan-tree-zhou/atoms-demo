@@ -1,13 +1,27 @@
 # atoms-demo production/runtime stack on the single Aliyun ECS.
 # Owned by Atoms - Ops. Read ops/aliyun/runtime.md and ALIYUN.md before changing.
 #
-# - Only the proxy publishes ports (80/443). PostgreSQL, Redis, and the backend
-#   stay on internal networks and are never published to the host.
-# - Persistent data lives outside release directories under
-#   ATOMS_DEMO_DATA_DIR (default /opt/atoms-demo/data):
-#     data/published/<session-id>/  -> served read-only at /p/<session-id>/
-#     data/dsh-home/                -> DeepSeek Harness home (inside backend)
-#     data/workspaces/<session-id>/ -> per-session working directories (inside backend)
+# Services: proxy (Caddy), frontend (static console), backend (trusted API),
+# worker (untrusted generation/publish), migrator, postgres, redis.
+#
+# - Only the proxy publishes ports (80/443). Everything else stays on internal
+#   Compose networks and is never published to the host.
+# - Trust boundaries (docs/ARCHITECTURE.md "Isolation, limits, and secrets"):
+#   * backend API is trusted: owns PostgreSQL/Redis credentials, /opt/atoms-demo/.env,
+#     data/workspaces, data/staging, data/published, and the internal model
+#     gateway /internal/llm/*. It never executes agent tool code.
+#   * worker runs as a root supervisor inside the container with cap_drop ALL and
+#     only the capabilities needed to chown a session workspace to a per-session
+#     uid, drop privileges in the child, and signal a cancelled/timed-out child
+#     process group. It mounts ONLY data/workspaces and data/staging; it has no
+#     .env, no published/, no repo/release mount, no DB/Redis credentials and no
+#     network route to PostgreSQL/Redis or the public edge.
+#   * The proxy returns 404 for /internal/* and never routes it publicly.
+# - Persistent data lives outside release directories under ATOMS_DEMO_DATA_DIR
+#   (default /opt/atoms-demo/data), owned by root:root on the host:
+#     data/workspaces/<session-id>/  (711 root; sessions are 0700 per-session uid)
+#     data/staging/<session-id>/     (700 root supervisor staging)
+#     data/published/<session-id>/   (755 root; served read-only at /p/<session-id>/)
 # - Secrets live only in /opt/atoms-demo/.env (mode 600, never committed).
 #   Load with: docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ...
 #
@@ -23,6 +37,8 @@ services:
     restart: unless-stopped
     depends_on:
       backend:
+        condition: service_healthy
+      frontend:
         condition: service_healthy
     ports:
       - "80:80"
@@ -46,12 +62,43 @@ services:
       retries: 5
       start_period: 20s
 
+  frontend:
+    build:
+      context: ..
+      dockerfile: ops/frontend/Dockerfile
+    image: atoms-demo-frontend:${ATOMS_DEMO_VERSION:-local}
+    restart: unless-stopped
+    networks:
+      - edge
+    mem_limit: 128m
+    cpus: 0.25
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   backend:
     build:
       context: ..
       dockerfile: ops/backend/Dockerfile
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
     restart: unless-stopped
+    # Trusted API: root inside the container with only filesystem capabilities
+    # needed to create/inspect session workspaces (including dirs owned by
+    # per-session uids) and move staging snapshots into published/.
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - FOWNER
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,10 +106,12 @@ services:
         condition: service_healthy
       migrator:
         condition: service_completed_successfully
+      worker:
+        condition: service_healthy
     env_file:
       - /opt/atoms-demo/.env
     environment:
-      # Inside-container coordinates override the host-oriented values in .env.
+      # Inside-container coordinates and container layout overrides.
       ATOMS_BACKEND_HOST: 0.0.0.0
       ATOMS_BACKEND_PORT: 8000
       ATOMS_BACKEND_ENVIRONMENT: production
@@ -71,20 +120,27 @@ services:
       ATOMS_BACKEND_REDIS_HOST: redis
       ATOMS_BACKEND_REDIS_PORT: 6379
       ATOMS_BACKEND_DATA_DIR: /opt/atoms-demo/data
+      ATOMS_BACKEND_TEMPLATE_DIR: /app/templates/site-starter
+      ATOMS_BACKEND_WORKER_API_BASE_URL: http://worker:8001
+      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://backend:8000
+      ATOMS_BACKEND_PUBLIC_ORIGIN: ${ATOMS_BACKEND_PUBLIC_ORIGIN:-https://atoms.treezh.com}
+      ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
+      ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
+      ATOMS_BACKEND_DEEPSEEK_BASE_URL: ${ATOMS_BACKEND_DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       # Required secrets/settings: fail early if /opt/atoms-demo/.env is incomplete.
       ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:?set ATOMS_BACKEND_DB_PASS in /opt/atoms-demo/.env}
       ATOMS_BACKEND_REDIS_PASS: ${ATOMS_BACKEND_REDIS_PASS:?set ATOMS_BACKEND_REDIS_PASS in /opt/atoms-demo/.env}
       ATOMS_BACKEND_DEEPSEEK_API_KEY: ${ATOMS_BACKEND_DEEPSEEK_API_KEY:?set ATOMS_BACKEND_DEEPSEEK_API_KEY in /opt/atoms-demo/.env}
-      ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
-      ATOMS_BACKEND_PUBLIC_ORIGIN: ${ATOMS_BACKEND_PUBLIC_ORIGIN:-https://atoms.treezh.com}
-      ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
+      ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:?set ATOMS_BACKEND_INTERNAL_TOKEN in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:?set ATOMS_BACKEND_WORKER_TOKEN in /opt/atoms-demo/.env}
     volumes:
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}:/opt/atoms-demo/data
     networks:
       - edge
-      - internal
-    mem_limit: 3g
-    cpus: 2.0
+      - backend-data
+      - worker-control
+    mem_limit: 1g
+    cpus: 1.0
     healthcheck:
       test:
         - CMD
@@ -92,6 +148,67 @@ services:
         - -c
         - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)
       interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: ops/backend/Dockerfile
+    image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
+    restart: unless-stopped
+    # Root supervisor inside the container only. CAP_KILL is needed to signal a
+    # cancelled/timed-out per-session child process group (approved by PO, see
+    # backend/docker-compose.yml on #16). No DAC_OVERRIDE: after a workspace is
+    # chowned to its session uid, the supervisor itself cannot read it.
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    command: ["python", "-m", "atoms_backend.worker"]
+    environment:
+      # Minimal worker env only: no env_file, no DB/Redis credentials, no real
+      # DeepSeek key, no published path. The worker reaches the model only via
+      # the backend API's internal gateway using the worker-scoped token.
+      ATOMS_BACKEND_ENVIRONMENT: production
+      ATOMS_BACKEND_LOG_LEVEL: ${ATOMS_BACKEND_LOG_LEVEL:-INFO}
+      ATOMS_BACKEND_WORKER_HOST: 0.0.0.0
+      ATOMS_BACKEND_WORKER_PORT: 8001
+      ATOMS_BACKEND_DATA_DIR: /opt/atoms-demo/data
+      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://backend:8000
+      ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:?set ATOMS_BACKEND_INTERNAL_TOKEN in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:?set ATOMS_BACKEND_WORKER_TOKEN in /opt/atoms-demo/.env}
+      ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
+      ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
+      ATOMS_BACKEND_TURN_TIMEOUT_SECONDS: ${ATOMS_BACKEND_TURN_TIMEOUT_SECONDS:-900}
+      ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS: ${ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS:-300}
+    volumes:
+      # ONLY workspaces (rw) and staging (rw supervisor-only). Never .env,
+      # published/, the repository checkout, or release directories.
+      - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/workspaces:/opt/atoms-demo/data/workspaces
+      - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/staging:/opt/atoms-demo/data/staging
+    networks:
+      # worker-control: backend <-> worker internal API/model gateway only.
+      # worker-egress: outbound npm registry/internet; no other service attaches.
+      # No backend-data route: PostgreSQL/Redis are unreachable from the worker.
+      - worker-control
+      - worker-egress
+    mem_limit: 3g
+    cpus: 2.5
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:8001/internal/worker/health', headers={'Authorization': 'Bearer ' + os.environ['ATOMS_BACKEND_INTERNAL_TOKEN']}); urllib.request.urlopen(req, timeout=2)"
+      interval: 10s
       timeout: 5s
       retries: 6
       start_period: 20s
@@ -120,8 +237,7 @@ services:
       ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:?set ATOMS_BACKEND_DB_PASS in /opt/atoms-demo/.env}
       ATOMS_BACKEND_REDIS_PASS: ${ATOMS_BACKEND_REDIS_PASS:?set ATOMS_BACKEND_REDIS_PASS in /opt/atoms-demo/.env}
     networks:
-      - edge
-      - internal
+      - backend-data
 
   postgres:
     image: postgres:16-alpine
@@ -133,7 +249,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
-      - internal
+      - backend-data
     mem_limit: 1g
     cpus: 1.0
     healthcheck:
@@ -159,7 +275,7 @@ services:
     volumes:
       - redis_data:/data
     networks:
-      - internal
+      - backend-data
     mem_limit: 256m
     cpus: 0.5
     healthcheck:
@@ -172,14 +288,23 @@ services:
       start_period: 5s
 
 networks:
-  # Non-internal bridge: proxy <-> backend and outbound access for the backend
-  # (DeepSeek API, pnpm registry during manual publish/generation).
+  # Public edge: proxy <-> frontend + backend; backend uses it for outbound
+  # DeepSeek provider access. Worker is NOT on this network.
   edge:
     driver: bridge
-  # Internal-only network for PostgreSQL and Redis; no external connectivity.
-  internal:
+  # Internal-only network for PostgreSQL and Redis; backend only, no external
+  # connectivity, no worker/proxy/frontend.
+  backend-data:
     driver: bridge
     internal: true
+  # Internal-only backend <-> worker internal API and model gateway.
+  worker-control:
+    driver: bridge
+    internal: true
+  # Outbound-only egress network for the worker (npm registry). No other
+  # service attaches, so the worker has no route to DB/Redis or the edge.
+  worker-egress:
+    driver: bridge
 
 volumes:
   # Named volumes persist across releases and rollbacks. Never remove them.
