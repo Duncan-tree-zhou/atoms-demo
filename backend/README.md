@@ -66,14 +66,26 @@ The internal API is intentionally not part of the public frontend contract.
   - `GET /internal/worker/health` (liveness on the private port; also requires the internal token).
   - `POST /internal/worker/turns` with JSON
     `{"session_id":"<uuid>","turn_id":"<uuid>","prompt":"<text>"}`. Returns
-    `application/x-ndjson`: zero or more `{"type":"delta","text":"..."}` lines,
-    then exactly one terminal line:
-    `{"type":"result","outcome":"completed","final_text":"..."}`,
-    `{"type":"result","outcome":"cancelled"}`, or
-    `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
-    Validation/auth/workspace errors happen before streaming and use the JSON
-    error envelope (`400 invalid_request`, `401 unauthorized`,
-    `404 workspace_not_found`, `409 turn_in_progress|worker_busy`).
+    `application/x-ndjson`: zero or more live lines in Harness arrival order
+    (flushed per line), then exactly one terminal line:
+    - `{"type":"delta","text":"..."}` — final-answer text chunk (existing).
+    - `{"type":"thinking_delta","step":<int>,"text":"..."}` — bounded reasoning
+      chunk (issue #35).
+    - `{"type":"thinking_end","step":<int>}` — end of a step's reasoning segment.
+    - `{"type":"tool_call","step":<int>,"call_id":"<str>","name":"<str>","arguments":"<str>"}`.
+    - `{"type":"tool_result","step":<int>,"call_id":"<str>","name":"<str>","is_error":<bool>,"summary":"<str>"}`.
+    - Terminal: `{"type":"result","outcome":"completed","final_text":"..."}`,
+      `{"type":"result","outcome":"cancelled"}`, or
+      `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
+    The supervisor validates activity line shapes and relays valid lines
+    unchanged, skipping malformed or unrecognized lines. The backend engine
+    parses them into activity events and the turn coordinator broadcasts the
+    frozen public WS frames (`thinking_delta`/`thinking_end`/`tool_call`/
+    `tool_result`, adding `turn_id`) once per connected session client; activity
+    is transient and never persisted. Validation/auth/workspace errors happen
+    before streaming and use the JSON error envelope (`400 invalid_request`,
+    `401 unauthorized`, `404 workspace_not_found`,
+    `409 turn_in_progress|worker_busy`).
   - `POST /internal/worker/turns/{turn_id}/cancel` → `{"cancelled": true|false}`.
     Cancellation is cooperative over the child's stdin pipe.
   - **Publish build endpoints (issue #17, all under `/internal/worker/*` so
@@ -532,19 +544,102 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
   exposes both shapes and injects the real key. `Session.run()` is synchronous
   and streams durable notifications through `on_notification`:
   - `session.status` (`running`/`idle`), `session.event` with
-    `assistant/message` events. Streamed model text is committed inside
-    `event.data.stream` entries shaped
-    `{"type":"text-chunks","texts":[...]}` (and chunk entries). The child maps
-    each text in order to an `assistant_delta` frame.
+    `event={"type":<event_type>,"data":{...}}` (session id in payload; the child
+    subscribes to its own session's notifications). Observed event order for a
+    tool-using turn is `step/start` → `assistant/message` (step 1) →
+    `tool/call` → `tool/result` → `step/end` → `step/start` (step 2) →
+    `assistant/message` → `step/end` → `turn/end`. Activity events carry an
+    integer `turn` and `step` in `data`; the mapper validates
+    `isinstance(step, int) and not isinstance(step, bool)` and skips activity
+    lines with a missing/invalid step or `callId` safely (no turn failure).
+  - `assistant/message`: `data={"turn":...,"step":...,"message":{...},"usage":{...},"stream":[...]}`.
+    Stream entries include `{"type":"reasoning-chunks","index":0,"texts":[...]}`
+    and `{"type":"text-chunks","index":1,"texts":[...]}` plus chunk/block
+    entries and `tool-call-chunks`. Each non-empty reasoning text in order maps
+    to `thinking_delta` line(s), split into frames ≤4000 characters preserving
+    order and all reasoning text (never truncated/dropped); after all reasoning
+    chunks for that `assistant/message` step the child emits one `thinking_end`
+    for the step, before same-step `text-chunks` deltas (multiple
+    `reasoning-chunks` entries in one message still yield one
+    `thinking_end`). No reasoning chunks → no thinking frames and no
+    `thinking_end`. Only `text-chunks` (and text chunk entries) map to existing
+    `delta` → `assistant_delta`; `reasoning-chunks`, `tool-call-chunks`,
+    reasoning/tool chunk block entries, `message.content` reasoning/tool blocks,
+    and system messages are never mapped to `assistant_delta`.
+  - `tool/call`: `data={"turn":1,"step":1,"callId":"toolu_probe_1","name":"read","arguments":"{\"file_path\": \"requirements.md\"}"}`.
+    `arguments` is the raw model-produced JSON string (may be long); the child
+    sanitizes/bounds it, uses `name` (fallback `"unknown"` when missing/empty),
+    requires a non-empty `call_id` and valid step, and tracks
+    `call_id → name` per child turn for result correlation.
+  - `tool/result`: `data={"turn":1,"step":1,"message":{"role":"tool","source":{"kind":"tool","callId":"toolu_probe_1"},"toolCallId":"toolu_probe_1","content":[{"type":"text","text":"..."}],"isError":false},"error"?:{"name":"ToolArgsError","code":"INVALID_ARGS"},"meta"?:{...}}`.
+    The child derives `call_id = message.toolCallId` when a non-empty string
+    else `message.source.callId`; `name` from the earlier `tool/call` on the same
+    turn (fallback `"unknown"`); `is_error = message.isError is True or
+    bool(data.error)`; and `summary` by concatenating only `message.content`
+    blocks that are dicts with `type == "text"` and string `text` (ignoring
+    `meta`, non-text blocks, and raw `message`/`error` objects), collapsing
+    whitespace. Missing/invalid step or call id skips the line safely.
+  - Ordering/step semantics: `tool_call` always precedes its matching
+    `tool_result`, activity frames follow Harness event order, and every
+    activity frame for a turn precedes `assistant_message`/`turn_finished`.
+    `step` is the Harness step number (opaque integer grouping metadata).
+  - SDK delivery semantics: the Harness SDK forwards committed session events,
+    not token-live fragments. Thinking chunks arrive as a burst when a step's
+    model response settles, while `tool_call` arrives when the call is
+    dispatched and `tool_result` when it completes. The child still emits and
+    flushes each NDJSON line as its notification arrives (not buffered until
+    turn end); the supervisor and backend engine stream them live.
+  - Malformed/unknown notifications (non-dict payload, missing
+    data/stream/texts/step/callId/content, non-string values, unknown event
+    types) are tolerated silently and never fail the turn; existing
+    `text-chunks` delta mapping and final result handling are unchanged.
+  - **Bounds, redaction, and path normalization (issue #35)** — applied before
+    truncation and shared by child and API via
+    `atoms_backend/services/activity_sanitize.py`:
+    - `arguments` ≤4000 chars including the `…[truncated]` marker (12 chars);
+      `summary` ≤1000 chars including the marker, whitespace collapsed;
+      `thinking_delta` frame text ≤4000 chars by splitting (no loss); tool
+      `name` ≤200 and `call_id` ≤256 (truncated with the same marker).
+    - Known secrets are replaced with `[redacted]`: the child's `secrets` tuple
+      (`gateway_token`), plus idempotent patterns for `Authorization` header
+      values (`Bearer`/`Basic`/`token`), standalone `Bearer <token>`,
+      `sk-...` API keys, and credential assignments (`*_TOKEN=`, `*_KEY=`,
+      `*PASSWORD=`, `*_PASS=`, `*_SECRET=`, etc., including quoted JSON keys).
+      Path normalization and redaction both happen **before** slicing (paths
+      normalized first, then secrets/patterns redacted) so a secret crossing
+      the truncation boundary cannot leak and the marker stays within the
+      limit.
+    - Absolute server paths are normalized **before** truncation: the session
+      workspace path becomes `workspaces/<session_id>`, the data root
+      (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes
+      `<data>`, and `/opt/atoms-demo` becomes `<server>` (e.g.
+      `/opt/atoms-demo/data/workspaces/<id>/app/x` → `workspaces/<id>/app/x`,
+      `/opt/atoms-demo/.env` → `<server>/.env`). Prefixes only match at a path
+      boundary on both sides (`/opt/atoms-demo-other` is untouched, and a
+      path embedded inside a longer path segment is not partially replaced).
+      Each configured path's resolved form is registered too, so macOS
+      `/tmp`↔`/private/tmp` Harness tool output strips cleanly.
+    - Layering: the Harness child sanitizes and bounds activity before emitting
+      bounded internal NDJSON lines (it has Harness payloads and the gateway
+      token). The supervisor only validates shapes and relays valid lines
+      unchanged (skipping malformed ones). The backend turn coordinator
+      independently re-applies redaction, path normalization (with configured
+      `settings.deepseek_api_key`, `worker_token`, `internal_token`, `db_pass`,
+      `redis_pass`, workspace/data/server path rules), truncation, and thinking
+      frame splitting immediately before broadcasting every public WS frame, so
+      a compromised child/supervisor cannot emit unbounded or secret-bearing
+      activity. No secrets are logged.
   - Final authoritative text/finish reason come from `RunResult.final_response`
     and `RunResult.finish_reason` (`completed` → completed outcome; `aborted`/
     `cancelled` → cancelled; `error` → classified from the last `turn/end`
     error as `model_error` for HTTP/provider errors, `timeout` for timeouts, or
     `agent_error`; `max-tokens`/missing turn end → `agent_error`).
-  - Tool calls, tool output, system messages, and intermediate reasoning are
-    never exposed. Because the Harness emits text chunks post-commit with the
-    assistant message, deltas are grouped/bursty rather than token-live; clients
-    must treat `assistant_message` as authoritative (contract-compliant).
+  - Because the Harness emits text chunks post-commit with the assistant
+    message, deltas are grouped/bursty rather than token-live; clients must
+    treat `assistant_message` as authoritative (contract-compliant). Activity
+    frames are transient live progress (not persisted, not in
+    `GET /api/sessions/{id}/messages`, no outcome/session/status change) and
+    turns with no reasoning/tool events emit no activity frames.
   - Cancellation closes the Harness runtime (bounded shutdown in the child with
     a 5 s hard-exit watchdog); durable session state is repaired on the next
     resume. It is not mid-token cancellation. If the child is still alive after
@@ -664,7 +759,15 @@ uv run pytest -vv
 Coverage includes: session REST validation/error envelopes (400/404/405/413/500),
 title/updated_at rules, template workspace copy/publish.json/path safety, WS
 acceptance/role/outcome table, exact frame ordering and broadcast-once to
-multiple clients (sender included, other sessions excluded), completed
+multiple clients (sender included, other sessions excluded), live
+thinking/tool-call activity mapping from Harness reasoning-chunks/text-chunks/
+tool-call/tool-result payloads, activity secret redaction before truncation,
+server path normalization, activity bounds/marker counting, supervisor/worker
+API activity NDJSON passthrough with malformed-line skipping, engine activity
+parsing/continuation/malformed tolerance, WS activity frames broadcast once per
+client in order before `assistant_message`/`turn_finished` with messages
+persistence unchanged, activity on error/cancel turns, coordinator
+defense-in-depth sanitization, completed
 non-empty/empty, cancelled running/queued, error codes, disconnect-continues,
 upgrade-time 404 handshake, global max-3 FIFO queue, internal gateway token gate
 + real-key injection with a fake upstream, worker env scrubbing, supervisor
