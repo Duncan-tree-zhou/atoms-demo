@@ -571,6 +571,16 @@ class PublishCoordinator:
                 ErrorCode.PUBLISH_IN_PROGRESS,
                 "A publish is in progress for this session.",
             )
+        if session.status in {
+            SessionStatus.DELETING,
+            SessionStatus.DELETE_READY,
+            SessionStatus.DELETE_FAILED,
+        }:
+            raise ApiError(
+                409,
+                ErrorCode.SESSION_DELETING,
+                "This session is being deleted and cannot be published.",
+            )
 
     async def _broadcast_start(
         self,

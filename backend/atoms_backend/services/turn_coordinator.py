@@ -60,7 +60,21 @@ NON_TERMINAL_STATUSES = (
     SessionStatus.QUEUED,
     SessionStatus.GENERATING,
     SessionStatus.PUBLISHING,
+    SessionStatus.DELETING,
 )
+
+RECONCILED_STATUS = {
+    SessionStatus.QUEUED: SessionStatus.FAILED,
+    SessionStatus.GENERATING: SessionStatus.FAILED,
+    SessionStatus.PUBLISHING: SessionStatus.FAILED,
+    SessionStatus.DELETING: SessionStatus.DELETE_FAILED,
+}
+
+DELETION_STATUSES = {
+    SessionStatus.DELETING,
+    SessionStatus.DELETE_READY,
+    SessionStatus.DELETE_FAILED,
+}
 
 
 def auto_title_for_message(text: str) -> str:
@@ -88,6 +102,8 @@ def sanitize_error_message(message: str | None) -> str:
 
 def _interruption_message(status: SessionStatus, reason: str) -> str:
     """Build a short error summary for a reconciled non-terminal session."""
+    if status == SessionStatus.DELETING:
+        return f"The previous deletion cleanup was interrupted by {reason}."
     kind = "publish" if status == SessionStatus.PUBLISHING else "turn"
     return f"The previous {kind} was interrupted by {reason}."
 
@@ -379,6 +395,11 @@ class TurnCoordinator:
                 ErrorCode.PUBLISH_IN_PROGRESS.value,
                 "A publish is in progress for this session.",
             )
+        if session.status in DELETION_STATUSES:
+            return (
+                ErrorCode.SESSION_DELETING.value,
+                "This session is being deleted.",
+            )
         return None
 
     def _apply_title_and_clear_error(
@@ -573,13 +594,13 @@ class TurnCoordinator:
         return await self.reconcile_non_terminal(reason="a server restart")
 
     async def reconcile_non_terminal(self, *, reason: str) -> list[str]:
-        """Mark queued/generating/publishing sessions failed and broadcast."""
+        """Mark non-terminal sessions failed/delete_failed and broadcast."""
         try:
             updated = await self._mark_non_terminal_failed(reason)
         except Exception:
             logger.error("Failed to reconcile non-terminal session statuses")
             return []
-        for session_id, session_json in updated:
+        for session_id, session_json, target_status in updated:
             await self._hub.broadcast(
                 session_id,
                 {"type": "session", "session": session_json},
@@ -589,16 +610,16 @@ class TurnCoordinator:
                 {
                     "type": "status",
                     "session_id": session_id,
-                    "status": SessionStatus.FAILED.value,
+                    "status": target_status.value,
                 },
             )
-        return [session_id for session_id, _ in updated]
+        return [session_id for session_id, _, _ in updated]
 
     async def _mark_non_terminal_failed(
         self,
         reason: str,
-    ) -> list[tuple[str, dict[str, object]]]:
-        """Persist failed status for all non-terminal sessions."""
+    ) -> list[tuple[str, dict[str, object], SessionStatus]]:
+        """Persist failed/delete_failed status for all non-terminal sessions."""
         async with self._db() as db:
             rows = await db.execute(
                 select(Session).where(Session.status.in_(NON_TERMINAL_STATUSES)),
@@ -608,15 +629,23 @@ class TurnCoordinator:
                 return []
             now = utc_now()
             messages: list[str] = []
+            targets: list[SessionStatus] = []
             for session in sessions:
                 messages.append(_interruption_message(session.status, reason))
-            for session, message in zip(sessions, messages, strict=True):
-                session.status = SessionStatus.FAILED
+                targets.append(RECONCILED_STATUS[session.status])
+            for session, message, target in zip(
+                sessions,
+                messages,
+                targets,
+                strict=True,
+            ):
+                session.status = target
                 session.last_error = message
                 session.updated_at = next_after(session.updated_at, now)
             await db.commit()
             return [
-                (str(session.id), serialize_session(session)) for session in sessions
+                (str(session.id), serialize_session(session), target)
+                for session, target in zip(sessions, targets, strict=True)
             ]
 
     async def _update_session_status(

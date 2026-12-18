@@ -20,7 +20,7 @@ This repository contains two entrypoints built from the **same image**:
 
 | Service | Entrypoint | Trusted? | Owns / mounts |
 |---|---|---|---|
-| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, public REST + WebSocket (including `POST /api/sessions/{id}/publish`), internal model gateway `/internal/llm/*`, publish staging→published atomic swap and `publish.json` handshake |
+| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, public REST + WebSocket (including `POST /api/sessions/{id}/publish`, staged deletion, and final `DELETE /api/sessions/{id}`), internal model gateway `/internal/llm/*`, publish staging→published atomic swap and `publish.json` handshake, staged deletion filesystem cleanup |
 | Generation worker | `python -m atoms_backend.worker` (`atoms_backend.worker.application:get_app`) | No (untrusted agent tool execution) | Mounts only `data/workspaces/` (rw) and `data/staging/` (rw supervisor-only); Node 26 + pnpm 12 build toolchain; runs turns and isolated site builds as the session uid; no `.env`, no `published/`, no repo/release dirs, no PostgreSQL/Redis credentials or network route, no real DeepSeek key |
 
 The backend API **never executes agent tool code**. Turn execution is delegated
@@ -189,14 +189,18 @@ The internal API is intentionally not part of the public frontend contract.
   connections deterministically, and clear unused locks. FIFO admission never
   lets a new turn take a freed generation slot while older queued turns wait.
 - **Status reconciliation**: on startup and graceful shutdown, sessions left
-  `queued`/`generating`/`publishing` are reconciled to `failed` with a short
+  `queued`/`generating`/`publishing` are reconciled to `failed` and sessions
+  left `deleting` are reconciled to `delete_failed`, each with a short
   `last_error` and bumped `updated_at` (and broadcast `session`/`status`
-  frames), so a restart cannot permanently stick a session. Outcome/queued-start
+  frames), so a restart cannot permanently stick a session. `delete_ready` and
+  `delete_failed` sessions are left untouched across restarts (`delete_ready`
+  persists awaiting the final `DELETE`). Outcome/queued-start
   DB-failure branches also attempt a safe failed-status update and broadcast.
-  Graceful shutdown first drains in-flight acceptance and queued-start work
-  (with `_shutting_down` checks before broadcasts/starting tasks), cancels all
-  tracked turn tasks, then reconciles; an in-flight queued start therefore
-  cannot overwrite the reconcile or start a turn after shutdown.
+  Graceful shutdown drains in-flight turn acceptance and paused deletion
+  admissions, cancels tracked deletion and publish tasks, then reconciles;
+  deletion tasks cancelled by shutdown skip failure writes so the
+  `deleting` -> `delete_failed` reconcile is the single authoritative
+  transition.
 
 ### Manual publish pipeline (issue #17)
 
@@ -398,6 +402,134 @@ The internal API is intentionally not part of the public frontend contract.
   `https://atoms.treezh.com` and trailing slashes are stripped. Published sites
   are static snapshots under `published/<id>/` served at `/p/<id>/` without SPA
   history fallback; the starter keeps Vite `base: './'`.
+
+## Staged session deletion (issue #39)
+
+`POST /api/sessions/{id}/delete` and `DELETE /api/sessions/{id}` implement the
+frozen staged-deletion contract in `docs/API_CONTRACT.md`:
+
+- **Statuses/errors/migration:** `SessionStatus` adds `deleting`,
+  `delete_ready`, and `delete_failed`; Alembic migration `c3d5e7f9a1b2`
+  (`down_revision = b7e4c2d91f03`) adds those values to the native PostgreSQL
+  `session_status` enum without touching existing rows/statuses. Its downgrade
+  maps rows in a deletion status back to `failed` (with a short fallback
+  `last_error`) and recreates the enum with the original five values because
+  PostgreSQL cannot drop enum labels. New public error codes:
+  `session_deleting`, `delete_in_progress`, `cleanup_required`,
+  `cleanup_already_complete`.
+- **Admission/gating:** `POST /api/sessions/{id}/delete` parses the path UUID
+  (`404 session_not_found`), and under the turn coordinator's per-session
+  ordering lock checks status in contract precedence order: `queued`/
+  `generating` -> `409 turn_in_progress`; `publishing` ->
+  `409 publish_in_progress`; `deleting` -> `409 delete_in_progress` for a
+  genuine live cleanup; `delete_ready` -> `409 cleanup_already_complete`;
+  `idle`/`failed`/`delete_failed` are allowed. It sets `status = deleting`,
+  clears `last_error`, bumps `updated_at` (via `next_after`), commits, returns
+  `202` with the updated Session, broadcasts the start frames, and launches a
+  tracked background cleanup task. Admission handles lost commit
+  acknowledgements: if the `status = deleting` commit raises after PostgreSQL
+  applied it, a fresh read verifies the row is `deleting` with
+  `last_error = NULL` and no live cleanup task, and the request still returns
+  `202` and starts the frames/cleanup instead of `500`. An orphaned `deleting`
+  row with no live tracked task (for example after a commit-verification read
+  also failed or after a prolonged failure-persistence outage) is self-healed
+  on the next `POST /delete` by restarting idempotent cleanup from step 1,
+  while a genuine live cleanup/admission still returns `409
+  delete_in_progress`. There is **no global cleanup lock/limit**:
+  different sessions clean up concurrently, and `POST /delete` is allowed while
+  another session's publish build is running. While `deleting`/`delete_ready`/
+  `delete_failed`, WS `user_message` frames are rejected with
+  `{"type":"error","code":"session_deleting",...}` (nothing persisted), publish
+  returns `409 session_deleting` before the global `publish_busy` check, and WS
+  `cancel` is a no-op. `GET /api/sessions` still lists deletion-status sessions
+  and `GET /api/sessions/{id}/messages` still returns retained messages until
+  the final `DELETE`.
+- **Fixed ordered steps (labels stable):**
+  1. `take_site_offline` — `"Take website offline"`: remove
+     `data/published/<id>/` only (symlink/file-safe), making `/p/<id>/`
+     return `404` before any other files are touched. Missing path is success.
+     **Does not change DB publication fields**; the Session keeps its previous
+     `published_url`/`published_at` during `deleting` and on `delete_failed`.
+  2. `clean_files` — `"Clean session files"`: remove
+     `data/workspaces/<id>/` (including `app/`, `.dsh-home/`,
+     `requirements.md`, `publish.json`, `logs/`), `data/staging/<id>/`,
+     publish backups `data/staging/.publish-backups/<id>.json` plus temp
+     siblings `data/staging/.publish-backups/.<id>.json.tmp-*`, and stale
+     published-swap siblings `data/published/.<id>.old-*`. Missing paths are
+     success; cleanup is idempotent and never follows or deletes outside the
+     fixed data roots or touches other sessions.
+  3. `remove_config` — `"Remove publication config"`: DB metadata only in one
+     transaction — set `published_url = NULL`, `published_at = NULL`,
+     `last_error = NULL`, `status = delete_ready`, bump `updated_at`. The
+     session row and messages are retained.
+- **Failure semantics:** a failure at any step stops remaining steps (they stay
+  `pending`), marks the failing step `error` with a short safe message,
+  sets top-level `error = {"step": <failing id>, "message": ...}` and
+  `current_step` to that id, persists `status = delete_failed` with the same
+  short `last_error` and bumped `updated_at` (bounded retries for transient DB
+  errors; publication fields retain their previous values because step 3 is one
+  rolled-back transaction), and broadcasts `delete_progress` + `session` +
+  `status delete_failed`. A retry from `delete_failed` reruns from the first
+  step with `delete_progress` reset to pending -> first active. Error messages,
+  logs, and frames use fixed short summaries (for example `"Could not remove
+  the published site."`, `"Could not remove the session files."`, `"Could not
+  remove the publication configuration."`) and never include filesystem paths,
+  secrets, or tokens. Because `remove_config`'s commit can be ambiguous, a
+  failure handler that observes the row already `delete_ready` treats the
+  cleanup as complete and broadcasts completion instead of `delete_failed`;
+  the failure write itself is status-aware and returns the `delete_ready`
+  snapshot without overwriting when the row already reached `delete_ready`
+  (even if the initial observation read transiently failed), then broadcasts
+  completion frames (`delete_progress` all done + `session` + `status`
+  `delete_ready`).
+- **WS frames (broadcast once per connected client via `SessionHub`, transient,
+  never persisted/replayed):** start/retry `delete_progress` (step 1 `active`) +
+  `session` (`deleting`, previous publication fields, `last_error: null`) +
+  `status` (`deleting`); each step transition `delete_progress` (prior `done`,
+  current `active`, remaining `pending`); completion `delete_progress` (all
+  `done`, `status: delete_ready`, `current_step: null`, no `error`) + `session`
+  (`delete_ready`, publication fields and `last_error` `null`) + `status`
+  (`delete_ready`); failure `delete_progress` (failing step `error`, top-level
+  `error`) + `session` (`delete_failed`, `last_error`) + `status`
+  (`delete_failed`). Frame shapes stay consistent with the frontend's
+  `isConsistentDeleteProgress` validation.
+- **Final `DELETE /api/sessions/{id}`:** parses the UUID (`404`), validates
+  under the per-session lock (`deleting` -> `409 delete_in_progress`; any
+  status other than `delete_ready` -> `409 cleanup_required`; missing ->
+  `404`), runs the same artifact cleanup best-effort as a residual safety check
+  outside the lock (`500 internal_error` and the row stays `delete_ready` on
+  failure), then deletes the Session row and its Messages rows explicitly in
+  one transaction (rollback on DB error -> `500`, session stays `delete_ready`).
+  After commit it broadcasts `{"type":"session_deleted","session_id":"<id>"}`
+  once to every connection of that session through
+  `SessionHub.broadcast_and_close_session`: each connection gets the frame
+  queued once, is marked `finalizing` (later broadcasts/direct sends are
+  dropped), and the WebSocket is closed only after the sender task has flushed
+  the frame via a queue barrier (no close-race loss; stalled/dead clients time
+  out and are closed once). Other sessions' connections are untouched. The
+  route returns `204` with no body; later `GET` session/messages return
+  `404 session_not_found`, the session is absent from `GET /api/sessions`, and
+  `/p/<id>/` stays `404`.
+- **Why the API process owns all cleanup (no worker/Ops change):** in
+  `ops/compose.yaml` the API runs as root `0:0` with
+  `cap_drop: [ALL]` and `cap_add: [DAC_OVERRIDE, FOWNER, CHOWN]`
+  (`no-new-privileges`) and mounts the whole `/opt/atoms-demo/data` read-write,
+  while per-session `workspaces/<id>/` dirs are `0700` owned by the session uid
+  and `staging/` is supervisor-only. Those capabilities let the API traverse
+  and delete 0700 session-uid workspaces and supervisor staging/backup files,
+  and removing `published/<id>/` makes the proxy's read-only `/p/<id>/` mount
+  return `404`. No worker internal endpoint, new capability, mount, network
+  rule, or Ops change is required; the worker is left untouched
+  (`worker/publish.py`, capabilities, and compose stay unchanged). Local
+  non-root test runs exercise the same code paths on owned temp dirs; Docker /
+  Linux container verification remains with Ops.
+- **Path safety:** all artifact paths derive from a validated canonical UUID
+  under fixed `data/workspaces`, `data/staging`, `data/published` roots (never
+  from client paths). Cleanup storage (`services/deletion_storage.py`) requires
+  real directory roots (rejecting symlinked roots), uses `lstat` so a file or
+  symlink planted at an artifact path is unlinked itself rather than followed,
+  matches backup/temp/old siblings by exact session-id prefix, and treats
+  missing paths as success.
 
 ## Environment variables
 
@@ -927,7 +1059,24 @@ failure persistence remaining reconcilable, non-cancellation failure-persistence
 and cleanup exceptions retaining previous fields with session-frame broadcast,
 the bounded restore-cancel-wait timeout residual, and a landed post-finalize
 success commit plus lost acknowledgement restoring previous fields and session
-frame.
+frame. Issue #39 adds staged deletion coverage: enum serialization and
+Alembic upgrade/downgrade/re-upgrade smoke (deleting/delete_failed rows,
+existing `last_error` preservation, and upgrading a populated
+`b7e4c2d91f03` DB), POST/DELETE 404/409 precedence,
+202 start/retry, ordered progress/status/session frames and frontend
+consistency rules, transient non-replay on reconnect, full artifact cleanup
+(published/workspace/staging/backups/temp/old siblings, other-session
+preservation, 0700 workspace, symlink/file safety, symlinked `published`/
+`workspaces`/`staging` root refusal with retry),
+failure at each step with sanitized messages/no path or token leaks, transient
+DB failure retries, delete_ready ambiguous-commit recovery (including a landed
+commit plus failed observation read), admission commit lost-ack recovery,
+orphaned-`deleting` self-heal on retry POST, retry reset,
+final-delete 204 with residual cleanup and DB rollback failure paths, WS
+`session_deleted` flush-before-close multi-client delivery and other-session
+isolation, WS chat rejection/publish 409/cancel no-op, startup/shutdown
+reconciliation (`deleting` -> `delete_failed`, `delete_ready` persisted),
+concurrent POST/DELETE/turn/publish races, and hub flush-barrier/close tests.
 
 ## Migrations
 
@@ -936,8 +1085,12 @@ Alembic is configured in `alembic.ini` and uses `settings.db_url`. Migration
 `messages` tables plus the `session_status` and `message_role` enum types;
 migration `b7e4c2d91f03` (down revision `9f3c2a7b1d4e`) adds
 `sessions.title_source` and the `session_title_source` enum type (backfilling
-existing non-default titles as caller-sourced). The existing scaffold
-migrations and `GET /api/health` keep working. Backfill caveat: a
+existing non-default titles as caller-sourced); migration `c3d5e7f9a1b2` (down
+revision `b7e4c2d91f03`) adds `deleting`, `delete_ready`, and `delete_failed`
+to the native `session_status` enum (existing rows/statuses untouched; its
+downgrade maps deletion-status rows to `failed` with a fallback `last_error`
+and recreates the five-value enum). The existing scaffold migrations and
+`GET /api/health` keep working. Backfill caveat: a
 pre-existing row created with a caller title literally `"New session"` cannot
 be distinguished from the default and becomes `default` (it would be
 auto-titled on its next message); there is no production database yet for this
@@ -946,14 +1099,15 @@ first deployment, and a future migration cannot recover that lost provenance.
 ```bash
 cd backend
 uv run alembic upgrade head      # apply migrations to ATOMS_BACKEND_DB_BASE (idempotent)
-uv run alembic current           # show current revision (expected: b7e4c2d91f03 (head))
+uv run alembic current           # show current revision (expected: c3d5e7f9a1b2 (head))
 uv run alembic downgrade base    # revert all migrations
 uv run alembic revision --autogenerate -m "message"
 ```
 
 The target database must exist before running migrations. Issue #17 adds no
 schema migration: the `sessions.published_url`, `published_at`, `status`
-(`publishing`), and `last_error` columns/types already exist from #16.
+(`publishing`), and `last_error` columns/types already exist from #16. Issue
+#39 adds only enum values (`c3d5e7f9a1b2`) and no table/column changes.
 
 ## Local Docker Compose
 

@@ -19,14 +19,22 @@ def encode_frame(frame: dict[str, Any]) -> str:
 
 
 @dataclass(slots=True)
+class _FlushBarrier:
+    """Queue marker resolved once every earlier frame was sent."""
+
+    future: asyncio.Future[bool]
+
+
+@dataclass(slots=True)
 class HubConnection:
     """A registered WebSocket connection with its own outgoing queue/task."""
 
     session_id: str
     websocket: WebSocket
-    queue: asyncio.Queue[str]
+    queue: asyncio.Queue[str | _FlushBarrier]
     sender_task: asyncio.Task[None] | None = None
     closed: bool = False
+    finalizing: bool = False
     removed: bool = False
     remove_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -57,6 +65,7 @@ class SessionHub:
         self._queue_maxsize = queue_maxsize
         self._connections: dict[str, list[HubConnection]] = {}
         self._by_websocket: dict[WebSocket, HubConnection] = {}
+        self._closing_websockets: set[WebSocket] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._session_lock_users: dict[str, int] = {}
         self._registry_lock = asyncio.Lock()
@@ -178,6 +187,9 @@ class SessionHub:
         """Queue a frame for one connection in per-session order."""
         text = encode_frame(frame)
         connection: HubConnection | None = None
+        fallback_direct = False
+        enqueued = False
+        skipped = False
         async with self._session_lock_guard(session_id):
             async with self._registry_lock:
                 candidate = self._by_websocket.get(websocket)
@@ -185,11 +197,16 @@ class SessionHub:
                     connection = candidate
             if connection is None:
                 fallback_direct = True
+            elif connection.finalizing:
+                skipped = True
             else:
-                fallback_direct = False
                 enqueued = self._enqueue(connection, text)
         self._evict_session_lock_if_idle(session_id)
+        if skipped:
+            return
         if fallback_direct:
+            if websocket in self._closing_websockets:
+                return
             try:
                 await asyncio.wait_for(
                     websocket.send_text(text),
@@ -209,11 +226,79 @@ class SessionHub:
             async with self._registry_lock:
                 connections = list(self._connections.get(session_id, []))
             for connection in connections:
+                if connection.finalizing:
+                    continue
                 if not self._enqueue(connection, text):
                     dead.append(connection)
         for connection in dead:
             await self._remove_connection(connection)
         self._evict_session_lock_if_idle(session_id)
+
+    async def broadcast_and_close_session(
+        self,
+        session_id: str,
+        frame: dict[str, Any],
+    ) -> None:
+        """Enqueue one final frame, wait until flushed, then close sockets.
+
+        The frame is enqueued once per connection and marked ``finalizing`` so
+        no later broadcast or direct send can add frames after it. A queue
+        barrier resolves only after the sender task has awaited
+        ``send_text`` for every earlier frame, so the WebSocket is closed only
+        after the final frame was handed to the transport (no close-race loss).
+        """
+        text = encode_frame(frame)
+        dead: list[HubConnection] = []
+        marked: list[HubConnection] = []
+        waiters: list[asyncio.Future[bool]] = []
+        async with self._session_lock_guard(session_id):
+            async with self._registry_lock:
+                connections = list(self._connections.get(session_id, []))
+            for connection in connections:
+                if connection.finalizing:
+                    continue
+                if connection.closed or not self._enqueue(connection, text):
+                    dead.append(connection)
+                    continue
+                future: asyncio.Future[bool] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                try:
+                    connection.queue.put_nowait(_FlushBarrier(future))
+                except asyncio.QueueFull:
+                    connection.closed = True
+                    dead.append(connection)
+                    continue
+                connection.finalizing = True
+                marked.append(connection)
+                waiters.append(future)
+        try:
+            for connection in dead:
+                await self._remove_connection(connection)
+            if waiters:
+                await self._wait_for_flushes(waiters)
+        finally:
+            for connection in marked:
+                await self._remove_connection(connection)
+            self._evict_session_lock_if_idle(session_id)
+
+    async def _wait_for_flushes(
+        self,
+        waiters: list[asyncio.Future[bool]],
+    ) -> None:
+        """Wait for sender flush barriers with a bounded deadline."""
+        try:
+            _, pending = await asyncio.wait(
+                waiters,
+                timeout=self._send_timeout + 1.0,
+            )
+        except asyncio.CancelledError:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+            raise
+        for waiter in pending:
+            waiter.cancel()
 
     def connection_count(self, session_id: str) -> int:
         """Return the number of registered connections for a session."""
@@ -235,13 +320,17 @@ class SessionHub:
         """Deliver queued frames serially with a per-frame send timeout."""
         try:
             while True:
-                text = await connection.queue.get()
+                item = await connection.queue.get()
+                if isinstance(item, _FlushBarrier):
+                    if not item.future.done():
+                        item.future.set_result(True)
+                    continue
                 if connection.closed:
                     await self._remove_connection(connection)
                     return
                 try:
                     await asyncio.wait_for(
-                        connection.websocket.send_text(text),
+                        connection.websocket.send_text(item),
                         timeout=self._send_timeout,
                     )
                 except asyncio.CancelledError:
@@ -258,31 +347,37 @@ class SessionHub:
             if connection.removed:
                 return
             connection.closed = True
-            async with self._registry_lock:
-                current = self._by_websocket.get(connection.websocket)
-                if current is connection:
-                    self._by_websocket.pop(connection.websocket, None)
-                connections = self._connections.get(connection.session_id)
-                if connections is not None:
-                    with contextlib.suppress(ValueError):
-                        connections.remove(connection)
-                    if not connections:
-                        self._connections.pop(connection.session_id, None)
-            task = connection.sender_task
-            if (
-                task is not None
-                and not task.done()
-                and task is not asyncio.current_task()
-            ):
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-            while not connection.queue.empty():
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    connection.queue.get_nowait()
-            self._evict_session_lock_if_idle(connection.session_id)
-            await self._close_quietly(connection.websocket)
-            connection.removed = True
+            self._closing_websockets.add(connection.websocket)
+            try:
+                async with self._registry_lock:
+                    current = self._by_websocket.get(connection.websocket)
+                    if current is connection:
+                        self._by_websocket.pop(connection.websocket, None)
+                    connections = self._connections.get(connection.session_id)
+                    if connections is not None:
+                        with contextlib.suppress(ValueError):
+                            connections.remove(connection)
+                        if not connections:
+                            self._connections.pop(connection.session_id, None)
+                task = connection.sender_task
+                if (
+                    task is not None
+                    and not task.done()
+                    and task is not asyncio.current_task()
+                ):
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                while not connection.queue.empty():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        item = connection.queue.get_nowait()
+                        if isinstance(item, _FlushBarrier) and not item.future.done():
+                            item.future.set_result(False)
+                self._evict_session_lock_if_idle(connection.session_id)
+                await self._close_quietly(connection.websocket)
+            finally:
+                self._closing_websockets.discard(connection.websocket)
+                connection.removed = True
 
     async def shutdown(self) -> None:
         """Deterministically cancel sender tasks and close all connections."""
