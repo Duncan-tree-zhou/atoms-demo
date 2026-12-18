@@ -1,0 +1,23 @@
+import {
+  SubscriptionFilter,
+  SubscriptionList,
+} from '@/features/subscriptions/components';
+import { Container } from '@/UI/Elements/Container';
+import { Text } from '@/UI/Elements/Text';
+
+function SubscriptionsPage() {
+  return (
+    <Container>
+      <title>Subscriptions | Atoms</title>
+      <Text size="7" as="h1">
+        Subscriptions
+      </Text>
+      <div className="pt-5">
+        <SubscriptionFilter />
+      </div>
+      <SubscriptionList />
+    </Container>
+  );
+}
+
+export default SubscriptionsPage;
