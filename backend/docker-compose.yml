@@ -2,11 +2,14 @@
 # Production/main-stack composition is owned by ops/ (see ops/compose.yaml).
 #
 # Safety rules for parallel worktrees:
-# - unique compose project name (atoms-backend-4)
+# - unique compose project name (atoms-backend-16)
 # - every published port binds 127.0.0.1 only
 # - host ports are configurable and default to non-standard ports
-# - tests use the isolated database atoms_backend_test
-name: atoms-backend-4
+# - tests use the isolated database atoms_backend_test (created/dropped by the
+#   pytest fixtures; the db service's POSTGRES_DB is the development database)
+# - the worker has no env_file, no DB/Redis credentials or networks, and mounts
+#   only the workspaces and staging volumes
+name: atoms-backend-16
 
 services:
   api:
@@ -14,8 +17,8 @@ services:
       context: .
       target: dev
       dockerfile: ./Dockerfile
-    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}
-    restart: always
+    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}-dev
+    restart: unless-stopped
     ports:
       # Loopback only: reachable from this host at 127.0.0.1:18084.
       - "127.0.0.1:${ATOMS_BACKEND_API_HOST_PORT:-18084}:8000"
@@ -29,6 +32,8 @@ services:
         condition: service_healthy
       migrator:
         condition: service_completed_successfully
+      worker:
+        condition: service_healthy
     environment:
       # 0.0.0.0 is the bind address inside the container network only; the
       # host port above is published on 127.0.0.1.
@@ -42,13 +47,85 @@ services:
       ATOMS_BACKEND_DB_BASE: ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
       ATOMS_BACKEND_REDIS_HOST: atoms-backend-redis
       ATOMS_BACKEND_REDIS_PORT: 6379
+      ATOMS_BACKEND_DATA_DIR: /data
+      ATOMS_BACKEND_TEMPLATE_DIR: /app/templates/site-starter
+      ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-v4-flash}
+      ATOMS_BACKEND_DEEPSEEK_BASE_URL: ${ATOMS_BACKEND_DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
+      ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES: ${ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES:-1048576}
+      ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS: ${ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS:-300}
+      ATOMS_BACKEND_TURN_TIMEOUT_SECONDS: ${ATOMS_BACKEND_TURN_TIMEOUT_SECONDS:-900}
+      ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:-change-me-local-internal-token}
+      ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:-change-me-local-worker-token}
+      ATOMS_BACKEND_WORKER_API_BASE_URL: http://worker:8001
+      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://api:8000
     volumes:
       - .:/app/src/
+      - ../templates/site-starter:/app/templates/site-starter:ro
+      - atoms-backend-workspaces:/data/workspaces
+      - atoms-backend-staging:/data/staging
+      - atoms-backend-published:/data/published
+    networks:
+      - backend-data
+      - worker-control
+      - egress
+
+  worker:
+    build:
+      context: .
+      target: prod
+      dockerfile: ./Dockerfile
+    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}-prod
+    # Root supervisor with only the capabilities needed to chown a session
+    # workspace to a per-session uid, drop privileges in the child process, and
+    # kill a cancelled/timed-out child process group (CAP_KILL approved by PO).
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    command: ["python", "-m", "atoms_backend.worker"]
+    environment:
+      ATOMS_BACKEND_WORKER_HOST: 0.0.0.0
+      ATOMS_BACKEND_WORKER_PORT: 8001
+      ATOMS_BACKEND_DATA_DIR: /data
+      # Non-root fallback is refused outside dev/local/test environments.
+      ATOMS_BACKEND_ENVIRONMENT: ${ATOMS_BACKEND_ENVIRONMENT:-dev}
+      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://api:8000
+      ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:-change-me-local-internal-token}
+      ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:-change-me-local-worker-token}
+      ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-v4-flash}
+      ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
+      ATOMS_BACKEND_TURN_TIMEOUT_SECONDS: ${ATOMS_BACKEND_TURN_TIMEOUT_SECONDS:-900}
+    volumes:
+      # The worker mounts ONLY workspaces and staging. It never mounts .env,
+      # published/, the repository checkout, or release directories.
+      - atoms-backend-workspaces:/data/workspaces
+      - atoms-backend-staging:/data/staging
+    networks:
+      # No route to PostgreSQL/Redis (not attached to backend-data).
+      - worker-control
+      - egress
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:8001/internal/worker/health', headers={'Authorization': 'Bearer ' + os.environ['ATOMS_BACKEND_INTERNAL_TOKEN']}); urllib.request.urlopen(req, timeout=2)"
+      interval: 2s
+      timeout: 3s
+      retries: 40
 
   db:
     image: postgres:16
     hostname: atoms-backend-db
-    restart: always
+    restart: unless-stopped
     ports:
       # Loopback only; override ATOMS_BACKEND_DB_HOST_PORT if 15432 is taken.
       - "127.0.0.1:${ATOMS_BACKEND_DB_HOST_PORT:-15432}:5432"
@@ -58,6 +135,8 @@ services:
       POSTGRES_DB: ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
     volumes:
       - atoms-backend-db-data:/var/lib/postgresql/data
+    networks:
+      - backend-data
     healthcheck:
       test:
         - CMD-SHELL
@@ -71,7 +150,7 @@ services:
       context: .
       target: prod
       dockerfile: ./Dockerfile
-    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}
+    image: atoms-backend:${ATOMS_BACKEND_VERSION:-local}-prod
     restart: "no"
     command: alembic upgrade head
     env_file:
@@ -86,20 +165,40 @@ services:
       ATOMS_BACKEND_DB_USER: ${ATOMS_BACKEND_DB_USER:-atoms_backend}
       ATOMS_BACKEND_DB_PASS: ${ATOMS_BACKEND_DB_PASS:-atoms_backend}
       ATOMS_BACKEND_DB_BASE: ${ATOMS_BACKEND_DB_BASE:-atoms_backend}
+    networks:
+      - backend-data
 
   redis:
     image: redis:7
     hostname: atoms-backend-redis
-    restart: always
+    restart: unless-stopped
     ports:
       # Loopback only; override ATOMS_BACKEND_REDIS_HOST_PORT if 16379 is taken.
       - "127.0.0.1:${ATOMS_BACKEND_REDIS_HOST_PORT:-16379}:6379"
+    networks:
+      - backend-data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 1s
       timeout: 3s
       retries: 50
 
+networks:
+  # Trusted backend API + PostgreSQL + Redis (no worker, no public ingress).
+  backend-data:
+    internal: true
+  # Backend API <-> worker internal API/model gateway only.
+  worker-control:
+    internal: true
+  # Outbound egress only for model/npm access; no DB/Redis services attach here.
+  egress: {}
+
 volumes:
   atoms-backend-db-data:
-    name: atoms-backend-4-db-data
+    name: atoms-backend-16-db-data
+  atoms-backend-workspaces:
+    name: atoms-backend-16-workspaces
+  atoms-backend-staging:
+    name: atoms-backend-16-staging
+  atoms-backend-published:
+    name: atoms-backend-16-published

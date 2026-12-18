@@ -1,0 +1,349 @@
+"""Regression tests for FIFO admission and shutdown/queued-start races."""
+
+import asyncio
+import contextlib
+from collections.abc import Callable
+from typing import Any
+
+from httpx import ASGITransport, AsyncClient
+from pytest import MonkeyPatch
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+
+from atoms_backend.db.models.session_model import SessionStatus
+from atoms_backend.services.session_hub import SessionHub
+from atoms_backend.services.turn_coordinator import TurnCoordinator
+from atoms_backend.settings import settings
+from atoms_backend.web.application import get_app
+from tests.fakes import FakeEngine
+from tests.ws_helpers import get_session_row_async, prepare_test_database_async
+
+
+async def _build_coordinator() -> tuple[
+    Any,
+    FakeEngine,
+    SessionHub,
+    TurnCoordinator,
+    AsyncEngine,
+]:
+    """Create an app + coordinator wired to the real test database."""
+    await prepare_test_database_async()
+    app = get_app()
+    db_engine = create_async_engine(str(settings.db_url))
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    app.state.db_session_factory = factory
+    fake = FakeEngine()
+    hub = SessionHub(send_timeout=0.05)
+    coordinator = TurnCoordinator(
+        hub=hub,
+        workspace_service=app.state.workspace_service,
+        get_engine=lambda: fake,
+        get_session_factory=lambda: factory,
+    )
+    return app, fake, hub, coordinator, db_engine
+
+
+async def _create_sessions(app: Any, count: int) -> list[dict[str, Any]]:
+    """Create sessions over the real REST endpoint."""
+    sessions: list[dict[str, Any]] = []
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        for _ in range(count):
+            response = await client.post("/api/sessions", json={})
+            assert response.status_code == 201
+            sessions.append(response.json())
+    return sessions
+
+
+async def _wait_started(
+    fake: FakeEngine,
+    prompt: str,
+    timeout: float = 5.0,
+) -> bool:
+    """Wait for a gated prompt to enter FakeEngine without blocking the loop."""
+    return await asyncio.to_thread(fake.wait_started, prompt, timeout)
+
+
+async def _wait_until(
+    predicate: Callable[[], bool],
+    timeout: float = 2.0,
+) -> None:
+    """Poll a synchronous predicate on the event loop."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition not met before timeout")
+        await asyncio.sleep(0.01)
+
+
+async def test_new_turn_queues_behind_older_queued_turns_when_slot_frees(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A new accept cannot take a freed slot ahead of earlier queued turns."""
+    app, fake, _hub, coordinator, db_engine = await _build_coordinator()
+    release_gate = asyncio.Event()
+    entered_gate = asyncio.Event()
+    x_accept: asyncio.Task[tuple[str, str] | None] | None = None
+    try:
+        sessions = await _create_sessions(app, 6)
+        s0, s1, s2, q1, q2, new_session = [session["id"] for session in sessions]
+        for index, session_id in enumerate((s0, s1, s2), start=1):
+            assert (
+                await coordinator.handle_user_message(
+                    session_id,
+                    f"gate-f{index}",
+                    None,
+                )
+                is None
+            )
+            assert await _wait_started(fake, f"gate-f{index}")
+        assert await coordinator.handle_user_message(q1, "gate-q1", None) is None
+        assert await coordinator.handle_user_message(q2, "gate-q2", None) is None
+        assert not await _wait_started(fake, "gate-q1", timeout=0.1)
+
+        original_update = coordinator._update_session_status  # noqa: SLF001
+        gate_used = False
+
+        async def gated_update(
+            session_id: str,
+            status: SessionStatus,
+            last_error: str | None,
+        ) -> dict[str, object] | None:
+            nonlocal gate_used
+            if (
+                session_id == q1
+                and status == SessionStatus.GENERATING
+                and not gate_used
+            ):
+                gate_used = True
+                entered_gate.set()
+                await release_gate.wait()
+            return await original_update(session_id, status, last_error)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_update_session_status",
+            gated_update,
+        )
+
+        # s0 finishes: scheduler reserves q1 and blocks in its DB update.
+        fake.release("gate-f1")
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+        # s1 finishes while the scheduler lock is busy: count drops to 2.
+        fake.release("gate-f2")
+        await _wait_until(
+            lambda: (
+                s1 not in coordinator._active  # noqa: SLF001
+                and coordinator._generating_count == 2  # noqa: SLF001
+            ),
+            timeout=5.0,
+        )
+        await asyncio.sleep(0.05)
+
+        # Accept X while q2 is still queued and no scheduler slot was assigned
+        # to X: X must queue behind q2 rather than start as generating.
+        x_accept = asyncio.create_task(
+            coordinator.handle_user_message(new_session, "new-x", None),
+        )
+        await _wait_until(
+            lambda: (
+                new_session in coordinator._active  # noqa: SLF001
+                and coordinator._active[new_session].pending is False  # noqa: SLF001
+            ),
+            timeout=5.0,
+        )
+        assert coordinator._active[new_session].state == "queued"  # noqa: SLF001
+        assert [
+            turn.session_id
+            for turn in coordinator._queue  # noqa: SLF001
+        ] == [q2, new_session]
+        assert coordinator._generating_count == 2  # noqa: SLF001
+        assert (await get_session_row_async(new_session))["status"] == "queued"
+
+        release_gate.set()
+        assert await asyncio.wait_for(x_accept, timeout=5.0) is None
+        assert await _wait_started(fake, "gate-q2", timeout=5.0)
+        assert not await _wait_started(fake, "new-x", timeout=0.2)
+        assert (await get_session_row_async(new_session))["status"] == "queued"
+
+        fake.release("gate-q1")
+        assert await _wait_started(fake, "new-x", timeout=5.0)
+        prompts = [request.prompt for request in fake.run_requests]
+        assert prompts.index("gate-q1") < prompts.index("new-x")
+        assert prompts.index("gate-q2") < prompts.index("new-x")
+    finally:
+        release_gate.set()
+        if x_accept is not None and not x_accept.done():
+            x_accept.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await x_accept
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_shutdown_during_inflight_queued_start_reconciles_failed(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown during a queued-start DB await leaves failed state, no task."""
+    app, fake, _hub, coordinator, db_engine = await _build_coordinator()
+    release_gate = asyncio.Event()
+    entered_gate = asyncio.Event()
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        sessions = await _create_sessions(app, 4)
+        s0, s1, s2, q1 = [session["id"] for session in sessions]
+        for index, session_id in enumerate((s0, s1, s2), start=1):
+            assert (
+                await coordinator.handle_user_message(
+                    session_id,
+                    f"gate-f{index}",
+                    None,
+                )
+                is None
+            )
+            assert await _wait_started(fake, f"gate-f{index}")
+        assert await coordinator.handle_user_message(q1, "gate-q1", None) is None
+        before = await get_session_row_async(q1)
+        assert before["status"] == "queued"
+
+        original_update = coordinator._update_session_status  # noqa: SLF001
+        gate_used = False
+
+        async def gated_update(
+            session_id: str,
+            status: SessionStatus,
+            last_error: str | None,
+        ) -> dict[str, object] | None:
+            nonlocal gate_used
+            if (
+                session_id == q1
+                and status == SessionStatus.GENERATING
+                and not gate_used
+            ):
+                gate_used = True
+                entered_gate.set()
+                await release_gate.wait()
+            return await original_update(session_id, status, last_error)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_update_session_status",
+            gated_update,
+        )
+
+        # s0 finishes: scheduler reserves q1 and blocks in its DB update.
+        fake.release("gate-f1")
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+
+        release_gate.set()
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+
+        row = await get_session_row_async(q1)
+        assert row["status"] == "failed"
+        assert row["last_error"] is not None
+        assert "server shutdown" in row["last_error"]
+        assert row["updated_at"] > before["updated_at"]
+        assert not coordinator._active  # noqa: SLF001
+        assert not coordinator._queue  # noqa: SLF001
+        assert coordinator._generating_count == 0  # noqa: SLF001
+        assert all(task.done() for task in coordinator._tasks)  # noqa: SLF001
+        assert "gate-q1" not in [request.prompt for request in fake.run_requests]
+        for session_id in (s1, s2):
+            failed_row = await get_session_row_async(session_id)
+            assert failed_row["status"] == "failed"
+            assert failed_row["last_error"] is not None
+            assert "server shutdown" in failed_row["last_error"]
+    finally:
+        release_gate.set()
+        if shutdown_task is not None and not shutdown_task.done():
+            shutdown_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await shutdown_task
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_shutdown_during_inflight_accept_waits_then_fails_session(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown waits for an in-flight accept, starts no turn, and fails the row."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    release_gate = asyncio.Event()
+    entered_gate = asyncio.Event()
+    accept_task: asyncio.Task[tuple[str, str] | None] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        session = (await _create_sessions(app, 1))[0]
+        session_id = session["id"]
+        before = await get_session_row_async(session_id)
+        original_broadcast_accept = coordinator._broadcast_accept  # noqa: SLF001
+
+        async def gated_broadcast_accept(
+            target_session_id: str,
+            turn: Any,
+            user_message_json: dict[str, object],
+            session_json: dict[str, object],
+            client_message_id: str | None,
+        ) -> None:
+            entered_gate.set()
+            await release_gate.wait()
+            await original_broadcast_accept(
+                target_session_id,
+                turn,
+                user_message_json,
+                session_json,
+                client_message_id,
+            )
+
+        monkeypatch.setattr(
+            coordinator,
+            "_broadcast_accept",
+            gated_broadcast_accept,
+        )
+        accept_task = asyncio.create_task(
+            coordinator.handle_user_message(session_id, "accept-gated", None),
+        )
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert coordinator._accepting == 1  # noqa: SLF001
+
+        release_gate.set()
+        assert await asyncio.wait_for(accept_task, timeout=5.0) is None
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+
+        row = await get_session_row_async(session_id)
+        assert row["status"] == "failed"
+        assert row["last_error"] is not None
+        assert "server shutdown" in row["last_error"]
+        assert row["updated_at"] > before["updated_at"]
+        assert "accept-gated" not in [request.prompt for request in fake.run_requests]
+        assert not coordinator._active  # noqa: SLF001
+        assert not coordinator._queue  # noqa: SLF001
+        assert coordinator._generating_count == 0  # noqa: SLF001
+        assert all(task.done() for task in coordinator._tasks)  # noqa: SLF001
+        assert coordinator._session_locks == {}  # noqa: SLF001
+        assert hub._session_locks == {}  # noqa: SLF001
+    finally:
+        release_gate.set()
+        for task in (accept_task, shutdown_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await coordinator.shutdown()
+        await db_engine.dispose()

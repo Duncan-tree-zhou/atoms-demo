@@ -1,0 +1,156 @@
+"""API error envelope helpers and exception handlers."""
+
+import enum
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+
+class ErrorCode(enum.StrEnum):
+    """Stable API error codes from docs/API_CONTRACT.md."""
+
+    INVALID_REQUEST = "invalid_request"
+    SESSION_NOT_FOUND = "session_not_found"
+    NOT_FOUND = "not_found"
+    METHOD_NOT_ALLOWED = "method_not_allowed"
+    TURN_IN_PROGRESS = "turn_in_progress"
+    PUBLISH_IN_PROGRESS = "publish_in_progress"
+    PUBLISH_BUSY = "publish_busy"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
+    INTERNAL_ERROR = "internal_error"
+    SERVICE_UNAVAILABLE = "service_unavailable"
+
+    # Internal trust-boundary codes (never used by the public contract).
+    UNAUTHORIZED = "unauthorized"
+    UPSTREAM_UNAVAILABLE = "upstream_unavailable"
+    MODEL_GATEWAY_NOT_CONFIGURED = "model_gateway_not_configured"
+    WORKSPACE_NOT_FOUND = "workspace_not_found"
+    WORKER_BUSY = "worker_busy"
+
+
+class ApiError(Exception):
+    """An error that maps directly to the JSON error envelope."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: ErrorCode | str,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code.value if isinstance(code, ErrorCode) else code
+        self.message = message
+        self.headers = headers
+
+
+def error_payload(code: ErrorCode | str, message: str) -> dict[str, Any]:
+    """Build the documented error envelope payload."""
+    return {
+        "error": {
+            "code": code.value if isinstance(code, ErrorCode) else code,
+            "message": message,
+        },
+    }
+
+
+def error_response(
+    status_code: int,
+    code: ErrorCode | str,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    """Build a JSON error response using the documented envelope."""
+    return JSONResponse(
+        status_code=status_code,
+        content=error_payload(code, message),
+        headers=headers,
+    )
+
+
+_HTTP_STATUS_CODES: dict[int, ErrorCode] = {
+    400: ErrorCode.INVALID_REQUEST,
+    404: ErrorCode.NOT_FOUND,
+    405: ErrorCode.METHOD_NOT_ALLOWED,
+    413: ErrorCode.PAYLOAD_TOO_LARGE,
+    500: ErrorCode.INTERNAL_ERROR,
+    503: ErrorCode.SERVICE_UNAVAILABLE,
+}
+
+
+def _http_error_code(status_code: int) -> ErrorCode:
+    """Map an HTTP status code to a stable API error code."""
+    mapped = _HTTP_STATUS_CODES.get(status_code)
+    if mapped is not None:
+        return mapped
+    if 400 <= status_code < 500:
+        return ErrorCode.INVALID_REQUEST
+    return ErrorCode.INTERNAL_ERROR
+
+
+async def api_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Render an :class:`ApiError` using the error envelope."""
+    if not isinstance(exc, ApiError):
+        return error_response(500, ErrorCode.INTERNAL_ERROR, "Internal server error.")
+    return error_response(exc.status_code, exc.code, exc.message, headers=exc.headers)
+
+
+async def validation_error_handler(
+    _request: Request,
+    _exc: Exception,
+) -> JSONResponse:
+    """Render FastAPI/Pydantic validation errors as 400 invalid_request."""
+    return error_response(
+        400,
+        ErrorCode.INVALID_REQUEST,
+        "The request is invalid.",
+    )
+
+
+async def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Render Starlette/FastAPI HTTP exceptions using the error envelope."""
+    if not isinstance(exc, StarletteHTTPException):
+        return error_response(500, ErrorCode.INTERNAL_ERROR, "Internal server error.")
+    status_code = exc.status_code
+    if request.url.path == "/api/health" and status_code == 503:
+        return JSONResponse(status_code=503, content={"status": "error"})
+    messages = {
+        400: "The request is invalid.",
+        404: "The requested resource was not found.",
+        405: "The method is not allowed for this route.",
+        413: "The request body is too large.",
+        500: "Internal server error.",
+        503: "The service is temporarily unavailable.",
+    }
+    message = messages.get(status_code, "The request could not be completed.")
+    headers = getattr(exc, "headers", None)
+    return error_response(
+        status_code,
+        _http_error_code(status_code),
+        message,
+        headers=dict(headers) if headers else None,
+    )
+
+
+async def unhandled_exception_handler(
+    _request: Request,
+    _exc: Exception,
+) -> JSONResponse:
+    """Render unexpected errors as a generic 500 envelope without details."""
+    return error_response(
+        500,
+        ErrorCode.INTERNAL_ERROR,
+        "Internal server error.",
+    )
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """Install the error-envelope exception handlers on a FastAPI app."""
+    app.add_exception_handler(ApiError, api_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
+    app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+    app.add_exception_handler(Exception, unhandled_exception_handler)

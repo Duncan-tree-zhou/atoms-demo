@@ -1,0 +1,666 @@
+"""Tests for worker isolation helpers, env scrubbing, and Harness mapping."""
+
+import logging
+import os
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pytest import MonkeyPatch
+
+from atoms_backend.services.workspace import WorkspaceError, WorkspaceService
+from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
+from atoms_backend.worker import harness_child
+from atoms_backend.worker import isolation as isolation_module
+from atoms_backend.worker.isolation import (
+    ISOLATION_MODE_DEV_FALLBACK,
+    ISOLATION_MODE_ROOT_UID,
+    MINIMAL_PATH,
+    SUPERVISOR_ONLY_MODE,
+    IsolationContext,
+    _chown_tree,
+    allocate_session_uid,
+    build_harness_env,
+    build_harness_prompt,
+    derive_session_uid,
+    file_mode,
+    prepare_session_isolation,
+    subprocess_privileges,
+)
+
+ALLOWED_HARNESS_ENV_KEYS = {
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "LC_ALL",
+    "DSH_HOME",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_API_KEY",
+}
+
+
+def _make_service(tmp_path: Path) -> WorkspaceService:
+    """Create a workspace service using the real starter template."""
+    return WorkspaceService(
+        data_dir=tmp_path / "data",
+        template_dir=DEFAULT_TEMPLATE_DIR,
+    )
+
+
+def test_build_harness_env_is_minimal_and_scrubs_secrets(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Harness env contains only allowlisted values and the worker token."""
+    dsh_home = tmp_path / "workspace" / ".dsh-home"
+    monkeypatch.setenv("ATOMS_BACKEND_DEEPSEEK_API_KEY", "real-secret-key-value")
+    monkeypatch.setenv("ATOMS_BACKEND_DB_PASS", "db-secret-password")
+    monkeypatch.setenv("ATOMS_BACKEND_REDIS_PASS", "redis-secret-password")
+    monkeypatch.setenv("ATOMS_BACKEND_INTERNAL_TOKEN", "internal-secret-token")
+
+    env = build_harness_env(
+        dsh_home,
+        "http://api:8000/internal/llm/v1",
+        "worker-gateway-token",
+    )
+
+    assert set(env) == ALLOWED_HARNESS_ENV_KEYS
+    assert env["PATH"] == MINIMAL_PATH
+    assert env["DSH_HOME"] == str(dsh_home)
+    assert env["HOME"] == str(dsh_home)
+    assert env["TMPDIR"] == str(dsh_home / "tmp")
+    assert env["XDG_CACHE_HOME"] == str(dsh_home / ".cache")
+    assert env["DEEPSEEK_BASE_URL"] == "http://api:8000/internal/llm/v1"
+    assert env["DEEPSEEK_API_KEY"] == "worker-gateway-token"
+    serialized = repr(env)
+    for leaked in (
+        "real-secret-key-value",
+        "db-secret-password",
+        "redis-secret-password",
+        "internal-secret-token",
+        "ATOMS_BACKEND_",
+    ):
+        assert leaked not in serialized
+
+
+def test_build_harness_prompt_is_stable_and_contains_rules() -> None:
+    """The agent prompt has a stable prefix and required site-building rules."""
+    first = build_harness_prompt("Build a coffee shop site")
+    second = build_harness_prompt("Build a coffee shop site")
+    assert first == second
+    assert first.endswith("User request:\nBuild a coffee shop site")
+    prefix = first[: -len("Build a coffee shop site")]
+    assert prefix == build_harness_prompt("x")[: -len("x")]
+    for required in (
+        "app/",
+        "requirements.md",
+        "base: './'",
+        "pnpm build",
+        "secrets",
+        "static",
+        "npm registry",
+    ):
+        assert required in first
+
+
+def test_parse_child_config_and_markers(tmp_path: Path) -> None:
+    """Child start config validation and session marker round-trip."""
+    valid: dict[str, object] = {
+        "type": "start",
+        "session_id": "11111111-1111-4111-8111-111111111111",
+        "prompt": "hello",
+        "model": "deepseek-v4-flash",
+        "workspace_path": str(tmp_path / "ws"),
+        "gateway_base_url": "http://api:8000/internal/llm/v1",
+        "gateway_token": "worker-token",
+    }
+    config = harness_child.parse_child_config(valid)
+    assert config is not None
+    assert config.session_id == valid["session_id"]
+    assert config.prompt == "hello"
+    assert config.workspace_path == tmp_path / "ws"
+
+    for key in (
+        "session_id",
+        "prompt",
+        "model",
+        "workspace_path",
+        "gateway_base_url",
+        "gateway_token",
+    ):
+        invalid: dict[str, object] = dict(valid)
+        invalid[key] = 123
+        assert harness_child.parse_child_config(invalid) is None
+    missing = dict(valid)
+    missing.pop("model")
+    assert harness_child.parse_child_config(missing) is None
+
+    dsh_home = tmp_path / "dsh"
+    dsh_home.mkdir()
+    assert not harness_child.has_session_marker(dsh_home, "abc")
+    harness_child.write_session_marker(dsh_home, "abc")
+    assert harness_child.has_session_marker(dsh_home, "abc")
+    assert not harness_child.has_session_marker(dsh_home, "other")
+
+
+def test_extract_delta_texts_maps_harness_notifications() -> None:
+    """Streamed text-chunks in assistant/message map to delta texts."""
+    payload = {
+        "sessionId": "sess",
+        "event": {
+            "type": "assistant/message",
+            "data": {
+                "stream": [
+                    {"type": "chunk", "chunk": {"type": "block-start"}},
+                    {
+                        "type": "text-chunks",
+                        "texts": ["Hello", " world", "!"],
+                    },
+                    {"type": "chunk", "chunk": {"type": "block-end"}},
+                ],
+            },
+        },
+    }
+    assert harness_child.extract_delta_texts("session.event", payload) == [
+        "Hello",
+        " world",
+        "!",
+    ]
+    assert harness_child.extract_delta_texts("session.status", payload) == []
+    assert (
+        harness_child.extract_delta_texts(
+            "session.event",
+            {
+                "event": {
+                    "type": "system/message",
+                    "data": {"stream": [{"type": "text-chunks", "texts": ["x"]}]},
+                },
+            },
+        )
+        == []
+    )
+    assert harness_child.extract_delta_texts(
+        "session.event",
+        {"event": {"type": "assistant/delta", "data": {"text": "chunk"}}},
+    ) == ["chunk"]
+    assert harness_child.extract_delta_texts(
+        "session.event",
+        {
+            "event": {
+                "type": "assistant/message",
+                "data": {
+                    "stream": [
+                        {"type": "text-chunks", "texts": ["a", "", 3]},
+                    ],
+                },
+            },
+        },
+    ) == ["a"]
+
+
+def test_result_from_run_maps_finish_reasons_and_errors() -> None:
+    """SDK run metadata maps to completed, cancelled, and contract error codes."""
+    assert harness_child.result_from_run("hi", "completed", []) == {
+        "type": "result",
+        "outcome": "completed",
+        "final_text": "hi",
+    }
+    assert harness_child.result_from_run("", "completed", []) == {
+        "type": "result",
+        "outcome": "completed",
+        "final_text": "",
+    }
+    assert harness_child.result_from_run("partial", "aborted", []) == {
+        "type": "result",
+        "outcome": "cancelled",
+    }
+    assert harness_child.result_from_run("partial", "cancelled", []) == {
+        "type": "result",
+        "outcome": "cancelled",
+    }
+
+    http_error_events = [
+        {
+            "type": "turn/end",
+            "data": {
+                "turn": 1,
+                "reason": {
+                    "kind": "error",
+                    "error": {
+                        "message": "not found",
+                        "code": "HTTP_404",
+                        "status": 404,
+                    },
+                },
+            },
+        },
+    ]
+    mapped = harness_child.result_from_run("", "error", http_error_events)
+    assert mapped == {
+        "type": "result",
+        "outcome": "error",
+        "code": "model_error",
+        "message": "not found",
+    }
+
+    agent_events = [
+        {
+            "type": "turn/end",
+            "data": {
+                "turn": 1,
+                "reason": {
+                    "kind": "error",
+                    "error": {"message": "Tool refused", "code": "TOOL_ERROR"},
+                },
+            },
+        },
+    ]
+    assert harness_child.result_from_run("", "error", agent_events)["code"] == (
+        "agent_error"
+    )
+
+    timeout_events = [
+        {
+            "type": "turn/end",
+            "data": {
+                "turn": 1,
+                "reason": {
+                    "kind": "error",
+                    "error": {"message": "timeout waiting", "code": "TIMEOUT"},
+                },
+            },
+        },
+    ]
+    assert harness_child.result_from_run("", "error", timeout_events)["code"] == (
+        "timeout"
+    )
+    assert harness_child.result_from_run("", "max-tokens", [])["code"] == "agent_error"
+    assert harness_child.result_from_run("", None, [])["code"] == "agent_error"
+
+    redacted = harness_child.result_from_run(
+        "",
+        "error",
+        [
+            {
+                "type": "turn/end",
+                "data": {
+                    "reason": {
+                        "kind": "error",
+                        "error": {
+                            "message": "failed with worker-token-xyz",
+                            "code": "HTTP_500",
+                            "status": 500,
+                        },
+                    },
+                },
+            },
+        ],
+        secrets=("worker-token-xyz",),
+    )
+    assert "worker-token-xyz" not in str(redacted)
+    assert "[redacted]" in str(redacted)
+
+
+def test_result_from_exception_maps_safe_codes() -> None:
+    """Exceptions map to timeout/model/internal without leaking raw details."""
+    assert harness_child.result_from_exception(TimeoutError("slow")) == {
+        "type": "result",
+        "outcome": "error",
+        "code": "timeout",
+        "message": "The model request timed out.",
+    }
+
+    transport_error = type("TransportClosedError", (Exception,), {})(
+        "secret transport detail",
+    )
+    mapped = harness_child.result_from_exception(transport_error)
+    assert mapped["code"] == "internal_error"
+    assert "secret transport detail" not in str(mapped)
+
+    protocol_error = type("SdkProtocolError", (Exception,), {})("bad frame")
+    assert harness_child.result_from_exception(protocol_error)["code"] == (
+        "internal_error"
+    )
+
+    model_rpc = type("JsonRpcError", (Exception,), {})("provider model unavailable")
+    assert harness_child.result_from_exception(model_rpc)["code"] == "model_error"
+
+    internal_rpc = type("JsonRpcError", (Exception,), {})("rpc failure")
+    assert harness_child.result_from_exception(internal_rpc)["code"] == (
+        "internal_error"
+    )
+
+    missing_bin = FileNotFoundError("/missing/dsh")
+    missing_mapped = harness_child.result_from_exception(missing_bin)
+    assert missing_mapped["code"] == "internal_error"
+    assert "/missing/dsh" not in str(missing_mapped)
+
+    generic = RuntimeError("do-not-leak-detail")
+    generic_mapped = harness_child.result_from_exception(generic)
+    assert generic_mapped["code"] == "internal_error"
+    assert "do-not-leak-detail" not in str(generic_mapped)
+
+
+def test_session_uid_derivation_and_privilege_planning(tmp_path: Path) -> None:
+    """Session uids derive deterministically within the unprivileged range."""
+    first = str(uuid.uuid4())
+    second = str(uuid.uuid4())
+    first_uid = derive_session_uid(first)
+    assert first_uid == derive_session_uid(first)
+    assert 200_000 <= first_uid <= 599_999
+    assert derive_session_uid(second) != first_uid
+
+    fallback = IsolationContext(
+        session_id=first,
+        workspace_path=tmp_path / "ws",
+        staging_path=tmp_path / "staging",
+        dsh_home=tmp_path / "ws" / ".dsh-home",
+        uid=None,
+        gid=None,
+        mode=ISOLATION_MODE_DEV_FALLBACK,
+    )
+    assert not fallback.is_root_uid_isolation
+    assert subprocess_privileges(fallback).user is None
+
+    root = IsolationContext(
+        session_id=first,
+        workspace_path=tmp_path / "ws",
+        staging_path=tmp_path / "staging",
+        dsh_home=tmp_path / "ws" / ".dsh-home",
+        uid=first_uid,
+        gid=first_uid,
+        mode=ISOLATION_MODE_ROOT_UID,
+    )
+    assert root.is_root_uid_isolation
+    privileges = subprocess_privileges(root)
+    assert privileges.user == first_uid
+    assert privileges.group == first_uid
+    assert privileges.extra_groups == ()
+
+
+def _permission_aware_chown(
+    calls: list[tuple[str, int, int, bool]],
+    *,
+    supervisor_uid: int,
+) -> Any:
+    """Build a fake chown that models loss of traversal after directory chown.
+
+    A supervisor with no ``CAP_DAC_OVERRIDE`` can traverse a directory only
+    while it owns it. Once a directory is chowned to the session uid, any
+    subsequent fake chown of a descendant must fail with PermissionError.
+    """
+    owned_by_session: set[Path] = set()
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        target = Path(path)
+        if not follow_symlinks:
+            for ancestor in target.parents:
+                if ancestor in owned_by_session:
+                    raise PermissionError(
+                        13,
+                        "Permission denied (supervisor cannot traverse)",
+                        str(target),
+                    )
+        calls.append((str(target), uid, gid, follow_symlinks))
+        if uid != supervisor_uid and target.is_dir() and not target.is_symlink():
+            owned_by_session.add(target)
+
+    return fake_chown
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="non-root dev fallback is unavailable when running as root",
+)
+def test_prepare_session_isolation_non_root_dev_fallback(tmp_path: Path) -> None:
+    """Non-root hosts get a documented dev fallback with strict dir modes."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+
+    context = prepare_session_isolation(service, str(session_id))
+
+    assert context.session_id == str(session_id)
+    assert context.mode == ISOLATION_MODE_DEV_FALLBACK
+    assert context.uid is None
+    assert context.gid is None
+    assert context.workspace_path == workspace
+    assert context.staging_path == service.staging_path(session_id)
+    assert context.staging_path not in workspace.parents
+    assert workspace not in context.staging_path.parents
+    assert file_mode(workspace) == 0o700
+    assert file_mode(context.dsh_home) == 0o700
+    assert file_mode(context.dsh_home / "tmp") == 0o700
+    assert file_mode(context.dsh_home / ".cache") == 0o700
+    assert file_mode(context.staging_path) == SUPERVISOR_ONLY_MODE
+    assert file_mode(service.staging_root()) == SUPERVISOR_ONLY_MODE
+    assert service.staging_path(session_id).is_dir()
+    assert context.uid is None
+    assert subprocess_privileges(context).user is None
+
+
+def test_allocate_session_uid_is_deterministic_without_existing_owners(
+    tmp_path: Path,
+) -> None:
+    """Allocation uses the deterministic uid when no session owns a workspace."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    uid = allocate_session_uid(
+        str(session_id),
+        workspace,
+        service.workspaces_root(),
+    )
+    assert uid == derive_session_uid(str(session_id))
+
+
+def test_chown_tree_does_not_follow_symlinks(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The supervisor chown helper never follows symlinks."""
+    root = tmp_path / "tree"
+    (root / "sub").mkdir(parents=True)
+    (root / "file.txt").write_text("x", encoding="utf-8")
+    (root / "sub" / "nested.txt").write_text("y", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("z", encoding="utf-8")
+    (root / "link").symlink_to(outside)
+
+    calls: list[tuple[object, int, int, bool]] = []
+
+    def fake_chown(
+        path: object,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        calls.append((str(path), uid, gid, follow_symlinks))
+
+    monkeypatch.setattr(os, "chown", fake_chown)
+    _chown_tree(root, 34567, 34567)
+
+    chowned = {call[0] for call in calls}
+    assert str(root) in chowned
+    assert str(root / "file.txt") in chowned
+    assert str(root / "sub") in chowned
+    assert str(root / "sub" / "nested.txt") in chowned
+    assert str(root / "link") in chowned
+    assert str(outside) not in chowned
+    assert all(call[1] == 34567 and call[2] == 34567 for call in calls)
+    assert all(call[3] is False for call in calls)
+
+
+def test_chown_tree_orders_chowns_for_capability_restricted_root(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Collect first, chown leaves then deepest dirs, and root last."""
+    root = tmp_path / "workspace"
+    (root / "app" / "src").mkdir(parents=True)
+    (root / "app" / "src" / "main.jsx").write_text("x", encoding="utf-8")
+    (root / "app" / "package.json").write_text("{}", encoding="utf-8")
+    (root / "requirements.md").write_text("# req", encoding="utf-8")
+    (root / "publish.json").write_text("{}", encoding="utf-8")
+    (root / ".dsh-home" / "tmp").mkdir(parents=True)
+    (root / ".dsh-home" / "tmp" / "state").write_text("s", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("nope", encoding="utf-8")
+    (root / "link-dir").symlink_to(outside)
+    (root / "link-file").symlink_to(outside / "secret.txt")
+
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=os.geteuid()),
+    )
+    _chown_tree(root, 424242, 424242)
+
+    chowned = [call[0] for call in calls]
+    assert chowned[-1] == str(root)
+    for expected in (
+        str(root / "app" / "src" / "main.jsx"),
+        str(root / "app" / "package.json"),
+        str(root / "requirements.md"),
+        str(root / "publish.json"),
+        str(root / ".dsh-home" / "tmp" / "state"),
+        str(root / "app" / "src"),
+        str(root / "app"),
+        str(root / ".dsh-home" / "tmp"),
+        str(root / ".dsh-home"),
+        str(root),
+    ):
+        assert expected in chowned
+    assert str(outside) not in chowned
+    assert str(outside / "secret.txt") not in chowned
+    assert str(root / "link-dir") in chowned
+    assert str(root / "link-file") in chowned
+
+    # Leaves/symlinks are chowned before any real directory; deeper dirs come
+    # before shallower dirs; the workspace root is last.
+    real_dirs = {
+        call[0]
+        for call in calls
+        if Path(call[0]).is_dir() and not Path(call[0]).is_symlink()
+    }
+    leaf_indices = [
+        index for index, call in enumerate(calls) if call[0] not in real_dirs
+    ]
+    dir_indices = [index for index, call in enumerate(calls) if call[0] in real_dirs]
+    assert max(leaf_indices) < min(dir_indices)
+    app_src_index = chowned.index(str(root / "app" / "src"))
+    app_index = chowned.index(str(root / "app"))
+    dsh_tmp_index = chowned.index(str(root / ".dsh-home" / "tmp"))
+    dsh_index = chowned.index(str(root / ".dsh-home"))
+    assert app_src_index < app_index
+    assert dsh_tmp_index < dsh_index
+
+
+def test_prepare_session_isolation_root_branch_chown_order(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The forced root branch chowns staging first and the workspace last."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    staging_root = service.staging_root()
+    staging_path = service.staging_path(session_id)
+
+    supervisor_uid = os.geteuid()
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=supervisor_uid),
+    )
+
+    context = prepare_session_isolation(service, str(session_id))
+
+    assert context.mode == ISOLATION_MODE_ROOT_UID
+    assert context.uid is not None
+    assert 200_000 <= context.uid <= 599_999
+    assert context.gid == context.uid
+    assert subprocess_privileges(context).user == context.uid
+    assert file_mode(workspace) == 0o700
+    assert file_mode(context.dsh_home) == 0o700
+    assert file_mode(staging_root) == SUPERVISOR_ONLY_MODE
+    assert file_mode(staging_path) == SUPERVISOR_ONLY_MODE
+
+    chowned = [call[0] for call in calls]
+    assert str(staging_root) in chowned
+    assert str(staging_path) in chowned
+    staging_root_index = chowned.index(str(staging_root))
+    staging_path_index = chowned.index(str(staging_path))
+    assert staging_root_index < staging_path_index
+    assert chowned[-1] == str(workspace)
+    assert calls[-1][1] == context.uid
+    assert calls[-1][2] == context.uid
+    for path in (
+        workspace / ".dsh-home",
+        workspace / ".dsh-home" / "tmp",
+        workspace / ".dsh-home" / ".cache",
+        workspace / "requirements.md",
+        workspace / "publish.json",
+        workspace / "app",
+        workspace / "app" / "package.json",
+        workspace / "app" / ".gitignore",
+    ):
+        assert str(path) in chowned
+        matching = [call for call in calls if call[0] == str(path)]
+        assert matching
+        assert matching[0][1] == context.uid
+    staging_calls = [
+        call for call in calls if call[0] in {str(staging_root), str(staging_path)}
+    ]
+    assert all(call[1] == supervisor_uid for call in staging_calls)
+    assert all(call[3] is False for call in calls)
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="non-root dev fallback is unavailable when running as root",
+)
+def test_non_root_fallback_refuses_non_dev_environment(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Production misconfiguration must not silently drop confinement."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    monkeypatch.setattr(settings, "environment", "production")
+    with pytest.raises(WorkspaceError):
+        prepare_session_isolation(service, str(session_id))
+
+    monkeypatch.setattr(settings, "environment", "pytest")
+    with caplog.at_level(logging.WARNING):
+        context = prepare_session_isolation(service, str(session_id))
+    assert context.mode == ISOLATION_MODE_DEV_FALLBACK
+    assert "DISABLED" in caplog.text
+
+
+def test_gateway_base_url_uses_internal_api_setting(monkeypatch: MonkeyPatch) -> None:
+    """The Harness gateway URL points at the backend internal model gateway."""
+    monkeypatch.setattr(settings, "internal_api_base_url", "http://api:8000/")
+    from atoms_backend.worker.isolation import gateway_base_url
+
+    assert gateway_base_url() == "http://api:8000/internal/llm/v1"

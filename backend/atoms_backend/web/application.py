@@ -1,7 +1,14 @@
 from fastapi import FastAPI
 
+from atoms_backend.errors import register_exception_handlers
+from atoms_backend.services.engine import WorkerTurnEngine
+from atoms_backend.services.session_hub import SessionHub
+from atoms_backend.services.turn_coordinator import TurnCoordinator
+from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.web.api.internal import router as internal_router
 from atoms_backend.web.api.router import api_router
 from atoms_backend.web.lifespan import lifespan_setup
+from atoms_backend.web.middleware import BodySizeLimitMiddleware
 
 
 def get_app() -> FastAPI:
@@ -21,7 +28,22 @@ def get_app() -> FastAPI:
         openapi_url="/api/openapi.json",
     )
 
-    # Main router for the API.
+    register_exception_handlers(app)
+    app.add_middleware(BodySizeLimitMiddleware)
+
+    app.state.session_hub = SessionHub()
+    app.state.workspace_service = WorkspaceService()
+    app.state.turn_engine = WorkerTurnEngine()
+    app.state.turn_coordinator = TurnCoordinator(
+        hub=app.state.session_hub,
+        workspace_service=app.state.workspace_service,
+        get_engine=lambda: app.state.turn_engine,
+        get_session_factory=lambda: app.state.db_session_factory,
+    )
+
+    # Public API prefix.
     app.include_router(router=api_router, prefix="/api")
+    # Internal backend<->worker trust boundary; never routed by the public proxy.
+    app.include_router(router=internal_router, prefix="/internal")
 
     return app

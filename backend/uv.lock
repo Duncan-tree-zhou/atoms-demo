@@ -71,8 +71,10 @@ source = { virtual = "." }
 dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
+    { name = "deepseek-harness-sdk" },
     { name = "fastapi" },
     { name = "httptools" },
+    { name = "httpx" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "redis", extra = ["hiredis"] },
@@ -85,7 +87,6 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "anyio" },
-    { name = "httpx" },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -98,8 +99,10 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.17.2,<2" },
     { name = "asyncpg", specifier = ">=0.31.0,<1" },
+    { name = "deepseek-harness-sdk", specifier = ">=0.3.0rc2" },
     { name = "fastapi", specifier = ">=0.122.0,<1" },
     { name = "httptools", specifier = ">=0.7.1,<1" },
+    { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "pydantic", specifier = ">=2.12.5,<3" },
     { name = "pydantic-settings", specifier = ">=2.12.0,<3" },
     { name = "redis", extras = ["hiredis"], specifier = ">=6,<7" },
@@ -112,7 +115,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "anyio", specifier = ">=4.11.0,<5" },
-    { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "mypy", specifier = ">=1.19.0,<2" },
     { name = "pre-commit", specifier = ">=4.5.0,<5" },
     { name = "pytest", specifier = ">=9.0.1,<10" },
@@ -179,6 +181,30 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/27/3f/96c567cff3bb1b82220de4b5d4a4b25d39f3132acf5dcce57188d052efb5/coverage-7.18.0-cp312-cp312-win_amd64.whl", hash = "sha256:87d3f47400b417932abc384b4f9bc3de6e3f2850676efad14d9b634f25d1c5d1", size = 233422, upload-time = "2026-11-29T20:34:48.999Z" },
     { url = "https://files.pythonhosted.org/packages/5f/0f/0545d5ff6424b77795c617319fdc762d83f4c6c8bd81fc1c203b50f59074/coverage-7.18.0-cp312-cp312-win_arm64.whl", hash = "sha256:78acddd1aed34874013c9071384616f890c73a2c586d5fca738e94c49e2afb14", size = 233394, upload-time = "2026-11-29T20:34:50.41Z" },
     { url = "https://files.pythonhosted.org/packages/17/f6/f3064179ce394e3013e95d0c04b9c479893b0ae59cba2a3da35e82618065/coverage-7.18.0-py3-none-any.whl", hash = "sha256:b4f867fe47373534b6caed43cbe3882a0f14766aa272e448a1cfc78595538185", size = 222287, upload-time = "2026-11-29T20:36:42.892Z" },
+]
+
+[[package]]
+name = "deepseek-harness-runtime-bin"
+version = "0.3.0rc2"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1d/6e/e0d1f82df04b39c37602639ce1bac535ac50af85ad170ebc958a3a99aaeb/deepseek_harness_runtime_bin-0.3.0rc2-py3-none-macosx_14_0_arm64.whl", hash = "sha256:cbfe724a8e6a7a1e8b414cd9e92581e6b0810669642677f08cfaf698b8708bbd", size = 95847530, upload-time = "2026-12-15T14:54:05.456Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/cb/d216240164ebf6cdfd89f8439c10f8e2520eadd86f947e30baaba08cc347/deepseek_harness_runtime_bin-0.3.0rc2-py3-none-macosx_14_0_x86_64.whl", hash = "sha256:2f37eb8bbefbf6a79a3ddbe40eb0304b800b4490125d149f96c8952a8d50bd78", size = 99242924, upload-time = "2026-12-15T14:54:10.826Z" },
+    { url = "https://files.pythonhosted.org/packages/00/31/da1da50dc43c6935ce659be36f25bdb8839db622559ac8abe1e95bf4ff5e/deepseek_harness_runtime_bin-0.3.0rc2-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:b6225ac93026a9ca7099cf0b16a14334d1204f22bf60c51b7424cf880d118361", size = 103499228, upload-time = "2026-12-15T14:54:16.757Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/8d/034bc821889eb3e968c095313e6328450337c910391fef5f91fcd2e13e57/deepseek_harness_runtime_bin-0.3.0rc2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:3f51e90feff92d57b19ddc9a4efbd353c03fef077c4541cc7a6f51ae2c9d44a6", size = 101623730, upload-time = "2026-12-15T14:54:23.411Z" },
+    { url = "https://files.pythonhosted.org/packages/08/8b/14c50463b89eb3da57555e471ed0a1051a85d4bb48da967fe6538f5c1082/deepseek_harness_runtime_bin-0.3.0rc2-py3-none-win_amd64.whl", hash = "sha256:869fa6783aaf9034771276c6550729380be4cb2414c80a53f5443f076ee1884c", size = 91234085, upload-time = "2026-12-15T14:54:30.217Z" },
+]
+
+[[package]]
+name = "deepseek-harness-sdk"
+version = "0.3.0rc2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "deepseek-harness-runtime-bin" },
+    { name = "pydantic" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/cd/82eac026b2297a34d2c8a964f76f25935f961832f57bd1efc50156382992/deepseek_harness_sdk-0.3.0rc2-py3-none-any.whl", hash = "sha256:26539a9fdadfe8bd1335c660603f4f87714dac985fb54ae31fe5bff335138310", size = 25985, upload-time = "2026-12-15T15:50:33.616Z" },
 ]
 
 [[package]]
