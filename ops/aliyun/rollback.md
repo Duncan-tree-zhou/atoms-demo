@@ -2,7 +2,7 @@
 
 Part of the [Aliyun operations index](../../ALIYUN.md). Deployment context: [Deployment](deployment.md). Verification: [Verification](verification.md). Stack details: [Runtime stack](runtime.md).
 
-- Failure signals: unhealthy containers (proxy/frontend/backend/worker/postgres/redis), failed health check, 5xx errors, failed core browser flow, a migration error, data corruption, a broken domain/TLS path, a public `/internal/*` leak, or a worker isolation regression.
+- Failure signals: unhealthy containers (proxy/frontend/internal-gateway/backend/worker/postgres/redis), failed health check, 5xx errors, failed core browser flow, a migration error, data corruption, a broken domain/TLS path, a public `/internal/*` leak, or a worker isolation regression.
 - Do not delete data. Stop the rollout, keep logs and command output, and roll back to the last known-good release. Images are tagged with each release's SHA, so the previous release still runs its own images:
 
   ```bash

@@ -61,8 +61,9 @@ RUN cd /app/backend \
  && uv pip install --python /usr/local/bin/python3.12 --no-cache \
       --index-url https://pypi.tuna.tsinghua.edu.cn/simple "deepseek-harness-sdk==0.3.0rc2"
 
-# Non-root runtime user. The repository image is immutable; persistent data is
-# mounted at /opt/atoms-demo/data (owned by 10001:10001 on the host).
+# Non-root runtime user for the image default (migrator). Compose overrides
+# backend/worker to root with restricted capability sets; persistent data is
+# mounted at /opt/atoms-demo/data (root:root on the host per runtime.md).
 RUN groupadd --gid 10001 atoms \
  && useradd --uid 10001 --gid 10001 --home-dir /home/atoms --create-home --shell /bin/bash atoms \
  && chmod -R a-w /app

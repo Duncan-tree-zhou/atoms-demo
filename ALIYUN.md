@@ -7,7 +7,7 @@ Owner: `Atoms - Ops`. This is the canonical entry point for Aliyun operations on
 - **One existing target.** Use the single ECS and the owner's ICP-filed `atoms.treezh.com`; never create, resize, delete, or pay for cloud resources or change DNS/ICP without explicit owner approval.
 - **Right tool, right plane.** Aliyun CLI (`aliyun`) handles the control plane; Workbench CLI (`workbench`) handles shell and file operations. Public SSH 22 and RDP 3389 are closed; only 80/443 (plus ICMP) are public. Do not reopen 22/3389 without owner approval.
 - **No credentials in the repo.** Never commit, print, paste, or send AccessKeys, certificates, tokens, `.env` content, or local config files.
-- **Trust boundary.** The trusted backend API alone holds DB/Redis credentials, `.env`, `published/`, and the real DeepSeek key. The worker mounts only `workspaces/` and `staging/`, has no DB/Redis route, and reaches the model only through the backend's `/internal/llm/*` gateway with a worker token. The public proxy returns 404 for `/internal/*`.
+- **Trust boundary.** The trusted backend API alone holds DB/Redis credentials, `.env`, `published/`, and the real DeepSeek key. The worker mounts only `workspaces/` and `staging/`, has no DB/Redis route, and shares no network with backend: it reaches only `internal-gateway:8080` (`/internal/*` forwarded to backend, `/api/*` 404) and the model gateway with a worker token. The public proxy returns 404 for `/internal/*`.
 - **Use the existing profiles.** Aliyun CLI profile `default` (`cn-hangzhou`); Workbench profile `default` (`RamRoleArn` → `admin-role`). Report missing or invalid credentials to the owner; do not create RAM users, AccessKeys, roles, or SSH keys.
 - **Deploy only reviewed, merged `main`.** One deployment at a time. Record the SHA. Never deploy a feature branch, uncommitted tree, or code with failing local checks.
 - **Single machine.** Docker Compose only; no Kubernetes, RDS, SLB, autoscaling, or HA for this demo. Keep PostgreSQL, Redis, and internal services private.
@@ -26,7 +26,7 @@ Owner: `Atoms - Ops`. This is the canonical entry point for Aliyun operations on
 | Public origin | `atoms.treezh.com` |
 | Security group | `sg-bp10lw6ldtzs4s02298r` — public: TCP 80/443 + ICMP; 22/3389 closed |
 | Shell access | Workbench CLI only (`workbench exec` / `connect` / `upload` / `download`) |
-| Runtime stack | `ops/compose.yaml` (Caddy proxy, static frontend console, trusted backend API, isolated generation worker, migrator, PostgreSQL 16, Redis 7); see [Runtime stack](ops/aliyun/runtime.md) |
+| Runtime stack | `ops/compose.yaml` (Caddy proxy, static frontend console, internal-gateway sidecar, trusted backend API, isolated generation worker, migrator, PostgreSQL 16, Redis 7); see [Runtime stack](ops/aliyun/runtime.md) |
 
 ## Modules
 

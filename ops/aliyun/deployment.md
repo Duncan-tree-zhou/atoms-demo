@@ -60,7 +60,7 @@ Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the serv
       ATOMS_DEMO_VERSION=$DEPLOY_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml build"
    ```
 
-   The repo's compose file must exist and define the services (`proxy`, `frontend`, `backend`, `worker`, `migrator`, `postgres`, `redis`). If it is missing or the build fails, stop, report, and do not switch `current`. Tagging images with `ATOMS_DEMO_VERSION=$DEPLOY_SHA` keeps rollback images intact.
+   The repo's compose file must exist and define the services (`proxy`, `frontend`, `internal-gateway`, `backend`, `worker`, `migrator`, `postgres`, `redis`). If it is missing or the build fails, stop, report, and do not switch `current`. Tagging images with `ATOMS_DEMO_VERSION=$DEPLOY_SHA` keeps rollback images intact.
 5. **Back up and migrate (if this release changes the schema).** Take a PostgreSQL backup first:
 
    ```bash

@@ -1,0 +1,46 @@
+# atoms-demo internal-gateway (Caddy 2, internal networks only).
+# Strict path allowlists prevent the untrusted worker from reaching backend
+# public /api/* (which has no auth and would expose all sessions).
+
+{
+	admin localhost:2019
+	auto_https off
+}
+
+# Worker-facing listener: only /internal/* is forwarded to the backend API.
+# This includes the internal model gateway /internal/llm/*.
+:8080 {
+	@internal path /internal /internal/*
+	handle @internal {
+		reverse_proxy backend:8000 {
+			flush_interval -1
+			transport http {
+				dial_timeout 10s
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Backend-facing listener: only /internal/worker/* is forwarded to the worker
+# internal API.
+:8001 {
+	@worker_api path /internal/worker /internal/worker/*
+	handle @worker_api {
+		reverse_proxy worker:8001 {
+			flush_interval -1
+			transport http {
+				dial_timeout 10s
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

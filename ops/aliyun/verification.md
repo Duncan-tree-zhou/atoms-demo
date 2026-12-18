@@ -5,7 +5,7 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Deployment steps: [Deplo
 A deployment is not verified by `docker compose ps` alone. Run host commands through `workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c '<command>'`. After the new release is up, Ops must:
 
 1. Check service status and logs (through Workbench):
-   - `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ps` shows `proxy`, `frontend`, `backend`, `worker`, `postgres`, `redis` running/healthy and `migrator` exited 0;
+   - `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ps` shows `proxy`, `frontend`, `internal-gateway`, `backend`, `worker`, `postgres`, `redis` running/healthy and `migrator` exited 0;
    - `docker compose ... logs --tail=100` contains no startup errors or crash loops.
 2. Check the health endpoint on the public URL from outside:
    ```bash
@@ -59,7 +59,8 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
      ```
    - **Env names only** (never print values): `docker compose ... exec worker sh -c 'env | cut -d= -f1 | sort'` must NOT contain `ATOMS_BACKEND_DEEPSEEK_API_KEY`, any `ATOMS_BACKEND_DB_*` / `ATOMS_BACKEND_REDIS_*` credential, or published paths; it contains `ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://backend:8000` (value check via compose config) and the internal/worker tokens.
    - **Capabilities/user**: `docker compose ... config` / `docker inspect` shows worker `User=0:0`, `CapDrop=ALL`, `CapAdd=[SETUID SETGID CHOWN KILL]`, `no-new-privileges`; backend has `DAC_OVERRIDE,FOWNER,CHOWN`; no service publishes 5432/6379/8000/8001.
-   - **Networks**: worker is attached only to `worker-control` and `worker-egress` (no `backend-data`, no `edge`); PostgreSQL/Redis are reachable only from backend.
+   - **Networks**: worker is attached only to `worker-control` (internal-gateway only) and `worker-egress` (no `backend-data`, no `edge`, no `gateway-backend`); backend is on `edge`, `backend-data`, `gateway-backend`; internal-gateway is on `worker-control` + `gateway-backend`; PostgreSQL/Redis are reachable only from backend.
+   - **Worker cannot reach backend public `/api/*`**: from the worker service (`docker compose ... run --rm --no-deps --entrypoint python worker -c ...`), direct `http://backend:8000/api/sessions` must fail (DNS/route, not connected), `http://internal-gateway:8080/api/sessions` must return 404, and `http://internal-gateway:8080/internal/llm/v1/models` without the worker token must return 401 (proving only `/internal/*` is forwarded and the gateway still requires the token). From the backend container, `http://worker:8001/...` must fail directly and `http://internal-gateway:8001/internal/worker/health` with the internal token must return 200.
    - **Per-session confinement** (after sessions exist, #16): confirm a session workspace is owned by a uid in 200000–599999 with mode `0700`, `data/staging` is `0700 root` and not writable by that session uid, and a process running as one session uid cannot read another session's workspace or `/opt/atoms-demo/data/staging`, cannot write `staging/`, and has no `/opt/atoms-demo/data/published` or `.env` path. E.g. for two session ids A/B:
      ```bash
      # inspect owners/modes without printing file content

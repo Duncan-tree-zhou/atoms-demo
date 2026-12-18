@@ -2,7 +2,8 @@
 # Owned by Atoms - Ops. Read ops/aliyun/runtime.md and ALIYUN.md before changing.
 #
 # Services: proxy (Caddy), frontend (static console), backend (trusted API),
-# worker (untrusted generation/publish), migrator, postgres, redis.
+# internal-gateway (narrow internal backend<->worker path), worker (untrusted
+# generation/publish), migrator, postgres, redis.
 #
 # - Only the proxy publishes ports (80/443). Everything else stays on internal
 #   Compose networks and is never published to the host.
@@ -16,6 +17,9 @@
 #     process group. It mounts ONLY data/workspaces and data/staging; it has no
 #     .env, no published/, no repo/release mount, no DB/Redis credentials and no
 #     network route to PostgreSQL/Redis or the public edge.
+#   * backend and worker share no network: internal-gateway exposes only
+#     /internal/* (worker->backend) and /internal/worker/* (backend->worker), so
+#     agent code in the worker cannot reach the backend's public `/api/*`.
 #   * The proxy returns 404 for /internal/* and never routes it publicly.
 # - Persistent data lives outside release directories under ATOMS_DEMO_DATA_DIR
 #   (default /opt/atoms-demo/data), owned by root:root on the host:
@@ -81,6 +85,30 @@ services:
       retries: 5
       start_period: 10s
 
+  internal-gateway:
+    # Narrow internal-only path between backend and worker. The worker can reach
+    # ONLY /internal/* on :8080 (forwarded to backend:8000) and never backend's
+    # unauthenticated public /api/*; backend can reach ONLY /internal/worker/* on
+    # :8001 (forwarded to worker:8001). Backend and worker share no network.
+    build:
+      context: ..
+      dockerfile: ops/gateway/Dockerfile
+    image: atoms-demo-internal-gateway:${ATOMS_DEMO_VERSION:-local}
+    restart: unless-stopped
+    networks:
+      - worker-control
+      - gateway-backend
+    mem_limit: 128m
+    cpus: 0.25
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   backend:
     build:
       context: ..
@@ -124,8 +152,9 @@ services:
       ATOMS_BACKEND_REDIS_PORT: 6379
       ATOMS_BACKEND_DATA_DIR: /opt/atoms-demo/data
       ATOMS_BACKEND_TEMPLATE_DIR: /app/templates/site-starter
-      ATOMS_BACKEND_WORKER_API_BASE_URL: http://worker:8001
-      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://backend:8000
+      # Backend reaches the worker only through the internal-gateway sidecar.
+      ATOMS_BACKEND_WORKER_API_BASE_URL: http://internal-gateway:8001
+      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://internal-gateway:8080
       ATOMS_BACKEND_PUBLIC_ORIGIN: ${ATOMS_BACKEND_PUBLIC_ORIGIN:-https://atoms.treezh.com}
       ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
       ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
@@ -141,7 +170,7 @@ services:
     networks:
       - edge
       - backend-data
-      - worker-control
+      - gateway-backend
     mem_limit: 1g
     cpus: 1.0
     healthcheck:
@@ -185,7 +214,9 @@ services:
       ATOMS_BACKEND_WORKER_HOST: 0.0.0.0
       ATOMS_BACKEND_WORKER_PORT: 8001
       ATOMS_BACKEND_DATA_DIR: /opt/atoms-demo/data
-      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://backend:8000
+      # Worker reaches the model gateway only through internal-gateway:8080,
+      # which forwards /internal/* to backend and 404s /api/* and everything else.
+      ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://internal-gateway:8080
       ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:?set ATOMS_BACKEND_INTERNAL_TOKEN in /opt/atoms-demo/.env}
       ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:?set ATOMS_BACKEND_WORKER_TOKEN in /opt/atoms-demo/.env}
       ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
@@ -198,9 +229,10 @@ services:
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/workspaces:/opt/atoms-demo/data/workspaces
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/staging:/opt/atoms-demo/data/staging
     networks:
-      # worker-control: backend <-> worker internal API/model gateway only.
+      # worker-control: worker <-> internal-gateway only (no direct backend route).
       # worker-egress: outbound npm registry/internet; no other service attaches.
-      # No backend-data route: PostgreSQL/Redis are unreachable from the worker.
+      # No backend-data/gateway-backend route: PostgreSQL/Redis/backend:8000 are
+      # unreachable from the worker.
       - worker-control
       - worker-egress
     mem_limit: 3g
@@ -295,12 +327,16 @@ networks:
   backend-data:
     driver: bridge
     internal: true
-  # Internal-only backend <-> worker internal API and model gateway.
+  # Internal-only worker <-> internal-gateway network (no backend/public routes).
   worker-control:
     driver: bridge
     internal: true
+  # Internal-only backend <-> internal-gateway network (never shared with worker).
+  gateway-backend:
+    driver: bridge
+    internal: true
   # Outbound-only egress network for the worker (npm registry). No other
-  # service attaches, so the worker has no route to DB/Redis or the edge.
+  # service attaches, so the worker has no route to DB/Redis, backend, or edge.
   worker-egress:
     driver: bridge
 
