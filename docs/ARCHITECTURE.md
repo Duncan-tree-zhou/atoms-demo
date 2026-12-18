@@ -16,7 +16,7 @@ Status: initial baseline for `atoms-demo`, owned by the Product Owner and update
 | Jobs / agents | Start with simple synchronous requests. Add a background worker (Celery or Arq) and LangGraph only when a feature needs long-running or multi-step agent work. |
 | Model gateway | DeepSeek's OpenAI-compatible API at `https://api.deepseek.com`. At the time of writing, current model IDs are `deepseek-flash` (fast, vision-capable) and `deepseek-v4-pro` (complex reasoning/coding). Keep them configurable and verify names against DeepSeek docs before pinning. |
 | Runtime | One Alibaba Cloud ECS: 4 vCPU / 8 GiB, Alibaba Cloud Linux 4 LTS, x86_64. Docker (Moby) + Docker Compose. No Kubernetes, managed database, or HA for the demo. |
-| Public edge | One public origin on the owner's ICP-filed domain; HTTPS on 443; redirect 80 to 443. Only ports 80/443 are public and SSH 22 is owner-restricted. Ops chooses Nginx or Caddy and manages the certificate. |
+| Public edge | One public origin on the owner's ICP-filed domain; HTTPS on 443; redirect 80 to 443. Only ports 80/443 (plus ICMP) are public; SSH 22 and RDP 3389 are closed, and shell access uses Workbench. Ops chooses Nginx or Caddy and manages the certificate. |
 
 - The browser never holds the DeepSeek API key. The backend calls the model server-side and records usage per request.
 - Use stable prompt prefixes where possible so DeepSeek context caching is effective. Choose thinking/reasoning settings per task: cheap and fast by default, thinking enabled for complex code work.

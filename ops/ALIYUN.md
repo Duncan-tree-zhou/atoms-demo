@@ -5,11 +5,40 @@ Owner: `Atoms - Ops`. This is the detailed Aliyun interaction logic referenced b
 ## 1. Scope and assumptions
 
 - **One existing ECS**: 4 vCPU / 8 GiB, Alibaba Cloud Linux 4 LTS, x86_64, in a mainland-China region. Do not provision a replacement, resize the instance, or add a second node.
-- **One public domain**, already ICP-filed by the owner. It is the only public origin. DNS/ICP changes are out of scope for normal deployment.
+- **One public origin**, `atoms.treezh.com`, under the owner's ICP-filed `treezh.com`. It is the only public origin. DNS/ICP changes are out of scope for normal deployment.
 - **Single machine**: Docker (Moby) + Docker Compose. PostgreSQL and Redis run as local containers. No Kubernetes, RDS, SLB, autoscaling, or HA for the demo.
 - **Credentials**: the local machine has an Alibaba Cloud CLI profile configured by the owner. Use it; never move its secrets into this repo or the app server.
 - **Deployment source**: a reviewed, merged `main` commit only.
 - If any assumption is false, or a required resource/env value is missing, stop and ask the owner. Do not guess or provision.
+
+### Current target (verified 2026-12-18)
+
+The owner-provided target for this demo:
+
+| Item | Value |
+|---|---|
+| Region | `cn-hangzhou` |
+| ECS | `i-bp1fuj3q71x01gqxg6un` (`launch-advisor-20261218`) |
+| Spec / OS | 4 vCPU / 8 GiB; `ecs.e-c1m2.xlarge`; Alibaba Cloud Linux 4.0.8 (OpenAnolis Edition), x86_64 |
+| Public / private IP | `115.29.190.80` / `172.25.85.220` |
+| Security group | `sg-bp10lw6ldtzs4s02298r` |
+| Public ingress | TCP 80/443 and ICMP. **SSH 22 and RDP 3389 are closed.** |
+| Public origin | `atoms.treezh.com` → `115.29.190.80` (A, TTL 600, `default` line, Alibaba Cloud DNS record `2133902651627722752`, zone `treezh.com`) |
+| Local Aliyun CLI | `/opt/homebrew/bin/aliyun` 3.6.8; profile `default` (AK mode, `cn-hangzhou`); identity RAM user `power-application-user` |
+| Local Workbench CLI | `workbench` v1.0.6; profile `default` (`RamRoleArn` → `admin-role`); shell commands run as `root` |
+
+Verified on 2026-12-18: `aliyun sts GetCallerIdentity`, `aliyun ecs DescribeInstances`, and Workbench `list`/`exec`/`upload` succeed. The instance is running; `dnf` is available; outbound access to `mirrors.aliyun.com` works; Docker/Compose and the web/TLS stack are not installed yet. The domain resolves to the ECS but serves no application yet. The owner's existing `treezh.com` `@`/`www`/MX records are unrelated to this demo and must not be changed; `treezh.cn` is out of scope.
+
+Normal shell access is **Workbench only**:
+
+```bash
+workbench exec -i i-bp1fuj3q71x01gqxg6un -r cn-hangzhou -c "<command>"
+workbench connect -i i-bp1fuj3q71x01gqxg6un -r cn-hangzhou
+workbench upload <local-file> <remote-path> -i i-bp1fuj3q71x01gqxg6un -r cn-hangzhou
+workbench download <remote-path> [local-path] -i i-bp1fuj3q71x01gqxg6un -r cn-hangzhou
+```
+
+Do not reopen public 22 or 3389 without explicit owner approval; if an exception is approved, remove it immediately after use.
 
 ## 2. Credentials and profile handling
 
@@ -21,19 +50,20 @@ aliyun configure list          # shows the profile list; the active one is marke
 aliyun sts GetCallerIdentity   # proves the active credentials work
 ```
 
-- Use the active profile. If a profile name must be selected, use `aliyun --profile <name> ...` and record the name in local, git-ignored `ops/target.env`. Do not assume the profile is named `default`.
+- Use the active profile. The current profile is `default` (AK mode, `cn-hangzhou`); still confirm with `aliyun configure list` before acting. If another profile must be selected, use `aliyun --profile <name> ...` and record the name in local, git-ignored `ops/target.env`.
 - `aliyun configure list` masks the access key. Never run commands that print `access-key-secret` or `sts-token`, never `cat ~/.aliyun/config.json`, and never paste credentials into an issue, PR, Orca message, terminal log, or `ops/target.env`.
 - If the profile is missing, invalid, or expired, stop and ask the owner. Do not run `aliyun configure`, create a RAM user/AccessKey, or switch accounts on your own.
 - Prefer least-privilege RAM credentials/roles already set up by the owner. Never use the root account's AccessKey.
-- The Alibaba Cloud CLI profile is for the **control plane** (discovery, security groups, instance state). Shell access is a separate, owner-approved path (SSH or an already configured Workbench CLI). Do not create new SSH keys on your own.
-- Optional, if the Workbench CLI is configured on this machine:
+- The Alibaba Cloud CLI profile is for the **control plane** (discovery, security groups, instance state). The approved shell path is Workbench CLI; public SSH 22 is closed. Do not create new SSH keys or reopen 22/3389 without owner approval.
+- Workbench CLI is installed and is the shell path. Its configuration is separate from the Aliyun CLI profile:
 
   ```bash
-  workbench list ecs -r <region-id>
-  workbench exec -i <instance-id> -c "hostname && cat /etc/os-release"
+  workbench list ecs -r "$REGION_ID"
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c "hostname && cat /etc/os-release"
   ```
 
-  Workbench credentials live separately from the `aliyun` CLI profile. Verify the command targets the same instance before changing anything.
+- Workbench has its own `~/.workbench/config.json` and AccessKey. Rotating the Aliyun CLI AccessKey does not update Workbench. If Workbench reports `InvalidAccessKeyId`, check its stored AccessKey; if it reports `EntityNotExist.Role`, check its `ram_role_arn`. The current profile uses `RamRoleArn` with `admin-role`; `workbench config --mode AliyunCLI` is an alternative that reuses the valid `~/.aliyun/config.json` profile.
+- Keep local credential/config directories at `0700` and their config files at `0600`. Never commit them or copy their contents into the repo.
 
 ## 3. Discovery and preflight (read-only)
 
@@ -41,15 +71,16 @@ Set local, git-ignored target facts (suggested names):
 
 ```bash
 # Put these in local ops/target.env (never commit it); source it before running commands.
-ALIYUN_PROFILE=
-REGION_ID=
-INSTANCE_ID=
-PUBLIC_IP=
-APP_DOMAIN=
-DEPLOY_TARGET=            # e.g. user@host or a Workbench target description
+ALIYUN_PROFILE=default
+REGION_ID=cn-hangzhou
+INSTANCE_ID=i-bp1fuj3q71x01gqxg6un
+PUBLIC_IP=115.29.190.80
+PRIVATE_IP=172.25.85.220
+APP_DOMAIN=atoms.treezh.com
+SECURITY_GROUP_ID=sg-bp10lw6ldtzs4s02298r
 ```
 
-If you use the active profile, leave `ALIYUN_PROFILE` empty. For discovery:
+The block above records the current target; update the local file if the target changes. For discovery:
 
 ```bash
 aliyun configure list
@@ -61,7 +92,7 @@ aliyun ecs DescribeInstances --RegionId "$REGION_ID" --PageSize 100 \
 ```
 
 - Confirm there is exactly one intended target. If several instances match, stop and ask the owner; do not guess.
-- Confirm the instance is running, is the expected 4 vCPU / 8 GiB spec, and has the expected public IP. On the host, verify:
+- Confirm the instance is running, is the expected 4 vCPU / 8 GiB spec, and has the expected public IP. On the host (via `workbench exec`), verify:
 
   ```bash
   cat /etc/os-release
@@ -83,17 +114,17 @@ aliyun ecs DescribeInstances --RegionId "$REGION_ID" --PageSize 100 \
 - Inspect the security group before changing anything:
 
   ```bash
-  aliyun ecs DescribeSecurityGroupAttribute --RegionId "$REGION_ID" --SecurityGroupId "$SG_ID"
+  aliyun ecs DescribeSecurityGroupAttribute --RegionId "$REGION_ID" --SecurityGroupId "$SECURITY_GROUP_ID"
   ```
 
-  Public ingress must be limited to 80/443 (plus SSH 22 from the owner's IP or through the approved access path). PostgreSQL 5432, Redis 6379, and the backend port 8000 must never be exposed.
+  Only 80/443 (plus ICMP) may be public; SSH 22 and RDP 3389 are closed. Shell access uses Workbench. PostgreSQL 5432, Redis 6379, and the backend port 8000 must never be exposed.
 - Check existing listeners on the host (`ss -lntp`). If another workload owns 80/443, stop and ask; never kill or remove it.
 
 ## 4. Remote access and host baseline
 
-- Use the already-approved remote path: SSH with an existing key, or the configured Workbench CLI. Do not install new credentials on the server without owner approval.
-- For backups and deployments, transfer a `git archive` of the exact merged SHA. This avoids putting GitHub credentials on the ECS.
-- Docker on Alibaba Cloud Linux 4 is provided by Moby; Compose is the plugin. If Docker is missing and the owner has confirmed installing it:
+- Use Workbench CLI: `workbench exec` for non-interactive commands, `workbench connect` for an interactive shell, and `workbench upload` / `download` for files. Public SSH 22 is closed; do not install new credentials on the server without owner approval.
+- For backups and deployments, transfer a `git archive` of the exact merged SHA with `workbench upload`. This avoids putting GitHub credentials on the ECS.
+- Docker on Alibaba Cloud Linux 4 is provided by Moby; Compose is the plugin. If Docker is missing and the owner has confirmed installing it, run this through `workbench exec`:
 
   ```bash
   sudo dnf -y install moby docker-compose-plugin
@@ -129,46 +160,46 @@ Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the serv
    ```bash
    git fetch origin
    DEPLOY_SHA=$(git rev-parse origin/main)   # verify this is the approved SHA first
-   git archive --format=tar "$DEPLOY_SHA" | ssh "$DEPLOY_TARGET" \
-     "set -e; mkdir -p /opt/atoms-demo/releases/$DEPLOY_SHA; tar -x -C /opt/atoms-demo/releases/$DEPLOY_SHA"
+   ARCHIVE="/tmp/atoms-demo-$DEPLOY_SHA.tar.gz"
+   git archive --format=tar.gz -o "$ARCHIVE" "$DEPLOY_SHA"
+   workbench upload "$ARCHIVE" /tmp/ --instance-id "$INSTANCE_ID" --region "$REGION_ID" --force
+   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+     "set -e; mkdir -p /opt/atoms-demo/releases/$DEPLOY_SHA; tar -xzf /tmp/atoms-demo-$DEPLOY_SHA.tar.gz -C /opt/atoms-demo/releases/$DEPLOY_SHA; rm -f /tmp/atoms-demo-$DEPLOY_SHA.tar.gz"
    ```
 
-   If using Workbench CLI instead of SSH, use its upload/download capability to move the same `git archive` and extract it into the same directory. Do not use a branch's working tree as the release.
+   Do not use a branch's working tree as the release. Keep the SHA in the release path for traceability.
 4. **Build before switching traffic.**
 
    ```bash
-   ssh "$DEPLOY_TARGET" "cd /opt/atoms-demo/releases/$DEPLOY_SHA && \
-     docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml build"
+   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+     "cd /opt/atoms-demo/releases/$DEPLOY_SHA && docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml build"
    ```
 
    The repo's compose file must exist and define the services. If it is missing or the build fails, stop, report, and do not switch `current`.
 5. **Back up and migrate (if this release changes the schema).** Take a PostgreSQL backup first:
 
    ```bash
-   ssh "$DEPLOY_TARGET" "cd /opt/atoms-demo && \
-     mkdir -p backups && docker compose --env-file .env -f current/ops/compose.yaml exec -T postgres \
-     sh -c 'pg_dump -U \"\$POSTGRES_USER\" \"\$POSTGRES_DB\"' > backups/pre-$DEPLOY_SHA.sql"
+   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+     "cd /opt/atoms-demo && mkdir -p backups && docker compose --env-file .env -f current/ops/compose.yaml exec -T postgres sh -c 'pg_dump -U \"\$POSTGRES_USER\" \"\$POSTGRES_DB\"' > backups/pre-$DEPLOY_SHA.sql"
    ```
 
    Use the actual compose service and credentials from the repo (this example assumes a `postgres` service and the standard `POSTGRES_USER`/`POSTGRES_DB` container variables). Verify the backup file is non-empty. Run the migration command documented by the backend as a separate one-off step before switching traffic. If the migration fails or is destructive without a rollback plan, stop and roll back; do not edit production data by hand.
 6. **Switch and start.**
 
    ```bash
-   ssh "$DEPLOY_TARGET" \
-     "ln -sfn /opt/atoms-demo/releases/$DEPLOY_SHA /opt/atoms-demo/current && \
-      cd /opt/atoms-demo/current && \
-      docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
+   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+     "ln -sfn /opt/atoms-demo/releases/$DEPLOY_SHA /opt/atoms-demo/current && cd /opt/atoms-demo/current && docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
    ```
 
    Use `up -d` only. Never `docker compose down -v`; never remove volumes or data.
 7. **Do not clean up previous releases immediately.** Keep at least the last known-good release and its image layer for rollback. Never delete the release `current` points to.
 
-- The public edge must terminate HTTPS on 443 and redirect HTTP 80 to HTTPS. Only 80/443 are public. Keep PostgreSQL, Redis, and internal backends on the internal Compose network.
+- The public edge must terminate HTTPS on 443 and redirect HTTP 80 to HTTPS. Only 80/443 (plus ICMP) are public. Keep PostgreSQL, Redis, and internal backends on the internal Compose network.
 - If the demo needs a certificate, use the owner's chosen method (Aliyun certificate or the reverse proxy's ACME flow). Do not change DNS or ICP records to do it.
 
 ## 6. Real-run verification
 
-A deployment is not verified by `docker compose ps` alone. After the new release is up, Ops must:
+A deployment is not verified by `docker compose ps` alone. Run host commands through `workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c '<command>'`. After the new release is up, Ops must:
 
 1. Check service status and logs:
    - `docker compose ps` shows the expected services and health;
@@ -189,10 +220,8 @@ If any required step fails, treat the deployment as failed and go to `§7`.
 - Do not delete data. Stop the rollout, keep logs and command output, and roll back to the last known-good release:
 
   ```bash
-  ssh "$DEPLOY_TARGET" \
-    "ln -sfn /opt/atoms-demo/releases/$PREVIOUS_SHA /opt/atoms-demo/current && \
-     cd /opt/atoms-demo/current && \
-     docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "ln -sfn /opt/atoms-demo/releases/$PREVIOUS_SHA /opt/atoms-demo/current && cd /opt/atoms-demo/current && docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
   ```
 
 - If the previous release is not compatible with the current database schema, stop and escalate immediately to the owner/PO; do not hand-edit production data. This is why a pre-migration backup and a rollback plan are required.
@@ -204,7 +233,7 @@ If any required step fails, treat the deployment as failed and go to `§7`.
 - **Backups**: take a pre-deploy database backup and keep daily backups for the demo. Store them outside release directories, check the backup file is non-empty, and periodically verify a restore.
 - **Disk**: keep an eye on `docker system df` and `/opt/atoms-demo`; clean old releases/images only after confirming rollback is no longer needed and only with a documented retention rule.
 - **Secrets**: only the owner manages credential creation/rotation. Never log env files, environment values, access keys, or certificate private keys.
-- **Access**: only 80/443 public; SSH 22 restricted to the owner or the approved path. Do not open PostgreSQL/Redis ports to debug from the internet; use a private tunnel with owner approval.
+- **Access**: only 80/443 (plus ICMP) public; SSH 22 and RDP 3389 are closed. Shell access is exclusively through Workbench unless the owner approves a temporary exception. Do not open PostgreSQL/Redis ports to debug from the internet; use a private tunnel with owner approval.
 - **Changes**: operational configuration and code improvements go through GitHub issues/PRs and follow the same CI, review, and merge gates. No undocumented production-only edits.
 - **Cost**: the demo stays on the one existing ECS. Do not create/delete paid resources, snapshots, buckets, EIPs, load balancers, or databases without owner approval.
 - **Availability scope**: single machine, no HA. If the ECS or a core service is down, report it; do not silently build a second node or failover setup.
@@ -214,13 +243,13 @@ If any required step fails, treat the deployment as failed and go to `§7`.
 
 Before the first deploy, Ops records the following in local `ops/target.env` or its local notes:
 
-- [ ] Active Alibaba Cloud CLI profile name (if not the default), and its region.
-- [ ] Target ECS instance ID, public IP, OS, and spec.
-- [ ] Approved remote-access path (SSH key target or Workbench CLI).
-- [ ] The ICP-filed public domain and DNS result.
-- [ ] Security group ID and confirmation that only 80/443 (plus restricted SSH) are public.
+- [ ] Confirm the active Aliyun CLI profile (`default`) and region (`cn-hangzhou`).
+- [ ] Confirm the target ECS instance ID, public/private IP, OS, and spec match the current target above.
+- [ ] Confirm Workbench CLI access works (`workbench exec ...`) and public SSH 22 stays closed.
+- [ ] Confirm the ICP-filed public subdomain `atoms.treezh.com` resolves to the ECS.
+- [ ] Confirm the security group has only 80/443 (plus ICMP) public; 22 and 3389 are closed.
 - [ ] Server-side `.env` variable names verified against `ops/.env.example`; values set only on the server.
-- [ ] First deployment SHA and the last known-good release (if any).
+- [ ] Docker/Compose installed (currently not installed); first deployment SHA and the last known-good release (if any).
 
 ## 10. Never do
 
@@ -229,4 +258,5 @@ Before the first deploy, Ops records the following in local `ops/target.env` or 
 - Never deploy an unreviewed branch, uncommitted code, or a commit with failing CI.
 - Never run `docker compose down -v`, `docker volume prune`, `docker system prune`, or equivalent destructive commands against the demo.
 - Never create, resize, or delete paid cloud resources, or change DNS/ICP, without explicit owner approval.
+- Never reopen public SSH 22 or RDP 3389 without explicit owner approval; remove any temporary exception immediately after use.
 - Never modify production data by hand or leave a failed deployment unreported.

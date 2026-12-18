@@ -225,7 +225,7 @@ Deployment verification is not "containers are running." The demo must be usable
 - Ops is the only role that operates the Aliyun account or the ECS deployment. Full interaction logic is in `ops/ALIYUN.md`; it is the detailed layer for the Ops soul.
 - Use the existing profile and existing resources. Do not create, resize, delete, or pay for cloud resources without owner approval. Keep the demo single-machine.
 - Deploy only reviewed, merged `main` commits. Record the SHA. One deployment at a time. No feature branches and no uncommitted code.
-- Only ports 80/443 are public; SSH 22 is owner-restricted. PostgreSQL, Redis, and internal services stay private.
+- Only ports 80/443 (plus ICMP) are public; SSH 22 and RDP 3389 are closed, and shell access uses Workbench. PostgreSQL, Redis, and internal services stay private.
 - Ops improvements to configuration/code go through issues and PRs under the same CI/review gates. Do not make undocumented production-only changes.
 - Do not change DNS/ICP registrations or the owner's domain without owner approval. The owner's ICP-filed domain is the public origin.
 - On a failed deployment, roll back to the last known-good release, preserve logs/evidence, and notify the PO and owner. Never hide a failure.
