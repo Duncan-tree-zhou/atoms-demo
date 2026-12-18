@@ -1,0 +1,75 @@
+# atoms-demo backend/worker runtime image (owned by Atoms - Ops).
+# One image is used for the backend API (`python -m atoms_backend`), the
+# generation worker (`python -m atoms_backend.worker`), and the migrator.
+# Contains: Python 3.12 + locked backend deps, Node.js 26.x, pnpm 12.x, and
+# deepseek-harness-sdk (Linux x64; provides the `dsh` runtime for generation).
+# Image default user is non-root uid/gid 10001 (used by the migrator); compose
+# runs backend/worker as root with restricted capability sets for the trust
+# boundary described in ops/compose.yaml and docs/ARCHITECTURE.md.
+# Build context: repository root (see ops/compose.yaml).
+
+FROM node:26-trixie-slim AS node
+
+FROM python:3.12-slim-trixie AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/backend \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/usr/local \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_NO_MANAGED_PYTHON=1 \
+    npm_config_registry=https://registry.npmmirror.com
+
+# The python:3.12-slim-trixie base already provides libstdc++6, libgcc_s,
+# ca-certificates, and pip; no apt packages are needed (Debian mirrors are very
+# slow from this ECS). Install uv from the Aliyun PyPI mirror (pypi.org is
+# extremely slow from mainland China).
+RUN pip install --no-cache-dir --timeout 60 --retries 5 \
+      --index-url https://mirrors.aliyun.com/pypi/simple/ "uv==0.11.7"
+
+# Node.js 26.x + pnpm 12.x from the official Node image. Node needs
+# libatomic.so.1, which is not in the Python base image.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node /usr/lib/x86_64-linux-gnu/libatomic.so* /usr/lib/x86_64-linux-gnu/
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && npm install --global --registry=https://registry.npmmirror.com pnpm@12.29.0 \
+ && node --version && pnpm --version
+
+WORKDIR /app
+
+# Install locked backend dependencies first for layer caching. The lockfile
+# pins files.pythonhosted.org URLs, which are extremely slow from this ECS;
+# rewrite those URLs to the Tsinghua TUNA PyPI mirror inside the image build only
+# (uv still verifies the lockfile's sha256 hashes; the repo lock is untouched).
+COPY backend/pyproject.toml backend/uv.lock backend/README.md /app/backend/
+RUN cd /app/backend \
+ && sed -i 's#https://files.pythonhosted.org/#https://pypi.tuna.tsinghua.edu.cn/#g; s#https://pypi.org/simple#https://pypi.tuna.tsinghua.edu.cn/simple#g' uv.lock \
+ && uv sync --frozen --no-install-project --no-dev
+
+# Copy the release contents (backend, templates, docs) into the image.
+COPY . /app/
+
+# Install the backend project and the DeepSeek Harness Python SDK (which pulls
+# deepseek-harness-runtime-bin for Linux x86_64, providing the dsh runtime).
+RUN cd /app/backend \
+ && sed -i 's#https://files.pythonhosted.org/#https://pypi.tuna.tsinghua.edu.cn/#g; s#https://pypi.org/simple#https://pypi.tuna.tsinghua.edu.cn/simple#g' uv.lock \
+ && uv sync --frozen --no-dev \
+ && uv pip install --python /usr/local/bin/python3.12 --no-cache \
+      --index-url https://pypi.tuna.tsinghua.edu.cn/simple "deepseek-harness-sdk==0.3.0rc2"
+
+# Non-root runtime user for the image default (migrator). Compose overrides
+# backend/worker to root with restricted capability sets; persistent data is
+# mounted at /opt/atoms-demo/data (root:root on the host per runtime.md).
+RUN groupadd --gid 10001 atoms \
+ && useradd --uid 10001 --gid 10001 --home-dir /home/atoms --create-home --shell /bin/bash atoms \
+ && chmod -R a-w /app
+
+USER 10001:10001
+WORKDIR /app
+
+EXPOSE 8000
+CMD ["python", "-m", "atoms_backend"]

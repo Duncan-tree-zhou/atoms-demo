@@ -1,0 +1,210 @@
+# Runtime Stack (Compose, Proxy, Env, Isolation)
+
+Part of the [Aliyun operations index](../../ALIYUN.md). Deployment steps: [Deployment](deployment.md). Verification: [Verification](verification.md). Rollback: [Rollback and incidents](rollback.md).
+
+This module describes the production runtime defined in `ops/compose.yaml`: services, trust boundaries, networks, persistent layout, secrets, and how published sites are routed. It follows the baseline in `docs/ARCHITECTURE.md` (issue #13) and the owner directive that all services are defined together in `ops/compose.yaml` and built/started with `docker compose`.
+
+## Services
+
+`ops/compose.yaml` has Compose project name `atoms-demo` and eight services:
+
+| Service | Image / build | Role | Published | User / caps | Limits |
+|---|---|---|---|---|---|
+| `proxy` | built from `ops/proxy/Dockerfile` (Caddy 2.10) | HTTPS edge, TLS/ACME, `/api` REST+WS, `/p/<id>/` static, `/internal/*`→404, console routing | host `80`, `443` only | non-root `caddy` (10002), `cap_net_bind_service` | 256m / 0.5 CPU |
+| `frontend` | built from `ops/frontend/Dockerfile` (Node 26 build → Caddy static) | built console static files on internal `:8080` with SPA history fallback | none | non-root `caddy` (10002) | 128m / 0.25 CPU |
+| `internal-gateway` | built from `ops/gateway/Dockerfile` (Caddy 2.10) | narrow internal proxy: worker `:8080/internal/*` → backend; backend `:8001/internal/worker/*` → worker; everything else 404 | none | non-root `caddy` (10002) | 128m / 0.25 CPU |
+| `backend` | built from `ops/backend/Dockerfile` | trusted FastAPI/uvicorn API, WebSocket, manual publish, internal model gateway `/internal/llm/*` | none | root `0:0`, `cap_drop: ALL`, `cap_add: DAC_OVERRIDE, FOWNER, CHOWN`, `no-new-privileges` | 1g / 1.0 CPU |
+| `worker` | same image as `backend` (`python -m atoms_backend.worker`) | untrusted generation/publish: DeepSeek Harness SDK + Node 26/pnpm 12 | none | root supervisor `0:0`, `cap_drop: ALL`, `cap_add: SETUID, SETGID, CHOWN, KILL`, `no-new-privileges`; per-session child drops to a unique uid | 3g / 2.5 CPU |
+| `migrator` | same image as `backend` | one-shot `alembic upgrade head` before the API starts | none | image default uid `10001` | one-shot |
+| `postgres` | `postgres:16-alpine` | application database | none | image default | 1g / 1.0 CPU |
+| `redis` | `redis:7-alpine` (password required, AOF on) | coordination/cache | none | image default | 256m / 0.5 CPU |
+
+`CAP_KILL` on the worker is needed to signal a cancelled/timed-out per-session child process group (approved by PO; matches `backend/docker-compose.yml` on issue #16). The worker deliberately does **not** get `DAC_OVERRIDE`: once a workspace is chowned to its per-session uid, the supervisor itself cannot read it.
+
+## Networks (isolation)
+
+```text
+edge (bridge, outbound)            proxy, frontend, backend
+backend-data (internal: true)      backend, postgres, redis
+gateway-backend (internal: true)   backend, internal-gateway
+worker-control (internal: true)    worker, internal-gateway
+worker-egress (bridge)             worker only (npm/outbound internet)
+```
+
+- Proxy ↔ backend + frontend on `edge`; backend also uses `edge` for outbound DeepSeek provider access.
+- PostgreSQL and Redis are reachable only by the backend on `backend-data` (`internal: true`). They have no external connectivity.
+- **Backend and worker share no network.** `internal-gateway` is attached to `gateway-backend` (with backend) and `worker-control` (with worker). The worker reaches only `http://internal-gateway:8080`: it forwards `/internal` and `/internal/*` to `backend:8000` (model gateway etc.) and returns **404** for `/api/*` and all other paths. The backend reaches only `http://internal-gateway:8001`: it forwards `/internal/worker` and `/internal/worker/*` to `worker:8001` and 404s everything else. This prevents untrusted agent code in the worker from reaching the backend's public unauthenticated `/api/*` (which would expose/control all sessions).
+- The worker has no attachment to `edge`, `backend-data`, or `gateway-backend`: it has **no network route to PostgreSQL/Redis, `backend:8000`, the proxy, or the public edge**; only `worker-control` (gateway only) and outbound internet via `worker-egress` (needed for the npm registry; restricting egress by domain would require a separate egress proxy/ACL follow-up).
+- Only the proxy publishes ports. Never publish 5432, 6379, 8000, 8001, or any internal service.
+
+## Trust boundary: backend API vs worker
+
+- **Backend API (trusted)** owns PostgreSQL/Redis credentials, `/opt/atoms-demo/.env`, `data/workspaces`, `data/staging`, `data/published`, and the real DeepSeek key. It never executes agent tool code.
+- **Internal model gateway**: the backend API exposes `/internal/llm/*` (OpenAI-compatible `/v1/models`, `/v1/chat/completions` and Anthropic-compatible `/v1/messages`) requiring the worker-scoped token (`ATOMS_BACKEND_WORKER_TOKEN`) and injects the real DeepSeek key upstream. The worker gets only `ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://internal-gateway:8080` and the worker token — never the real key. The public proxy returns **404 for `/internal/*`**. Because the worker cannot reach `backend:8000` directly, `/api/*` is unreachable from session/agent processes; only `/internal/*` is forwarded by the sidecar.
+- **Worker mounts only** `${ATOMS_DEMO_DATA_DIR}/workspaces` (rw) and `${ATOMS_DEMO_DATA_DIR}/staging` (rw, supervisor-only). It does **not** mount `/opt/atoms-demo/.env`, `published/`, the repository checkout, or any release directory.
+- **Worker environment** is explicit and minimal (no `env_file`): `ATOMS_BACKEND_ENVIRONMENT=production`, `LOG_LEVEL`, `WORKER_HOST=0.0.0.0`, `WORKER_PORT=8001`, `DATA_DIR=/opt/atoms-demo/data`, `INTERNAL_API_BASE_URL=http://backend:8000`, `INTERNAL_TOKEN`, `WORKER_TOKEN`, `DEEPSEEK_MODEL`, `MAX_CONCURRENT_TURNS`, `TURN_TIMEOUT_SECONDS`, `HARNESS_IDLE_TTL_SECONDS`. No DB/Redis credentials, no `ATOMS_BACKEND_DEEPSEEK_API_KEY`, no `PUBLISHED` path. Harness children get an even smaller scrubbed env.
+- **Per-session confinement**: the worker supervisor runs as root inside the container, chowns `data/workspaces` to itself (`0711`) and each session workspace tree to a unique per-session unprivileged uid (range 200000–599999, mode `0700`), creates `staging/<id>` as supervisor-owned `0700`, and spawns every Harness/agent/tool child as that session uid with `cwd = workspaces/<id>/` and `DSH_HOME = workspaces/<id>/.dsh-home`. Another session's directory is unreadable; `staging/` is not writable by the session uid; `published/` and `.env` are not mounted at all.
+- Backend API runs root inside the container with minimal filesystem capabilities so it can operate on session workspaces after the worker has chowned them (importantly `DAC_OVERRIDE` for `publish.json` updates and moving staging snapshots into `published/`).
+
+## Runtime toolchains
+
+- **Frontend image** (`ops/frontend/Dockerfile`): `node:26-trixie-slim` + `pnpm@12.29.0` builds `frontend/` with `VITE_API_URL=/api`, `VITE_API_MOCKING=false`; `dist/` is copied into `caddy:2.10-alpine` served on internal `:8080` with SPA fallback (`ops/frontend/Caddyfile`).
+- **Backend/worker image** (`ops/backend/Dockerfile`): `python:3.12-slim-trixie` + locked `backend/uv.lock` runtime deps, Node 26.x + `pnpm@12.29.0` copied from `node:26-trixie-slim`, and `deepseek-harness-sdk==0.3.0rc2` (pulls `deepseek-harness-runtime-bin` manylinux x86_64, providing `/usr/local/bin/dsh`). The release tree (backend, templates, docs) is copied to `/app` and made read-only; `PYTHONPATH=/app/backend`; templates live at `/app/templates/site-starter`. One image serves `backend`, `worker`, and `migrator`.
+- **Proxy image** (`ops/proxy/Dockerfile`): `caddy:2.10-alpine` with `ops/proxy/Caddyfile`, non-root `caddy` with `cap_net_bind_service`.
+- **Internal-gateway image** (`ops/gateway/Dockerfile`): `caddy:2.10-alpine` with `ops/gateway/Caddyfile` (path allowlists on internal ports 8080/8001), non-root `caddy`.
+
+## Persistent data layout and host permissions
+
+On the host, all persistent runtime data is outside `releases/` and `current`, owned by `root:root`:
+
+```text
+/opt/atoms-demo/
+  .env                          # secrets, mode 600 root:root, never committed/printed
+  releases/<sha>/               # immutable git archive of a merged main commit
+  current -> releases/<sha>     # last known-good release
+  backups/                      # pre-deploy / daily pg_dump files
+  data/                         # 755 root:root; backend mounts this root
+    workspaces/                 # 711 root:root; worker chowns to itself (711)
+      <session-id>/             # 0700 per-session uid: .dsh-home/, requirements.md,
+                                #   publish.json, app/, logs/
+    staging/                    # 700 root:root; worker supervisor-owned snapshots
+      <session-id>/             # worker copies built dist/ here; not agent-writable
+    published/                  # 755 root:root; served read-only by proxy at /p/<id>/
+      <session-id>/             # last published dist/ snapshot (API moves it here)
+```
+
+Why these permissions:
+
+- The backend API (root + `DAC_OVERRIDE,FOWNER,CHOWN`) creates `workspaces/<id>` and `published/<id>`, reads/writes `publish.json`, and moves staging snapshots.
+- The worker supervisor (root + `CHOWN`, no `DAC_OVERRIDE`) can chown/rename inside the roots it owns (`workspaces/`, `staging/`) but cannot read a session workspace after dropping it to the session uid.
+- A session uid can traverse `workspaces/` (`0711`, execute only, no listing) to its own `0700` directory, cannot read other sessions, and cannot enter `staging/` (`0700` root) or `published/` (not mounted).
+- The proxy (non-root uid 10002) only mounts `published/` read-only and needs world-readable traverse/read (`755` dirs, `644` files); published snapshots are created with normal umask-022 modes.
+
+Prepare once on the host (already done on the target, adjusted for the worker split):
+
+```bash
+install -d -m 755 /opt/atoms-demo/releases /opt/atoms-demo/backups
+install -d -m 755 /opt/atoms-demo/data /opt/atoms-demo/data/published
+install -d -m 711 /opt/atoms-demo/data/workspaces
+install -d -m 700 /opt/atoms-demo/data/staging
+chown -R root:root /opt/atoms-demo/data
+```
+
+Never store secrets under `data/`. Never mount `data/published` or `.env` into the worker.
+
+## Server `.env`
+
+The real file lives only at `/opt/atoms-demo/.env` (mode 600, root-owned). Variable names are documented in [`ops/.env.example`](../.env.example); the server fills in real values. Compose loads it with `--env-file /opt/atoms-demo/.env`; the backend API reads it through `env_file` (path defaults to `/opt/atoms-demo/.env`, override with `ATOMS_DEMO_ENV_FILE` for a local full-stack run); the migrator gets only explicit DB settings; the worker does not read `.env`.
+
+Required server values: `ATOMS_DOMAIN`, `ATOMS_DEMO_DATA_DIR`, `ATOMS_BACKEND_DB_USER/PASS/BASE`, `ATOMS_BACKEND_REDIS_PASS`, `ATOMS_BACKEND_DEEPSEEK_API_KEY`, `ATOMS_BACKEND_DEEPSEEK_MODEL`, `ATOMS_BACKEND_PUBLIC_ORIGIN`, `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` (default `3`), `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS`, `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS`, `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES`, `ATOMS_BACKEND_TEMPLATE_DIR=/app/templates/site-starter`, and the two internal tokens: `ATOMS_BACKEND_INTERNAL_TOKEN` (backend↔worker API) and `ATOMS_BACKEND_WORKER_TOKEN` (worker→model gateway). Verified against DeepSeek `GET /models` on 2026-12-18: available model ids are `deepseek-flash` (cheap default) and `deepseek-v4-pro`.
+
+Generate DB, Redis, internal, and worker tokens on the server with `openssl rand -hex 32`; never reuse example values and never print values. Container service URLs (`worker:8001`, `backend:8000`) and data/template paths are set explicitly in `ops/compose.yaml`.
+
+### DeepSeek token transfer procedure (owner instruction)
+
+1. Locate the token locally without echoing it: in this machine's `~/.dsh/.credentials.yaml` the API key is under `refs.DEEPSEEK_API_KEY` (a `sk-...` value). Never `cat` the file or print the value.
+2. Build the server `.env` locally in a mode-600 temp file under the user's private temp directory (outside the repo), reading the token programmatically and writing it directly into the file (never to stdout), then upload it with `workbench upload`:
+   ```bash
+   umask 077
+   TMP_ENV=$(mktemp /tmp/atoms-env.XXXXXX)
+   {
+     printf 'ATOMS_DOMAIN=atoms.treezh.com\n'
+     printf 'ATOMS_DEMO_DATA_DIR=/opt/atoms-demo/data\n'
+     printf 'ATOMS_BACKEND_DB_USER=atoms\n'
+     printf 'ATOMS_BACKEND_DB_BASE=atoms\n'
+     printf 'ATOMS_BACKEND_DB_PASS=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_REDIS_PASS=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_INTERNAL_TOKEN=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_WORKER_TOKEN=%s\n' "$(openssl rand -hex 32)"
+     printf 'ATOMS_BACKEND_PUBLIC_ORIGIN=https://atoms.treezh.com\n'
+     printf 'ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-flash\n'
+     printf 'ATOMS_BACKEND_TEMPLATE_DIR=/app/templates/site-starter\n'
+   } > "$TMP_ENV"
+   # Append the real key directly from the local credentials file; no stdout.
+   ruby -ryaml -e '
+     key = YAML.load_file(File.expand_path("~/.dsh/.credentials.yaml"))["refs"]["DEEPSEEK_API_KEY"]
+     abort("missing DEEPSEEK_API_KEY") if key.nil? || key.empty?
+     File.open(ARGV[0], "a", 0600) { |f| f.puts "ATOMS_BACKEND_DEEPSEEK_API_KEY=#{key}" }
+   ' "$TMP_ENV"
+   workbench upload "$TMP_ENV" /opt/atoms-demo/.env.incoming -i "$INSTANCE_ID" -r "$REGION_ID" --force
+   rm -f "$TMP_ENV"
+   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+     "set -e; install -m 600 /opt/atoms-demo/.env.incoming /opt/atoms-demo/.env; rm -f /opt/atoms-demo/.env.incoming"
+   ```
+3. Verify the key works from the server with a minimal API call that prints only status/model/usage (never the key or headers):
+   ```bash
+   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+     'set -a; . /opt/atoms-demo/.env; set +a; \
+      code=$(curl -sS -o /tmp/deepseek-check.json -w "%{http_code}" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $ATOMS_BACKEND_DEEPSEEK_API_KEY" \
+        -d "{\"model\":\"$ATOMS_BACKEND_DEEPSEEK_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}" \
+        https://api.deepseek.com/chat/completions); \
+      echo "http=$code"; python3 -c "import json; d=json.load(open(\"/tmp/deepseek-check.json\")); print(\"model=\", d.get(\"model\")); print(\"usage=\", d.get(\"usage\")); print(\"error=\", (d.get(\"error\") or {}).get(\"message\"))"; \
+      rm -f /tmp/deepseek-check.json'
+   ```
+   If the token cannot be located or verified, stop and report the exact blocker to the PO/owner without guessing.
+4. Verify new .env keys exist without printing values: `grep -v '^#' /opt/atoms-demo/.env | cut -d= -f1` (names only). All internal tokens should be long random values.
+
+To rotate the DeepSeek key or internal tokens, update `/opt/atoms-demo/.env` (mode 600) and recreate backend and worker: `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d --force-recreate backend worker`.
+
+## Reverse proxy routes (`ops/proxy/Caddyfile`)
+
+Caddy obtains and renews the TLS certificate for `ATOMS_DOMAIN` via ACME (ports 80/443), redirects HTTP 80 to HTTPS, and stores certificates in the `caddy_data` volume.
+
+- `/internal` and `/internal/*` → **404**, never routed (internal backend↔worker API and model gateway are private).
+- `/api/*` and `/api` → `backend:8000`, path preserved. WebSocket upgrades pass through Caddy natively; `flush_interval -1` keeps streams responsive, and transport read/write timeouts are disabled (`0`) so long chat turns are not cut off.
+- `/p/<id>` → 308 redirect to `/p/<id>/` so relative asset paths resolve inside the site.
+- `/p/*` → `handle_path` strips `/p` and serves `/srv/published` (host `data/published` read-only). **Plain static files only**: no SPA history fallback, no directory browsing (`browse off`); unknown ids and missing paths return 404. HTML gets `Cache-Control: no-cache`; hashed assets under `.../assets/*` get long immutable caching.
+- Everything else → `frontend:8080` (internal static console) with SPA history fallback handled by the frontend Caddyfile, `browse off`, and the same HTML/assets cache policy.
+
+## Docker registry and package mirrors on the ECS
+
+Docker Hub (`registry-1.docker.io`) is not reachable from this mainland-China ECS; PyPI (`pypi.org`/`files.pythonhosted.org`) is also extremely slow. Configure the Docker daemon mirror once (already done on the target on 2026-12-18):
+
+```bash
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{
+  "registry-mirrors": ["https://docker.m.daocloud.io"]
+}
+JSON
+systemctl restart docker
+docker info | sed -n '/Registry Mirrors/,+2p'
+```
+
+Base images (`node:26-trixie-slim`, `python:3.12-slim-trixie`, `caddy:2.10-alpine`, `postgres:16-alpine`, `redis:7-alpine`) pull through the mirror. During image builds, Python packages come from the Tsinghua TUNA mirror `https://pypi.tuna.tsinghua.edu.cn/simple` (the backend Dockerfile rewrites the lockfile's `files.pythonhosted.org` URLs to the TUNA mirror inside the build only; `uv --frozen` still verifies the lock's sha256 hashes and the repository lockfile is untouched) and npm packages (including `pnpm` and frontend dependencies) from `https://registry.npmmirror.com`. Backend/worker runtime `pnpm` also uses npmmirror via `npm_config_registry`. Mirror pulls and installs can be slow for larger packages; let them run (use a long `workbench exec --timeout` and avoid killing a build midway). If `docker pull` fails, check mirror reachability with `curl -s -o /dev/null -w '%{http_code}' https://docker.m.daocloud.io/v2/` (expect 401 from the registry API).
+
+## Build, migrate, and start (per release)
+
+Run from the new release directory, tagging images with the release SHA so rollbacks keep their images:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 1800 -c \
+  "cd /opt/atoms-demo/releases/$DEPLOY_SHA && \
+   ATOMS_DEMO_VERSION=$DEPLOY_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml build"
+```
+
+The stack builds four images (`atoms-demo-proxy`, `atoms-demo-frontend`, `atoms-demo-backend`, `atoms-demo-internal-gateway`). `migrator` runs `alembic upgrade head` as a separate one-shot container before the backend starts; back up PostgreSQL first whenever the release changes the schema. Then switch and start:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 600 -c \
+  "ln -sfn /opt/atoms-demo/releases/$DEPLOY_SHA /opt/atoms-demo/current && \
+   cd /opt/atoms-demo/current && \
+   ATOMS_DEMO_VERSION=$DEPLOY_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
+```
+
+Use `up -d` only. Never `down -v`, never prune volumes. The worker service depends on `backend/`'s `atoms_backend.worker` entrypoint (issue #16); deploy only a merged `main` that includes it.
+
+## Rollback specifics
+
+Old releases keep their `atoms-demo-backend:<sha>`, `atoms-demo-proxy:<sha>`, `atoms-demo-frontend:<sha>`, and `atoms-demo-internal-gateway:<sha>` images. Roll back by pointing `current` at the previous release and starting it with its own tag:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 600 -c \
+  "ln -sfn /opt/atoms-demo/releases/$PREVIOUS_SHA /opt/atoms-demo/current && \
+   cd /opt/atoms-demo/current && \
+   ATOMS_DEMO_VERSION=$PREVIOUS_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml up -d"
+```
+
+Named volumes (database, Redis, certificates) and `/opt/atoms-demo/data` are untouched by a rollback. If a migration or data-layout change is not backward-compatible, stop and escalate before switching back (see [Rollback and incidents](rollback.md)).

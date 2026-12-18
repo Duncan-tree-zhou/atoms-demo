@@ -1,18 +1,78 @@
 # Verification
 
-Part of the [Aliyun operations index](../../ALIYUN.md). Deployment steps: [Deployment](deployment.md). Failure handling: [Rollback and incidents](rollback.md).
+Part of the [Aliyun operations index](../../ALIYUN.md). Deployment steps: [Deployment](deployment.md). Failure handling: [Rollback and incidents](rollback.md). Routes, isolation, and stack: [Runtime stack](runtime.md).
 
 A deployment is not verified by `docker compose ps` alone. Run host commands through `workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c '<command>'`. After the new release is up, Ops must:
 
-1. Check service status and logs:
-   - `docker compose ps` shows the expected services and health;
-   - last logs contain no startup errors or crash loops.
-2. Check the health endpoint on the public URL:
-   - `curl -fsS https://$APP_DOMAIN/api/health` returns HTTP 200 and a clean JSON payload (see `docs/API_CONTRACT.md`).
-   - Use the health/smoke endpoints the backend defines; never report a fabricated result.
-3. Run a short API smoke test for the changed area with real HTTP requests. Record status codes and representative responses (redact secrets).
-4. Open the public demo in a browser and exercise the core flow end to end. Take a screenshot when UI changed. A healthy container with a broken page is a failed deploy.
-5. Check TLS, domain, and any persistence path that the change touched.
-6. Post evidence on each affected issue (and in Orca): deployed SHA, URL, timestamp, commands run, observed results, and any caveats. Set the issue to `ready-for-qa` for the PO's product acceptance; Ops does not close it.
+1. Check service status and logs (through Workbench):
+   - `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ps` shows `proxy`, `frontend`, `internal-gateway`, `backend`, `worker`, `postgres`, `redis` running/healthy and `migrator` exited 0;
+   - `docker compose ... logs --tail=100` contains no startup errors or crash loops.
+2. Check the health endpoint on the public URL from outside:
+   ```bash
+   curl -fsS https://atoms.treezh.com/api/health
+   # expect HTTP 200 and {"status":"ok"}
+   ```
+   Use the health/smoke endpoints the backend defines; never report a fabricated result.
+3. Check the console and TLS edge:
+   ```bash
+   curl -sSI http://atoms.treezh.com/ | head -3            # 301/308 to https://
+   curl -fsS https://atoms.treezh.com/ | head -5           # built console HTML
+   openssl s_client -connect atoms.treezh.com:443 -servername atoms.treezh.com </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+   ```
+   Open the public demo in a browser and exercise the core flow end to end. Take a screenshot when UI changed. A healthy container with a broken page is a failed deploy.
+4. Check the internal trust boundary is not public:
+   ```bash
+   for p in /internal /internal/llm/v1/models /internal/worker/health; do
+     curl -sS -o /dev/null -w "$p -> %{http_code}\n" "https://atoms.treezh.com$p"
+   done
+   # expect 404 for every /internal* path (never 200/401/502 from backend/worker)
+   ```
+5. Check published-site routing safely (plain static files, no listing, no SPA fallback):
+   ```bash
+   # Unknown session id must not list directories or expose files.
+   curl -sS -o /dev/null -w '%{http_code}\n' https://atoms.treezh.com/p/00000000-0000-4000-8000-000000000000/
+   # Expect 404 (not 200 directory listing, not 502/500).
+   # For a published session: /p/<session-id>/ serves its index.html and assets;
+   # a missing subpath under it returns 404 (no history fallback to index.html).
+   curl -sS -o /dev/null -w '%{http_code}\n' https://atoms.treezh.com/p/<session-id>/does-not-exist
+   # Expect 404.
+   ```
+6. Check WebSocket upgrade through the proxy:
+   ```bash
+   curl -sS -i --max-time 10 \
+     -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+     -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+     https://atoms.treezh.com/api/sessions/00000000-0000-4000-8000-000000000000/ws | head -15
+   ```
+   With the session lifecycle merged, expect the backend's WS upgrade denial (`404` / JSON `session_not_found`) produced by the backend, not a proxy 502/400/connection failure; on older base stacks, expect a backend-produced HTTP response for the missing route.
+7. Run a short API smoke test for the changed area with real HTTP requests. Record status codes and representative responses (redact secrets).
+8. Confirm internal ports are private from outside the ECS (from the local machine, all must fail/time out):
+   ```bash
+   for p in 5432 6379 8000 8001; do nc -zv -w 3 115.29.190.80 "$p"; done
+   ```
+   On the host, `ss -lntp` must show only the proxy's 80/443 among published app listeners.
+9. Verify the worker trust boundary (required for the core-flow deploy; run after services are up):
+   - **Mounts**: the worker sees only `data/workspaces` and `data/staging`; `.env`, `published/`, and release dirs are absent:
+     ```bash
+     docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml run --rm --no-deps --entrypoint sh worker -c \
+       'test ! -e /opt/atoms-demo/.env && test ! -e /opt/atoms-demo/data/published && ls -la /opt/atoms-demo/data'
+     ```
+   - **Env names only** (never print values): `docker compose ... exec worker sh -c 'env | cut -d= -f1 | sort'` must NOT contain `ATOMS_BACKEND_DEEPSEEK_API_KEY`, any `ATOMS_BACKEND_DB_*` / `ATOMS_BACKEND_REDIS_*` credential, or published paths; it contains `ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://backend:8000` (value check via compose config) and the internal/worker tokens.
+   - **Capabilities/user**: `docker compose ... config` / `docker inspect` shows worker `User=0:0`, `CapDrop=ALL`, `CapAdd=[SETUID SETGID CHOWN KILL]`, `no-new-privileges`; backend has `DAC_OVERRIDE,FOWNER,CHOWN`; no service publishes 5432/6379/8000/8001.
+   - **Networks**: worker is attached only to `worker-control` (internal-gateway only) and `worker-egress` (no `backend-data`, no `edge`, no `gateway-backend`); backend is on `edge`, `backend-data`, `gateway-backend`; internal-gateway is on `worker-control` + `gateway-backend`; PostgreSQL/Redis are reachable only from backend.
+   - **Worker cannot reach backend public `/api/*`**: from the worker service (`docker compose ... run --rm --no-deps --entrypoint python worker -c ...`), direct `http://backend:8000/api/sessions` must fail (DNS/route, not connected), `http://internal-gateway:8080/api/sessions` must return 404, and `http://internal-gateway:8080/internal/llm/v1/models` without the worker token must return 401 (proving only `/internal/*` is forwarded and the gateway still requires the token). From the backend container, `http://worker:8001/...` must fail directly and `http://internal-gateway:8001/internal/worker/health` with the internal token must return 200.
+   - **Per-session confinement** (after sessions exist, #16): confirm a session workspace is owned by a uid in 200000–599999 with mode `0700`, `data/staging` is `0700 root` and not writable by that session uid, and a process running as one session uid cannot read another session's workspace or `/opt/atoms-demo/data/staging`, cannot write `staging/`, and has no `/opt/atoms-demo/data/published` or `.env` path. E.g. for two session ids A/B:
+     ```bash
+     # inspect owners/modes without printing file content
+     stat -c '%u %a %n' /opt/atoms-demo/data/workspaces/A /opt/atoms-demo/data/workspaces/B /opt/atoms-demo/data/staging
+     # run a shell as session A's uid inside the worker container:
+     docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml run --rm --no-deps \
+       --user "$(stat -c %u /opt/atoms-demo/data/workspaces/A):$(stat -c %u /opt/atoms-demo/data/workspaces/A)" \
+       --entrypoint sh worker -c \
+       'cat /opt/atoms-demo/.env 2>&1 | head -1; ls /opt/atoms-demo/data/workspaces/B 2>&1 | head -1; touch /opt/atoms-demo/data/staging/x 2>&1'
+     # expect: .env not found; B permission denied; staging permission denied.
+     ```
+   - **Internal gateway**: unauthenticated `curl` on the private network to `http://backend:8000/internal/llm/v1/models` returns 401; with the worker token it returns model metadata; public `/internal/*` is 404.
+10. Post evidence on each affected issue (and in Orca): deployed SHA, URL, timestamp, commands run, observed results, and any caveats. Set the issue to `ready-for-qa` for the PO's product acceptance; Ops does not close it.
 
 If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md).
