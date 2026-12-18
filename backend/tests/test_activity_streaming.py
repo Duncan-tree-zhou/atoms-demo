@@ -1,5 +1,6 @@
 """Unit tests for activity sanitization and Harness activity extraction."""
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -209,7 +210,7 @@ def test_redaction_authorization_quotes_digest_and_escaped_values() -> None:
     )
 
 
-def test_tool_summary_collapses_whitespace_before_redaction() -> None:
+def test_tool_summary_redacts_line_wrapped_credentials_before_collapse() -> None:
     """Line-wrapped credentials cannot survive summary whitespace collapse."""
     sanitizer = ActivitySanitizer()
     cases = [
@@ -241,6 +242,207 @@ def test_tool_summary_collapses_whitespace_before_redaction() -> None:
         )
         == "Authorization: [redacted]"
     )
+
+
+def test_redaction_folded_authorization_continuations() -> None:
+    """Folded Authorization headers are redacted after scheme and parameters."""
+    sanitizer = ActivitySanitizer()
+    folded_cases: list[tuple[str, tuple[str, ...]]] = [
+        (
+            'Authorization: Digest username="Mufasa",\n  response="deadbeef"',
+            ("Mufasa", "deadbeef"),
+        ),
+        (
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123,\n"
+                '  Signature="deadbeef"'
+            ),
+            ("AKIA123", "deadbeef"),
+        ),
+        (
+            'Proxy-Authorization: Digest username="Mufasa",\n\tresponse="deadbeef"',
+            ("Mufasa", "deadbeef"),
+        ),
+        (
+            "Authorization: Bearer eyJ\n  part2\n  part3",
+            ("part2", "part3"),
+        ),
+        (
+            'Authorization: Digest\n  username="Mufasa",\n  response="deadbeef"',
+            ("Mufasa", "deadbeef"),
+        ),
+    ]
+    for raw, leaked_values in folded_cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_arguments(raw),
+            sanitizer.tool_summary(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            for leaked in leaked_values:
+                assert leaked not in output, f"{leaked!r} leaked in {output!r}"
+            assert output.startswith(
+                ("Authorization: [redacted]", "Proxy-Authorization: [redacted]")
+            )
+            assert redact_text(output) == output
+
+    with_diagnostic = (
+        'Authorization: Digest username="Mufasa",\n'
+        '  response="deadbeef"\n'
+        "important diagnostic"
+    )
+    assert sanitizer.tool_arguments(with_diagnostic) == (
+        "Authorization: [redacted]\nimportant diagnostic"
+    )
+    assert sanitizer.thinking_frames(with_diagnostic) == [
+        "Authorization: [redacted]\nimportant diagnostic",
+    ]
+    assert sanitizer.tool_summary(with_diagnostic) == (
+        "Authorization: [redacted] important diagnostic"
+    )
+
+
+def test_redaction_line_wrapped_tokens_and_assignments() -> None:
+    """Wrapped Bearer/sk-/credential values are redacted in all output paths."""
+    sanitizer = ActivitySanitizer()
+    cases: list[tuple[str, tuple[str, ...], str]] = [
+        (
+            "Bearer eyJpart1\n  eyJpart2",
+            ("eyJpart1", "eyJpart2"),
+            "Bearer [redacted]",
+        ),
+        (
+            "Bearer eyJpart1\\n  eyJpart2",
+            ("eyJpart1", "eyJpart2"),
+            "Bearer [redacted]",
+        ),
+        (
+            "sk-abcdefghij\n  klmnopqrst",
+            ("abcdefghij", "klmnopqrst"),
+            "[redacted]",
+        ),
+        (
+            "password=supersec\n  retvalue",
+            ("supersec", "retvalue"),
+            "password=[redacted]",
+        ),
+        (
+            "password=supersec\\n  retvalue",
+            ("supersec", "retvalue"),
+            "password=[redacted]",
+        ),
+        (
+            "api_key=secretprefix\n  secrettail",
+            ("secretprefix", "secrettail"),
+            "api_key=[redacted]",
+        ),
+        (
+            "token=abc123\n  def456",
+            ("abc123", "def456"),
+            "token=[redacted]",
+        ),
+    ]
+    for raw, leaked_values, expected in cases:
+        outputs = [
+            redact_text(raw),
+            sanitizer.tool_summary(raw),
+            sanitizer.tool_arguments(raw),
+            "".join(sanitizer.thinking_frames(raw)),
+        ]
+        for output in outputs:
+            assert output == expected
+            for leaked in leaked_values:
+                assert leaked not in output
+            assert redact_text(output) == output
+
+
+def test_redaction_json_authorization_non_string_values() -> None:
+    """Non-string JSON Authorization values stay valid and keep later fields."""
+    cases: list[tuple[str, dict[str, object]]] = [
+        (
+            '{"Authorization": null, "after": 1}',
+            {"Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Authorization": {"scheme": "bearer"}, "after": 1}',
+            {"Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Authorization": {"nested": {"a": 1}}, "after": 1}',
+            {"Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Authorization": [1, 2], "after": 1}',
+            {"Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Authorization": 123, "after": 1}',
+            {"Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Authorization": true, "after": 1}',
+            {"Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Proxy-Authorization": null, "after": 1}',
+            {"Proxy-Authorization": "[redacted]", "after": 1},
+        ),
+        (
+            '{"Authorization": "Basic dXNlcjpwYXNz", "x": 1}',
+            {"Authorization": "[redacted]", "x": 1},
+        ),
+    ]
+    for raw, expected in cases:
+        output = redact_text(raw)
+        assert json.loads(output) == expected
+        assert redact_text(output) == output
+        assert "null" not in output
+        assert "bearer" not in output
+        assert "scheme" not in output
+
+
+def test_tool_summary_preserves_diagnostics_after_redacted_headers() -> None:
+    """Line-aware raw redaction keeps diagnostics after an unquoted header."""
+    sanitizer = ActivitySanitizer()
+    raw = (
+        "tool output line 1\n"
+        "Authorization: Bearer secret123\n"
+        "line3 important result\n"
+        "line4"
+    )
+    assert sanitizer.tool_summary(raw) == (
+        "tool output line 1 Authorization: [redacted] line3 important result line4"
+    )
+    assert sanitizer.tool_summary("Authorization: Bearer abc same-line tail") == (
+        "Authorization: [redacted]"
+    )
+
+
+def test_redaction_camel_case_and_subscript_credential_names() -> None:
+    """CamelCase and subscript credential assignments are redacted."""
+    cases = [
+        ("accessToken=abc123", "accessToken=[redacted]"),
+        ("clientSecret: supersecret", "clientSecret: [redacted]"),
+        ("dbPassword=abc123", "dbPassword=[redacted]"),
+        (
+            'secrets["password"] = "abc123"',
+            'secrets["password"] = "[redacted]"',
+        ),
+        (
+            "os.environ['API_KEY']='abc123'",
+            "os.environ['API_KEY']='[redacted]'",
+        ),
+        ("--password=abc123", "--password=[redacted]"),
+        ("--api-key=abc123", "--api-key=[redacted]"),
+        ("db.password = 'abc123'", "db.password = '[redacted]'"),
+    ]
+    for raw, expected in cases:
+        output = redact_text(raw)
+        assert output == expected
+        assert redact_text(output) == output
+    # Pre-existing documented false-positive cost of the *_KEY pattern.
+    assert redact_text('{"public-key": "abc"}') == '{"public-key": "[redacted]"}'
 
 
 def test_truncation_bounds_markers_and_redaction_before_slicing() -> None:

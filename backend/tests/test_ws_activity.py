@@ -380,44 +380,152 @@ def test_ws_activity_multi_step_ordering() -> None:
             ]
 
 
-def test_ws_activity_redaction_shapes_in_public_frames() -> None:
-    """P1 credential shapes are redacted in broadcast arguments/summary."""
+def test_ws_activity_redaction_json_headers_in_public_frames() -> None:
+    """JSON-quoted credential headers and escaped values are redacted end-to-end."""
     prepare_test_database()
     app, _fake = make_ws_app()
     secret_values = (
         "dXNlcjpwYXNz",
         "token-abc-123",
-        "Mufasa",
-        "deadbeef",
         "pw-abc",
         "def-tail",
         "sk-live-secret123456",
-        "wrapped-bearer-token",
-        "token-wrapped-123",
-        "wrapped-password",
-        "value-tail",
     )
     with TestClient(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-redaction"})
+            ws.send_json({"type": "user_message", "text": "activity-redaction-json"})
             frames = recv_status(ws, "idle")
             raw_frames = json.dumps(frames)
             for leaked in secret_values:
                 assert leaked not in raw_frames
             tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
-            assert len(tool_call["arguments"]) <= MAX_ARGUMENTS_CHARS
-            assert "[redacted]" in tool_call["arguments"]
-            assert "P" * 100 not in tool_call["arguments"]
+            arguments = tool_call["arguments"]
+            assert len(arguments) == MAX_ARGUMENTS_CHARS
+            assert arguments.endswith(TRUNCATION_MARKER)
+            assert '"Authorization": "[redacted]"' in arguments
+            assert '"Proxy-Authorization": "[redacted]"' in arguments
+            assert '"password": "[redacted]"' in arguments
+            assert '"api_key": "[redacted]"' in arguments
+            assert '"pad"' in arguments
+            assert "P" * 100 in arguments
+            assert arguments.count("[redacted]") == 4
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+
+
+def test_ws_activity_redaction_folded_headers_in_public_frames() -> None:
+    """Folded Authorization/Proxy-Authorization headers are redacted end-to-end."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    secret_values = (
+        "Mufasa",
+        "deadbeef",
+        "AKIA123",
+        "aws-signature-xyz",
+        "eyJpart1",
+        "eyJpart2",
+        "eyJpart3",
+    )
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "activity-redaction-folded"})
+            frames = recv_status(ws, "idle")
+            raw_frames = json.dumps(frames)
+            for leaked in secret_values:
+                assert leaked not in raw_frames
+            tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
+            arguments = tool_call["arguments"]
+            assert len(arguments) == MAX_ARGUMENTS_CHARS
+            assert arguments.endswith(TRUNCATION_MARKER)
+            assert arguments.startswith(
+                "Authorization: [redacted]\n"
+                "Proxy-Authorization: [redacted]\n"
+                "Authorization: [redacted]\n"
+                "pad: ",
+            )
+            assert arguments.count("[redacted]") == 3
+            assert "P" * 100 in arguments
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+
+
+def test_ws_activity_redaction_wrapped_summary_in_public_frames() -> None:
+    """Wrapped summary credentials are redacted; diagnostics and padding remain."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    secret_values = (
+        "eyJwrap1",
+        "eyJwrap2",
+        "klmnopqrst",
+        "retvalue",
+        "def456",
+        "dXNlcjpwYXNz",
+        "token-wrapped-123",
+        "Mufasa",
+        "deadbeef",
+    )
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "activity-redaction-summary"})
+            frames = recv_status(ws, "idle")
+            raw_frames = json.dumps(frames)
+            for leaked in secret_values:
+                assert leaked not in raw_frames
             tool_result = next(
                 frame for frame in frames if frame["type"] == "tool_result"
             )
             summary = tool_result["summary"]
-            assert 0 < len(summary) <= MAX_SUMMARY_CHARS
-            assert "[redacted]" in summary
+            assert len(summary) == MAX_SUMMARY_CHARS
+            assert summary.endswith(TRUNCATION_MARKER)
+            assert summary.startswith(
+                "Bearer [redacted] [redacted] password=[redacted] "
+                "token=[redacted] Authorization: [redacted] "
+                "Authorization: [redacted] Authorization: [redacted] "
+                "diagnostic line kept ",
+            )
+            assert summary.count("[redacted]") == 7
+            assert "S" * 100 in summary
             assert "\n" not in summary
             assert "\t" not in summary
+            messages = get_messages(client, session["id"])
+            assert [message["role"] for message in messages] == [
+                "user",
+                "assistant",
+            ]
+
+
+def test_ws_activity_redaction_json_nonstring_values_in_public_frames() -> None:
+    """Non-string JSON Authorization values stay valid and keep later fields."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {"type": "user_message", "text": "activity-redaction-nonstring"}
+            )
+            frames = recv_status(ws, "idle")
+            tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
+            assert json.loads(tool_call["arguments"]) == {
+                "Authorization": "[redacted]",
+                "Proxy-Authorization": "[redacted]",
+                "after": 1,
+            }
+            assert "bearer" not in tool_call["arguments"]
+            assert "scheme" not in tool_call["arguments"]
             messages = get_messages(client, session["id"])
             assert [message["role"] for message in messages] == [
                 "user",

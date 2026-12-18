@@ -130,7 +130,10 @@ class FakeEngine:
             "activity": self._script_activity,
             "activity-error": self._script_activity_error,
             "activity-secret": lambda: self._script_activity_secret(request),
-            "activity-redaction": self._script_activity_redaction,
+            "activity-redaction-json": self._script_activity_redaction_json,
+            "activity-redaction-folded": self._script_activity_redaction_folded,
+            "activity-redaction-summary": self._script_activity_redaction_summary,
+            "activity-redaction-nonstring": (self._script_activity_redaction_nonstring),
             "activity-multistep": self._script_activity_multistep,
         }
         if prompt in exact:
@@ -259,26 +262,67 @@ class FakeEngine:
         yield EngineToolResult(1, "toolu_secret", "read", True, summary)
         yield EngineCompleted("Done")
 
-    async def _script_activity_redaction(self) -> AsyncIterator[EngineEvent]:
-        """Emit P1 redaction shapes in arguments and summary."""
-        arguments = (
-            '{"Authorization": "Basic dXNlcjpwYXNz", '
-            '"Proxy-Authorization": "Token token-abc-123", '
-            '"digest": "Authorization: Digest username=\\"Mufasa\\", '
-            'response=\\"deadbeef\\"", '
-            '"password": "pw-abc\\"def-tail", '
-            '"api_key": "sk-live-secret123456", '
-            f'"pad": "{"P" * 4100}"}}'
+    async def _script_activity_redaction_json(self) -> AsyncIterator[EngineEvent]:
+        """Emit JSON-quoted credential headers with an unswallowed pad field."""
+        arguments = json.dumps(
+            {
+                "Authorization": "Basic dXNlcjpwYXNz",
+                "Proxy-Authorization": "Token token-abc-123",
+                "password": 'pw-abc"def-tail',
+                "api_key": "sk-live-secret123456",
+                "pad": "P" * 4100,
+            },
+            indent=2,
         )
+        yield EngineToolCall(1, "toolu_json", "bash", arguments)
+        yield EngineToolResult(1, "toolu_json", "bash", False, "json ok")
+        yield EngineCompleted("Done")
+
+    async def _script_activity_redaction_folded(self) -> AsyncIterator[EngineEvent]:
+        """Emit folded Authorization/Proxy-Authorization headers with pad."""
+        arguments = (
+            'Authorization: Digest username="Mufasa",\n'
+            '  response="deadbeef"\n'
+            "Proxy-Authorization: AWS4-HMAC-SHA256 Credential=AKIA123,\n"
+            "  Signature=aws-signature-xyz\n"
+            "Authorization: Bearer eyJpart1\n"
+            "  eyJpart2\n"
+            "  eyJpart3\n"
+            "pad: " + ("P" * 4100)
+        )
+        yield EngineToolCall(1, "toolu_folded", "bash", arguments)
+        yield EngineToolResult(1, "toolu_folded", "bash", False, "folded ok")
+        yield EngineCompleted("Done")
+
+    async def _script_activity_redaction_summary(self) -> AsyncIterator[EngineEvent]:
+        """Emit wrapped summary credentials followed by a kept diagnostic line."""
         summary = (
-            "Bearer\n  wrapped-bearer-token\n"
+            "Bearer eyJwrap1\n  eyJwrap2\n"
+            "sk-abcdefghij\n  klmnopqrst\n"
+            "password=supersec\n  retvalue\n"
+            "token=abc123\n  def456\n"
             "Authorization: Basic\n  dXNlcjpwYXNz\n"
             "Authorization: Token\n\ttoken-wrapped-123\n"
-            "password\n=wrapped-password\n"
-            '{"password": "escaped\\"value-tail"}\n' + "S" * 1200
+            'Authorization: Digest username="Mufasa",\n  response="deadbeef"\n'
+            "diagnostic line kept\n" + ("S" * 1200)
         )
-        yield EngineToolCall(1, "toolu_red", "bash", arguments)
-        yield EngineToolResult(1, "toolu_red", "bash", False, summary)
+        yield EngineToolCall(1, "toolu_summary", "bash", '{"command": "cat"}')
+        yield EngineToolResult(1, "toolu_summary", "bash", False, summary)
+        yield EngineCompleted("Done")
+
+    async def _script_activity_redaction_nonstring(
+        self,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit JSON-quoted Authorization with non-string JSON values."""
+        arguments = json.dumps(
+            {
+                "Authorization": None,
+                "Proxy-Authorization": {"scheme": "bearer"},
+                "after": 1,
+            },
+        )
+        yield EngineToolCall(1, "toolu_nonstring", "bash", arguments)
+        yield EngineToolResult(1, "toolu_nonstring", "bash", False, "nonstring ok")
         yield EngineCompleted("Done")
 
     async def _script_activity_multistep(self) -> AsyncIterator[EngineEvent]:

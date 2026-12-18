@@ -23,37 +23,49 @@ SERVER_ROOT_PREFIX = "/opt/atoms-demo"
 _DOUBLE_QUOTED_VALUE = r'"(?:\\.|[^"\\\n])*"'
 _SINGLE_QUOTED_VALUE = r"'(?:\\.|[^'\\\n])*'"
 _QUOTED_VALUE = rf"(?:{_DOUBLE_QUOTED_VALUE}|{_SINGLE_QUOTED_VALUE})"
-# Header value: a quoted string, a scheme word followed by folded continuation
-# lines, or the rest of the line (including Digest parameters with commas/quotes).
-_AUTHORIZATION_BARE_VALUE = (
-    r"(?:[A-Za-z][A-Za-z0-9+#._-]*[ \t]*(?:\n[ \t]+[^\n]*)+|[^\n]*)"
-)
-_AUTHORIZATION_VALUE = rf"(?P<value>{_QUOTED_VALUE}|{_AUTHORIZATION_BARE_VALUE})"
-_AUTHORIZATION_QUOTED_KEY_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(?P<keyquote>["'])"""
-    r"""(?P<key>(?:proxy-)?authorization)(?P=keyquote)"""
-    r"""(?P<sep>\s*[:=]\s*)""" + _AUTHORIZATION_VALUE,
-)
-_AUTHORIZATION_UNQUOTED_KEY_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(?P<key>(?:proxy-)?authorization)"""
-    r"""(?![A-Za-z0-9_-])(?P<sep>\s*[:=]\s*)""" + _AUTHORIZATION_VALUE,
-)
+# Folded continuation uses either a real newline or an escaped JSON newline.
+_FOLDED_LINE_BREAK = r"(?:\n|\\n)"
 _BEARER_RE = re.compile(
-    r"(?i)\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{4,}",
+    r"(?i)\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{4,}"
+    rf"(?:{_FOLDED_LINE_BREAK}[ \t]+[A-Za-z0-9._~+/=-]+)*",
 )
 _API_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}",
+    r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}"
+    rf"(?:{_FOLDED_LINE_BREAK}[ \t]+[A-Za-z0-9_-]+)*",
 )
 _CREDENTIAL_KEY = (
     r"(?:[A-Za-z0-9_-]+[_-]KEY|"
     r"(?:[A-Za-z0-9_-]+[_-])?"
-    r"(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|PASS|PWD))"
+    r"(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|PASS|PWD)|"
+    r"(?-i:[a-z][a-z0-9]*(?:Token|Key|Secret|Password|Passwd|Pwd)))"
 )
+_UNQUOTED_VALUE_CHUNK = r"(?:[^\s,;}\]\\]|\\(?!n[ \t]+))+"
+_FOLDED_UNQUOTED_VALUE = (
+    rf"{_UNQUOTED_VALUE_CHUNK}"
+    rf"(?:{_FOLDED_LINE_BREAK}[ \t]+{_UNQUOTED_VALUE_CHUNK})*"
+)
+_CREDENTIAL_VALUE = rf"(?:{_QUOTED_VALUE}|\[redacted\]|{_FOLDED_UNQUOTED_VALUE})"
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(?P<keyquote>["']?)"""
+    r"""(?i)(?<![A-Za-z0-9_-])(?P<flag>--?)?(?P<keyquote>["']?)"""
     rf"""(?P<key>{_CREDENTIAL_KEY})"""
     r"""(?P=keyquote)(?![A-Za-z0-9_-])(?P<sep>\s*[:=]\s*)"""
-    rf"""(?P<value>{_QUOTED_VALUE}|\[redacted\]|[^\s,;}}\]]+)""",
+    rf"""(?P<value>{_CREDENTIAL_VALUE})""",
+)
+_SUBSCRIPT_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_])(?P<prefix>[A-Za-z_][A-Za-z0-9_.]*[ \t]*\[[ \t]*)"""
+    rf"""(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY})(?P=keyquote)"""
+    r"""(?P<close>[ \t]*\][ \t]*)(?P<sep>\s*[:=]\s*)"""
+    rf"""(?P<value>{_CREDENTIAL_VALUE})""",
+)
+_AUTH_KEY_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])"""
+    r"""(?:(?P<qkey>["'])(?P<qname>(?:proxy-)?authorization)(?P=qkey)|"""
+    r"""(?P<uname>(?:proxy-)?authorization)(?![A-Za-z0-9_-]))"""
+    r"""(?P<sep>\s*[:=]\s*)""",
+)
+_JSON_LITERAL_RE = re.compile(
+    r"(?:null|true|false|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"(?![A-Za-z0-9_])",
 )
 _NON_TEXT_BLOCK_TYPES = frozenset(
     {"reasoning", "tool", "tool_use", "tool-call", "tool_call"},
@@ -157,30 +169,193 @@ def _replacement_for_value(value: str) -> str:
     return REDACTED
 
 
-def _replace_authorization(match: re.Match[str]) -> str:
-    """Redact a complete Authorization header value, preserving quoting."""
-    keyquote = match.groupdict().get("keyquote", "")
-    key = match.group("key")
-    separator = match.group("sep")
-    value = match.group("value")
-    if not value.strip() or value.strip() in {
-        REDACTED,
-        f'"{REDACTED}"',
-        f"'{REDACTED}'",
-    }:
-        return match.group(0)
-    return f"{keyquote}{key}{keyquote}{separator}{_replacement_for_value(value)}"
+def _consume_quoted(text: str, start: int) -> int | None:
+    """Return the end index of a quoted string starting at ``start``."""
+    quote = text[start]
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        if char == "\n":
+            return None
+        index += 1
+    return None
+
+
+def _consume_json_container(text: str, start: int) -> int | None:
+    """Return the end index of a balanced JSON object/array at ``start``."""
+    pairs = {"{": "}", "[": "]"}
+    stack = [pairs[text[start]]]
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char in {'"', "'"}:
+            end = _consume_quoted(text, index)
+            if end is None:
+                return None
+            index = end
+            continue
+        if char in pairs:
+            stack.append(pairs[char])
+        elif char in "}]":
+            if not stack or char != stack[-1]:
+                return None
+            stack.pop()
+            if not stack:
+                return index + 1
+        index += 1
+    return None
+
+
+def _consume_header_line(text: str, start: int) -> int:
+    """Return the end of a header value line plus folded continuation lines."""
+    line_end = text.find("\n", start)
+    if line_end == -1:
+        return len(text)
+    index = line_end
+    while index < len(text) and text[index] == "\n":
+        next_start = index + 1
+        if next_start < len(text) and text[next_start] in " \t":
+            next_end = text.find("\n", next_start)
+            if next_end == -1:
+                return len(text)
+            index = next_end
+        else:
+            break
+    return index
+
+
+def _parse_quoted_authorization_value(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Parse a quoted Authorization value preserving its quote style."""
+    if start >= len(text) or text[start] not in {'"', "'"}:
+        return None
+    end = _consume_quoted(text, start)
+    if end is None:
+        return None
+    quote = text[start]
+    current = text[start:end]
+    if current == f"{quote}{REDACTED}{quote}":
+        return end, current
+    return end, f"{quote}{REDACTED}{quote}"
+
+
+def _parse_quoted_key_json_value(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Parse a quoted-key JSON non-string value without consuming later fields."""
+    if start >= len(text):
+        return None
+    first = text[start]
+    if first in "{[":
+        end = _consume_json_container(text, start)
+        if end is not None:
+            return end, f'"{REDACTED}"'
+    literal = _JSON_LITERAL_RE.match(text, start)
+    if literal is not None:
+        return literal.end(), f'"{REDACTED}"'
+    if first in ",}]":
+        return None
+    end = start
+    while end < len(text) and text[end] not in ",}]\n":
+        end += 1
+    if end > start and text[start:end].strip():
+        return end, REDACTED
+    return None
+
+
+def _parse_bare_authorization_value(
+    text: str,
+    start: int,
+) -> tuple[int, str] | None:
+    """Parse a bare Authorization value line plus folded continuation lines."""
+    end = _consume_header_line(text, start)
+    if end <= start:
+        return None
+    value = text[start:end]
+    if not value.strip():
+        return None
+    if value.strip() == REDACTED:
+        return end, value
+    return end, REDACTED
+
+
+def _parse_authorization_value(
+    text: str,
+    start: int,
+    *,
+    quoted_key: bool,
+) -> tuple[int, str] | None:
+    """Parse one Authorization value, returning its end index and replacement."""
+    if start >= len(text):
+        return None
+    quoted = _parse_quoted_authorization_value(text, start)
+    if quoted is not None:
+        return quoted
+    if quoted_key:
+        return _parse_quoted_key_json_value(text, start)
+    return _parse_bare_authorization_value(text, start)
+
+
+def _redact_authorizations(text: str) -> str:
+    """Quote-aware scan that redacts complete Authorization header values."""
+    pieces: list[str] = []
+    cursor = 0
+    search_pos = 0
+    while True:
+        match = _AUTH_KEY_RE.search(text, search_pos)
+        if match is None:
+            pieces.append(text[cursor:])
+            return "".join(pieces)
+        quoted_key = match.group("qkey") is not None
+        parsed = _parse_authorization_value(
+            text,
+            match.end(),
+            quoted_key=quoted_key,
+        )
+        if parsed is None:
+            search_pos = match.end()
+            continue
+        value_end, replacement = parsed
+        keyquote = match.group("qkey") or ""
+        name = match.group("qname") or match.group("uname") or ""
+        pieces.append(text[cursor : match.start()])
+        pieces.append(
+            f"{keyquote}{name}{keyquote}{match.group('sep')}{replacement}",
+        )
+        cursor = value_end
+        search_pos = value_end
 
 
 def _replace_credential(match: re.Match[str]) -> str:
     """Redact one credential assignment value while keeping the key."""
+    flag = match.group("flag") or ""
     keyquote = match.group("keyquote")
     key = match.group("key")
     separator = match.group("sep")
     value = match.group("value")
     if value in {REDACTED, f'"{REDACTED}"', f"'{REDACTED}'"}:
         return match.group(0)
-    return f"{keyquote}{key}{keyquote}{separator}{_replacement_for_value(value)}"
+    return f"{flag}{keyquote}{key}{keyquote}{separator}{_replacement_for_value(value)}"
+
+
+def _replace_subscript_credential(match: re.Match[str]) -> str:
+    """Redact a subscript credential assignment, preserving the assignment."""
+    value = match.group("value")
+    if value in {REDACTED, f'"{REDACTED}"', f"'{REDACTED}'"}:
+        return match.group(0)
+    return (
+        f"{match.group('prefix')}{match.group('keyquote')}{match.group('key')}"
+        f"{match.group('keyquote')}{match.group('close')}{match.group('sep')}"
+        f"{_replacement_for_value(value)}"
+    )
 
 
 def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
@@ -189,10 +364,13 @@ def redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     for secret in secrets:
         if secret:
             result = result.replace(secret, REDACTED)
-    result = _AUTHORIZATION_QUOTED_KEY_RE.sub(_replace_authorization, result)
-    result = _AUTHORIZATION_UNQUOTED_KEY_RE.sub(_replace_authorization, result)
+    result = _redact_authorizations(result)
     result = _BEARER_RE.sub(f"Bearer {REDACTED}", result)
     result = _API_KEY_RE.sub(REDACTED, result)
+    result = _SUBSCRIPT_CREDENTIAL_ASSIGNMENT_RE.sub(
+        _replace_subscript_credential,
+        result,
+    )
     return _CREDENTIAL_ASSIGNMENT_RE.sub(_replace_credential, result)
 
 
@@ -257,9 +435,11 @@ class ActivitySanitizer:
         return truncate_with_marker(self.clean(text), MAX_ARGUMENTS_CHARS)
 
     def tool_summary(self, text: str) -> str:
-        """Collapse, redact, normalize paths, then bound a tool result summary."""
-        collapsed = " ".join(text.split())
-        return truncate_with_marker(self.clean(collapsed), MAX_SUMMARY_CHARS)
+        """Redact line-aware raw text, collapse, normalize paths, then bound."""
+        redacted = redact_text(text, self.secrets)
+        collapsed = " ".join(redacted.split())
+        normalized = normalize_paths(collapsed, self.path_rules)
+        return truncate_with_marker(normalized, MAX_SUMMARY_CHARS)
 
     def tool_name(self, text: str) -> str:
         """Return a bounded sanitized tool name."""

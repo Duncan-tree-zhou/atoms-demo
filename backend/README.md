@@ -610,21 +610,38 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       whitespace/newlines around the separator; any scheme — `Bearer`, `Basic`,
       `Token`, `Digest`, `AWS4-HMAC-SHA256`, custom schemes — redacts the
       **entire** header value including Digest parameters and folded
-      continuation lines), standalone `Bearer <token>` (including whitespace
-      across line breaks), `sk-...` API keys, and credential assignments
-      (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`, `*_SECRET=`, etc.,
-      quoted/unquoted keys with hyphen/case variants, escaped quotes and
-      backslashes in quoted values, and line breaks around `:`/`=`).
+      continuation lines whether the fold starts after the scheme or after
+      scheme parameters). JSON-quoted header keys with non-string JSON values
+      (`null`, booleans, numbers, objects, arrays) are replaced with the
+      quoted `"[redacted]"` so the JSON stays valid and following fields are
+      preserved; string values preserve their quote style. Standalone
+      `Bearer <token>`, `sk-...` API keys, and unquoted credential values also
+      consume folded continuation lines (a real newline or escaped JSON `\n`
+      followed by indentation) so wrapped token tails are redacted whole.
+      Credential assignments (`*_TOKEN=`, `*_KEY=`, `*PASSWORD=`, `*_PASS=`,
+      `*_SECRET=`, etc.) cover quoted/unquoted keys with hyphen/case variants,
+      camelCase names (`accessToken`, `clientSecret`, `dbPassword`), CLI flag
+      and dotted keys (`--password=`, `--api-key=`, `db.password=`), subscript
+      assignments (`secrets["password"] = ...`, `os.environ["API_KEY"] = ...`),
+      escaped quotes/backslashes in quoted values, and line breaks around
+      `:`/`=`.
     - Sanitization pipeline order is fixed and identical in child and API:
-      for `summary`, whitespace is collapsed to one line **first**, then secrets
-      and credential patterns are redacted, then absolute server paths are
-      normalized, then the result is truncated with the marker; for
-      `arguments`, `thinking` text, `name`, and `call_id`, redaction runs first,
-      then path normalization, then truncation/splitting (no whitespace
-      collapse so raw JSON/reasoning whitespace is preserved). Redaction and
-      path normalization therefore always happen **before** slicing, so a
-      credential crossing the truncation boundary or split by line wrapping
-      cannot leak and the marker stays within the limit.
+      for `summary`, raw text is redacted **line-aware first** (so folded token
+      continuations are consumed and later unindented diagnostic lines are
+      preserved), then whitespace is collapsed to one line, then absolute
+      server paths are normalized, then the result is truncated with the
+      marker; for `arguments`, `thinking` text, `name`, and `call_id`, redaction
+      runs first, then path normalization, then truncation/splitting (no
+      whitespace collapse so raw JSON/reasoning whitespace is preserved).
+      Redaction and path normalization therefore always happen **before**
+      slicing, so a credential crossing the truncation boundary or split by
+      line wrapping cannot leak and the marker stays within the limit.
+      Known conservative costs/limits: unquoted header values consume the rest
+      of the current line (and indented folded continuation lines), so adjacent
+      same-line content after an unquoted header is removed; benign names
+      matching `*_KEY`/`*_key` (for example `public-key`, `sort_key`) are also
+      redacted by the pre-existing credential-name pattern (configured literal
+      secret values are always redacted regardless of pattern names).
     - Absolute server paths are normalized **before** truncation: the session
       workspace path becomes `workspaces/<session_id>`, the data root
       (`DATA_DIR`, derived as `workspace/../..` or from settings) becomes
@@ -644,7 +661,13 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       `redis_pass`, workspace/data/server path rules), truncation, and thinking
       frame splitting immediately before broadcasting every public WS frame, so
       a compromised child/supervisor cannot emit unbounded or secret-bearing
-      activity. No secrets are logged.
+      activity. No secrets are logged. Coordinator re-sanitization is per
+      `EngineThinkingDelta` frame: the child joins/redacts a step's reasoning
+      before splitting into ≤4000-char frames, so child-visible secrets cannot
+      straddle frames; a backend-only secret (for example `deepseek_api_key`)
+      that a compromised child echoed split across a child 4000-char boundary
+      would not be re-joined by the coordinator (documented narrow residual;
+      activity frames are still broadcast live as they arrive).
   - Final authoritative text/finish reason come from `RunResult.final_response`
     and `RunResult.finish_reason` (`completed` → completed outcome; `aborted`/
     `cancelled` → cancelled; `error` → classified from the last `turn/end`
@@ -778,10 +801,13 @@ acceptance/role/outcome table, exact frame ordering and broadcast-once to
 multiple clients (sender included, other sessions excluded), live
 thinking/tool-call activity mapping from Harness reasoning-chunks/text-chunks/
 tool-call/tool-result payloads, split-reasoning secret redaction, quote-aware
-Authorization/credential redaction (quoted/escaped/JSON/Digest/any scheme),
-line-wrapped credential collapse-before-redaction, post-terminal activity
-absence on cancel, activity secret redaction before truncation, server path
-normalization, activity bounds/marker counting, supervisor/worker API activity
+Authorization/credential redaction (quoted/escaped/JSON/Digest/any scheme,
+folded continuation lines after scheme or parameters), JSON non-string
+Authorization values, line-wrapped Bearer/sk-/credential values in summaries,
+arguments and thinking, summary diagnostic preservation, camelCase/subscript
+credential assignments, post-terminal activity absence on cancel, activity
+secret redaction before truncation, server path normalization, activity
+bounds/marker counting, supervisor/worker API activity
 NDJSON passthrough with malformed-line skipping, engine activity
 parsing/continuation/malformed tolerance, WS activity frames broadcast once per
 client in order before `assistant_message`/`turn_finished` with messages
