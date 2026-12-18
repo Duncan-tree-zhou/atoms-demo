@@ -1,5 +1,6 @@
 """Per-session worker confinement and minimal Harness subprocess environment."""
 
+import logging
 import os
 import stat
 from dataclasses import dataclass
@@ -20,6 +21,11 @@ UID_RANGE_END = 599_999
 MINIMAL_PATH = "/usr/local/bin:/usr/bin:/bin"
 ISOLATION_MODE_ROOT_UID = "linux-root-uid"
 ISOLATION_MODE_DEV_FALLBACK = "non-root-dev-fallback"
+DEV_ENVIRONMENT_NAMES = frozenset(
+    {"dev", "development", "local", "test", "pytest", "testing"},
+)
+
+logger = logging.getLogger(__name__)
 
 AGENT_INSTRUCTION_PREFIX = (
     "You are building a website for this Atoms session inside the current "
@@ -152,27 +158,93 @@ def build_harness_prompt(user_text: str) -> str:
     return f"{AGENT_INSTRUCTION_PREFIX}{user_text}"
 
 
-def _chown_tree(path: Path, uid: int, gid: int) -> None:
-    """Recursively chown a tree without following symlinks."""
-    os.chown(path, uid, gid, follow_symlinks=False)
-    for root, dirs, files in os.walk(path, followlinks=False):
+def _collect_tree_paths(path: Path) -> tuple[list[Path], list[Path]]:
+    """Snapshot leaves and directories before changing any ownership.
+
+    Walking itself requires traversal permission as the supervisor. We must
+    collect every path while the supervisor still owns the tree, because after
+    chowning a directory to the session uid a root supervisor without
+    ``CAP_DAC_OVERRIDE`` can no longer open it.
+    """
+
+    def _raise_walk_error(error: OSError) -> None:
+        raise error
+
+    leaves: list[Path] = []
+    directories: list[Path] = []
+    for root, dir_names, file_names in os.walk(
+        path,
+        topdown=True,
+        followlinks=False,
+        onerror=_raise_walk_error,
+    ):
         root_path = Path(root)
-        for name in dirs:
-            os.chown(root_path / name, uid, gid, follow_symlinks=False)
-        for name in files:
-            os.chown(root_path / name, uid, gid, follow_symlinks=False)
+        directories.append(root_path)
+        leaves.extend(root_path / name for name in file_names)
+        descend: list[str] = []
+        for name in dir_names:
+            child = root_path / name
+            if child.is_symlink():
+                leaves.append(child)
+            else:
+                descend.append(name)
+        dir_names[:] = descend
+    return leaves, directories
+
+
+def _chown_tree(path: Path, uid: int, gid: int) -> None:
+    """Chown a tree safely for a capability-restricted root supervisor.
+
+    Order matters: chown leaves/symlinks first, then directories deepest-first,
+    and the tree root last. All path collection happens before the first chown
+    so a ``0700`` root becoming owned by the session uid cannot hide its
+    descendants from ``os.walk``.
+    """
+    leaves, directories = _collect_tree_paths(path)
+    for leaf in leaves:
+        os.chown(leaf, uid, gid, follow_symlinks=False)
+    nested_dirs = sorted(
+        (directory for directory in directories if directory != path),
+        key=lambda directory: len(directory.parts),
+        reverse=True,
+    )
+    for directory in nested_dirs:
+        os.chown(directory, uid, gid, follow_symlinks=False)
+    os.chown(path, uid, gid, follow_symlinks=False)
 
 
 def _ensure_staging_dirs(
-    context: IsolationContext, workspace_service: WorkspaceService
+    context: IsolationContext,
+    workspace_service: WorkspaceService,
+    *,
+    owner_uid: int | None = None,
+    owner_gid: int | None = None,
 ) -> None:
-    """Create supervisor-only staging directories."""
+    """Create supervisor-only staging directories.
+
+    On the root branch staging is explicitly chowned to the supervisor before
+    the session workspace is handed to a session uid, so session uids can never
+    traverse or modify ``staging/<id>``.
+    """
     staging_root = workspace_service.staging_root()
     staging_root.mkdir(parents=True, exist_ok=True)
-    staging_root.chmod(SUPERVISOR_ONLY_MODE)
     staging_path = context.staging_path
+    if staging_root.is_symlink() or staging_path.is_symlink():
+        raise WorkspaceError("The staging path is invalid.")
     staging_path.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=True)
+    if owner_uid is not None and owner_gid is not None:
+        os.chown(staging_root, owner_uid, owner_gid, follow_symlinks=False)
+        os.chown(staging_path, owner_uid, owner_gid, follow_symlinks=False)
+    staging_root.chmod(SUPERVISOR_ONLY_MODE)
     staging_path.chmod(SUPERVISOR_ONLY_MODE)
+
+
+def _dev_fallback_allowed() -> bool:
+    """Allow the non-root fallback only in development/test environments."""
+    environment = settings.environment.strip().lower()
+    return environment in DEV_ENVIRONMENT_NAMES or environment.startswith(
+        ("dev", "local"),
+    )
 
 
 def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
@@ -200,6 +272,17 @@ def prepare_session_isolation(
     owner = workspace.stat().st_uid
 
     if not is_privileged_supervisor():
+        if not _dev_fallback_allowed():
+            raise WorkspaceError(
+                "The non-root worker fallback is disabled outside development "
+                "environments; run the worker as root for per-session isolation.",
+            )
+        logger.warning(
+            "Worker running as non-root: per-session uid isolation and staging "
+            "protection are DISABLED; using the development fallback because "
+            "ATOMS_BACKEND_ENVIRONMENT is %r.",
+            settings.environment,
+        )
         workspace_service.ensure_dsh_home(parsed)
         context = IsolationContext(
             session_id=str(parsed),
@@ -214,7 +297,10 @@ def prepare_session_isolation(
         _ensure_workspace_dsh_dirs(context)
         return context
 
+    supervisor_uid = os.geteuid()
+    supervisor_gid = os.getegid()
     workspaces_root = workspace_service.workspaces_root()
+    os.chown(workspaces_root, supervisor_uid, supervisor_gid, follow_symlinks=False)
     workspaces_root.chmod(WORKSPACES_ROOT_MODE)
     uid = allocate_session_uid(str(parsed), workspace, workspaces_root)
     context = IsolationContext(
@@ -226,11 +312,16 @@ def prepare_session_isolation(
         gid=uid,
         mode=ISOLATION_MODE_ROOT_UID,
     )
-    _ensure_staging_dirs(context, workspace_service)
-    supervisor_uid = os.geteuid()
+    _ensure_staging_dirs(
+        context,
+        workspace_service,
+        owner_uid=supervisor_uid,
+        owner_gid=supervisor_gid,
+    )
     if owner == supervisor_uid:
         workspace_service.ensure_dsh_home(parsed)
         _ensure_workspace_dsh_dirs(context)
+        # Leaves first, directories deepest-first, workspace root last.
         _chown_tree(workspace, uid, uid)
     elif owner == uid:
         # Already confined to its session uid; the supervisor must not enter it.

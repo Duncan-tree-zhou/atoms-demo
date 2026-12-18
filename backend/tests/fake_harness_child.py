@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -67,6 +68,11 @@ def main() -> None:
     if "fake-hang" in prompt:
         emit({"type": "delta", "text": "fake-hang "})
         time.sleep(30)
+        return
+    if "fake-stubborn" in prompt:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        emit({"type": "delta", "text": "fake-stubborn "})
+        time.sleep(0.8)
         return
     emit({"type": "delta", "text": "fake-"})
     emit({"type": "delta", "text": prompt})

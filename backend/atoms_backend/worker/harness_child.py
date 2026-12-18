@@ -19,6 +19,7 @@ from atoms_backend.worker.isolation import (
 
 _EMIT_LOCK = threading.Lock()
 _SESSION_MARKER = ".atoms-session"
+_FORCE_EXIT_GRACE_SECONDS = 5.0
 
 
 def emit_line(line: dict[str, object]) -> None:
@@ -271,12 +272,38 @@ def has_session_marker(dsh_home: Path, session_id: str) -> bool:
         return False
 
 
+def _arm_force_exit_timer() -> None:
+    """Schedule a hard process exit if cooperative shutdown exceeds grace."""
+
+    def _force_exit() -> None:
+        os._exit(1)
+
+    timer = threading.Timer(_FORCE_EXIT_GRACE_SECONDS, _force_exit)
+    timer.daemon = True
+    timer.start()
+
+
 def _read_cancel_commands(
     cancel_event: threading.Event,
     close_harness: Any,
     done_event: threading.Event,
 ) -> None:
-    """Read control commands from stdin and cooperatively cancel the turn."""
+    """Read control commands from stdin and cooperatively cancel the turn.
+
+    A child that cannot close the Harness runtime within the grace window is
+    forced to exit so a capability-restricted root supervisor (which has no
+    CAP_KILL for the session uid) never leaves an orphaned turn behind.
+    """
+    force_armed = False
+
+    def _cancel_now() -> None:
+        nonlocal force_armed
+        cancel_event.set()
+        if not force_armed:
+            force_armed = True
+            _arm_force_exit_timer()
+        close_harness()
+
     try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
@@ -287,12 +314,10 @@ def _read_cancel_commands(
             except json.JSONDecodeError:
                 continue
             if isinstance(command, dict) and command.get("type") == "cancel":
-                cancel_event.set()
-                close_harness()
+                _cancel_now()
     finally:
         if not done_event.is_set():
-            cancel_event.set()
-            close_harness()
+            _cancel_now()
 
 
 @dataclass(frozen=True, slots=True)

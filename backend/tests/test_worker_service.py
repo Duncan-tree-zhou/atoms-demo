@@ -1,5 +1,6 @@
 """Tests for the worker supervisor and its internal HTTP API."""
 
+import asyncio
 import json
 import sys
 import uuid
@@ -256,6 +257,60 @@ async def test_supervisor_timeout_terminates_child(
     assert supervisor.active_count() == 0
 
 
+async def test_supervisor_retains_tracking_until_alive_child_exits(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A child that survives kill attempts stays tracked until it exits."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(
+        service,
+        turn_timeout_seconds=0.1,
+        exit_grace_seconds=0.05,
+        kill_grace_seconds=0.05,
+    )
+
+    async def _denied(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("simulated supervisor without CAP_KILL")
+
+    monkeypatch.setattr(
+        asyncio.subprocess.Process,
+        "terminate",
+        _denied,
+    )
+    monkeypatch.setattr(
+        asyncio.subprocess.Process,
+        "kill",
+        _denied,
+    )
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-stubborn",
+        )
+    ]
+    assert frames[0] == {"type": "delta", "text": "fake-stubborn "}
+    assert frames[-1] == {
+        "type": "result",
+        "outcome": "error",
+        "code": "timeout",
+        "message": "The generation timed out.",
+    }
+    assert supervisor.active_count() == 1
+    assert supervisor.is_session_active(str(session_id))
+    for _ in range(150):
+        if supervisor.active_count() == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert supervisor.active_count() == 0
+    assert not supervisor.is_session_active(str(session_id))
+
+
 async def test_worker_http_api_auth_streaming_and_errors(  # noqa: PLR0915
     tmp_path: Path,
     worker_settings: None,
@@ -295,6 +350,14 @@ async def test_worker_http_api_auth_streaming_and_errors(  # noqa: PLR0915
             headers={"Authorization": "Bearer wrong"},
         )
         assert wrong_auth.status_code == 401
+
+        non_ascii_auth = await client.post(
+            "/internal/worker/turns",
+            json=payload,
+            headers={b"Authorization": "Bearer tökén-value".encode("latin-1")},
+        )
+        assert non_ascii_auth.status_code == 401
+        assert non_ascii_auth.json()["error"]["code"] == "unauthorized"
 
         streamed = await client.post(
             "/internal/worker/turns",

@@ -1,14 +1,18 @@
 """Tests for worker isolation helpers, env scrubbing, and Harness mapping."""
 
+import logging
 import os
 import uuid
 from pathlib import Path
+from typing import Any
 
+import pytest
 from pytest import MonkeyPatch
 
-from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.services.workspace import WorkspaceError, WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
 from atoms_backend.worker import harness_child
+from atoms_backend.worker import isolation as isolation_module
 from atoms_backend.worker.isolation import (
     ISOLATION_MODE_DEV_FALLBACK,
     ISOLATION_MODE_ROOT_UID,
@@ -377,6 +381,46 @@ def test_session_uid_derivation_and_privilege_planning(tmp_path: Path) -> None:
     assert privileges.extra_groups == ()
 
 
+def _permission_aware_chown(
+    calls: list[tuple[str, int, int, bool]],
+    *,
+    supervisor_uid: int,
+) -> Any:
+    """Build a fake chown that models loss of traversal after directory chown.
+
+    A supervisor with no ``CAP_DAC_OVERRIDE`` can traverse a directory only
+    while it owns it. Once a directory is chowned to the session uid, any
+    subsequent fake chown of a descendant must fail with PermissionError.
+    """
+    owned_by_session: set[Path] = set()
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        target = Path(path)
+        if not follow_symlinks:
+            for ancestor in target.parents:
+                if ancestor in owned_by_session:
+                    raise PermissionError(
+                        13,
+                        "Permission denied (supervisor cannot traverse)",
+                        str(target),
+                    )
+        calls.append((str(target), uid, gid, follow_symlinks))
+        if uid != supervisor_uid and target.is_dir() and not target.is_symlink():
+            owned_by_session.add(target)
+
+    return fake_chown
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="non-root dev fallback is unavailable when running as root",
+)
 def test_prepare_session_isolation_non_root_dev_fallback(tmp_path: Path) -> None:
     """Non-root hosts get a documented dev fallback with strict dir modes."""
     service = _make_service(tmp_path)
@@ -455,6 +499,163 @@ def test_chown_tree_does_not_follow_symlinks(
     assert str(outside) not in chowned
     assert all(call[1] == 34567 and call[2] == 34567 for call in calls)
     assert all(call[3] is False for call in calls)
+
+
+def test_chown_tree_orders_chowns_for_capability_restricted_root(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Collect first, chown leaves then deepest dirs, and root last."""
+    root = tmp_path / "workspace"
+    (root / "app" / "src").mkdir(parents=True)
+    (root / "app" / "src" / "main.jsx").write_text("x", encoding="utf-8")
+    (root / "app" / "package.json").write_text("{}", encoding="utf-8")
+    (root / "requirements.md").write_text("# req", encoding="utf-8")
+    (root / "publish.json").write_text("{}", encoding="utf-8")
+    (root / ".dsh-home" / "tmp").mkdir(parents=True)
+    (root / ".dsh-home" / "tmp" / "state").write_text("s", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("nope", encoding="utf-8")
+    (root / "link-dir").symlink_to(outside)
+    (root / "link-file").symlink_to(outside / "secret.txt")
+
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=os.geteuid()),
+    )
+    _chown_tree(root, 424242, 424242)
+
+    chowned = [call[0] for call in calls]
+    assert chowned[-1] == str(root)
+    for expected in (
+        str(root / "app" / "src" / "main.jsx"),
+        str(root / "app" / "package.json"),
+        str(root / "requirements.md"),
+        str(root / "publish.json"),
+        str(root / ".dsh-home" / "tmp" / "state"),
+        str(root / "app" / "src"),
+        str(root / "app"),
+        str(root / ".dsh-home" / "tmp"),
+        str(root / ".dsh-home"),
+        str(root),
+    ):
+        assert expected in chowned
+    assert str(outside) not in chowned
+    assert str(outside / "secret.txt") not in chowned
+    assert str(root / "link-dir") in chowned
+    assert str(root / "link-file") in chowned
+
+    # Leaves/symlinks are chowned before any real directory; deeper dirs come
+    # before shallower dirs; the workspace root is last.
+    real_dirs = {
+        call[0]
+        for call in calls
+        if Path(call[0]).is_dir() and not Path(call[0]).is_symlink()
+    }
+    leaf_indices = [
+        index for index, call in enumerate(calls) if call[0] not in real_dirs
+    ]
+    dir_indices = [index for index, call in enumerate(calls) if call[0] in real_dirs]
+    assert max(leaf_indices) < min(dir_indices)
+    app_src_index = chowned.index(str(root / "app" / "src"))
+    app_index = chowned.index(str(root / "app"))
+    dsh_tmp_index = chowned.index(str(root / ".dsh-home" / "tmp"))
+    dsh_index = chowned.index(str(root / ".dsh-home"))
+    assert app_src_index < app_index
+    assert dsh_tmp_index < dsh_index
+
+
+def test_prepare_session_isolation_root_branch_chown_order(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The forced root branch chowns staging first and the workspace last."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    staging_root = service.staging_root()
+    staging_path = service.staging_path(session_id)
+
+    supervisor_uid = os.geteuid()
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=supervisor_uid),
+    )
+
+    context = prepare_session_isolation(service, str(session_id))
+
+    assert context.mode == ISOLATION_MODE_ROOT_UID
+    assert context.uid is not None
+    assert 200_000 <= context.uid <= 599_999
+    assert context.gid == context.uid
+    assert subprocess_privileges(context).user == context.uid
+    assert file_mode(workspace) == 0o700
+    assert file_mode(context.dsh_home) == 0o700
+    assert file_mode(staging_root) == SUPERVISOR_ONLY_MODE
+    assert file_mode(staging_path) == SUPERVISOR_ONLY_MODE
+
+    chowned = [call[0] for call in calls]
+    assert str(staging_root) in chowned
+    assert str(staging_path) in chowned
+    staging_root_index = chowned.index(str(staging_root))
+    staging_path_index = chowned.index(str(staging_path))
+    assert staging_root_index < staging_path_index
+    assert chowned[-1] == str(workspace)
+    assert calls[-1][1] == context.uid
+    assert calls[-1][2] == context.uid
+    for path in (
+        workspace / ".dsh-home",
+        workspace / ".dsh-home" / "tmp",
+        workspace / ".dsh-home" / ".cache",
+        workspace / "requirements.md",
+        workspace / "publish.json",
+        workspace / "app",
+        workspace / "app" / "package.json",
+        workspace / "app" / ".gitignore",
+    ):
+        assert str(path) in chowned
+        matching = [call for call in calls if call[0] == str(path)]
+        assert matching
+        assert matching[0][1] == context.uid
+    staging_calls = [
+        call for call in calls if call[0] in {str(staging_root), str(staging_path)}
+    ]
+    assert all(call[1] == supervisor_uid for call in staging_calls)
+    assert all(call[3] is False for call in calls)
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="non-root dev fallback is unavailable when running as root",
+)
+def test_non_root_fallback_refuses_non_dev_environment(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Production misconfiguration must not silently drop confinement."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    monkeypatch.setattr(settings, "environment", "production")
+    with pytest.raises(WorkspaceError):
+        prepare_session_isolation(service, str(session_id))
+
+    monkeypatch.setattr(settings, "environment", "pytest")
+    with caplog.at_level(logging.WARNING):
+        context = prepare_session_isolation(service, str(session_id))
+    assert context.mode == ISOLATION_MODE_DEV_FALLBACK
+    assert "DISABLED" in caplog.text
 
 
 def test_gateway_base_url_uses_internal_api_setting(monkeypatch: MonkeyPatch) -> None:
