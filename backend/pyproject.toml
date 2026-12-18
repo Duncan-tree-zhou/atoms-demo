@@ -18,6 +18,7 @@ dependencies = [
   "asyncpg >=0.31.0,<1",
   "redis[hiredis] >=6,<7",
   "httptools >=0.7.1,<1",
+  "httpx >=0.28.1,<1",
   "deepseek-harness-sdk>=0.3.0rc2",
 ]
 
@@ -30,7 +31,6 @@ dev = [
   "pytest-cov >=7.0.0,<8",
   "anyio >=4.11.0,<5",
   "pytest-env >=1.2.0,<2",
-  "httpx >=0.28.1,<1",
 ]
 
 
