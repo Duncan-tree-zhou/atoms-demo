@@ -24,6 +24,19 @@ ISOLATION_MODE_DEV_FALLBACK = "non-root-dev-fallback"
 DEV_ENVIRONMENT_NAMES = frozenset(
     {"dev", "development", "local", "test", "pytest", "testing"},
 )
+PUBLISH_ENV_PASSTHROUGH_KEYS = (
+    "PNPM_HOME",
+    "PNPM_STORE_DIR",
+    "PNPM_REGISTRY",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "npm_config_store_dir",
+    "npm_config_cache",
+    "npm_config_registry",
+    "NPM_CONFIG_STORE_DIR",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_REGISTRY",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +164,29 @@ def build_harness_env(
         "DEEPSEEK_BASE_URL": gateway_base_url,
         "DEEPSEEK_API_KEY": gateway_token,
     }
+
+
+def build_publish_env(build_home: Path) -> dict[str, str]:
+    """Build the minimal allowlisted environment for a site build process.
+
+    Only PATH (to find the Node 26/pnpm 12 toolchain), a per-session writable
+    home/cache, CI, locale, and explicitly supported pnpm/npm store/cache
+    settings are passed through. Database, Redis, DeepSeek, internal, and
+    worker tokens from the worker process are never included.
+    """
+    env = {
+        "PATH": os.environ.get("PATH") or MINIMAL_PATH,
+        "HOME": str(build_home),
+        "TMPDIR": str(build_home / "tmp"),
+        "CI": "true",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    for key in PUBLISH_ENV_PASSTHROUGH_KEYS:
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    return env
 
 
 def build_harness_prompt(user_text: str) -> str:
@@ -330,6 +366,73 @@ def prepare_session_isolation(
         raise WorkspaceError("The session workspace is not supervisor-managed.")
     context.staging_path.chmod(SUPERVISOR_ONLY_MODE)
     return context
+
+
+def _reclaim_tree(path: Path, uid: int, gid: int) -> None:
+    """Recursively reclaim a tree top-down for the supervisor.
+
+    The first chown gives the supervisor ownership of ``path`` itself; after
+    that it can list and recurse into each child even without
+    ``CAP_DAC_OVERRIDE``. Symlinks are never followed.
+    """
+    os.chown(path, uid, gid, follow_symlinks=False)
+    if not path.is_dir() or path.is_symlink():
+        return
+    with os.scandir(path) as entries:
+        children = list(entries)
+    for entry in children:
+        child = Path(entry.path)
+        if entry.is_symlink():
+            os.chown(child, uid, gid, follow_symlinks=False)
+        elif entry.is_dir(follow_symlinks=False):
+            _reclaim_tree(child, uid, gid)
+        else:
+            os.chown(child, uid, gid, follow_symlinks=False)
+
+
+def reclaim_workspace_for_supervisor(
+    context: IsolationContext,
+    workspace_service: WorkspaceService,
+) -> None:
+    """Temporarily give the root supervisor ownership of a session workspace.
+
+    Used only for trusted supervisor steps (opening build logs, copying the
+    built ``dist/`` into staging, writing ``publish.json``). The workspace is
+    handed back to the session uid with :func:`handoff_workspace_to_session`
+    before any untrusted process runs and in every exit path. On the non-root
+    dev fallback the current user already owns the tree, so this is a no-op.
+    """
+    if not context.is_root_uid_isolation:
+        return
+    workspace = workspace_service.workspace_path(parse_session_id(context.session_id))
+    supervisor_uid = os.geteuid()
+    try:
+        owner = workspace.lstat().st_uid
+    except OSError as exc:
+        raise WorkspaceError("The session workspace does not exist.") from exc
+    if owner == supervisor_uid:
+        return
+    try:
+        _reclaim_tree(workspace, supervisor_uid, os.getegid())
+    except OSError as exc:
+        raise WorkspaceError("Could not reclaim the session workspace.") from exc
+
+
+def handoff_workspace_to_session(
+    context: IsolationContext,
+    workspace_service: WorkspaceService,
+) -> None:
+    """Hand a supervisor-owned workspace tree back to its session uid."""
+    if not context.is_root_uid_isolation:
+        return
+    if context.uid is None or context.gid is None:
+        return
+    workspace = workspace_service.workspace_path(parse_session_id(context.session_id))
+    try:
+        _chown_tree(workspace, context.uid, context.gid)
+        workspace.chmod(SESSION_WORKSPACE_MODE)
+    except OSError as exc:
+        raise WorkspaceError("Could not hand off the session workspace.") from exc
 
 
 def gateway_base_url() -> str:

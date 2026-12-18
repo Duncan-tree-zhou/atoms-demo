@@ -62,7 +62,7 @@ class Settings(BaseSettings):
 
     # DeepSeek model and trusted model gateway (backend API only)
     deepseek_api_key: str = Field(default="", repr=False)
-    deepseek_model: str = "deepseek-v4-flash"
+    deepseek_model: str = "deepseek-flash"
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_anthropic_base_url: str | None = None
 
@@ -80,8 +80,9 @@ class Settings(BaseSettings):
     worker_host: str = "127.0.0.1"
     worker_port: int = 8001
 
-    # Reserved for the manual publish pipeline (issue #17).
+    # Manual publish pipeline (issue #17)
     public_origin: str = "https://atoms.treezh.com"
+    publish_timeout_seconds: float = Field(default=300.0, gt=0)
 
     @property
     def db_url(self) -> URL:
@@ -117,6 +118,16 @@ class Settings(BaseSettings):
             password=self.redis_pass,
             path=path,
         )
+
+    @property
+    def public_origin_normalized(self) -> str:
+        """Return the public origin without trailing slashes."""
+        origin = (self.public_origin or "https://atoms.treezh.com").strip()
+        return origin.rstrip("/") or "https://atoms.treezh.com"
+
+    def published_url_for(self, session_id: str) -> str:
+        """Build the public URL for a session's published site."""
+        return f"{self.public_origin_normalized}/p/{session_id}/"
 
     @property
     def deepseek_messages_url(self) -> str:
