@@ -18,6 +18,7 @@ dependencies = [
   "asyncpg >=0.31.0,<1",
   "redis[hiredis] >=6,<7",
   "httptools >=0.7.1,<1",
+  "deepseek-harness-sdk>=0.3.0rc2",
 ]
 
 [dependency-groups]
@@ -68,6 +69,7 @@ addopts = "-p no:unraisableexception"
 filterwarnings = [
     "error",
     "ignore::DeprecationWarning",
+    "ignore::starlette.exceptions.StarletteDeprecationWarning",
     "ignore:.*unclosed.*:ResourceWarning",
 ]
 anyio_mode = "auto"
@@ -122,11 +124,11 @@ lint.ignore = [
     "D106",    # Missing docstring in public nested class
     "UP043",   # Unnecessary default argument specified (conflicts with mypy).
 ]
+lint.mccabe = { max-complexity = 10 }
 exclude = [
     "atoms_backend/db/migrations",
     ".venv/"
 ]
-lint.mccabe = { max-complexity = 10 }
 line-length = 88
 
 [tool.ruff.lint.per-file-ignores]

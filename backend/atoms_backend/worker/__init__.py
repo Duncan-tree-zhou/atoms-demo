@@ -1,0 +1,1 @@
+"""Generation worker service package."""

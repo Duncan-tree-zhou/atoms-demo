@@ -1,0 +1,251 @@
+"""Per-session worker confinement and minimal Harness subprocess environment."""
+
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from atoms_backend.services.workspace import (
+    WorkspaceError,
+    WorkspaceService,
+    parse_session_id,
+)
+from atoms_backend.settings import settings
+
+SUPERVISOR_ONLY_MODE = 0o700
+SESSION_WORKSPACE_MODE = 0o700
+WORKSPACES_ROOT_MODE = 0o711
+UID_RANGE_START = 200_000
+UID_RANGE_END = 599_999
+MINIMAL_PATH = "/usr/local/bin:/usr/bin:/bin"
+ISOLATION_MODE_ROOT_UID = "linux-root-uid"
+ISOLATION_MODE_DEV_FALLBACK = "non-root-dev-fallback"
+
+AGENT_INSTRUCTION_PREFIX = (
+    "You are building a website for this Atoms session inside the current "
+    "workspace directory.\n"
+    "Non-negotiable rules:\n"
+    "- Work only inside the `app/` directory and the workspace-root "
+    "`requirements.md` file. Never modify or read `.dsh-home/`, `logs/`, or "
+    "paths outside the workspace.\n"
+    "- `app/` is a Vite + React project copied from the site starter. Keep it "
+    "buildable with `pnpm install --frozen-lockfile && pnpm build` and avoid "
+    "unnecessary heavy dependencies.\n"
+    "- Keep Vite `base: './'` and use relative asset paths so the built site "
+    "works under a published subpath.\n"
+    "- Update `requirements.md` at the workspace root with the current "
+    "requirements you implemented or changed.\n"
+    "- Never expose secrets, tokens, environment variables, or backend/API "
+    "calls in the site or its source; the generated site is static and must "
+    "not call the backend.\n"
+    "- Do not use network services other than the npm registry needed to "
+    "build.\n"
+    "\n"
+    "User request:\n"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IsolationContext:
+    """Resolved per-session isolation paths, modes, and uid/gid."""
+
+    session_id: str
+    workspace_path: Path
+    staging_path: Path
+    dsh_home: Path
+    uid: int | None
+    gid: int | None
+    mode: str
+
+    @property
+    def is_root_uid_isolation(self) -> bool:
+        """Return whether an OS-level per-session uid drop is active."""
+        return self.mode == ISOLATION_MODE_ROOT_UID and self.uid is not None
+
+
+@dataclass(frozen=True, slots=True)
+class SubprocessPrivileges:
+    """Credential drop options for a session Harness child process."""
+
+    user: int | None = None
+    group: int | None = None
+    extra_groups: tuple[int, ...] | None = None
+
+
+def subprocess_privileges(context: IsolationContext) -> SubprocessPrivileges:
+    """Build subprocess kwargs that drop to the session uid on Linux root."""
+    if context.uid is None or context.gid is None:
+        return SubprocessPrivileges()
+    return SubprocessPrivileges(
+        user=context.uid,
+        group=context.gid,
+        extra_groups=(),
+    )
+
+
+def is_privileged_supervisor() -> bool:
+    """Return True when the worker runs as root and can drop per-session uids."""
+    geteuid = getattr(os, "geteuid", None)
+    return bool(geteuid is not None and geteuid() == 0)
+
+
+def derive_session_uid(session_id: str) -> int:
+    """Deterministically derive a candidate unprivileged uid for a session."""
+    parsed = parse_session_id(session_id)
+    span = UID_RANGE_END - UID_RANGE_START + 1
+    return UID_RANGE_START + (parsed.int % span)
+
+
+def allocate_session_uid(
+    session_id: str,
+    workspace_path: Path,
+    workspaces_root: Path,
+) -> int:
+    """Allocate a unique unprivileged uid for a session workspace."""
+    if workspace_path.exists() and not workspace_path.is_symlink():
+        owner = workspace_path.stat().st_uid
+        if UID_RANGE_START <= owner <= UID_RANGE_END:
+            return owner
+
+    used: set[int] = set()
+    if workspaces_root.is_dir():
+        for entry in workspaces_root.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or entry == workspace_path:
+                continue
+            try:
+                entry_owner = entry.stat().st_uid
+            except OSError:
+                continue
+            if UID_RANGE_START <= entry_owner <= UID_RANGE_END:
+                used.add(entry_owner)
+
+    span = UID_RANGE_END - UID_RANGE_START + 1
+    candidate = derive_session_uid(session_id)
+    for _ in range(span):
+        if candidate not in used:
+            return candidate
+        candidate = UID_RANGE_START + ((candidate - UID_RANGE_START + 1) % span)
+    raise WorkspaceError("No free per-session uid is available.")
+
+
+def build_harness_env(
+    dsh_home: Path,
+    gateway_base_url: str,
+    gateway_token: str,
+) -> dict[str, str]:
+    """Build the minimal allowlisted environment for the Harness child process."""
+    return {
+        "PATH": MINIMAL_PATH,
+        "HOME": str(dsh_home),
+        "TMPDIR": str(dsh_home / "tmp"),
+        "XDG_CACHE_HOME": str(dsh_home / ".cache"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "DSH_HOME": str(dsh_home),
+        "DEEPSEEK_BASE_URL": gateway_base_url,
+        "DEEPSEEK_API_KEY": gateway_token,
+    }
+
+
+def build_harness_prompt(user_text: str) -> str:
+    """Prefix a user request with the stable Atoms site-building instructions."""
+    return f"{AGENT_INSTRUCTION_PREFIX}{user_text}"
+
+
+def _chown_tree(path: Path, uid: int, gid: int) -> None:
+    """Recursively chown a tree without following symlinks."""
+    os.chown(path, uid, gid, follow_symlinks=False)
+    for root, dirs, files in os.walk(path, followlinks=False):
+        root_path = Path(root)
+        for name in dirs:
+            os.chown(root_path / name, uid, gid, follow_symlinks=False)
+        for name in files:
+            os.chown(root_path / name, uid, gid, follow_symlinks=False)
+
+
+def _ensure_staging_dirs(
+    context: IsolationContext, workspace_service: WorkspaceService
+) -> None:
+    """Create supervisor-only staging directories."""
+    staging_root = workspace_service.staging_root()
+    staging_root.mkdir(parents=True, exist_ok=True)
+    staging_root.chmod(SUPERVISOR_ONLY_MODE)
+    staging_path = context.staging_path
+    staging_path.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=True)
+    staging_path.chmod(SUPERVISOR_ONLY_MODE)
+
+
+def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
+    """Create Harness home subdirectories while the workspace is supervisor-owned."""
+    dsh_home = context.dsh_home
+    dsh_home.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=True)
+    for child in (dsh_home / "tmp", dsh_home / ".cache"):
+        child.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=True)
+        child.chmod(SUPERVISOR_ONLY_MODE)
+    dsh_home.chmod(SUPERVISOR_ONLY_MODE)
+    context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
+
+
+def prepare_session_isolation(
+    workspace_service: WorkspaceService,
+    session_id: str,
+) -> IsolationContext:
+    """Prepare per-session workspace/staging ownership and return the context."""
+    parsed = parse_session_id(session_id)
+    workspace = workspace_service.workspace_path(parsed)
+    if not workspace.is_dir() or workspace.is_symlink():
+        raise WorkspaceError("The session workspace does not exist.")
+    staging_path = workspace_service.staging_path(parsed)
+    dsh_home = workspace / ".dsh-home"
+    owner = workspace.stat().st_uid
+
+    if not is_privileged_supervisor():
+        workspace_service.ensure_dsh_home(parsed)
+        context = IsolationContext(
+            session_id=str(parsed),
+            workspace_path=workspace,
+            staging_path=staging_path,
+            dsh_home=dsh_home,
+            uid=None,
+            gid=None,
+            mode=ISOLATION_MODE_DEV_FALLBACK,
+        )
+        _ensure_staging_dirs(context, workspace_service)
+        _ensure_workspace_dsh_dirs(context)
+        return context
+
+    workspaces_root = workspace_service.workspaces_root()
+    workspaces_root.chmod(WORKSPACES_ROOT_MODE)
+    uid = allocate_session_uid(str(parsed), workspace, workspaces_root)
+    context = IsolationContext(
+        session_id=str(parsed),
+        workspace_path=workspace,
+        staging_path=staging_path,
+        dsh_home=dsh_home,
+        uid=uid,
+        gid=uid,
+        mode=ISOLATION_MODE_ROOT_UID,
+    )
+    _ensure_staging_dirs(context, workspace_service)
+    supervisor_uid = os.geteuid()
+    if owner == supervisor_uid:
+        workspace_service.ensure_dsh_home(parsed)
+        _ensure_workspace_dsh_dirs(context)
+        _chown_tree(workspace, uid, uid)
+    elif owner == uid:
+        # Already confined to its session uid; the supervisor must not enter it.
+        pass
+    else:
+        raise WorkspaceError("The session workspace is not supervisor-managed.")
+    context.staging_path.chmod(SUPERVISOR_ONLY_MODE)
+    return context
+
+
+def gateway_base_url() -> str:
+    """Return the internal model gateway base URL passed to Harness."""
+    return f"{settings.internal_api_base_url.rstrip('/')}/internal/llm/v1"
+
+
+def file_mode(path: Path) -> int:
+    """Return the permission bits for a path (helper for verification)."""
+    return stat.S_IMODE(path.stat().st_mode)

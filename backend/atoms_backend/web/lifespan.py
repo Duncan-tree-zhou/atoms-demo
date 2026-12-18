@@ -47,6 +47,7 @@ async def lifespan_setup(
     app.middleware_stack = app.build_middleware_stack()
 
     yield
+    await app.state.turn_coordinator.shutdown()
     await app.state.db_engine.dispose()
 
     await shutdown_redis(app)
