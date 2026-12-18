@@ -1,74 +1,171 @@
 # atoms-demo backend
 
-FastAPI service scaffold for `atoms-demo`, generated from the MIT-licensed
-[`s3rius/FastAPI-template`](https://github.com/s3rius/FastAPI-template) generator
-and adapted for the baseline in [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
+FastAPI backend for `atoms-demo`, implementing the frozen contract in
+[`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md) and the trusted-API /
+generation-worker split from [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
+The original scaffold came from the MIT-licensed
+[`s3rius/FastAPI-template`](https://github.com/s3rius/FastAPI-template); its
+echo/dummy/Redis demo routes remain as placeholder demo content and all asset
+health checks still work.
 
 - **Distribution name**: `atoms-backend` (version `0.0.0`)
 - **Package / import name**: `atoms_backend`
 - **Environment variable prefix**: `ATOMS_BACKEND_`
 - **Python baseline**: 3.12.x (pinned with `.python-version` and `requires-python = ">=3.12,<3.13"`)
+- **Model harness**: `deepseek-harness-sdk==0.3.0rc2` (installed with its Linux/macOS runtime binary wheel)
 
-## Template origin
+## Services and trust split
 
-- Upstream: <https://github.com/s3rius/FastAPI-template>
-- Reference: tag `6.1.2` + 2 commits at `f7ed808` (generator tooling, not vendored)
-- License: MIT, preserved in [`LICENSE`](./LICENSE) (Copyright (c) 2022 Pavel Kirilin)
-- Generated in a temporary directory, then copied into `backend/` without the
-  generator's nested `.git`, `.venv`, caches, or `.env`.
+This repository contains two entrypoints built from the **same image**:
 
-Generator options used:
+| Service | Entrypoint | Trusted? | Owns / mounts |
+|---|---|---|---|
+| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, public REST + WebSocket, internal model gateway `/internal/llm/*` |
+| Generation worker | `python -m atoms_backend.worker` (`atoms_backend.worker.application:get_app`) | No (untrusted agent tool execution) | Mounts only `data/workspaces/` (rw) and `data/staging/` (rw supervisor-only); no `.env`, no `published/`, no repo/release dirs, no PostgreSQL/Redis credentials or network route, no real DeepSeek key |
 
-```bash
-uv run fastapi_template \
-  --name atoms_backend \
-  --api-type rest \
-  --db postgresql \
-  --orm sqlalchemy \
-  --ci none \
-  --redis \
-  --migrations \
-  --routers \
-  --dummy \
-  --quiet
+The backend API **never executes agent tool code**. Turn execution is delegated
+over a private internal HTTP API to the worker; the worker reaches the model
+only through the backend API's internal gateway using a worker-scoped token.
+
+```text
+browser ──REST/WS (/api)──► backend API ──internal HTTP──► worker (per-session Harness child)
+                               │                              │
+                               │ PostgreSQL / Redis           │ DeepSeek Harness SDK (per-session
+                               │ staging / published         │ uid + workspace-write)
+                               ▼                              │
+                         DeepSeek API ◄── internal model gateway (/internal/llm/*, worker token)
 ```
 
-`--quiet` was added to the suggested flags from issue #4 so the generator does
-not open an interactive TUI for feature selection.
+### Internal backend <-> worker API (not public)
 
-Feature matrix matches the baseline: REST API, PostgreSQL, SQLAlchemy 2.0,
-Alembic migrations, Redis, example routers and dummy model. Disabled: GraphQL,
-RabbitMQ, Kafka, NATS, taskiq, fastapi-users/auth, Prometheus, Sentry, OTLP,
-Traefik labels, loguru, gunicorn, self-hosted Swagger UI, and CI generation.
-No atoms-demo product feature is implemented in this scaffold; the template's
-echo, dummy, and Redis routes remain as placeholder demo content.
+All `/internal/*` endpoints are private-network only. The public reverse proxy
+must return **404 for `/internal/*`**; never publish these ports in production.
+The internal API is intentionally not part of the public frontend contract.
 
-### atoms-demo adaptations
+- **Backend API internal model gateway** (`Authorization: Bearer <worker-token>`,
+  `x-api-key: <worker-token>`, or `X-Internal-Token`, compared with
+  `hmac.compare_digest`; fails closed with `401` when `ATOMS_BACKEND_WORKER_TOKEN`
+  is unset or does not match):
+  - `POST /internal/llm/v1/messages` — Anthropic-compatible Messages API used by
+    DeepSeek Harness; forwards to `ATOMS_BACKEND_DEEPSEEK_ANTHROPIC_BASE_URL` (or
+    `<DEEPSEEK_BASE_URL>/anthropic`) + `/v1/messages`, replacing the worker token
+    with the real `ATOMS_BACKEND_DEEPSEEK_API_KEY` as `x-api-key`.
+  - `POST /internal/llm/v1/chat/completions` — OpenAI-compatible route; forwards
+    to `<DEEPSEEK_BASE_URL>/chat/completions` with
+    `Authorization: Bearer <real key>`.
+  - `GET /internal/llm/v1/models` — OpenAI-compatible model listing with the
+    real key injected.
+  - Responses stream through unchanged; hop-by-hop headers, request credentials,
+    and `content-length`/`content-encoding` are stripped. Missing real key →
+    `503 {"error":{"code":"model_gateway_not_configured",...}}`; upstream
+    transport failure → `502 {"error":{"code":"upstream_unavailable",...}}`.
+    Errors never echo tokens or upstream details.
+- **Worker internal API** (base URL `ATOMS_BACKEND_WORKER_API_BASE_URL` from the
+  API, e.g. `http://worker:8001`; requires `Authorization: Bearer <internal-token>`
+  or `X-Internal-Token`, compared with `hmac.compare_digest`; fails closed `401`):
+  - `GET /internal/worker/health` (liveness on the private port; also requires the internal token).
+  - `POST /internal/worker/turns` with JSON
+    `{"session_id":"<uuid>","turn_id":"<uuid>","prompt":"<text>"}`. Returns
+    `application/x-ndjson`: zero or more `{"type":"delta","text":"..."}` lines,
+    then exactly one terminal line:
+    `{"type":"result","outcome":"completed","final_text":"..."}`,
+    `{"type":"result","outcome":"cancelled"}`, or
+    `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
+    Validation/auth/workspace errors happen before streaming and use the JSON
+    error envelope (`400 invalid_request`, `401 unauthorized`,
+    `404 workspace_not_found`, `409 turn_in_progress|worker_busy`).
+  - `POST /internal/worker/turns/{turn_id}/cancel` → `{"cancelled": true|false}`.
+    Cancellation is cooperative over the child's stdin pipe.
+- Backend API error codes (public `/api` endpoints) keep the frozen envelope:
+  `400 invalid_request`, `404 session_not_found`, `404 not_found`,
+  `405 method_not_allowed`, `409 turn_in_progress`, `409 publish_in_progress`,
+  `409 publish_busy` (reserved for #17), `413 payload_too_large`,
+  `500 internal_error`, `503 service_unavailable` (not used for
+  `GET /api/health`, which keeps `{"status":"ok"}` / `{"status":"error"}`).
 
-- **Python 3.12.x everywhere**: `.python-version` is `3.12`; `pyproject.toml`
-  uses `requires-python = ">=3.12,<3.13"`, mypy `python_version = "3.12"` and
-  Ruff `target-version = "py312"`; `Dockerfile` uses
-  `python:3.12-slim-trixie` and `ghcr.io/astral-sh/uv:0.11.7-python3.12-trixie`.
-- **Health endpoint**: `GET /api/health` implements `docs/API_CONTRACT.md` and
-  returns HTTP 200 with `{"status":"ok"}`. It exposes no secrets, environment
-  values, or version data. A pytest test asserts the exact response shape and
-  that environment values do not leak.
-- **Metadata / branding**: distribution name `atoms-backend`, version `0.0.0`,
-  description set for atoms-demo; template README replaced; the
-  `[fastapi-template.options]` block removed from `pyproject.toml`.
-- **Cleanup**: upstream `.github/` workflow, `.gitlab-ci.yml`, OTLP compose
-  overlay, generator manifests/files, nested `.git`, caches and `.env` were not
-  kept. The unused `atoms_backend/log.py` module (a leftover from the disabled
-  Loguru option that imports `loguru`, which is not a dependency) and the
-  unused `pymongo` dependency emitted by the template were removed.
-- **Local compose safety**: `docker-compose.yml` is local-only, uses compose
-  project name `atoms-backend-4`, binds all published ports to `127.0.0.1`,
-  defaults to non-standard host ports, and never publishes PostgreSQL/Redis on
-  `0.0.0.0`. `ops/compose.yaml` is owned by Ops and is not touched here.
-- **Tests use the isolated database `atoms_backend_test`** (set automatically
-  by `pyproject.toml` pytest env; override `ATOMS_BACKEND_DB_BASE` if needed).
+### Session lifecycle and workspace
 
-## Setup
+- `POST /api/sessions` accepts an absent/empty body, `{}` or `{"title":"..."}`
+  (string, trimmed, max 200 chars after trim, empty/whitespace as absent).
+  It generates a UUIDv4 id, creates the database row and
+  `<data>/workspaces/<id>/` with:
+  - `requirements.md`
+  - `publish.json` exactly
+    `{"session_id":"<id>","published_url":null,"published_at":null,"version":null}`
+  - `logs/`
+  - `app/` copied from `templates/site-starter/` including dotfiles such as
+    `.gitignore`, excluding `node_modules/`, `dist/`, `.git/`.
+- `.dsh-home/` is created when the first turn starts.
+- Workspace/staging/published paths are derived **only** from a validated
+  canonical UUID (`parse_session_id`); client-supplied paths or traversal are
+  rejected and symlink escapes are refused.
+- `updated_at` is touched whenever a Session field changes (title, status,
+  published fields, last_error) or a message is persisted; `GET /api/sessions`
+  orders by `updated_at desc`.
+- Turns and WebSocket behavior implement the full contract outcome table
+  (completed non-empty/empty, running/queued cancelled, error), single active
+  turn per session, global max 3 `generating` turns with FIFO `queued` turns,
+  broadcast-once-per-connection to every client of a session, disconnect-safe
+  execution, upgrade-time `404` denial with the JSON envelope, and auto-title
+  (only while the title is still the default `"New session"`; caller-provided
+  titles are preserved).
+
+### Publish hooks (issue #17, not implemented here)
+
+`publishing` is part of the Session status enum; a `user_message` for a session
+whose status is `publishing` gets `{"type":"error","code":"publish_in_progress"}`.
+`publish_busy` is reserved. No publish endpoint, build pipeline, or `published`
+frame is implemented in this issue; #17 plugs into the same coordinator/hub,
+worker supervisor, and workspace layout.
+
+## Environment variables
+
+All settings are defined in `atoms_backend/settings.py` and read with the
+`ATOMS_BACKEND_` prefix from the environment or a local `.env` file (the worker
+service deliberately does **not** load `.env`). See [`.env.example`](./.env.example).
+
+| Variable | Default / example | Used by | Purpose |
+|---|---|---|---|
+| `ATOMS_BACKEND_HOST` | `127.0.0.1` | API | Uvicorn bind host |
+| `ATOMS_BACKEND_PORT` | `8000` | API | Uvicorn port |
+| `ATOMS_BACKEND_WORKERS_COUNT` | `1` | API | Uvicorn worker count (in-memory turn coordinator expects one process) |
+| `ATOMS_BACKEND_RELOAD` | `false` | API | Uvicorn auto-reload |
+| `ATOMS_BACKEND_ENVIRONMENT` | `dev` | API | Environment name (`pytest` under tests) |
+| `ATOMS_BACKEND_LOG_LEVEL` | `INFO` | API/worker | Log level |
+| `ATOMS_BACKEND_DB_HOST` | `127.0.0.1` | API | PostgreSQL host |
+| `ATOMS_BACKEND_DB_PORT` | `5432` | API | PostgreSQL port |
+| `ATOMS_BACKEND_DB_USER` | `atoms_backend` | API | PostgreSQL user |
+| `ATOMS_BACKEND_DB_PASS` | `atoms_backend` in `settings.py`; placeholder in `.env.example` | API | PostgreSQL password |
+| `ATOMS_BACKEND_DB_BASE` | `atoms_backend` | API | PostgreSQL database (`atoms_backend_test` under tests) |
+| `ATOMS_BACKEND_DB_ECHO` | `false` | API | SQLAlchemy SQL echo |
+| `ATOMS_BACKEND_REDIS_HOST` | `127.0.0.1` | API | Redis host |
+| `ATOMS_BACKEND_REDIS_PORT` | `6379` | API | Redis port |
+| `ATOMS_BACKEND_REDIS_USER` | unset | API | Optional Redis ACL user |
+| `ATOMS_BACKEND_REDIS_PASS` | unset | API | Optional Redis password |
+| `ATOMS_BACKEND_REDIS_BASE` | unset | API | Optional Redis logical database index |
+| `ATOMS_BACKEND_DATA_DIR` | `/opt/atoms-demo/data` | API/worker | Persistent data root (`workspaces/`, `staging/`, `published/`) |
+| `ATOMS_BACKEND_TEMPLATE_DIR` | repo `templates/site-starter/` | API | Site starter template copied on session creation (container example: `/app/templates/site-starter`) |
+| `ATOMS_BACKEND_DEEPSEEK_API_KEY` | unset/empty | API only | Real DeepSeek API key; never passed to worker or logs; no default secret |
+| `ATOMS_BACKEND_DEEPSEEK_MODEL` | `deepseek-v4-flash` | API/worker | Harness model id |
+| `ATOMS_BACKEND_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API | OpenAI-compatible upstream base |
+| `ATOMS_BACKEND_DEEPSEEK_ANTHROPIC_BASE_URL` | unset (derives `<base>/anthropic`) | API | Anthropic-compatible Messages upstream base |
+| `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` | `3` | API/worker | Global max `generating` turns; extra accepted turns stay `queued` FIFO |
+| `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | API | Request body limit (`413 payload_too_large`) |
+| `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS` | `300` | API/worker | Reserved idle-runtime TTL setting; current per-turn lifecycle exits the runtime immediately, so no idle runtimes accumulate |
+| `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS` | `900` | API/worker | Per-turn timeout (`timeout` error outcome) |
+| `ATOMS_BACKEND_INTERNAL_TOKEN` | unset/empty (local placeholder in compose) | API/worker | Shared backend↔worker internal API token; internal endpoints fail closed when empty |
+| `ATOMS_BACKEND_WORKER_TOKEN` | unset/empty (local placeholder in compose) | API/worker | Worker-scoped model gateway token; API injects the real DeepSeek key only after validating it |
+| `ATOMS_BACKEND_WORKER_API_BASE_URL` | `http://127.0.0.1:8001` | API | Backend API → worker internal API base URL |
+| `ATOMS_BACKEND_INTERNAL_API_BASE_URL` | `http://127.0.0.1:8000` | Worker | Worker → backend internal gateway base URL (Harness `base_url` = this + `/internal/llm/v1`) |
+| `ATOMS_BACKEND_WORKER_HOST` | `127.0.0.1` | Worker | Worker uvicorn bind host (`0.0.0.0` in containers) |
+| `ATOMS_BACKEND_WORKER_PORT` | `8001` | Worker | Worker uvicorn port |
+| `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | Reserved | Published URL origin for issue #17 |
+
+The `ATOMS_BACKEND_DB_PASS` default inside `settings.py` is the template's local
+development placeholder; do not use it outside local dev. No real `.env`,
+secrets, or credentials are committed.
+
+## Running the backend API and worker locally
 
 `uv` manages Python and dependencies. The host system Python is not used.
 
@@ -77,101 +174,203 @@ cd backend
 uv python install 3.12
 uv sync
 cp .env.example .env   # local only; .env is gitignored
-# edit .env for your local PostgreSQL/Redis
+# edit .env: set DB/Redis endpoints, a writable ATOMS_BACKEND_DATA_DIR for dev,
+# ATOMS_BACKEND_DEEPSEEK_API_KEY, and non-placeholder internal tokens.
+# You can leave ATOMS_BACKEND_TEMPLATE_DIR unset (repo default).
 ```
 
-Note: `uv sync` may also update `uv.lock`; commit lockfile changes together
-with `pyproject.toml` changes (`uv lock --check` verifies consistency).
-
-## Environment variables
-
-All settings are defined in `atoms_backend/settings.py` and read with the
-`ATOMS_BACKEND_` prefix from the environment or a local `.env` file. See
-[`.env.example`](./.env.example) for a copyable template.
-
-| Variable | Default / example | Purpose |
-|---|---|---|
-| `ATOMS_BACKEND_HOST` | `127.0.0.1` | Uvicorn bind host |
-| `ATOMS_BACKEND_PORT` | `8000` | Uvicorn port |
-| `ATOMS_BACKEND_WORKERS_COUNT` | `1` | Uvicorn worker count |
-| `ATOMS_BACKEND_RELOAD` | `false` | Uvicorn auto-reload |
-| `ATOMS_BACKEND_ENVIRONMENT` | `dev` | Environment name (`pytest` under tests) |
-| `ATOMS_BACKEND_LOG_LEVEL` | `INFO` | Log level (`NOTSET`, `DEBUG`, `INFO`, `WARNING`, `ERROR`, `FATAL`) |
-| `ATOMS_BACKEND_DB_HOST` | `127.0.0.1` | PostgreSQL host |
-| `ATOMS_BACKEND_DB_PORT` | `5432` | PostgreSQL port |
-| `ATOMS_BACKEND_DB_USER` | `atoms_backend` | PostgreSQL user |
-| `ATOMS_BACKEND_DB_PASS` | `atoms_backend` in `settings.py`; `change-me-local-dev-password` in `.env.example` | PostgreSQL password (local-dev placeholder; use a real local secret in `.env`) |
-| `ATOMS_BACKEND_DB_BASE` | `atoms_backend` | PostgreSQL database (`atoms_backend_test` under tests) |
-| `ATOMS_BACKEND_DB_ECHO` | `false` | SQLAlchemy SQL echo |
-| `ATOMS_BACKEND_REDIS_HOST` | `127.0.0.1` | Redis host |
-| `ATOMS_BACKEND_REDIS_PORT` | `6379` | Redis port |
-| `ATOMS_BACKEND_REDIS_USER` | unset | Optional Redis ACL user |
-| `ATOMS_BACKEND_REDIS_PASS` | unset | Optional Redis password |
-| `ATOMS_BACKEND_REDIS_BASE` | unset | Optional Redis logical database index (integer) |
-
-The `ATOMS_BACKEND_DB_PASS` default inside `settings.py` is the template's local
-development placeholder (`atoms_backend`); do not use it outside local dev. No
-real `.env`, secrets, or credentials are committed.
-
-## Running the app
+Start PostgreSQL 16 and Redis 7 on loopback (for example `docker compose up -d
+--wait db redis`, or native servers on private ports) and run migrations:
 
 ```bash
-cd backend
-uv run python -m atoms_backend
-# or:
+uv run alembic upgrade head
+```
+
+Run the API:
+
+```bash
 uv run uvicorn atoms_backend.web.application:get_app --factory --host 127.0.0.1 --port 8000
 ```
 
-Routes are mounted under `/api`:
+Run the worker in a second shell with only the settings it needs (never DB,
+Redis, or the real DeepSeek key):
 
-- `GET http://127.0.0.1:8000/api/health` → `200 {"status":"ok"}`
-- `GET http://127.0.0.1:8000/api/docs` → Swagger UI
-- `GET http://127.0.0.1:8000/api/openapi.json` → OpenAPI document
-- Demo placeholders: `POST /api/echo/`, `PUT|GET /api/dummy/`, `PUT|GET /api/redis/`
+```bash
+cd backend
+export ATOMS_BACKEND_DATA_DIR=/path/to/same/data
+export ATOMS_BACKEND_WORKER_HOST=127.0.0.1
+export ATOMS_BACKEND_WORKER_PORT=8001
+export ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://127.0.0.1:8000
+export ATOMS_BACKEND_INTERNAL_TOKEN='<same internal token as API>'
+export ATOMS_BACKEND_WORKER_TOKEN='<same worker token as API>'
+export ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-v4-flash
+uv run python -m atoms_backend.worker
+```
 
-The app requires PostgreSQL and Redis to be reachable for lifespan/demo
-routes; `/api/health` itself is a liveness check.
+On macOS or a non-root host the worker cannot drop per-session uids/chown; it
+uses the documented **non-root dev fallback** (current user, 0700 dirs, minimal
+child env) and logs no false claim of OS isolation. Every Harness/agent/tool
+process is still a separate worker-side child with a scrubbed environ and
+workspace-local `DSH_HOME`; the Linux/ECS container is where per-session uid
+isolation is actually enforced and must be verified by Ops.
+
+## DeepSeek Harness integration
+
+`deepseek-harness-sdk==0.3.0rc2` is a new dependency (`uv.lock` updated). The
+adapter is implemented in `atoms_backend/worker/harness_child.py`:
+
+- **Launch**: `DeepSeekHarness(dsh_home=<workspace>/.dsh-home, cwd=<workspace>,
+  provider="deepseek-official", model=<ATOMS_BACKEND_DEEPSEEK_MODEL>,
+  base_url=<internal gateway>/internal/llm/v1, api_key=<worker gateway token>)`.
+  The `dsh` runtime subprocess inherits only the scrubbed minimal environment
+  (`PATH`, `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `LANG`, `LC_ALL`, `DSH_HOME`,
+  `DEEPSEEK_BASE_URL`, `DEEPSEEK_API_KEY=<worker token>`); the real DeepSeek
+  key never enters the worker process.
+- **Session identity/resume**: the Atoms session UUID is used as the Harness
+  session id. A per-session `.dsh-home/.atoms-session` marker selects
+  `resume_session(session_id, {"permission_mode": "workspace-write"})` on later
+  turns (repairing interrupted turns) with a fallback to `start_session` if the
+  durable session is missing. The SDK `sdk` profile's default permission preset
+  was observed to be `workspace-write`; resume pins it explicitly.
+- **Runtime lifecycle**: one child process (and one `dsh` runtime) per turn; it
+  exits after the turn, so idle runtimes are evicted immediately (`0` idle
+  processes; `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS` is reserved for a future
+  reusable-runtime design). At most 3 concurrent turns fit the 8 GiB host.
+- **Streaming mapping (SDK 0.3.0rc2, verified locally against a fake upstream)**:
+  the provider calls `POST <base>/messages` (Anthropic Messages API,
+  `x-api-key` header) rather than `/chat/completions`; the internal gateway
+  exposes both shapes and injects the real key. `Session.run()` is synchronous
+  and streams durable notifications through `on_notification`:
+  - `session.status` (`running`/`idle`), `session.event` with
+    `assistant/message` events. Streamed model text is committed inside
+    `event.data.stream` entries shaped
+    `{"type":"text-chunks","texts":[...]}` (and chunk entries). The child maps
+    each text in order to an `assistant_delta` frame.
+  - Final authoritative text/finish reason come from `RunResult.final_response`
+    and `RunResult.finish_reason` (`completed` → completed outcome; `aborted`/
+    `cancelled` → cancelled; `error` → classified from the last `turn/end`
+    error as `model_error` for HTTP/provider errors, `timeout` for timeouts, or
+    `agent_error`; `max-tokens`/missing turn end → `agent_error`).
+  - Tool calls, tool output, system messages, and intermediate reasoning are
+    never exposed. Because the Harness emits text chunks post-commit with the
+    assistant message, deltas are grouped/bursty rather than token-live; clients
+    must treat `assistant_message` as authoritative (contract-compliant).
+  - Cancellation closes the Harness runtime (bounded shutdown in the child);
+    durable session state is repaired on the next resume. It is not mid-token
+    cancellation.
+- **Prompt**: a stable prefix instructs the agent to work only in `app/` and
+  workspace-root `requirements.md`, keep a buildable Vite + React site with
+  relative asset paths (`base: './'`), never expose secrets or call the backend,
+  and use only the npm registry needed for builds.
+- **Live limitation**: no live DeepSeek API call was run locally (no real token
+  on this host). The real SDK child was exercised end-to-end through the live
+  backend API + live worker + internal gateway against a local fake
+  Anthropic-SSE upstream during development (streaming deltas, persisted
+  messages, real-key injection at the gateway, and no real-key leak in the
+  worker); the production DeepSeek call is pending the Ops server key and live
+  verification. All public REST/WS, queue, cancel, persistence, gateway,
+  env-scrubbing, and isolation logic is covered by automated tests with fakes.
+
+## Worker confinement and isolation
+
+- **Linux/ECS container (root supervisor)**: compose runs the worker as root
+  with `cap_drop: ALL` and only `SETUID`, `SETGID`, `CHOWN` (plus
+  `no-new-privileges`). On each turn the supervisor:
+  1. validates the session UUID and derives paths only from it;
+  2. allocates a unique per-session unprivileged uid (deterministic hash in
+     `200000–599999`, reusing the owner of an existing session workspace and
+     skipping owners already in use by other workspaces);
+  3. creates supervisor-only `staging/<id>/` (mode `0700`) and
+     `<workspace>/.dsh-home/{tmp,.cache}` (mode `0700`);
+  4. recursively chowns the workspace to that uid (symlinks not followed) on
+     the first turn and sets the workspace mode to `0700`; the workspaces root is
+     `0711` so sessions can traverse only their own 0700 directory;
+  5. spawns the Harness child as `user=uid, group=uid, extra_groups=[]` with the
+     minimal env and `cwd` = workspaces root; the child drops into
+     `workspaces/<id>/` after privilege drop (so the root supervisor without
+     `CAP_DAC_OVERRIDE` never needs to traverse session-owned directories).
+  - The supervisor runs as root with only those capabilities, so cancellation
+    is cooperative over the child stdin pipe (no `CAP_KILL`); the child closes
+    the Harness runtime with its bounded shutdown timeout. A timed-out child is
+    terminated when permitted (dev/non-root); in the capability-restricted root
+    container the supervisor still closes stdin and relies on the child's
+    bounded shutdown.
+  - Assumption for Ops: the API service writes session workspaces as the
+    container's root/volume owner so the restricted supervisor can traverse and
+    chown them on the first turn. If the API is run as a different non-root uid,
+    the supervisor cannot traverse the 0700 workspace without `CAP_DAC_OVERRIDE`
+    (by design); align container uids/ownership or document the exception in
+    `ops/`.
+- **Non-root dev fallback (macOS/local)**: no chown/uid drop; current user owns
+  workspace/staging/`0700` dirs; every agent process is still a separate child
+  with cwd workspace, per-session `.dsh-home`, and scrubbed minimal env.
+- **Worker mounts/network**: compose mounts only
+  `atoms-backend-16-workspaces` (at `/data/workspaces`) and
+  `atoms-backend-16-staging` (at `/data/staging`); no `.env`, repo checkout,
+  `published/`, or release dirs. It attaches to `worker-control` (API only) and
+  `egress` (outbound for model/npm; #17), never the `backend-data` network where
+  PostgreSQL and Redis live. Its environment has no DB/Redis credentials and no
+  real DeepSeek key (and no `env_file`).
+
+**Must be verified in the Linux/ECS container by Ops (cannot be verified on
+this macOS host)**: actual `euid == 0` uid drop per session, workspace
+ownership `uid:uid 0700`, unreadability of another session's workspace by a
+session uid, unreadability/unwritability of `staging/` by session uids, absence
+of `/opt/atoms-demo/.env` and `published/` inside the worker, absence of a
+network route to PostgreSQL/Redis, and that the real DeepSeek key never appears
+in worker env/logs. Local tests verify the configuration/mount assertions,
+path validation, env scrubbing, 0700 modes, staging/supervisor layout logic,
+and chown/privilege planning, but do not claim an OS-level check on macOS.
 
 ## Tests
 
-Tests use **real PostgreSQL 16 and Redis 7**; the fixtures create and drop the
-test database and talk to Redis. Nothing is silently skipped or mocked.
+Tests use **real PostgreSQL 16 and Redis 7** and never touch the development
+database. `pyproject.toml` sets `ATOMS_BACKEND_ENVIRONMENT=pytest` and
+`ATOMS_BACKEND_DB_BASE=atoms_backend_test`; the fixtures create/drop the test
+database and the WebSocket suite truncates it between tests. All tests point
+`ATOMS_BACKEND_DATA_DIR` at a per-test temp directory and never write
+`/opt/atoms-demo/data`.
 
 ```bash
 cd backend
-# 1. Start PostgreSQL 16 and Redis 7 on loopback (e.g. docker compose db redis,
-#    or natively on 127.0.0.1 with private data dirs/ports).
-# 2. Point the app at them (environment variables or local .env), then:
+# Start PostgreSQL 16 + Redis 7 on loopback (e.g. docker compose up -d --wait db redis,
+# or native services on 127.0.0.1), configure ATOMS_BACKEND_DB_*/REDIS_* env vars, then:
 uv run pytest -vv
 ```
 
-If you use `docker-compose.yml` for the auxiliary services on the host, run
-`docker compose up -d --wait db redis` and set
-`ATOMS_BACKEND_DB_HOST=127.0.0.1`, `ATOMS_BACKEND_DB_PORT=15432`,
-`ATOMS_BACKEND_DB_PASS=...`, `ATOMS_BACKEND_REDIS_HOST=127.0.0.1`,
-`ATOMS_BACKEND_REDIS_PORT=16379` before `uv run pytest`. Tests always target
-`atoms_backend_test` (created and dropped by the fixtures), so they do not
-collide with the development database or other worktrees.
+Coverage includes: session REST validation/error envelopes (400/404/405/413/500),
+title/updated_at rules, template workspace copy/publish.json/path safety, WS
+acceptance/role/outcome table, exact frame ordering and broadcast-once to
+multiple clients (sender included, other sessions excluded), completed
+non-empty/empty, cancelled running/queued, error codes, disconnect-continues,
+upgrade-time 404 handshake, global max-3 FIFO queue, internal gateway token gate
++ real-key injection with a fake upstream, worker env scrubbing, supervisor
+streaming/cancel/timeout/limits, and Harness notification/result mapping.
 
 ## Migrations
 
-Alembic is configured in `alembic.ini` and uses `settings.db_url`.
+Alembic is configured in `alembic.ini` and uses `settings.db_url`. Migration
+`9f3c2a7b1d4e` (down revision `2b7380507a71`) creates the `sessions` and
+`messages` tables plus the `session_status` and `message_role` enum types; the
+existing scaffold migrations and `GET /api/health` keep working.
 
 ```bash
 cd backend
-uv run alembic upgrade head      # apply migrations to ATOMS_BACKEND_DB_BASE
-uv run alembic current           # show current revision
+uv run alembic upgrade head      # apply migrations to ATOMS_BACKEND_DB_BASE (idempotent)
+uv run alembic current           # show current revision (expected: 9f3c2a7b1d4e (head))
 uv run alembic downgrade base    # revert all migrations
 uv run alembic revision --autogenerate -m "message"
 ```
 
-The target database must exist before running migrations (the compose `db`
-service creates `POSTGRES_DB`, or run `createdb` for a native server).
+The target database must exist before running migrations.
 
 ## Local Docker Compose
 
 `backend/docker-compose.yml` is a developer convenience for this worktree only
-and does not replace or modify `ops/compose.yaml`.
+and does not replace or modify `ops/compose.yaml`. Docker was unavailable on
+the development host for issue #16, so the image build and compose stack below
+are **statically reviewed only** and must be validated by Ops (#19) on Linux
+x64.
 
 ```bash
 cd backend
@@ -179,20 +378,45 @@ docker compose up --build
 # api        -> http://127.0.0.1:18084 (published loopback only)
 # db         -> postgres:16 on 127.0.0.1:15432 (loopback only)
 # redis      -> redis:7 on 127.0.0.1:16379 (loopback only)
+# worker     -> internal only (no published port); /internal/worker on port 8001
 # migrator   -> runs alembic upgrade head once before api starts
 docker compose down
 ```
 
-- Compose project name: `atoms-backend-4`; volume: `atoms-backend-4-db-data`.
+- Compose project name: `atoms-backend-16`; volume names:
+  `atoms-backend-16-db-data`, `atoms-backend-16-workspaces`,
+  `atoms-backend-16-staging`, `atoms-backend-16-published`.
 - Host ports default to non-standard values (`18084`/`15432`/`16379`) and are
   overridable with `ATOMS_BACKEND_API_HOST_PORT`,
-  `ATOMS_BACKEND_DB_HOST_PORT`, and `ATOMS_BACKEND_REDIS_HOST_PORT` to avoid
-  colliding with parallel worktrees.
-- All published ports use `127.0.0.1`; PostgreSQL and Redis are never exposed
-  on a non-loopback address.
-- `ATOMS_BACKEND_HOST: 0.0.0.0` in the API service is only the in-container
-  bind address; the host mapping remains loopback-only.
-- Tests use `atoms_backend_test`, separate from the compose development DB.
+  `ATOMS_BACKEND_DB_HOST_PORT`, and `ATOMS_BACKEND_REDIS_HOST_PORT`; every
+  published port binds `127.0.0.1` only.
+- Networks: `backend-data` (internal; API/db/redis/migrator),
+  `worker-control` (internal; API/worker), `egress` (API/worker outbound only;
+  no database/redis services attach to it). The worker is not attached to
+  `backend-data`, so it has no route to PostgreSQL or Redis.
+- The API mounts `../templates/site-starter` read-only at
+  `/app/templates/site-starter` and sets `ATOMS_BACKEND_TEMPLATE_DIR`
+  accordingly; the worker does not mount the template or the repo.
+- The worker mounts only `workspaces` and `staging`; it has no `env_file`,
+  receives only internal/gateway tokens + model settings, and runs with
+  `cap_drop: [ALL]`, `cap_add: [SETUID, SETGID, CHOWN]`,
+  `security_opt: [no-new-privileges:true]`.
+- `ATOMS_BACKEND_HOST: 0.0.0.0` / worker `0.0.0.0` are in-container bind
+  addresses only; published ports remain loopback-only.
+- Tests still target `atoms_backend_test` (created/dropped by fixtures), not the
+  compose development database.
+
+### Dockerfile notes
+
+`backend/Dockerfile` starts from `python:3.12-slim-trixie` with `uv`, copies
+Node.js 26 + pnpm 12 from `node:26-trixie-slim` (`npm install -g pnpm@12.29.0`)
+for the worker's Harness/build toolchain, and installs Python dependencies from
+`uv.lock` including `deepseek-harness-sdk==0.3.0rc2` (the lock includes the
+`manylinux_2_28_x86_64` runtime-bin wheel). The build context is `backend/`;
+the site starter template is mounted by compose (or handled by the Ops #19
+container layout) rather than baked into the image. The image build has not
+been run locally (no Docker); Ops #19 must verify the Linux x64 build, runtime
+user/capabilities, template path, and worker confinement.
 
 ## Quality checks
 
@@ -205,3 +429,13 @@ uv run pytest
 ```
 
 `pre-commit` is configured in `.pre-commit-config.yaml` and runs Ruff and mypy.
+
+## Template origin
+
+- Upstream: <https://github.com/s3rius/FastAPI-template>
+- Reference: tag `6.1.2` + 2 commits at `f7ed808` (generator tooling, not vendored)
+- License: MIT, preserved in [`LICENSE`](./LICENSE) (Copyright (c) 2022 Pavel Kirilin)
+- Generated in a temporary directory, then copied into `backend/` without the
+  generator's nested `.git`, `.venv`, caches, or `.env`. Disabled template
+  options: GraphQL, RabbitMQ, Kafka, NATS, taskiq, fastapi-users/auth, Prometheus,
+  Sentry, OTLP, Traefik labels, loguru, gunicorn, self-hosted Swagger UI, CI.
