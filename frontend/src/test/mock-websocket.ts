@@ -42,6 +42,10 @@ export class MockWebSocket {
     this.onmessage?.(new MessageEvent('message', { data }));
   }
 
+  emitMany(frames: unknown[]) {
+    for (const frame of frames) this.emit(frame);
+  }
+
   serverClose() {
     this.readyState = MockWebSocket.CLOSED;
     this.onclose?.(new CloseEvent('close', { code: 1006 }));

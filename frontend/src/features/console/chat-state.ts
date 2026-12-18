@@ -1,15 +1,73 @@
 import { messageForErrorCode, messageForWsError } from './errors';
 import { isOlderSessionSnapshot } from './sessions-state';
-import type { Message, ServerFrame, Session, SessionStatus } from './types';
+import type {
+  Message,
+  ServerFrame,
+  Session,
+  SessionStatus,
+  TurnFinishReason,
+} from './types';
 
 export type ConnectionState =
   'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+
+export type ThinkingActivityStatus = 'streaming' | 'ended';
+
+export interface ThinkingActivityItem {
+  kind: 'thinking';
+  id: string;
+  step: number;
+  text: string;
+  status: ThinkingActivityStatus;
+  manualExpanded: boolean | null;
+}
+
+export type ToolActivityStatus = 'running' | 'completed' | 'error';
+
+export interface ToolActivityItem {
+  kind: 'tool';
+  id: string;
+  callId: string;
+  step: number;
+  name: string;
+  arguments: string;
+  status: ToolActivityStatus;
+  isError: boolean;
+  summary: string;
+  manualExpanded: boolean | null;
+}
+
+export type ActivityItem = ThinkingActivityItem | ToolActivityItem;
+
+export type ActivityPanelOverride = 'expanded' | 'collapsed' | null;
+
+export interface TurnActivity {
+  turnId: string;
+  items: ActivityItem[];
+  panelOverride: ActivityPanelOverride;
+  finished: boolean;
+  finishReason: TurnFinishReason | null;
+}
+
+export function isActivityPanelExpanded(activity: TurnActivity): boolean {
+  if (activity.panelOverride === 'expanded') return true;
+  if (activity.panelOverride === 'collapsed') return false;
+  return !activity.finished;
+}
+
+export function isActivityItemExpanded(item: ActivityItem): boolean {
+  if (item.manualExpanded !== null) return item.manualExpanded;
+  return item.kind === 'thinking'
+    ? item.status === 'streaming'
+    : item.status === 'running';
+}
 
 export interface ChatState {
   session: Session | null;
   messages: Message[];
   activeTurnId: string | null;
   streamingByTurn: Record<string, string>;
+  activity: TurnActivity | null;
   finishedTurnIds: string[];
   connection: ConnectionState;
   loading: boolean;
@@ -39,7 +97,9 @@ export type ChatAction =
   | { type: 'publish_succeeded'; session: Session }
   | { type: 'publish_settled' }
   | { type: 'publish_failed'; message: string }
-  | { type: 'fatal_error'; message: string };
+  | { type: 'fatal_error'; message: string }
+  | { type: 'toggle_activity_panel' }
+  | { type: 'toggle_activity_item'; itemId: string };
 
 const MAX_FINISHED_TURNS = 20;
 
@@ -49,6 +109,7 @@ export function createInitialChatState(): ChatState {
     messages: [],
     activeTurnId: null,
     streamingByTurn: {},
+    activity: null,
     finishedTurnIds: [],
     connection: 'idle',
     loading: true,
@@ -165,15 +226,249 @@ function applyStatusFrame(
   };
 }
 
+function createActivity(turnId: string): TurnActivity {
+  return {
+    turnId,
+    items: [],
+    panelOverride: null,
+    finished: false,
+    finishReason: null,
+  };
+}
+
+function thinkingItemId(step: number): string {
+  return `thinking:${step}`;
+}
+
+function toolItemId(callId: string): string {
+  return `tool:${callId}`;
+}
+
+function endStreamingThinking(activity: TurnActivity): TurnActivity {
+  const hasStreaming = activity.items.some(
+    (item) => item.kind === 'thinking' && item.status === 'streaming',
+  );
+  if (!hasStreaming) return activity;
+  return {
+    ...activity,
+    items: activity.items.map((item) =>
+      item.kind === 'thinking' && item.status === 'streaming'
+        ? { ...item, status: 'ended' }
+        : item,
+    ),
+  };
+}
+
+function ensureActivityTurn(
+  state: ChatState,
+  turnId: string,
+): { state: ChatState; activity: TurnActivity } | null {
+  if (state.finishedTurnIds.includes(turnId)) return null;
+  if (state.activity?.turnId === turnId && state.activity.finished) return null;
+
+  let activeTurnId = state.activeTurnId;
+  if (activeTurnId !== null) {
+    if (activeTurnId !== turnId) return null;
+  } else {
+    const status = state.session?.status;
+    if (status !== 'generating' && status !== 'queued') return null;
+    activeTurnId = turnId;
+  }
+
+  const existing = state.activity;
+  const activity =
+    existing !== null && existing.turnId === turnId
+      ? existing
+      : createActivity(turnId);
+  return {
+    state: {
+      ...state,
+      activeTurnId,
+      activity,
+    },
+    activity,
+  };
+}
+
+function applyThinkingDeltaFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'thinking_delta' }>,
+): ChatState {
+  const ensured = ensureActivityTurn(state, frame.turn_id);
+  if (!ensured) return state;
+  const activity = ensured.activity;
+  const index = activity.items.findIndex(
+    (item) => item.kind === 'thinking' && item.step === frame.step,
+  );
+  let items: ActivityItem[];
+  if (index === -1) {
+    items = [
+      ...activity.items.map((item) =>
+        item.kind === 'thinking' && item.status === 'streaming'
+          ? { ...item, status: 'ended' as const }
+          : item,
+      ),
+      {
+        kind: 'thinking',
+        id: thinkingItemId(frame.step),
+        step: frame.step,
+        text: frame.text,
+        status: 'streaming',
+        manualExpanded: null,
+      },
+    ];
+  } else {
+    items = activity.items.map((item, itemIndex) => {
+      if (itemIndex === index && item.kind === 'thinking') {
+        return {
+          ...item,
+          text: item.text + frame.text,
+          status: 'streaming' as const,
+        };
+      }
+      if (item.kind === 'thinking' && item.status === 'streaming') {
+        return { ...item, status: 'ended' as const };
+      }
+      return item;
+    });
+  }
+  return {
+    ...ensured.state,
+    activity: { ...activity, items },
+  };
+}
+
+function applyThinkingEndFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'thinking_end' }>,
+): ChatState {
+  const ensured = ensureActivityTurn(state, frame.turn_id);
+  if (!ensured) return state;
+  const activity = ensured.activity;
+  const index = activity.items.findIndex(
+    (item) => item.kind === 'thinking' && item.step === frame.step,
+  );
+  const current = index === -1 ? undefined : activity.items[index];
+  if (current?.kind !== 'thinking' || current.status === 'ended') {
+    return ensured.state;
+  }
+  const items = activity.items.map((item, itemIndex) =>
+    itemIndex === index ? { ...current, status: 'ended' as const } : item,
+  );
+  return {
+    ...ensured.state,
+    activity: { ...activity, items },
+  };
+}
+
+function applyToolCallFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'tool_call' }>,
+): ChatState {
+  const ensured = ensureActivityTurn(state, frame.turn_id);
+  if (!ensured) return state;
+  const activity = endStreamingThinking(ensured.activity);
+  const index = activity.items.findIndex(
+    (item) => item.kind === 'tool' && item.callId === frame.call_id,
+  );
+  let items: ActivityItem[];
+  if (index === -1) {
+    items = [
+      ...activity.items,
+      {
+        kind: 'tool',
+        id: toolItemId(frame.call_id),
+        callId: frame.call_id,
+        step: frame.step,
+        name: frame.name,
+        arguments: frame.arguments,
+        status: 'running',
+        isError: false,
+        summary: '',
+        manualExpanded: null,
+      },
+    ];
+  } else {
+    items = activity.items.map((item, itemIndex) =>
+      itemIndex === index && item.kind === 'tool'
+        ? {
+            ...item,
+            step: frame.step,
+            name: frame.name,
+            arguments: frame.arguments,
+          }
+        : item,
+    );
+  }
+  return {
+    ...ensured.state,
+    activity: { ...activity, items },
+  };
+}
+
+function applyToolResultFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'tool_result' }>,
+): ChatState {
+  const ensured = ensureActivityTurn(state, frame.turn_id);
+  if (!ensured) return state;
+  const activity = endStreamingThinking(ensured.activity);
+  const index = activity.items.findIndex(
+    (item) => item.kind === 'tool' && item.callId === frame.call_id,
+  );
+  const status: ToolActivityStatus = frame.is_error ? 'error' : 'completed';
+  let items: ActivityItem[];
+  if (index === -1) {
+    items = [
+      ...activity.items,
+      {
+        kind: 'tool',
+        id: toolItemId(frame.call_id),
+        callId: frame.call_id,
+        step: frame.step,
+        name: frame.name.trim() === '' ? 'unknown' : frame.name,
+        arguments: '',
+        status,
+        isError: frame.is_error,
+        summary: frame.summary,
+        manualExpanded: null,
+      },
+    ];
+  } else {
+    items = activity.items.map((item, itemIndex) =>
+      itemIndex === index && item.kind === 'tool'
+        ? {
+            ...item,
+            step: frame.step,
+            name: frame.name.trim() === '' ? item.name : frame.name,
+            status,
+            isError: frame.is_error,
+            summary: frame.summary,
+          }
+        : item,
+    );
+  }
+  return {
+    ...ensured.state,
+    activity: { ...activity, items },
+  };
+}
+
 function applyUserMessageFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'user_message' }>,
 ): ChatState {
+  const existingActivity = state.activity;
+  const activity =
+    existingActivity !== null && existingActivity.turnId === frame.turn_id
+      ? existingActivity
+      : null;
   return {
     ...state,
     messages: upsertMessage(state.messages, frame.message),
     activeTurnId: frame.turn_id,
     streamingByTurn: {},
+    activity,
     pendingSend: false,
     cancelRequested: false,
     actionError: null,
@@ -199,6 +494,11 @@ function applyDeltaFrame(
   }
 
   const previous = state.streamingByTurn[turnId] ?? '';
+  const currentActivity = state.activity;
+  const activity =
+    currentActivity !== null && currentActivity.turnId === turnId
+      ? endStreamingThinking(currentActivity)
+      : null;
   return {
     ...state,
     activeTurnId,
@@ -206,6 +506,7 @@ function applyDeltaFrame(
       ...state.streamingByTurn,
       [turnId]: previous + text,
     },
+    activity,
   };
 }
 
@@ -213,10 +514,15 @@ function applyAssistantMessageFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'assistant_message' }>,
 ): ChatState {
+  const currentActivity = state.activity;
   return {
     ...state,
     messages: upsertMessage(state.messages, frame.message),
     streamingByTurn: removeStreaming(state.streamingByTurn, frame.turn_id),
+    activity:
+      currentActivity !== null && currentActivity.turnId === frame.turn_id
+        ? endStreamingThinking(currentActivity)
+        : currentActivity,
   };
 }
 
@@ -233,11 +539,24 @@ function applyTurnFinishedFrame(
     frame.turn_id,
   ].slice(-MAX_FINISHED_TURNS);
 
+  const currentActivity = state.activity;
+  const activity =
+    currentActivity !== null &&
+    currentActivity.turnId === frame.turn_id &&
+    !currentActivity.finished
+      ? {
+          ...endStreamingThinking(currentActivity),
+          finished: true,
+          finishReason: frame.finish_reason,
+        }
+      : currentActivity;
+
   const base: ChatState = {
     ...state,
     finishedTurnIds,
     activeTurnId: null,
     streamingByTurn: removeStreaming(state.streamingByTurn, frame.turn_id),
+    activity,
     pendingSend: false,
     cancelRequested: false,
   };
@@ -302,6 +621,7 @@ function applyReadyFrame(
     actionError: null,
     activeTurnId: null,
     streamingByTurn: {},
+    activity: null,
     pendingSend: false,
     cancelRequested: false,
   };
@@ -322,6 +642,14 @@ export function applyServerFrame(
       return applyStatusFrame(state, frame.session_id, frame.status);
     case 'assistant_delta':
       return applyDeltaFrame(state, frame);
+    case 'thinking_delta':
+      return applyThinkingDeltaFrame(state, frame);
+    case 'thinking_end':
+      return applyThinkingEndFrame(state, frame);
+    case 'tool_call':
+      return applyToolCallFrame(state, frame);
+    case 'tool_result':
+      return applyToolResultFrame(state, frame);
     case 'assistant_message':
       return applyAssistantMessageFrame(state, frame);
     case 'turn_finished':
@@ -373,7 +701,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'server_frame':
       return applyServerFrame(state, action.frame);
     case 'connection_changed':
-      return { ...state, connection: action.connection };
+      return action.connection === 'reconnecting' ||
+        action.connection === 'disconnected'
+        ? { ...state, connection: action.connection, activity: null }
+        : { ...state, connection: action.connection };
     case 'message_sent':
       return {
         ...state,
@@ -434,9 +765,42 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         connection: 'disconnected',
         activeTurnId: null,
         streamingByTurn: {},
+        activity: null,
         pendingSend: false,
         cancelRequested: false,
       };
+    case 'toggle_activity_panel': {
+      const activity = state.activity;
+      if (!activity) return state;
+      const expanded = isActivityPanelExpanded(activity);
+      return {
+        ...state,
+        activity: {
+          ...activity,
+          panelOverride: expanded ? 'collapsed' : 'expanded',
+        },
+      };
+    }
+    case 'toggle_activity_item': {
+      const activity = state.activity;
+      if (!activity) return state;
+      const index = activity.items.findIndex(
+        (item) => item.id === action.itemId,
+      );
+      const current = index === -1 ? undefined : activity.items[index];
+      if (!current) return state;
+      const expanded = isActivityItemExpanded(current);
+      const updated = { ...current, manualExpanded: !expanded };
+      return {
+        ...state,
+        activity: {
+          ...activity,
+          items: activity.items.map((item, itemIndex) =>
+            itemIndex === index ? updated : item,
+          ),
+        },
+      };
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-import type { Message, Session } from '@/features/console/types';
+import type { Message, ServerFrame, Session } from '@/features/console/types';
 
 export const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 export const OTHER_SESSION_ID = '22222222-2222-4222-8222-222222222222';
@@ -28,3 +28,47 @@ export function makeMessage(
 
 export const publishedUrl = (id = SESSION_ID) =>
   `https://atoms.treezh.com/p/${id}/`;
+
+export const makeThinkingDelta = (
+  overrides: Partial<Extract<ServerFrame, { type: 'thinking_delta' }>> = {},
+): Extract<ServerFrame, { type: 'thinking_delta' }> => ({
+  type: 'thinking_delta',
+  turn_id: 't1',
+  step: 1,
+  text: '',
+  ...overrides,
+});
+
+export const makeThinkingEnd = (
+  overrides: Partial<Extract<ServerFrame, { type: 'thinking_end' }>> = {},
+): Extract<ServerFrame, { type: 'thinking_end' }> => ({
+  type: 'thinking_end',
+  turn_id: 't1',
+  step: 1,
+  ...overrides,
+});
+
+export const makeToolCall = (
+  overrides: Partial<Extract<ServerFrame, { type: 'tool_call' }>> = {},
+): Extract<ServerFrame, { type: 'tool_call' }> => ({
+  type: 'tool_call',
+  turn_id: 't1',
+  step: 1,
+  call_id: 'call-1',
+  name: 'read_file',
+  arguments: '{"path":"src/App.tsx"}',
+  ...overrides,
+});
+
+export const makeToolResult = (
+  overrides: Partial<Extract<ServerFrame, { type: 'tool_result' }>> = {},
+): Extract<ServerFrame, { type: 'tool_result' }> => ({
+  type: 'tool_result',
+  turn_id: 't1',
+  step: 1,
+  call_id: 'call-1',
+  name: 'read_file',
+  is_error: false,
+  summary: 'Read src/App.tsx',
+  ...overrides,
+});
