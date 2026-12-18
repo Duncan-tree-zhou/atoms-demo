@@ -21,6 +21,8 @@ Refs #<ID>
 
 ## Verification Evidence
 
+> There is no CI pipeline. Quote the exact local commands you ran and their results.
+
 - Frontend:
   - Commands and results:
   - Browser flows checked:
@@ -41,7 +43,7 @@ Refs #<ID>
 
 ## Merge Checklist
 
-- [ ] CI is green
+- [ ] Local verification commands and results are quoted in this PR (no CI pipeline; checks run locally)
 - [ ] Independent reviewer approved; zero unresolved `P0`/`P1`
 - [ ] No secrets, credentials, or local runtime files
 - [ ] Scope matches the linked issue

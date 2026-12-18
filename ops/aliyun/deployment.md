@@ -34,7 +34,7 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Access details: [Access 
 
 Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the server-side `.env`.
 
-1. **Verify the SHA.** Locally fetch `origin`, resolve the approved `main` commit, and confirm it is merged and reviewed. Reject an unmerged branch, a dirty tree, or a commit not passed through the review/CI gates. Record the SHA.
+1. **Verify the SHA.** Locally fetch `origin`, resolve the approved `main` commit, and confirm it is merged and reviewed. Reject an unmerged branch, a dirty tree, or a commit not passed through the review/local-verification gates. Record the SHA.
 2. **Claim the deploy slot.** Post the intended SHA in Orca and on the relevant issue. Only one deployment may run at a time. If another is active, wait.
 3. **Transfer an immutable archive.**
 
