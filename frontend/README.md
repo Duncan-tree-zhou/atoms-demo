@@ -1,7 +1,7 @@
 # atoms-demo frontend
 
-React console for `atoms-demo`, an Atoms-style AI app builder. The console lets a signed-in
-user create a session, chat with the Atoms agent while it builds a Vite + React site,
+React console for `atoms-demo`, the Aether AI app builder. The console lets a signed-in
+user create a session, chat with the Aether agent while it builds a Vite + React site,
 watch live status and streaming output, and manually publish the site to a public URL.
 It is gated by a simple single-file-account login (`/login`) backed by the same-origin
 HttpOnly `atoms_session` cookie from the `/api` contract; the console never stores
@@ -13,7 +13,7 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 
 ## What the console does
 
-- **Login and auth gate** — `/login` is a public route with a centered Atoms-branded
+- **Login and auth gate** — `/login` is a public route with a centered Aether-branded
   card, labeled **Username** (`autocomplete="username"`, `autoCapitalize="none"`,
   spellcheck off) and **Password** (`type="password"`,
   `autocomplete="current-password"`) inputs, and a **Sign in** submit button. Enter
@@ -208,7 +208,7 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   in the main area (desktop keeps them in the sidebar). Includes
   an empty-console welcome screen, an empty-session welcome inside chat, loading
   skeletons, accessible labels/buttons, `aria-live` status/errors, visible focus states,
-  Enter-to-send / Shift+Enter newline composer, and Atoms branding. No external network
+  Enter-to-send / Shift+Enter newline composer, and Aether branding. No external network
   assets/fonts, analytics, or secrets are used.
 
 ## Tech stack
@@ -232,7 +232,7 @@ has been adapted to the atoms-demo console:
 - Removed the template Redux store/settings persistence and Sentry wiring; the console
   uses the contract REST endpoints, WebSocket, local state/reducer hooks, and no
   third-party telemetry. Reusable Tailwind/shadcn base primitives remain in `src/UI`.
-- Replaced the Vite template favicon with Atoms branding.
+- Replaced the Vite template favicon with Aether branding.
 - Added the console implementation, MSW session handlers, fake WebSocket harness, unit +
   browser tests, and updated env/README docs.
 
@@ -399,7 +399,7 @@ browser still talks to the same-origin `/api` base without CORS.
 src/
 ├── main.tsx                 → entry point (AuthProvider, router, styles, preload error handling)
 ├── AppProvider.tsx          → router provider
-├── assets/images/logo.svg   → Atoms favicon
+├── assets/images/logo.svg   → Aether favicon
 ├── features/auth/
 │   ├── AuthProvider.tsx     → boot `/me` auth state, unauthorized handler, sign-in/out transitions
 │   ├── auth-api.ts          → same-origin `/auth/me`, `/auth/login`, `/auth/logout` client + error mapping

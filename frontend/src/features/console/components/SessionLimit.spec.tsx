@@ -237,7 +237,7 @@ describe('Session limit UI', () => {
     expect(status).toHaveAttribute('aria-live', 'polite');
     expect(postCalls).toBe(0);
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(within(sidebar).getByText('Sessions 3/3')).toBeInTheDocument();
 
@@ -624,7 +624,7 @@ describe('Session limit UI', () => {
     await waitFor(() => expect(listCalls).toBe(2));
     expect(postCalls).toBe(1);
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(within(sidebar).getByText('Sessions 9/10')).toBeInTheDocument();
     const newButton = within(sidebar).getByRole('button', {
@@ -654,7 +654,7 @@ describe('Session limit UI', () => {
     const user = userEvent.setup();
     renderRoutes(createRoutes, { route: '/' });
     expect(
-      await screen.findByRole('heading', { name: 'Build a site with Atoms' }),
+      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
 
     const welcomeCta = screen.getByRole('button', {

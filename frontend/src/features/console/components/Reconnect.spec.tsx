@@ -169,7 +169,7 @@ describe('Reconnect and race safety', () => {
 
     const first = await openSession(user, generatingSession);
     expect(
-      await screen.findByText('Generating — Atoms is building your site.'),
+      await screen.findByText('Generating — Aether is building your site.'),
     ).toBeInTheDocument();
 
     await closeSocketFromServer(first);
@@ -223,7 +223,7 @@ describe('Reconnect and race safety', () => {
       screen.getByText('Ready for your next message.'),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText('Generating — Atoms is building your site.'),
+      screen.queryByText('Generating — Aether is building your site.'),
     ).not.toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();
     expect(
@@ -348,7 +348,7 @@ describe('Reconnect and race safety', () => {
     await closeSocketFromServer(first);
 
     expect(
-      await screen.findByRole('heading', { name: 'Build a site with Atoms' }),
+      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Start a new session' }),

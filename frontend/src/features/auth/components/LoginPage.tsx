@@ -62,15 +62,15 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
 
   return (
     <main className="flex min-h-dvh w-full min-w-0 items-center justify-center bg-muted/30 px-4 py-8">
-      <title>Sign in | Atoms</title>
+      <title>Sign in | Aether</title>
       <Card className="w-full max-w-sm gap-5 p-6 sm:p-8">
         <div className="flex flex-col items-center gap-2 text-center">
           <AtomsWordmark markClassName="size-8" />
           <h1 className="text-xl font-semibold tracking-tight">
-            Sign in to Atoms
+            Sign in to Aether
           </h1>
           <p className="text-sm text-muted-foreground">
-            Use your Atoms account to open the console.
+            Use your Aether account to open the console.
           </p>
         </div>
 

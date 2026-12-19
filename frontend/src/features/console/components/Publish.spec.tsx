@@ -525,7 +525,7 @@ describe('Manual publish flow', () => {
 
     await user.click(within(chat).getByRole('button', { name: 'Publish' }));
     expect(
-      await screen.findByText(/could not reach the atoms server/i),
+      await screen.findByText(/could not reach the aether server/i),
     ).toBeInTheDocument();
     expect(screen.getByText('I built a coffee shop page.')).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();

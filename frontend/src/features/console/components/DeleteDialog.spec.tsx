@@ -361,7 +361,7 @@ describe('Session deletion flow', () => {
       screen.queryByRole('button', { name: /^Published shop/ }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(MockWebSocket.instances).toHaveLength(1);
     expect(socket.closedByClient).toBe(true);
@@ -589,7 +589,7 @@ describe('Session deletion flow', () => {
       screen.queryByRole('button', { name: /^Gone app/ }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
   });
 
@@ -1730,7 +1730,7 @@ describe('Session deletion flow', () => {
       ).not.toBeInTheDocument(),
     );
     const heading = await screen.findByRole('heading', {
-      name: 'Build a site with Atoms',
+      name: 'Build a site with Aether',
     });
     await waitFor(() => expect(heading).toHaveFocus());
   });
@@ -1786,7 +1786,7 @@ describe('Session deletion flow', () => {
       screen.queryByRole('button', { name: /^Already gone app/ }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
   });
 
@@ -1985,7 +1985,7 @@ describe('Session deletion flow', () => {
       ).not.toBeInTheDocument(),
     );
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
   });
 
@@ -2019,7 +2019,7 @@ describe('Session deletion flow', () => {
       screen.queryByRole('button', { name: /^Deleted elsewhere app/ }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(socket.closedByClient).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 120));

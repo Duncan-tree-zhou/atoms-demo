@@ -127,7 +127,7 @@ test('matches nested paths under /p/<uuid>/ but rejects non-exact paths', async 
   ]) {
     assert.throws(
       () => resolveSessionId(bad, ''),
-      /Could not determine the Atoms session id/,
+      /Could not determine the Aether session id/,
     )
   }
   setPathname(`/p/${SESSION_ID}`)
@@ -168,7 +168,7 @@ test('throws a clear error when no session id is available', async (t) => {
     (error) =>
       error instanceof Error &&
       error.code === 'session_id_unavailable' &&
-      /Could not determine the Atoms session id/.test(error.message),
+      /Could not determine the Aether session id/.test(error.message),
   )
   assert.equal(calls.length, 0)
 })

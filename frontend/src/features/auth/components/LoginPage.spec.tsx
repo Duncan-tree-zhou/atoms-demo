@@ -28,9 +28,11 @@ describe('Login page', () => {
     renderRoutes(createRoutes, { route: '/login', auth: 'unauthenticated' });
 
     expect(
-      screen.getByRole('heading', { name: 'Sign in to Atoms' }),
+      screen.getByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
-    expect(screen.getByText('Atoms', { selector: 'span' })).toBeInTheDocument();
+    expect(
+      screen.getByText('Aether', { selector: 'span' }),
+    ).toBeInTheDocument();
 
     const username = screen.getByLabelText('Username');
     expect(username).toBeVisible();
@@ -54,7 +56,7 @@ describe('Login page', () => {
       screen.queryByRole('complementary', { name: 'Session sidebar' }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.queryByRole('heading', { name: 'Build a site with Aether' }),
     ).not.toBeInTheDocument();
   });
 
@@ -351,7 +353,7 @@ describe('Login page', () => {
     });
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
     expect(
-      screen.queryByRole('heading', { name: 'Sign in to Atoms' }),
+      screen.queryByRole('heading', { name: 'Sign in to Aether' }),
     ).not.toBeInTheDocument();
     await waitFor(() => expect(root.router.state.location.pathname).toBe('/'));
     expect(root.router.state.historyAction).toBe('REPLACE');
@@ -427,7 +429,7 @@ describe('Login page', () => {
     );
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
     expect(
-      screen.queryByRole('heading', { name: 'Sign in to Atoms' }),
+      screen.queryByRole('heading', { name: 'Sign in to Aether' }),
     ).not.toBeInTheDocument();
     await waitFor(() => expect(releaseMe).toBeDefined());
     await act(async () => {
@@ -450,7 +452,7 @@ describe('Login page', () => {
       'Checking your session…',
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(screen.getByLabelText('Username')).toBeVisible();
     expect(unauthenticated.router.state.location.pathname).toBe('/login');
