@@ -255,6 +255,12 @@ The internal API is intentionally not part of the public frontend contract.
     `.gitignore`, excluding `node_modules/`, `dist/`, `.git/`.
 - `.dsh-home/` is created in the workspace when the first execution turn starts
   (planning turns use a disposable Harness home outside the workspace).
+  `.dsh-home` itself must be a real directory (a pre-existing symlink or other
+  non-directory entry is rejected safely without following or modifying its
+  target); pre-existing non-directory `.dsh-home/tmp` or `.cache` entries
+  (symlinks, dangling links, regular files, FIFO/special entries) are replaced
+  by unlinking only the entry itself and creating a real `0700` directory,
+  never following a symlink target or modifying an outside directory.
 - Workspace/staging/published paths are derived **only** from a validated
   canonical UUID (`parse_session_id`); client-supplied paths or traversal are
   rejected and symlink escapes are refused.
@@ -1821,7 +1827,17 @@ sanitization/bounds/freeze/cap rules as live frames.
      `200000–599999`, reusing the owner of an existing session workspace and
      skipping owners already in use by other workspaces);
   3. creates supervisor-only `staging/<id>/` (mode `0700`, chowned to the
-     supervisor) and `<workspace>/.dsh-home/{tmp,.cache}` (mode `0700`);
+     supervisor) and `<workspace>/.dsh-home/{tmp,.cache}` (mode `0700`) using
+     `lstat` guards: `.dsh-home` must be a real directory, and pre-existing
+     non-directory `tmp`/`.cache` entries (symlinks, dangling links, regular
+     files, FIFO/special entries) are unlinked as entries only and replaced by
+     real `0700` directories without following targets or touching outside
+     directories; the child's own workspace/planning-home prep applies the same
+     lstat-guarded replacement. On the root owner==supervisor branch failure
+     rollback removes setup-created replacement directories without recreating
+     replaced symlinks, restores pre-call workspace ownership/modes, and never
+     follows or modifies outside targets (replaced entries are logged only as
+     safe structured `event=harness_home_entry_replaced` without paths/secrets);
   4. recursively chowns the workspace to that uid (symlinks not followed) on
      the first turn and sets the workspace mode to `0700`; the workspaces root is
      chowned to the supervisor and `0711` so sessions can traverse only their own
@@ -2409,7 +2425,13 @@ transcript/subagent soft reset preserving workspace and next-turn success,
 under-bound resume, configured threshold override, and a real-SDK planning turn
 with both planning guard and context guard loaded),
 `tests/test_worker_isolation.py` (mode-000 workspace/`.dsh-home`
-`prepare_session_isolation` in dev fallback and both root branches), and
+`prepare_session_isolation` in dev fallback and both root branches, lstat-guarded
+`.dsh-home/tmp`/`.cache` replacement of outside/inside symlinks, dangling
+symlinks, file symlinks, regular files and FIFOs across root/dev branches,
+invalid symlinked/non-directory `.dsh-home` rejection, transactional root
+rollback/failure-injection setup/normalize/chown/rollback-safety with outside
+target modes/content/inodes unchanged and setup-created dirs removed, root
+owner==uid symlink safety, and child harness/planning-home prep replacement), and
 `tests/test_worker_service.py` (completed/error/cancel spill cleanup,
 active-turn spill retention, pre-turn/sweep cleanup, supervisor oversized-state
 soft reset with safe log, and safe child stderr soft-reset event forwarding

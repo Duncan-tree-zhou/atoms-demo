@@ -1,5 +1,6 @@
 """Tests for worker isolation helpers, env scrubbing, and Harness mapping."""
 
+import contextlib
 import logging
 import os
 import stat
@@ -68,6 +69,127 @@ def _make_service(tmp_path: Path) -> WorkspaceService:
         data_dir=tmp_path / "data",
         template_dir=DEFAULT_TEMPLATE_DIR,
     )
+
+
+def _path_state(
+    path: Path,
+) -> tuple[tuple[str, int, int, int, int, bytes], ...] | None:
+    """Capture mode/owner/inode/content for a path tree without following links."""
+    if not os.path.lexists(path):
+        return None
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        paths = [path, *sorted(path.rglob("*"))]
+    else:
+        paths = [path]
+    items: list[tuple[str, int, int, int, int, bytes]] = []
+    for item in paths:
+        relative = str(item.relative_to(path)) if item != path else "."
+        info = item.lstat()
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            payload = b"dir"
+        elif stat.S_ISLNK(info.st_mode):
+            payload = b"symlink:" + item.readlink().as_posix().encode("utf-8")
+        else:
+            payload = item.read_bytes()
+        items.append(
+            (
+                relative,
+                stat.S_IMODE(info.st_mode),
+                info.st_uid,
+                info.st_gid,
+                info.st_ino,
+                payload,
+            ),
+        )
+    return tuple(items)
+
+
+def _make_tree_removable(root: Path) -> None:
+    """Restore owner permissions so pytest can clean up damaged test trees."""
+
+    def _visit(path: Path) -> None:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            return
+        if stat.S_ISDIR(info.st_mode):
+            with contextlib.suppress(OSError):
+                path.chmod(0o700)
+            try:
+                with os.scandir(path) as entries:
+                    children = [Path(entry.path) for entry in entries]
+            except OSError:
+                return
+            for child in children:
+                _visit(child)
+        elif stat.S_ISREG(info.st_mode):
+            with contextlib.suppress(OSError):
+                path.chmod(0o600)
+
+    _visit(root)
+
+
+def _seed_non_dir_dsh_entry(
+    tmp_path: Path,
+    workspace: Path,
+    name: str,
+    kind: str,
+) -> list[Path]:
+    """Create an abnormal .dsh-home tmp/.cache entry and return target paths."""
+    entry = workspace / ".dsh-home" / name
+    tag = name.replace(".", "")
+    if kind in {"outside_dir", "inside_dir"}:
+        base = tmp_path if kind == "outside_dir" else workspace
+        target = base / f"{'outside' if kind == 'outside_dir' else 'inside'}-{tag}"
+        target.mkdir(mode=0o750)
+        sentinel = target / "sentinel.txt"
+        sentinel.write_text(f"{tag}-{kind}-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+        entry.symlink_to(target, target_is_directory=True)
+        return [target]
+    if kind == "dangling":
+        target = tmp_path / f"missing-{tag}"
+        entry.symlink_to(target, target_is_directory=True)
+        return [target]
+    if kind == "file_link":
+        target = tmp_path / f"outside-{tag}.txt"
+        target.write_text(f"{tag}-outside-file", encoding="utf-8")
+        target.chmod(0o640)
+        entry.symlink_to(target)
+        return [target]
+    if kind == "regular_file":
+        entry.write_text(f"{tag}-regular-file", encoding="utf-8")
+        entry.chmod(0o640)
+        return []
+    if kind == "fifo":
+        os.mkfifo(entry)
+        return []
+    raise AssertionError(f"unknown entry kind: {kind}")
+
+
+def _track_fs_calls(
+    monkeypatch: MonkeyPatch,
+) -> tuple[list[str], list[str]]:
+    """Record chmod/unlink paths while delegating to the real calls."""
+    chmod_calls: list[str] = []
+    unlink_calls: list[str] = []
+    real_chmod = os.chmod
+    real_unlink = os.unlink
+
+    def tracking_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        chmod_calls.append(str(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        unlink_calls.append(str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
+    monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
+    return chmod_calls, unlink_calls
 
 
 def test_build_harness_env_is_minimal_and_scrubs_secrets(
@@ -1709,6 +1831,812 @@ def test_prepare_session_isolation_root_supervisor_preserves_app_symlink_targets
         assert matching[-1][2] == context.gid
         assert matching[-1][3] is False
     assert calls[-1] == (str(workspace), context.uid, context.gid, False)
+
+
+@pytest.mark.parametrize("branch", ["root", "dev"])
+@pytest.mark.parametrize(
+    "entry_kind",
+    [
+        "outside_dir",
+        "inside_dir",
+        "dangling",
+        "file_link",
+        "regular_file",
+        "fifo",
+    ],
+)
+def test_prepare_session_isolation_replaces_non_directory_dsh_entries(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    branch: str,
+    entry_kind: str,
+) -> None:
+    """Non-directory tmp/.cache entries are replaced without following links."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o750)
+    targets: list[Path] = []
+    for name in ("tmp", ".cache"):
+        targets.extend(
+            _seed_non_dir_dsh_entry(tmp_path, workspace, name, entry_kind),
+        )
+    before = {str(path): _path_state(path) for path in targets}
+    chmod_calls, unlink_calls = _track_fs_calls(monkeypatch)
+    calls: list[tuple[str, int, int, bool]] = []
+    if branch == "root":
+        monkeypatch.setattr(
+            isolation_module,
+            "is_privileged_supervisor",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            isolation_module.os,
+            "chown",
+            _permission_aware_chown(calls, supervisor_uid=os.geteuid()),
+        )
+    else:
+        monkeypatch.setattr(
+            isolation_module,
+            "is_privileged_supervisor",
+            lambda: False,
+        )
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+
+    context = prepare_session_isolation(
+        service,
+        str(session_id),
+        ensure_app_writable=True,
+    )
+
+    assert context.mode == (
+        ISOLATION_MODE_ROOT_UID if branch == "root" else ISOLATION_MODE_DEV_FALLBACK
+    )
+    assert file_mode(dsh_home) == 0o700
+    assert file_mode(workspace) == 0o700
+    for name in ("tmp", ".cache"):
+        child = dsh_home / name
+        assert child.is_dir() and not child.is_symlink()
+        assert file_mode(child) == 0o700
+    for path_text, state in before.items():
+        assert _path_state(Path(path_text)) == state, path_text
+    outside_targets = [
+        path for path in targets if path != workspace and workspace not in path.parents
+    ]
+    blocked = {str(path) for path in outside_targets}
+    assert blocked.isdisjoint(chmod_calls)
+    assert blocked.isdisjoint(unlink_calls)
+    assert caplog.text.count("event=harness_home_entry_replaced") == 2
+    assert blocked.isdisjoint(record.getMessage() for record in caplog.records)
+    if branch == "root":
+        assert context.uid is not None and context.gid is not None
+        assert blocked.isdisjoint(call[0] for call in calls)
+        for name in ("tmp", ".cache"):
+            child = dsh_home / name
+            matching = [call for call in calls if call[0] == str(child)]
+            assert matching[-1] == (str(child), context.uid, context.gid, False)
+        assert calls[-1] == (str(workspace), context.uid, context.gid, False)
+        assert all(call[3] is False for call in calls)
+    else:
+        assert context.uid is None
+
+
+@pytest.mark.parametrize("branch", ["root", "dev"])
+@pytest.mark.parametrize(
+    "dsh_kind",
+    ["outside_dir", "inside_dir", "dangling", "regular_file"],
+)
+def test_prepare_session_isolation_rejects_invalid_dsh_home_without_follow(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    branch: str,
+    dsh_kind: str,
+) -> None:
+    """Symlinked/non-directory .dsh-home is rejected without touching targets."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    if dsh_kind in {"outside_dir", "inside_dir"}:
+        base = tmp_path if dsh_kind == "outside_dir" else workspace
+        target = base / f"{dsh_kind}-home"
+        target.mkdir(mode=0o750)
+        sentinel = target / "sentinel.txt"
+        sentinel.write_text(f"{dsh_kind}-home-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+        dsh_home.symlink_to(target, target_is_directory=True)
+        targets = [target]
+    elif dsh_kind == "dangling":
+        target = tmp_path / "missing-home"
+        dsh_home.symlink_to(target, target_is_directory=True)
+        targets = [target]
+    else:
+        dsh_home.write_text("not-a-directory", encoding="utf-8")
+        dsh_home.chmod(0o640)
+        targets = [dsh_home]
+    targets_before = {str(path): _path_state(path) for path in targets}
+    dsh_before = _path_state(dsh_home)
+    workspace_before = _path_state(workspace)
+    chmod_calls, unlink_calls = _track_fs_calls(monkeypatch)
+    calls: list[tuple[str, int, int, bool]] = []
+    if branch == "root":
+        monkeypatch.setattr(
+            isolation_module,
+            "is_privileged_supervisor",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            isolation_module.os,
+            "chown",
+            _permission_aware_chown(calls, supervisor_uid=os.geteuid()),
+        )
+    else:
+        monkeypatch.setattr(
+            isolation_module,
+            "is_privileged_supervisor",
+            lambda: False,
+        )
+
+    with pytest.raises(WorkspaceError):
+        prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+
+    assert _path_state(dsh_home) == dsh_before
+    assert _path_state(workspace) == workspace_before
+    for path_text, state in targets_before.items():
+        assert _path_state(Path(path_text)) == state, path_text
+    outside_targets = [
+        path for path in targets if path != workspace and workspace not in path.parents
+    ]
+    blocked = {str(path) for path in outside_targets}
+    assert blocked.isdisjoint(chmod_calls)
+    assert blocked.isdisjoint(unlink_calls)
+    assert blocked.isdisjoint(call[0] for call in calls)
+    for name in ("tmp", ".cache"):
+        assert not os.path.lexists(dsh_home / name)
+
+
+@pytest.mark.parametrize("branch", ["root", "dev"])
+def test_prepare_session_isolation_normalizes_real_dsh_dirs_preserving_contents(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    branch: str,
+) -> None:
+    """Existing real tmp/.cache dirs are chmodded 0700 and keep their contents."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o750)
+    sentinels: list[Path] = []
+    for name in ("tmp", ".cache"):
+        directory = dsh_home / name
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "keep.txt"
+        sentinel.write_text(f"{name}-keep", encoding="utf-8")
+        sentinel.chmod(0o640)
+        sentinels.append(sentinel)
+    sentinel_before = {str(path): _path_state(path) for path in sentinels}
+    chmod_calls, unlink_calls = _track_fs_calls(monkeypatch)
+    calls: list[tuple[str, int, int, bool]] = []
+    if branch == "root":
+        monkeypatch.setattr(
+            isolation_module,
+            "is_privileged_supervisor",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            isolation_module.os,
+            "chown",
+            _permission_aware_chown(calls, supervisor_uid=os.geteuid()),
+        )
+    else:
+        monkeypatch.setattr(
+            isolation_module,
+            "is_privileged_supervisor",
+            lambda: False,
+        )
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+
+    context = prepare_session_isolation(
+        service,
+        str(session_id),
+        ensure_app_writable=True,
+    )
+
+    assert context.dsh_home == dsh_home
+    assert file_mode(workspace) == 0o700
+    assert file_mode(dsh_home) == 0o700
+    for sentinel in sentinels:
+        assert file_mode(sentinel.parent) == 0o700
+        assert _path_state(sentinel) == sentinel_before[str(sentinel)]
+    assert "event=harness_home_entry_replaced" not in caplog.text
+    assert not unlink_calls
+    assert all(str(path) not in chmod_calls for path in sentinels)
+    if branch == "root":
+        assert context.uid is not None and context.gid is not None
+        assert all(call[3] is False for call in calls)
+    else:
+        assert context.uid is None
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["setup_mkdir", "normalize_chmod", "handoff_chown"],
+)
+def test_prepare_session_isolation_root_supervisor_symlink_rollback(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_stage: str,
+) -> None:
+    """Rollback removes replacement dirs and restores workspace modes/ownership."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    outside_tmp = tmp_path / "outside-tmp"
+    outside_cache = tmp_path / "outside-cache"
+    for directory, tag in ((outside_tmp, "tmp"), (outside_cache, "cache")):
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text(f"{tag}-outside-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (
+            outside_tmp,
+            outside_cache,
+            outside_tmp / "sentinel.txt",
+            outside_cache / "sentinel.txt",
+        )
+    }
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir()
+    sessions = dsh_home / "sessions"
+    sessions.mkdir()
+    (sessions / "keep.txt").write_text("durable", encoding="utf-8")
+    tmp_link = dsh_home / "tmp"
+    cache_link = dsh_home / ".cache"
+    tmp_link.symlink_to(outside_tmp, target_is_directory=True)
+    cache_link.symlink_to(outside_cache, target_is_directory=True)
+    app_dir = workspace / "app"
+    deep = app_dir / "deep"
+    inner = deep / "inner"
+    inner.mkdir(parents=True)
+    keep = inner / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    all_paths = [workspace, *sorted(workspace.rglob("*"))]
+    pre_paths = [path for path in all_paths if path not in {tmp_link, cache_link}]
+    initial_owners = {
+        path: (path.lstat().st_uid, path.lstat().st_gid) for path in pre_paths
+    }
+    keep.chmod(0o444)
+    inner.chmod(0o000)
+    deep.chmod(0o000)
+    app_dir.chmod(0o000)
+    dsh_home.chmod(0o000)
+    supervisor_uid = os.geteuid()
+    supervisor_gid = os.getegid()
+    owners = dict(initial_owners)
+    calls: list[tuple[str, int, int, bool]] = []
+    chmod_calls: list[str] = []
+    unlink_calls: list[str] = []
+    failed = {"done": False}
+    real_chmod = os.chmod
+    real_unlink = os.unlink
+    real_mkdir = os.mkdir
+
+    def tracking_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        target = Path(path)
+        chmod_calls.append(str(target))
+        if failure_stage == "normalize_chmod" and target == deep and not failed["done"]:
+            failed["done"] = True
+            raise PermissionError(13, "simulated chmod failure", str(target))
+        real_chmod(path, mode, *args, **kwargs)
+
+    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        unlink_calls.append(str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    def tracking_mkdir(
+        path: Any,
+        mode: int = 0o777,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        target = Path(path)
+        if (
+            failure_stage == "setup_mkdir"
+            and target == cache_link
+            and not failed["done"]
+        ):
+            failed["done"] = True
+            raise PermissionError(13, "simulated mkdir failure", str(target))
+        return real_mkdir(path, mode, *args, **kwargs)
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        target = Path(path)
+        calls.append((str(target), uid, gid, follow_symlinks))
+        if (
+            failure_stage == "handoff_chown"
+            and target == deep
+            and uid != supervisor_uid
+            and not failed["done"]
+        ):
+            failed["done"] = True
+            raise PermissionError(13, "simulated chown failure", str(target))
+        owners[target] = (uid, gid)
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
+    monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
+    monkeypatch.setattr(isolation_module.os, "mkdir", tracking_mkdir)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+    try:
+        with pytest.raises(WorkspaceError):
+            prepare_session_isolation(
+                service,
+                str(session_id),
+                ensure_app_writable=True,
+            )
+        assert failed["done"]
+        assert "event=session_workspace_rollback_failed" not in caplog.text
+        for path_text, state in outside_before.items():
+            assert _path_state(Path(path_text)) == state, path_text
+        blocked = set(outside_before)
+        assert blocked.isdisjoint(chmod_calls)
+        assert blocked.isdisjoint(unlink_calls)
+        assert blocked.isdisjoint(call[0] for call in calls)
+        assert blocked.isdisjoint(record.getMessage() for record in caplog.records)
+        for name in ("tmp", ".cache"):
+            assert not os.path.lexists(dsh_home / name)
+        assert file_mode(workspace) == 0o700
+        assert file_mode(dsh_home) == 0o000
+        assert file_mode(app_dir) == 0o000
+        app_dir.chmod(0o700)
+        assert file_mode(deep) == 0o000
+        for path in pre_paths:
+            assert owners[path] == initial_owners[path], path
+        assert all(call[3] is False for call in calls)
+        assert (
+            calls[-1][0] == str(workspace)
+            and calls[-1][1] == supervisor_uid
+            and calls[-1][2] == supervisor_gid
+        )
+    finally:
+        _make_tree_removable(workspace)
+
+
+def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A rollback restore failure warns safely and still removes replacement dirs."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    outside_tmp = tmp_path / "outside-tmp"
+    outside_cache = tmp_path / "outside-cache"
+    for directory, tag in ((outside_tmp, "tmp"), (outside_cache, "cache")):
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text(f"{tag}-outside-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (
+            outside_tmp,
+            outside_cache,
+            outside_tmp / "sentinel.txt",
+            outside_cache / "sentinel.txt",
+        )
+    }
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o700)
+    tmp_link = dsh_home / "tmp"
+    cache_link = dsh_home / ".cache"
+    tmp_link.symlink_to(outside_tmp, target_is_directory=True)
+    cache_link.symlink_to(outside_cache, target_is_directory=True)
+    app_dir = workspace / "app"
+    deep = app_dir / "deep"
+    inner = deep / "inner"
+    inner.mkdir(parents=True)
+    keep = inner / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    all_paths = [workspace, *sorted(workspace.rglob("*"))]
+    pre_paths = [path for path in all_paths if path not in {tmp_link, cache_link}]
+    initial_owners = {
+        path: (path.lstat().st_uid, path.lstat().st_gid) for path in pre_paths
+    }
+    keep.chmod(0o444)
+    inner.chmod(0o000)
+    deep.chmod(0o000)
+    supervisor_uid = os.geteuid()
+    supervisor_gid = os.getegid()
+    owners = dict(initial_owners)
+    calls: list[tuple[str, int, int, bool]] = []
+    chmod_calls: list[str] = []
+    unlink_calls: list[str] = []
+    failed = {"forward": False, "rollback": False}
+    real_chmod = os.chmod
+    real_unlink = os.unlink
+
+    def tracking_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        chmod_calls.append(str(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        unlink_calls.append(str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        target = Path(path)
+        calls.append((str(target), uid, gid, follow_symlinks))
+        if target == deep:
+            if uid != supervisor_uid and not failed["forward"]:
+                failed["forward"] = True
+                raise PermissionError(
+                    13,
+                    "simulated forward chown failure",
+                    str(target),
+                )
+            if uid == supervisor_uid and failed["forward"] and not failed["rollback"]:
+                failed["rollback"] = True
+                raise PermissionError(
+                    13,
+                    "simulated rollback chown failure",
+                    str(target),
+                )
+        owners[target] = (uid, gid)
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
+    monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+    try:
+        with pytest.raises(WorkspaceError):
+            prepare_session_isolation(
+                service,
+                str(session_id),
+                ensure_app_writable=True,
+            )
+        assert failed["forward"]
+        assert failed["rollback"]
+        assert "event=session_workspace_rollback_failed" in caplog.text
+        assert "simulated" not in caplog.text
+        assert str(outside_tmp) not in caplog.text
+        assert str(outside_cache) not in caplog.text
+        for path_text, state in outside_before.items():
+            assert _path_state(Path(path_text)) == state, path_text
+        blocked = set(outside_before)
+        assert blocked.isdisjoint(chmod_calls)
+        assert blocked.isdisjoint(unlink_calls)
+        assert blocked.isdisjoint(call[0] for call in calls)
+        for name in ("tmp", ".cache"):
+            assert not os.path.lexists(dsh_home / name)
+        assert file_mode(workspace) == 0o700
+        assert file_mode(dsh_home) == 0o700
+        assert file_mode(deep) == 0o000
+        deep.chmod(0o700)
+        inner.chmod(0o700)
+        assert file_mode(keep) == 0o444
+        for path in pre_paths:
+            assert owners[path] == initial_owners[path], path
+        assert all(call[3] is False for call in calls)
+        assert (
+            calls[-1][0] == str(workspace)
+            and calls[-1][1] == supervisor_uid
+            and calls[-1][2] == supervisor_gid
+        )
+    finally:
+        _make_tree_removable(workspace)
+
+
+@pytest.mark.parametrize("failure_at", ["unlink_cache", "mkdir_cache"])
+def test_prepare_session_isolation_dev_fallback_replacement_failure_is_safe(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    failure_at: str,
+) -> None:
+    """Dev-branch replacement failures raise safely without touching outside targets."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    outside_tmp = tmp_path / "outside-tmp"
+    outside_cache = tmp_path / "outside-cache"
+    for directory, tag in ((outside_tmp, "tmp"), (outside_cache, "cache")):
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text(f"{tag}-outside-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (
+            outside_tmp,
+            outside_cache,
+            outside_tmp / "sentinel.txt",
+            outside_cache / "sentinel.txt",
+        )
+    }
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o750)
+    tmp_link = dsh_home / "tmp"
+    cache_link = dsh_home / ".cache"
+    tmp_link.symlink_to(outside_tmp, target_is_directory=True)
+    cache_link.symlink_to(outside_cache, target_is_directory=True)
+    chmod_calls: list[str] = []
+    unlink_calls: list[str] = []
+    failed = {"done": False}
+    real_chmod = os.chmod
+    real_unlink = os.unlink
+    real_mkdir = os.mkdir
+
+    def tracking_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        chmod_calls.append(str(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        target = Path(path)
+        unlink_calls.append(str(target))
+        if failure_at == "unlink_cache" and target == cache_link and not failed["done"]:
+            failed["done"] = True
+            raise PermissionError(13, "simulated unlink failure", str(target))
+        return real_unlink(path, *args, **kwargs)
+
+    def tracking_mkdir(
+        path: Any,
+        mode: int = 0o777,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        target = Path(path)
+        if failure_at == "mkdir_cache" and target == cache_link and not failed["done"]:
+            failed["done"] = True
+            raise PermissionError(13, "simulated mkdir failure", str(target))
+        return real_mkdir(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(
+        isolation_module,
+        "is_privileged_supervisor",
+        lambda: False,
+    )
+    monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
+    monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
+    monkeypatch.setattr(isolation_module.os, "mkdir", tracking_mkdir)
+
+    with pytest.raises(WorkspaceError) as exc_info:
+        prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+    assert failed["done"]
+    assert isinstance(exc_info.value.__cause__, PermissionError)
+    for path_text, state in outside_before.items():
+        assert _path_state(Path(path_text)) == state, path_text
+    blocked = set(outside_before)
+    assert blocked.isdisjoint(chmod_calls)
+    assert blocked.isdisjoint(unlink_calls)
+    assert tmp_link.is_dir() and not tmp_link.is_symlink()
+    assert file_mode(tmp_link) == 0o700
+    if failure_at == "unlink_cache":
+        assert cache_link.is_symlink()
+    else:
+        assert not os.path.lexists(cache_link)
+    assert file_mode(dsh_home) == 0o700
+    _make_tree_removable(workspace)
+
+
+def test_prepare_session_isolation_root_owner_uid_does_not_follow_dsh_symlinks(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root owner==uid branch leaves tmp/.cache symlinks and outside targets alone."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    owner_uid = os.geteuid()
+    outside_tmp = tmp_path / "outside-tmp"
+    outside_cache = tmp_path / "outside-cache"
+    for directory, tag in ((outside_tmp, "tmp"), (outside_cache, "cache")):
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text(f"{tag}-outside-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (
+            outside_tmp,
+            outside_cache,
+            outside_tmp / "sentinel.txt",
+            outside_cache / "sentinel.txt",
+        )
+    }
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o700)
+    tmp_link = dsh_home / "tmp"
+    cache_link = dsh_home / ".cache"
+    tmp_link.symlink_to(outside_tmp, target_is_directory=True)
+    cache_link.symlink_to(outside_cache, target_is_directory=True)
+    app_dir = workspace / "app"
+    inner = app_dir / "inner"
+    inner.mkdir()
+    (inner / "keep.txt").write_text("keep", encoding="utf-8")
+    inner.chmod(0o000)
+    app_dir.chmod(0o000)
+    chmod_calls, unlink_calls = _track_fs_calls(monkeypatch)
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(
+        isolation_module,
+        "allocate_session_uid",
+        lambda *_args, **_kwargs: owner_uid,
+    )
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=0),
+    )
+    try:
+        context = prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+        assert context.mode == ISOLATION_MODE_ROOT_UID
+        assert context.uid == owner_uid and context.gid == owner_uid
+        assert file_mode(workspace) == 0o700
+        assert file_mode(dsh_home) == 0o700
+        assert tmp_link.is_symlink() and cache_link.is_symlink()
+        assert file_mode(app_dir) == 0o755
+        assert file_mode(inner) == 0o755
+        for path_text, state in outside_before.items():
+            assert _path_state(Path(path_text)) == state, path_text
+        blocked = set(outside_before)
+        assert blocked.isdisjoint(chmod_calls)
+        assert blocked.isdisjoint(unlink_calls)
+        assert blocked.isdisjoint(call[0] for call in calls)
+        assert all(call[3] is False for call in calls)
+        assert any(call[0] == str(tmp_link) and call[3] is False for call in calls)
+    finally:
+        _make_tree_removable(workspace)
+
+
+def test_harness_child_prepare_workspace_replaces_non_directory_dsh_entries(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Child workspace prep replaces tmp/.cache symlinks without following them."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o750)
+    outside_tmp = tmp_path / "outside-tmp"
+    outside_cache = tmp_path / "outside-cache"
+    for directory, tag in ((outside_tmp, "tmp"), (outside_cache, "cache")):
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text(f"{tag}-outside-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (
+            outside_tmp,
+            outside_cache,
+            outside_tmp / "sentinel.txt",
+            outside_cache / "sentinel.txt",
+        )
+    }
+    (dsh_home / "tmp").symlink_to(outside_tmp, target_is_directory=True)
+    (dsh_home / ".cache").symlink_to(outside_cache, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+
+    result = harness_child._prepare_workspace(workspace)  # noqa: SLF001
+
+    assert result == dsh_home
+    assert Path.cwd() == workspace
+    assert file_mode(dsh_home) == 0o700
+    for name in ("tmp", ".cache"):
+        child = dsh_home / name
+        assert child.is_dir() and not child.is_symlink()
+        assert file_mode(child) == 0o700
+    for path_text, state in outside_before.items():
+        assert _path_state(Path(path_text)) == state, path_text
+
+
+def test_harness_child_prepare_workspace_rejects_symlinked_dsh_home(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Child workspace prep fails safely for a symlinked .dsh-home."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside_home = tmp_path / "outside-home"
+    outside_home.mkdir(mode=0o750)
+    sentinel = outside_home / "sentinel.txt"
+    sentinel.write_text("outside-home-sentinel", encoding="utf-8")
+    sentinel.chmod(0o640)
+    before = {str(path): _path_state(path) for path in (outside_home, sentinel)}
+    (workspace / ".dsh-home").symlink_to(outside_home, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+
+    assert harness_child._prepare_workspace(workspace) is None  # noqa: SLF001
+
+    for path_text, state in before.items():
+        assert _path_state(Path(path_text)) == state, path_text
+    captured = capsys.readouterr()
+    assert "Could not prepare the session Harness home." in captured.out
+    assert str(outside_home) not in captured.out
+    assert "outside-home-sentinel" not in captured.out
+
+
+def test_harness_child_prepare_planning_home_replaces_non_directory_entries(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Child planning-home prep replaces tmp/.cache symlinks without following."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "planning-home"
+    home.mkdir(mode=0o750)
+    outside_tmp = tmp_path / "outside-tmp"
+    outside_cache = tmp_path / "outside-cache"
+    for directory, tag in ((outside_tmp, "tmp"), (outside_cache, "cache")):
+        directory.mkdir(mode=0o750)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text(f"{tag}-outside-sentinel", encoding="utf-8")
+        sentinel.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (
+            outside_tmp,
+            outside_cache,
+            outside_tmp / "sentinel.txt",
+            outside_cache / "sentinel.txt",
+        )
+    }
+    (home / "tmp").symlink_to(outside_tmp, target_is_directory=True)
+    (home / ".cache").symlink_to(outside_cache, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+
+    result = harness_child._prepare_planning_home(  # noqa: SLF001
+        home,
+        workspace,
+    )
+
+    assert result == home
+    assert Path.cwd() == workspace
+    assert file_mode(home) == 0o700
+    for name in ("tmp", ".cache"):
+        child = home / name
+        assert child.is_dir() and not child.is_symlink()
+        assert file_mode(child) == 0o700
+    for path_text, state in outside_before.items():
+        assert _path_state(Path(path_text)) == state, path_text
 
 
 @pytest.mark.parametrize("value", ["30", "600", "3600"])
