@@ -38,6 +38,10 @@ export interface DataPanelProps {
   sessionId: string;
   api?: ConsoleApi;
   onSessionDeleted?: (sessionId: string) => void;
+  initialCollection?: string | null;
+  onCollectionChange?: (collection: string | null) => void;
+  initialExpandedRecords?: Set<string>;
+  onExpandedRecordsChange?: (expanded: Set<string>) => void;
 }
 
 function pluralWord(count: number, singular: string): string {
@@ -436,6 +440,10 @@ export function DataPanel({
   sessionId,
   api = consoleApi,
   onSessionDeleted,
+  initialCollection = null,
+  onCollectionChange,
+  initialExpandedRecords,
+  onExpandedRecordsChange,
 }: DataPanelProps) {
   const {
     data,
@@ -448,13 +456,19 @@ export function DataPanel({
     deletedMessage,
     documentVisible,
     lastUpdatedAt,
-  } = useSessionData({ sessionId, api, onSessionDeleted });
+  } = useSessionData({
+    sessionId,
+    api,
+    onSessionDeleted,
+    initialCollection,
+    onCollectionChange,
+  });
   const isDesktop = useMediaQuery('(min-width: 768px)');
   const selectId = useId();
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, '');
   const [expandedRecords, setExpandedRecords] = useState<Set<string>>(
-    () => new Set(),
+    () => new Set(initialExpandedRecords ?? []),
   );
 
   const records = data?.records ?? [];
@@ -481,12 +495,11 @@ export function DataPanel({
       : null;
 
   const toggleRecord = (key: string) => {
-    setExpandedRecords((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    const next = new Set(expandedRecords);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setExpandedRecords(next);
+    onExpandedRecordsChange?.(next);
   };
 
   let body: ReactNode;

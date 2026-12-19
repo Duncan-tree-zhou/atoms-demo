@@ -236,6 +236,10 @@ export function ChatView({
   }, []);
 
   const [modifyHint, setModifyHint] = useState(false);
+  const [dataCollection, setDataCollection] = useState<string | null>(null);
+  const [dataExpandedRecords, setDataExpandedRecords] = useState<Set<string>>(
+    () => new Set(),
+  );
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatTabRef = useRef<HTMLButtonElement | null>(null);
@@ -891,6 +895,10 @@ export function ChatView({
       >
         {activeTab === 'data' && (
           <DataPanel
+            initialCollection={dataCollection}
+            initialExpandedRecords={dataExpandedRecords}
+            onCollectionChange={setDataCollection}
+            onExpandedRecordsChange={setDataExpandedRecords}
             onSessionDeleted={onSessionDeleted}
             sessionId={sessionId}
           />

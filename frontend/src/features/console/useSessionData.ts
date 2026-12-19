@@ -15,6 +15,8 @@ export interface UseSessionDataParams {
   sessionId: string;
   api?: ConsoleApi;
   onSessionDeleted?: (sessionId: string) => void;
+  initialCollection?: string | null;
+  onCollectionChange?: (collection: string | null) => void;
 }
 
 export interface UseSessionDataResult {
@@ -40,9 +42,13 @@ export function useSessionData({
   sessionId,
   api = consoleApi,
   onSessionDeleted,
+  initialCollection = null,
+  onCollectionChange,
 }: UseSessionDataParams): UseSessionDataResult {
   const [data, setData] = useState<SiteDataResponse | null>(null);
-  const [collection, setCollectionState] = useState<string | null>(null);
+  const [collection, setCollectionState] = useState<string | null>(
+    initialCollection,
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deletedMessage, setDeletedMessage] = useState<string | null>(null);
@@ -55,14 +61,16 @@ export function useSessionData({
   const generationRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const refreshingRef = useRef(false);
-  const collectionRef = useRef<string | null>(null);
+  const collectionRef = useRef<string | null>(initialCollection);
+  const initialCollectionRef = useRef<string | null>(initialCollection);
+  const previousSessionIdRef = useRef<string | null>(null);
   const deletedRef = useRef(false);
   const hasDataRef = useRef(false);
-  const callbacksRef = useRef({ onSessionDeleted });
+  const callbacksRef = useRef({ onSessionDeleted, onCollectionChange });
 
   useEffect(() => {
-    callbacksRef.current = { onSessionDeleted };
-  }, [onSessionDeleted]);
+    callbacksRef.current = { onSessionDeleted, onCollectionChange };
+  }, [onSessionDeleted, onCollectionChange]);
 
   const load = useCallback(
     async (requestedCollection: string | null) => {
@@ -96,6 +104,7 @@ export function useSessionData({
           // to All collections safely and fetch the unfiltered view.
           collectionRef.current = null;
           setCollectionState(null);
+          callbacksRef.current.onCollectionChange?.(null);
           response = await api.getSessionData(sessionId, {
             signal: controller.signal,
           });
@@ -138,23 +147,37 @@ export function useSessionData({
     [api, sessionId],
   );
 
-  // Reset and fetch whenever the panel mounts or the selected session changes.
+  // Fetch whenever the panel mounts or the selected session changes. On mount
+  // (e.g. returning to the Data tab), reuse the page-session collection filter;
+  // a session change always resets the filter back to All collections.
   useEffect(() => {
     mountedRef.current = true;
     generationRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     refreshingRef.current = false;
-    collectionRef.current = null;
+    const previousSessionId = previousSessionIdRef.current;
+    const sessionChanged = previousSessionId !== sessionId;
+    const nextCollection =
+      previousSessionId === null
+        ? initialCollectionRef.current
+        : previousSessionId === sessionId
+          ? collectionRef.current
+          : null;
+    previousSessionIdRef.current = sessionId;
+    collectionRef.current = nextCollection;
     deletedRef.current = false;
     hasDataRef.current = false;
-    setCollectionState(null);
+    setCollectionState(nextCollection);
     setData(null);
     setRefreshing(false);
     setError(null);
     setDeletedMessage(null);
     setLastUpdatedAt(null);
-    void load(null);
+    void load(nextCollection);
+    if (sessionChanged) {
+      callbacksRef.current.onCollectionChange?.(nextCollection);
+    }
     return () => {
       mountedRef.current = false;
       generationRef.current += 1;
@@ -162,7 +185,7 @@ export function useSessionData({
       abortRef.current = null;
       refreshingRef.current = false;
     };
-  }, [load]);
+  }, [load, sessionId]);
 
   // Re-fetch when returning to the Data tab's document visibility.
   useEffect(() => {
@@ -201,6 +224,7 @@ export function useSessionData({
       if (next === collectionRef.current) return;
       collectionRef.current = next;
       setCollectionState(next);
+      callbacksRef.current.onCollectionChange?.(next);
       void load(next);
     },
     [load],

@@ -434,6 +434,7 @@ function ConsolePage() {
     if (session) {
       removedCacheIdsRef.current.delete(session.id);
       setSelectedId(session.id);
+      setActiveTab('chat');
       setSidebarOpen(false);
     }
   }, [createSession]);

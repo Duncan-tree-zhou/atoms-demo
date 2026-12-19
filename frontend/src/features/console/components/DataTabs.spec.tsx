@@ -338,6 +338,189 @@ describe('Chat | Data top-level tabs', () => {
     ).not.toBeInTheDocument();
   });
 
+  test('Should reset to Chat when creating a new session from the Data tab', async () => {
+    const user = userEvent.setup();
+    const session = seedDataSession(
+      makeSession({ title: 'Existing data app' }),
+    );
+    await openSession(user, session);
+    await user.click(getTabs().data);
+    expect(await screen.findByText('Alpha Submitter')).toBeInTheDocument();
+
+    const sidebar = screen.getByRole('complementary', {
+      name: 'Session sidebar',
+    });
+    await user.click(
+      within(sidebar).getByRole('button', { name: 'New session' }),
+    );
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'New session' }),
+    ).toBeInTheDocument();
+    await screen.findByRole('tablist', { name: 'Console views' });
+    expect(getTabs().chat).toHaveAttribute('aria-selected', 'true');
+    expect(getTabs().data).toHaveAttribute('aria-selected', 'false');
+    expect(document.getElementById('console-panel-data')).toHaveAttribute(
+      'hidden',
+    );
+    expect(
+      screen.queryByRole('region', { name: 'Website data' }),
+    ).not.toBeInTheDocument();
+    const newSocket = await waitForSocketCount(2);
+    await connectSocket(
+      newSocket,
+      makeSession({
+        id: 'session-0000-4000-8000-000000000001',
+        title: 'New session',
+      }),
+    );
+  });
+
+  test('Should preserve collection filter and expanded rows across Chat/Data switches and reset them on session switch', async () => {
+    const user = userEvent.setup();
+    const first = makeSession({
+      id: SESSION_ID,
+      title: 'Preserve data app',
+      updated_at: '2026-12-19T08:10:00Z',
+    });
+    const second = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Other data app',
+      updated_at: '2026-12-19T08:09:00Z',
+    });
+    const collections = [
+      makeSiteDataCollection({
+        name: 'submissions',
+        record_count: 1,
+        size_bytes: 100,
+      }),
+      makeSiteDataCollection({
+        name: 'contact',
+        record_count: 1,
+        size_bytes: 100,
+      }),
+    ];
+    const subRecord = makeSiteDataRecord({
+      collection: 'submissions',
+      line: 1,
+      id: 'preserve-sub',
+      submitted_at: '2026-12-19T08:02:00Z',
+      data: { name: 'Sub Person', email: 'sub@example.com' },
+    });
+    const contactRecord = makeSiteDataRecord({
+      collection: 'contact',
+      line: 1,
+      id: 'preserve-contact',
+      submitted_at: '2026-12-19T08:01:00Z',
+      data: {
+        name: 'Contact Person',
+        email: 'contact@example.com',
+        profile: { city: 'Paris' },
+        extra: 'more',
+      },
+    });
+    seedMockSession({ session: first, messages: [], turns: [] });
+    seedMockSession({
+      session: second,
+      messages: [],
+      turns: [],
+      data: dataSeed('Other'),
+    });
+    const requests: (string | null)[] = [];
+    worker.use(
+      http.get(dataUrl(first.id), ({ request }) => {
+        const query = new URL(request.url).searchParams;
+        const collection = query.get('collection');
+        requests.push(collection);
+        const records = [subRecord, contactRecord].filter(
+          (record) => collection === null || record.collection === collection,
+        );
+        return HttpResponse.json({
+          collections,
+          records,
+          total_records: records.length,
+          truncated: false,
+        });
+      }),
+    );
+
+    await openSession(user, first);
+    await user.click(getTabs().data);
+    expect(await screen.findByText('Sub Person')).toBeInTheDocument();
+    expect(requests).toEqual([null]);
+
+    await user.selectOptions(screen.getByLabelText('Collection'), 'contact');
+    expect(await screen.findByText('Contact Person')).toBeInTheDocument();
+    expect(
+      screen.getByText('1 matching record in contact'),
+    ).toBeInTheDocument();
+    expect(requests).toEqual([null, 'contact']);
+
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Show JSON details for contact record preserve-contact',
+      }),
+    );
+    expect(document.querySelector('pre')?.textContent).toContain(
+      '"profile": {',
+    );
+
+    await user.click(getTabs().chat);
+    expect(
+      screen.queryByRole('region', { name: 'Website data' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(getTabs().data);
+    expect(await screen.findByText('Contact Person')).toBeInTheDocument();
+    expect(
+      screen.getByText('1 matching record in contact'),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Collection')).toHaveValue('contact');
+    expect(requests).toEqual([null, 'contact', 'contact']);
+    expect(
+      screen.getByRole('button', {
+        name: 'Hide JSON details for contact record preserve-contact',
+      }),
+    ).toHaveAttribute('aria-expanded', 'true');
+    expect(document.querySelector('pre')?.textContent).toContain(
+      '"profile": {',
+    );
+
+    const sidebar = screen.getByRole('complementary', {
+      name: 'Session sidebar',
+    });
+    await user.click(
+      within(sidebar).getByRole('button', { name: /^Other data app/ }),
+    );
+    const secondSocket = await waitForSocketCount(2);
+    await connectSocket(secondSocket, second);
+    expect(await screen.findByText('Other Submitter')).toBeInTheDocument();
+    expect(requests).toEqual([null, 'contact', 'contact']);
+    expect(getTabs().data).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('Collection')).toHaveValue('');
+    expect(
+      screen.getByText('2 matching records across all collections'),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(sidebar).getByRole('button', { name: /^Preserve data app/ }),
+    );
+    const thirdSocket = await waitForSocketCount(3);
+    await connectSocket(thirdSocket, first);
+    expect(await screen.findByText('Sub Person')).toBeInTheDocument();
+    expect(requests).toEqual([null, 'contact', 'contact', null]);
+    expect(
+      screen.getByText('2 matching records across all collections'),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Collection')).toHaveValue('');
+    expect(
+      screen.getByRole('button', {
+        name: 'Show JSON details for contact record preserve-contact',
+      }),
+    ).toHaveAttribute('aria-expanded', 'false');
+    expect(document.querySelector('pre')).toBeNull();
+  });
+
   test('Should keep the WebSocket connected while on Data and show live progress, plan, answer and activity after switching back to Chat', async () => {
     const user = userEvent.setup();
     const session = makeSession({

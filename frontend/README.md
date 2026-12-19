@@ -247,7 +247,10 @@ the client.
   `... matching records`) when `truncated` is true. The collection selector defaults to
   **All collections**, lists each collection with count and size, filters through
   `?collection=<slug>`, resets to All on session switch, and falls back to All if the
-  selected collection disappears. Records render in server (newest-first) order:
+  selected collection disappears. Within the same session, the selected collection
+  filter and expanded record rows persist across Chat↔Data switches while the panel
+  still re-fetches data on returning to Data (as required by the contract); both reset
+  on session switch or reload. Records render in server (newest-first) order:
   desktop shows a table with the first 8 unique data keys in deterministic first-seen
   order, a Submitted column, a collection badge/column when multiple collections are
   shown, and an expandable Details row for nested objects/arrays or keys beyond the 8
