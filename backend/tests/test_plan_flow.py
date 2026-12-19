@@ -8,13 +8,14 @@ import uuid
 from typing import Any
 
 from fastapi.testclient import TestClient
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from pytest import MonkeyPatch
 
 from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.services.task_context import TASK_DATA_END, TASK_DATA_FENCE
 from atoms_backend.settings import settings
 from atoms_backend.web.lifespan import lifespan_setup
+from tests.auth_helpers import authenticated_async_client, authenticated_test_client
 from tests.ws_helpers import (
     create_ws_session,
     get_messages,
@@ -67,7 +68,7 @@ def test_planning_happy_path_approval_and_turn_history() -> None:  # noqa: PLR09
     """Initial planning -> awaiting_plan -> approve -> execution -> idle."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -213,7 +214,7 @@ def test_revision_supersedes_plan_and_preserves_requirement_history() -> None:
     """Revision supersedes the old plan and reaches the execution prompt."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -295,7 +296,7 @@ def test_same_turn_latest_plan_replaces_earlier_without_superseded_frame() -> No
     """Only the latest accepted same-turn plan is stored and exposed."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -320,7 +321,7 @@ def test_plan_invalid_or_missing_fails_plan_missing() -> None:
     """Invalid proposals are ignored and completion without a plan fails."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -359,7 +360,7 @@ def test_planning_guard_unavailable_fails_closed_with_exact_frames() -> None:
     """Guard failure fails before plan with deterministic error frames."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -393,7 +394,7 @@ def test_abnormal_planning_error_and_timeout_supersede_pending_plan(
     """Error/timeout after a plan broadcast supersede before final frames."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -449,7 +450,7 @@ def test_running_cancel_planning_supersedes_pending_plan_before_final_frames() -
     """Running cancel after propose_plan supersedes the pending plan."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -488,7 +489,7 @@ def test_approval_precedence_and_second_approve() -> None:  # noqa: PLR0915
     """Approval errors follow the deterministic contract precedence."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         missing = client.post(
             f"/api/sessions/{uuid.uuid4()}/plans/{uuid.uuid4()}/approve",
         )
@@ -585,7 +586,7 @@ def test_publish_plan_pending_and_delete_from_awaiting_plan() -> None:
     """awaiting_plan blocks publish and delete supersedes the pending plan."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -645,7 +646,7 @@ def test_planning_outcome_persistence_failure_supersedes_plan(
         raise RuntimeError("simulated outcome persistence failure")
 
     monkeypatch.setattr(coordinator, "_persist_completed", failing_persist)
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -686,7 +687,7 @@ async def test_approval_concurrent_single_winner_and_internal_error(  # noqa: PL
     app, fake = make_ws_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -764,7 +765,7 @@ def test_planning_turns_share_fifo_queue_and_queued_cancel_has_no_plan() -> None
     """Planning turns follow global max-3 FIFO; queued cancel emits no plan."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(5)]
         opened = [
             stack.enter_context(

@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 from redis import Redis as SyncRedis
@@ -34,6 +33,7 @@ from atoms_backend.settings import settings
 from atoms_backend.time_utils import format_iso_utc
 from atoms_backend.web.application import get_app
 from atoms_backend.web.lifespan import lifespan_setup
+from tests.auth_helpers import authenticated_async_client, authenticated_test_client
 from tests.ws_helpers import (
     make_ws_app,
     prepare_test_database,
@@ -82,7 +82,7 @@ async def _http_client(
 ) -> AsyncIterator[AsyncClient]:
     """Create an AsyncClient with a deterministic direct ASGI peer address."""
     transport = ASGITransport(app=app, client=(peer, 45678))
-    async with AsyncClient(
+    async with authenticated_async_client(
         transport=transport,
         base_url="http://test",
         timeout=10.0,
@@ -1303,7 +1303,7 @@ async def test_deletion_cleans_storage_during_deletion_and_final_delete_404(
     app = get_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=10.0,
@@ -1388,7 +1388,7 @@ async def test_delete_failed_residual_storage_and_final_delete_removes_rest(
     app = get_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=10.0,
@@ -1439,7 +1439,7 @@ def test_submitted_values_not_in_ws_snapshots_messages_turns_or_logs(
     prepare_test_database()
     app, _fake = make_ws_app()
     marker = "WS_SECRET_VALUE_99"
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         caplog.set_level(logging.DEBUG)
         created = client.post("/api/sessions", json={"title": "WS privacy"})
         assert created.status_code == 201

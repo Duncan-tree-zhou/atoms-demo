@@ -8,7 +8,12 @@ from yarl import URL
 
 TEMP_DIR = Path(gettempdir())
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_TEMPLATE_DIR = REPO_ROOT / "templates" / "site-starter"
+# Default users file lives at backend/auth_users.json. Resolving via the
+# backend package directory keeps the default valid from repo root, backend/,
+# and the production image layout (/app/backend/auth_users.json).
+DEFAULT_AUTH_USERS_FILE = BACKEND_DIR / "auth_users.json"
 
 
 class LogLevel(enum.StrEnum):
@@ -59,6 +64,10 @@ class Settings(BaseSettings):
     # Session workspace and template locations
     data_dir: Path = Path("/opt/atoms-demo/data")
     template_dir: Path = DEFAULT_TEMPLATE_DIR
+
+    # Simple login gate users file (issue #81). Defaults to
+    # backend/auth_users.json; relative overrides resolve against REPO_ROOT.
+    auth_users_file: Path = DEFAULT_AUTH_USERS_FILE
 
     # DeepSeek model and trusted model gateway (backend API only)
     deepseek_api_key: str = Field(default="", repr=False)
@@ -127,6 +136,11 @@ class Settings(BaseSettings):
             password=self.redis_pass,
             path=path,
         )
+
+    @property
+    def is_production(self) -> bool:
+        """Return whether the environment is production (Secure cookies)."""
+        return self.environment.strip().lower() == "production"
 
     @property
     def public_origin_normalized(self) -> str:

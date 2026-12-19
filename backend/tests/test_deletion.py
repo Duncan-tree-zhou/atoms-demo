@@ -45,6 +45,7 @@ from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
 from atoms_backend.web.lifespan import lifespan_setup
+from tests.auth_helpers import authenticated_async_client, authenticated_test_client
 from tests.fakes import FakeEngine
 from tests.test_publish import FakePublishClient
 from tests.ws_helpers import (
@@ -290,7 +291,7 @@ def test_session_status_enum_and_deletion_status_serialization() -> None:
     }
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client, title="deletion-statuses")
         sid = session["id"]
         published_at = datetime(2026, 12, 19, 0, 0, tzinfo=UTC)
@@ -661,7 +662,7 @@ def test_post_delete_404_and_conflict_precedence(  # noqa: PLR0915
     """POST /delete returns contract 404/409 envelopes by status precedence."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         malformed = client.post("/api/sessions/not-a-uuid/delete")
         assert malformed.status_code == 404
         assert malformed.json()["error"]["code"] == "session_not_found"
@@ -745,7 +746,7 @@ def test_staged_deletion_success_frames_files_and_retained_messages(  # noqa: PL
     """Full cleanup removes all artifacts and broadcasts exact ordered frames."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client, title="to-delete")
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
@@ -870,7 +871,7 @@ def test_staged_deletion_unpublished_missing_paths_succeeds(
     """Missing published/staging/backup paths are idempotent success."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         assert not (isolated_data_dir / "published").exists()
@@ -893,7 +894,7 @@ def test_deletion_progress_is_transient_and_not_replayed_on_reconnect(
     """Reconnect mid-cleanup gets only a ready snapshot, never delete_progress."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         insert_message(sid, "retained")
@@ -978,7 +979,7 @@ def test_deletion_step_failure_state_frames_retry_and_sanitization(  # noqa: C90
     """Failure at each step stops remaining work, sanitizes, and retries clean."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client, title=f"fail-{failing_step}")
         sid = session["id"]
         insert_message(sid, "keep me")
@@ -1168,7 +1169,7 @@ def test_deletion_failure_persist_retries_transient_db_error(
     """A transient DB error while recording failure is retried and broadcast."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         coordinator: DeletionCoordinator = app.state.deletion_coordinator
@@ -1216,7 +1217,7 @@ def test_deletion_failure_persist_prolonged_outage_broadcasts_and_reconciles(
     app, _fake = make_ws_app()
     attempts = {"count": 0}
     runtime: dict[str, Any] = {}
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         coordinator: DeletionCoordinator = app.state.deletion_coordinator
@@ -1279,7 +1280,7 @@ def test_deletion_remove_config_ambiguous_commit_is_treated_as_ready(
     """If the delete_ready commit landed but raised, completion is broadcast."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         coordinator: DeletionCoordinator = app.state.deletion_coordinator
@@ -1316,7 +1317,7 @@ def test_admission_commit_ack_loss_recovers_and_completes(  # noqa: PLR0915
     """A lost ack on POST /delete admission still starts cleanup and returns 202."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         published_at = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
@@ -1404,7 +1405,7 @@ def test_orphaned_deleting_row_self_heals_on_post_delete(
     """A deleting row with no live cleanup task restarts cleanup on retry POST."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         published_at = datetime(2026, 12, 19, 11, 0, 0, tzinfo=UTC)
@@ -1464,7 +1465,7 @@ def test_deletion_remove_config_landed_commit_with_failed_snapshot_read_stays_re
     """A landed delete_ready commit is not overwritten when observation read fails."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         insert_message(sid, "keep")
@@ -1567,7 +1568,7 @@ def test_deletion_remove_config_commit_failure_rolls_back_fields(
     """A real commit failure at step 3 rolls back and keeps publication fields."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         insert_message(sid, "retained")
@@ -1628,7 +1629,7 @@ def test_deletion_cleanup_symlink_file_safety_and_other_sessions(
     """Symlinks/files at artifact paths are unlinked, never followed."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         set_session_fields(sid, status=SessionStatus.FAILED)
@@ -1712,7 +1713,7 @@ def test_deletion_cleanup_refuses_symlinked_root_and_preserves_outside(  # noqa:
     """A symlinked data root fails safely and retry succeeds after root restore."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         published_at = datetime(2026, 12, 19, 3, 0, 0, tzinfo=UTC)
@@ -1818,7 +1819,7 @@ def test_final_delete_404_and_status_conflicts() -> None:
     """DELETE /sessions/{id} enforces 404/409 precedence and delete_ready only."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         malformed = client.delete("/api/sessions/not-a-uuid")
         assert malformed.status_code == 404
         assert malformed.json()["error"]["code"] == "session_not_found"
@@ -1864,7 +1865,7 @@ def test_final_delete_204_broadcast_flush_close_and_other_session(
     """Final delete removes residuals, commits, flushes then closes sockets."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client, title="final")
         sid = session["id"]
         insert_message(sid, "first message")
@@ -1937,7 +1938,7 @@ def test_final_delete_residual_failure_returns_500_and_keeps_ready(
     """A residual cleanup failure returns 500 and keeps the session delete_ready."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         insert_message(sid, "still here")
@@ -1975,7 +1976,7 @@ def test_final_delete_db_failure_rolls_back_and_keeps_ready(
     """A DB commit failure rolls back both deletes and keeps delete_ready."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         insert_message(sid, "row")
@@ -2008,7 +2009,7 @@ def test_final_delete_while_deleting_conflicts_until_ready(
     """Final DELETE is 409 delete_in_progress during cleanup and 204 after."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         coordinator: DeletionCoordinator = app.state.deletion_coordinator
@@ -2060,7 +2061,7 @@ def test_ws_user_message_rejected_and_cancel_noop_for_deletion_statuses(
     """Chat is rejected with session_deleting and cancel is a silent no-op."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         set_session_fields(sid, status=status, last_error="stale")
@@ -2092,7 +2093,7 @@ def test_publish_rejected_session_deleting_before_publish_busy() -> None:
     app, _fake = make_ws_app()
     fake_publish = FakePublishClient(app.state.workspace_service)
     app.state.publish_client = fake_publish
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         busy_session = create_ws_session(client)
         busy_id = busy_session["id"]
         fake_publish.set_block(busy_id)
@@ -2142,7 +2143,7 @@ def test_startup_reconciles_deleting_and_preserves_ready_and_failed() -> None:
     """Startup maps deleting -> delete_failed but leaves ready/failed intact."""
     prepare_test_database()
     first_app, _first_fake = make_ws_app()
-    with TestClient(first_app) as client:
+    with authenticated_test_client(first_app) as client:
         deleting = create_ws_session(client, title="deleting")
         ready = create_ws_session(client, title="ready")
         failed = create_ws_session(client, title="failed")
@@ -2173,7 +2174,7 @@ def test_startup_reconciles_deleting_and_preserves_ready_and_failed() -> None:
     }
 
     restarted_app, _fake = make_ws_app()
-    with TestClient(restarted_app) as client:
+    with authenticated_test_client(restarted_app) as client:
         reconciled = get_session(client, deleting["id"])
         assert reconciled["status"] == "delete_failed"
         assert "server restart" in reconciled["last_error"]
@@ -2227,7 +2228,7 @@ def test_shutdown_cancels_deletion_task_and_reconciles_to_delete_failed(
     entered = threading.Event()
     published_at = datetime(2026, 12, 19, 5, 0, 0, tzinfo=UTC)
     sid = ""
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         published_url = f"https://atoms.treezh.com/p/{sid}/"
@@ -2266,7 +2267,7 @@ def test_reconcile_non_terminal_broadcasts_delete_failed_frames() -> None:
     """Reconciliation broadcasts session then status delete_failed for deleting."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         published_at = datetime(2026, 12, 19, 6, 0, 0, tzinfo=UTC)
@@ -2347,7 +2348,7 @@ async def test_async_turn_and_delete_admission_race(
     app, (fake_engine, _fake_publish) = await _make_lifespan_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -2406,7 +2407,7 @@ async def test_async_publish_and_delete_admission_race(  # noqa: PLR0915
     app, (_fake_engine, fake_publish) = await _make_lifespan_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -2491,7 +2492,7 @@ async def test_async_concurrent_post_delete_yields_single_202(
     app, _fakes = await _make_lifespan_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -2530,7 +2531,7 @@ async def test_async_different_sessions_delete_concurrently(
     app, _fakes = await _make_lifespan_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -2575,7 +2576,7 @@ async def test_async_concurrent_final_deletes_yield_204_and_404() -> None:
     app, _fakes = await _make_lifespan_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -2833,7 +2834,7 @@ def test_failed_deletion_admission_does_not_broadcast_stale_plan_frame(
     """A rolled-back deletion admission never replays an old superseded plan."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         plan_id = seed_pending_plan(sid, "Keep this plan pending until approved")
@@ -2875,7 +2876,7 @@ def test_ambiguous_deletion_landed_broadcasts_current_superseded_plan_once(
     """A landed-but-unacknowledged admission broadcasts its own plan frame once."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         original_commit = AsyncSession.commit

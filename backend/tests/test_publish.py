@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from pytest import MonkeyPatch
 
 from atoms_backend.db.models.session_model import SessionStatus
@@ -40,6 +40,7 @@ from atoms_backend.services.workspace import (
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
 from atoms_backend.web.lifespan import lifespan_setup
+from tests.auth_helpers import authenticated_async_client, authenticated_test_client
 from tests.fakes import FakeEngine
 from tests.ws_helpers import (
     create_ws_session,
@@ -412,7 +413,7 @@ def test_publish_success_202_frames_db_files_and_ws_order(  # noqa: PLR0915
 ) -> None:
     """Successful publish returns 202, broadcasts ordered frames, and swaps files."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client, title="Site")
         other = create_ws_session(client, title="Other")
         workspace = _workspace(isolated_data_dir, session["id"])
@@ -586,7 +587,7 @@ def test_publish_failure_retains_previous_snapshot_publish_json_and_fields(  # n
 ) -> None:
     """A failed publish keeps previous published files, publish.json, and fields."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         workspace = _workspace(isolated_data_dir, session["id"])
         fake.set_block(session["id"])
@@ -705,7 +706,7 @@ def test_publish_missing_staging_index_keeps_previous_snapshot(
 ) -> None:
     """A worker success without staging index.html fails and retains old site."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         workspace = _workspace(isolated_data_dir, session["id"])
         fake.set_block(session["id"])
@@ -745,7 +746,7 @@ def test_publish_finalize_failure_rolls_back_published_and_restores_fields(
 ) -> None:
     """A worker finalize failure restores previous published/publish.json/fields."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         workspace = _workspace(isolated_data_dir, session["id"])
         fake.set_block(session["id"])
@@ -793,7 +794,7 @@ def test_publish_swap_error_retains_previous_snapshot_and_releases_slot(
 ) -> None:
     """A staging-to-published swap error fails safely and frees the slot."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         workspace = _workspace(isolated_data_dir, session["id"])
         fake.set_block(session["id"])
@@ -837,7 +838,7 @@ def test_publish_db_persist_failure_rolls_back_swap_and_frees_slot(
 ) -> None:
     """A DB failure after swap restores the old site and still fails safely."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         workspace = _workspace(isolated_data_dir, session["id"])
         fake.set_block(session["id"])
@@ -887,7 +888,7 @@ def test_publish_failure_db_error_falls_back_to_failed_status(
 ) -> None:
     """A transient DB error persisting a failure retries once and unblocks."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         coordinator = app.state.publish_coordinator
         original_persist_failure = coordinator._persist_failure  # noqa: SLF001
@@ -936,7 +937,7 @@ def test_publish_failure_db_error_falls_back_to_failed_status(
 def test_publish_conflicts_404_500_and_ordering() -> None:  # noqa: PLR0915
     """Publish returns exact 404/409/500 codes and checks session state first."""
     app, fake = _make_publish_app()
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with authenticated_test_client(app, raise_server_exceptions=False) as client:
         unknown = uuid.uuid4()
         missing = client.post(f"/api/sessions/{unknown}/publish")
         assert missing.status_code == 404
@@ -1011,7 +1012,7 @@ def test_publish_public_origin_stripping(
     """ATOMS_BACKEND_PUBLIC_ORIGIN trailing slashes are stripped in URLs."""
     app, fake = _make_publish_app()
     monkeypatch.setattr(settings, "public_origin", "https://example.test///")
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         _start_publish(client, session["id"])
         done = _wait_idle(client, session["id"])
@@ -1033,7 +1034,7 @@ def test_publish_startup_and_shutdown_reconciliation(
     """Restart/shutdown reconcile publishing sessions and clean staging."""
     prepare_test_database()
     first_app, _first_fake = make_ws_app()
-    with TestClient(first_app) as client:
+    with authenticated_test_client(first_app) as client:
         session = create_ws_session(client)
     set_session_status(session["id"], SessionStatus.PUBLISHING)
     staging = isolated_data_dir / "staging" / session["id"]
@@ -1041,7 +1042,7 @@ def test_publish_startup_and_shutdown_reconciliation(
     (staging / "index.html").write_text("stale", encoding="utf-8")
 
     restarted_app, _restarted_fake = _make_publish_client_app()
-    with TestClient(restarted_app) as client:
+    with authenticated_test_client(restarted_app) as client:
         stored = get_session(client, session["id"])
         assert stored["status"] == "failed"
         assert stored["last_error"]
@@ -1052,7 +1053,7 @@ def test_publish_startup_and_shutdown_reconciliation(
         assert recovered["status"] == "idle"
 
     shutdown_app, shutdown_fake = _make_publish_client_app()
-    with TestClient(shutdown_app) as client:
+    with authenticated_test_client(shutdown_app) as client:
         active = create_ws_session(client)
         shutdown_fake.set_block(active["id"])
         _start_publish(client, active["id"])
@@ -1338,7 +1339,7 @@ def test_publish_cancel_during_persist_restores_previous_snapshot(
 ) -> None:
     """Shutdown cancellation during _persist_success rolls back swap and DB."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1404,7 +1405,7 @@ def test_publish_ambiguous_finalize_reconciles_publish_json(
 ) -> None:
     """Finalize timeout/transport failure restores previous publish.json."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1453,7 +1454,7 @@ def test_publish_cancel_during_finalize_reconciles_publish_json(
 ) -> None:
     """Shutdown cancellation during finalize restores publish.json and snapshot."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1494,7 +1495,7 @@ def test_publish_cancel_during_restore_completes_publish_json_restore(
 ) -> None:
     """Shutdown cancellation during restore still completes publish.json restore."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1568,7 +1569,7 @@ def test_publish_cancel_during_failure_persist_restores_previous_publication(
 ) -> None:
     """Shutdown cancellation during post-finalize failure DB write rolls back."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1628,7 +1629,7 @@ def test_publish_restore_retries_then_recovers(
 ) -> None:
     """Restore timeout/failure retries boundedly before succeeding."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1669,7 +1670,7 @@ def test_publish_restore_double_failure_residual_is_honest(
 ) -> None:
     """If restore itself keeps failing, publish.json can stay ahead (documented)."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1718,7 +1719,7 @@ def test_publish_keeps_session_publishing_until_finalize_succeeds(
 ) -> None:
     """DB never exposes idle/new publication fields before finalize succeeds."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1753,7 +1754,7 @@ def test_publish_committed_then_raised_persist_failure_restores_previous(  # noq
 ) -> None:
     """A landed success commit plus lost ack still fails with previous fields."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1833,7 +1834,7 @@ def test_publish_cancel_after_landed_success_commit_restores_previous_fields(
 ) -> None:
     """Cancellation after a landed success commit restores previous fields."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1879,7 +1880,7 @@ def test_publish_failure_persist_commit_landed_ack_loss_keeps_previous_fields(
 ) -> None:
     """A landed failure-persist commit plus lost ack stays failed/previous."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -1942,7 +1943,7 @@ def test_publish_failed_finalize_db_outage_remains_reconcilable(  # noqa: PLR091
 ) -> None:
     """DB outage during failure persistence leaves publishing + previous fields."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -2018,7 +2019,7 @@ def test_publish_failed_finalize_db_outage_remains_reconcilable(  # noqa: PLR091
     assert raw_publish == old_raw_publish
 
     restarted_app, _restarted_fake = _make_publish_client_app()
-    with TestClient(restarted_app) as restarted:
+    with authenticated_test_client(restarted_app) as restarted:
         stored = get_session(restarted, sid)
         assert stored["status"] == "failed"
         assert stored["published_url"] == first["published_url"]
@@ -2031,7 +2032,7 @@ def test_publish_failure_persist_exception_backstop_retains_previous_fields(
 ) -> None:
     """A non-cancellation failure-persistence error falls back with old fields."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -2109,7 +2110,7 @@ def test_publish_failure_cleanup_exception_still_persists_and_broadcasts(
 ) -> None:
     """A cleanup exception during failure handling does not skip failed persist."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -2179,7 +2180,7 @@ def test_publish_restore_cancel_wait_timeout_documented_residual(
         "atoms_backend.services.publish.RESTORE_CANCEL_WAIT_SECONDS",
         0.1,
     )
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         workspace = _workspace(isolated_data_dir, sid)
@@ -2227,7 +2228,7 @@ def test_publish_failure_db_outage_retries_then_reconciles(
 ) -> None:
     """A prolonged DB outage during failure persistence retries boundedly."""
     app, fake = _make_publish_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         coordinator = app.state.publish_coordinator
@@ -2299,7 +2300,7 @@ async def test_simultaneous_turn_then_publish_rejects_publish(
     app.state.turn_engine = fake_engine
     app.state.publish_client = fake_publish
     async with lifespan_setup(app):  # noqa: SIM117
-        async with AsyncClient(
+        async with authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,
@@ -2362,7 +2363,7 @@ async def test_simultaneous_publish_then_turn_rejects_turn(
     app.state.turn_engine = fake_engine
     app.state.publish_client = fake_publish
     async with lifespan_setup(app):  # noqa: SIM117
-        async with AsyncClient(
+        async with authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=5.0,

@@ -1,6 +1,9 @@
 import asyncio
 import contextlib
+import json
+import secrets
 from collections.abc import AsyncGenerator, Generator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +21,48 @@ from sqlalchemy.ext.asyncio import (
 
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.utils import create_database, drop_database
+from atoms_backend.services.auth import hash_password
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
+from tests.auth_helpers import (
+    authenticate_client,
+    clear_auth_redis_keys,
+    new_test_session_token,
+    seed_test_session,
+    set_current_test_session_token,
+)
+
+
+@dataclass(frozen=True)
+class TemporaryAuthAccount:
+    """Temporary users-file account with a runtime-generated test password."""
+
+    path: Path
+    username: str
+    password: str = field(repr=False)
+    password_hash: str = field(repr=False)
+
+
+@pytest.fixture(scope="session")
+def auth_test_account(tmp_path_factory: pytest.TempPathFactory) -> TemporaryAuthAccount:
+    """Create one session-scoped temp users file with a random test password."""
+    username = f"test-{secrets.token_hex(4)}"
+    password = secrets.token_urlsafe(32)
+    password_hash = hash_password(password)
+    path = tmp_path_factory.mktemp("auth-users") / "auth_users.json"
+    path.write_text(
+        json.dumps(
+            {"users": [{"username": username, "password_hash": password_hash}]},
+        ),
+        encoding="utf-8",
+    )
+    return TemporaryAuthAccount(
+        path=path,
+        username=username,
+        password=password,
+        password_hash=password_hash,
+    )
 
 
 @pytest.fixture(scope="session")
@@ -113,6 +155,7 @@ def fastapi_app(
     :return: fastapi app with mocked dependencies.
     """
     application = get_app()
+    application.state.redis_pool = test_redis_pool
     application.dependency_overrides[get_db_session] = lambda: dbsession
     application.dependency_overrides[get_redis_pool] = lambda: test_redis_pool
     return application
@@ -123,7 +166,7 @@ async def client(
     fastapi_app: FastAPI, anyio_backend: Any
 ) -> AsyncGenerator[AsyncClient, None]:
     """
-    Fixture that creates client for requesting server.
+    Fixture that creates authenticated client for requesting server.
 
     :param fastapi_app: the application.
     :yield: client for the app.
@@ -131,7 +174,24 @@ async def client(
     async with AsyncClient(
         transport=ASGITransport(fastapi_app), base_url="http://test", timeout=2.0
     ) as ac:
+        authenticate_client(ac)
         yield ac
+
+
+@pytest.fixture(autouse=True)
+def auth_test_session(
+    auth_test_account: TemporaryAuthAccount,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[None, None, None]:
+    """Enable production auth with a temp users file and synthetic Redis session."""
+    monkeypatch.setattr(settings, "auth_users_file", auth_test_account.path)
+    token = new_test_session_token()
+    clear_auth_redis_keys()
+    seed_test_session(token, auth_test_account.username)
+    set_current_test_session_token(token)
+    yield
+    clear_auth_redis_keys()
+    set_current_test_session_token(None)
 
 
 @pytest.fixture(autouse=True)

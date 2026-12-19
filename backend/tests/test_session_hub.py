@@ -6,8 +6,7 @@ from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
-from fastapi.testclient import TestClient
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -15,6 +14,7 @@ from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
+from tests.auth_helpers import authenticated_async_client, authenticated_test_client
 from tests.fakes import FakeEngine
 from tests.ws_helpers import (
     create_ws_session,
@@ -226,7 +226,7 @@ async def test_stalled_client_does_not_block_other_session_turns() -> None:
     session_a: dict[str, Any] = {}
     session_b: dict[str, Any] = {}
     try:
-        async with AsyncClient(
+        async with authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
         ) as client:
@@ -388,7 +388,7 @@ async def test_hub_and_coordinator_evict_idle_session_locks() -> None:
     )
     session: dict[str, Any] = {}
     try:
-        async with AsyncClient(
+        async with authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
         ) as client:
@@ -660,7 +660,7 @@ def test_ws_handler_exits_cleanly_when_hub_closes_connection() -> None:
     """Closing an evicted socket wakes the real WS receive loop and cleans up."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         session_id = session["id"]
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:

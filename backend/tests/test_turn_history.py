@@ -26,6 +26,7 @@ from atoms_backend.db.models.session_model import (
 )
 from atoms_backend.services.activity_sanitize import TRUNCATION_MARKER
 from atoms_backend.settings import settings
+from tests.auth_helpers import authenticated_test_client
 from tests.fakes import ACTIVITY_BACKEND_SECRETS
 from tests.ws_helpers import (
     create_ws_session,
@@ -61,7 +62,7 @@ def test_activity_persistence_order_and_exact_shapes() -> None:
     """Persisted activity keeps arrival order and exact item shapes."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, _frames = _plan_session(client, "activity-plan")
         turns = _get_turns(client, sid)
         activity = turns[0]["activity"]
@@ -105,7 +106,7 @@ def test_thinking_bounds_freeze_marker_and_truncated_flag() -> None:
     """Aggregated thinking freezes at 8000 code points with marker/truncated."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, _frames = _plan_session(client, "think-long")
         turns = _get_turns(client, sid)
         activity = turns[0]["activity"]
@@ -122,7 +123,7 @@ def test_tool_argument_and_summary_bounds_do_not_set_truncated() -> None:
     """Per-item argument/summary truncation markers alone keep truncated false."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, _frames = _plan_session(client, "args-long")
         turns = _get_turns(client, sid)
         activity = turns[0]["activity"]
@@ -141,7 +142,7 @@ def test_activity_cap_200_orphan_tool_call_and_duplicate_thinking_position() -> 
     """200-item cap sets truncated and may leave an unmatched tool_call."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, _frames = _plan_session(client, "orphan-cap")
         turns = _get_turns(client, sid)
         activity = turns[0]["activity"]
@@ -171,7 +172,7 @@ def test_planning_blocked_tools_and_control_tools_excluded_and_no_derived_stage(
     """Blocked/control tools never appear publicly, in history, or as stages."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid = create_ws_session(client)["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
             ws.receive_json()
@@ -213,7 +214,7 @@ def test_planning_padded_tool_names_never_become_public_or_persisted() -> None:
     """Whitespace-padded blocked names leak to no frames, stages, or activity."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, frames = _plan_session(client, "planning-padded-tools")
         assert not any(
             frame["type"] in {"tool_call", "tool_result"} for frame in frames
@@ -248,7 +249,7 @@ def test_activity_and_plan_sanitization_persisted(
     )
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, _frames = _plan_session(client, "activity-sanitize")
         turns = _get_turns(client, sid)
         serialized = json.dumps(turns)
@@ -279,7 +280,7 @@ def test_activity_persistence_failure_omits_rows_without_failing_turn(
         "_persist_turn_activity_new",
         _fail_new,
     )
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid = create_ws_session(client)["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
             ws.receive_json()
@@ -310,7 +311,7 @@ def test_progress_persistence_missing_and_terminal_synthesis() -> None:
     async def _noop(*_args: Any, **_kwargs: Any) -> None:
         return None
 
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         coordinator._persist_progress_best_effort = _noop  # noqa: SLF001
         try:
             sid = create_ws_session(client)["id"]
@@ -348,7 +349,7 @@ def test_progress_persistence_missing_and_terminal_synthesis() -> None:
         return stale
 
     stale = asyncio.run(_make_stale())
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         turns = _get_turns(client, sid2)
         synth = turns[0]["progress"]
         assert synth["status"] == "done"
@@ -363,7 +364,7 @@ def test_legacy_session_empty_turns_and_null_turn_id_messages() -> None:
     """Legacy sessions have no fabricated turns and null message turn_ids."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
 
@@ -404,7 +405,7 @@ def test_startup_reconciliation_marks_turns_progress_error_and_supersedes_plan()
     """Restart reconcile marks running turn/progress error and supersedes plan."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid = create_ws_session(client)["id"]
 
     async def _seed_interrupted() -> tuple[str, str]:
@@ -458,7 +459,7 @@ def test_startup_reconciliation_marks_turns_progress_error_and_supersedes_plan()
 
     _turn_id, plan_id = asyncio.run(_seed_interrupted())
     restarted_app, _restarted_fake = make_ws_app()
-    with TestClient(restarted_app) as client:
+    with authenticated_test_client(restarted_app) as client:
         session = get_session(client, sid)
         assert session["status"] == "failed"
         assert session["last_error"]
@@ -479,7 +480,7 @@ def test_mid_turn_connect_snapshots_plan_activity_and_no_duplicates() -> None:  
     """Connect while active gets progress, pending plan, then activity snapshot."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws_a:
@@ -575,7 +576,7 @@ def test_final_delete_removes_all_turn_history_rows_in_one_cascade() -> None:
     """Final DELETE removes messages/turns/plans/progress/activity rows."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         sid, _frames = _plan_session(client, "activity-plan")
         assert client.post(f"/api/sessions/{sid}/delete").status_code == 202
         deadline = time.monotonic() + 5

@@ -7,8 +7,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any, cast
 
-from fastapi.testclient import TestClient
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from pytest import MonkeyPatch
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from starlette.websockets import WebSocket
@@ -19,6 +18,7 @@ from atoms_backend.services.session_hub import SessionHub, encode_frame
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
+from tests.auth_helpers import authenticated_async_client, authenticated_test_client
 from tests.fakes import FakeEngine
 from tests.ws_helpers import (
     create_ws_session,
@@ -108,7 +108,7 @@ async def _build_async_coordinator() -> tuple[
 
 async def _create_async_session(app: Any) -> dict[str, Any]:
     """Create one session through the real REST endpoint."""
-    async with AsyncClient(
+    async with authenticated_async_client(
         transport=ASGITransport(app=app),
         base_url="http://test",
     ) as client:
@@ -122,7 +122,7 @@ def test_ws_snapshot_replay_mid_turn_and_no_replay_after_finish() -> None:
     """Reconnect gets one current snapshot; finished turns replay nothing."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         ws_url = f"/api/sessions/{session['id']}/ws"
         with client.websocket_connect(ws_url) as ws_a:
@@ -199,7 +199,7 @@ def test_ws_derived_snapshot_replay_and_no_duplicate_seq() -> None:
     """Derived progress snapshots replay current seq once and never duplicate."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         ws_url = f"/api/sessions/{session['id']}/ws"
         with client.websocket_connect(ws_url) as ws_a:
@@ -246,7 +246,7 @@ def test_ws_queued_snapshot_replay_and_cancel_clear() -> None:
     """Queued turns replay their queued snapshot while active and clear on cancel."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -314,7 +314,7 @@ def test_no_progress_replay_after_api_restart() -> None:
     prepare_test_database()
     first_app, _first_fake = make_ws_app()
     session_id = ""
-    with TestClient(first_app) as client:
+    with authenticated_test_client(first_app) as client:
         session = create_ws_session(client)
         session_id = session["id"]
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
@@ -328,7 +328,7 @@ def test_no_progress_replay_after_api_restart() -> None:
                 ),
             )
     restarted_app, _restarted_fake = make_ws_app()
-    with TestClient(restarted_app) as client:
+    with authenticated_test_client(restarted_app) as client:
         assert get_session(client, session_id)["status"] == "failed"
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
             ready = ws.receive_json()

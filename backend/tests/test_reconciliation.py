@@ -4,10 +4,10 @@ import contextlib
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 from atoms_backend.db.models.session_model import SessionStatus
+from tests.auth_helpers import authenticated_test_client
 from tests.ws_helpers import (
     create_ws_session,
     get_messages,
@@ -44,7 +44,7 @@ def test_startup_reconciles_non_terminal_sessions() -> None:
     """Sessions left queued/generating/publishing become failed on startup."""
     prepare_test_database()
     first_app, _first_fake = make_ws_app()
-    with TestClient(first_app) as client:
+    with authenticated_test_client(first_app) as client:
         queued = create_ws_session(client, title="queued")
         generating = create_ws_session(client, title="generating")
         publishing = create_ws_session(client, title="publishing")
@@ -62,7 +62,7 @@ def test_startup_reconciles_non_terminal_sessions() -> None:
         assert row["status"] in {"queued", "generating", "publishing"}
 
     restarted_app, _restarted_fake = make_ws_app()
-    with TestClient(restarted_app) as client:
+    with authenticated_test_client(restarted_app) as client:
         for session in (queued, generating, publishing):
             stored = get_session(client, session["id"])
             assert stored["status"] == "failed"
@@ -96,7 +96,7 @@ def test_shutdown_reconciles_active_turn_status() -> None:
     app, fake = make_ws_app()
     session_id = ""
     before_updated_at: datetime | None = None
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         session_id = session["id"]
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
@@ -123,7 +123,7 @@ def test_turn_outcome_persistence_failure_marks_session_failed(
     """A failing outcome DB write still fails/broadcasts the session safely."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         coordinator = app.state.turn_coordinator
         original = coordinator._persist_completed  # noqa: SLF001
@@ -190,7 +190,7 @@ def test_queued_start_db_failure_fails_session_instead_of_sticking(
     """A queued-start DB error attempts safe failure persistence and unblocks."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         sockets = [
             stack.enter_context(
@@ -278,7 +278,7 @@ def test_queued_cancel_db_failure_falls_back_to_failed_status(
     """A queued-cancel DB error attempts safe failed persistence and broadcasts."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         sockets = [
             stack.enter_context(

@@ -3,12 +3,12 @@
 import contextlib
 from typing import Any
 
-from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.services.activity_sanitize import TRUNCATION_MARKER
 from atoms_backend.settings import settings
+from tests.auth_helpers import authenticated_test_client
 from tests.fakes import ACTIVITY_BACKEND_SECRETS
 from tests.ws_helpers import (
     create_ws_session,
@@ -116,7 +116,7 @@ def test_completed_turn_derived_stages_no_spam_and_final_ordering() -> None:
     """Completed derived progress is monotonic, friendly, and finalized first."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -171,7 +171,7 @@ def test_derived_repeat_calls_do_not_spam() -> None:
     """Repeated same-stage tool calls emit no duplicate derived frames."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -197,7 +197,7 @@ def test_derived_text_before_tool_call_does_not_promote_wrapping_up() -> None:
     """Intermediate assistant text before a write does not lock wrapping_up."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -226,7 +226,7 @@ def test_derived_text_with_tool_call_after_building_reaches_checking() -> None:
     """Text before a bash check stays in building until the check, then wraps up."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -270,7 +270,7 @@ def test_surrogate_model_progress_and_text_never_fail_turn() -> None:
     app, _fake = make_ws_app()
     high = chr(0xD800)
     low = chr(0xDC00)
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -311,7 +311,7 @@ def test_surrogate_activity_frames_never_fail_turn() -> None:
     app, _fake = make_ws_app()
     high = chr(0xD800)
     low = chr(0xDC00)
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -337,7 +337,7 @@ def test_malformed_coordinator_activity_events_ignored_safely() -> None:
     """Malformed tool call/result shapes never fail the turn via sanitizer guard."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -371,7 +371,7 @@ def test_model_progress_is_authoritative_and_invalid_events_ignored() -> None:
     """Accepted model progress wins; invalid model events are ignored safely."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -442,7 +442,7 @@ def test_invalid_model_progress_only_turn_still_completes_derived() -> None:
     """Only invalid internal model progress leaves derived fallback active."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -468,7 +468,7 @@ def test_model_progress_sanitizes_secrets_and_known_paths(
     """Progress frames redact known secrets and replace server paths."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         plan_id = seed_pending_plan(session["id"], "progress-model-sensitive")
         with (
@@ -528,7 +528,7 @@ def test_model_progress_redaction_expansion_truncates_with_marker(
     monkeypatch.setattr(settings, "deepseek_api_key", "S3CR3T")
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -562,7 +562,7 @@ def test_control_tool_frames_suppressed_from_public_activity_and_messages() -> N
     """report_progress calls/results never become public frames or messages."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -595,7 +595,7 @@ def test_running_cancel_final_progress_before_turn_finished() -> None:
     """Cancelled running turns broadcast final progress before turn_finished."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -634,7 +634,7 @@ def test_queued_cancel_initial_queued_progress_and_final_order() -> None:
     """Queued cancel keeps queued initial progress then final cancelled."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -715,7 +715,7 @@ def test_queued_start_failure_final_progress_after_initial_queued(
     """Queued-start DB failure emits final error progress before turn_finished."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -817,7 +817,7 @@ def test_queued_start_failure_after_working_progress(
     """Workspace failure after queued start keeps working progress sequence."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -901,7 +901,7 @@ def test_error_turn_final_progress_before_turn_finished() -> None:
     """Error outcomes broadcast final error progress before turn_finished."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{session['id']}/ws",
@@ -923,7 +923,7 @@ def test_persistence_failure_final_progress_before_turn_finished(
     """Persistence failure still emits final error progress before turn_finished."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         coordinator = app.state.turn_coordinator
 
@@ -963,7 +963,7 @@ def test_queued_to_generating_working_progress_and_model_progress() -> None:
     """Queued turns replace queued wording with working progress on start."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
