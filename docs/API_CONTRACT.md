@@ -25,6 +25,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | HTTP | `code` | Meaning |
   |---|---|---|
   | 400 | `invalid_request` | malformed/non-object JSON body or invalid field |
+  | 401 | `not_authenticated` | missing, invalid, or expired login session on a protected endpoint |
+  | 401 | `invalid_credentials` | login username/password mismatch (same response for unknown user and wrong password) |
   | 404 | `session_not_found` | no session with that id |
   | 404 | `not_found` | unknown route under `/api` |
   | 405 | `method_not_allowed` | unsupported method for a known route |
@@ -45,7 +47,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 500 | `internal_error` | unexpected server error |
   | 503 | `service_unavailable` | backend dependency unavailable (not used for `GET /api/health`, which uses `{"status":"error"}`) |
 
-- Auth: **none** for the public API (no login/registration endpoints). A session UUIDv4 is an unguessable capability token: anyone holding it can view and control that session. The console and API are served from the same public origin.
+- Auth: **simple login required** for the console and every `/api/*` endpoint except the explicit public allowlist (see Authentication). A successful login sets the `atoms_session` cookie (HttpOnly); unauthenticated protected requests return `401 not_authenticated`. The console and API are served from the same public origin; published sites under `/p/<id>/` and the public website-data submit endpoint remain publicly accessible without login (session UUID still appears in published site URLs).
 - WebSocket endpoint upgrades through the same reverse proxy under `/api`.
 - Public reverse proxy must never route `/internal/*` (internal backend-worker API/model gateway).
 - Internal API (backend ↔ worker) is not part of this public contract; it lives on the private Compose network and must require an internal shared token. It must never be publicly reachable.
@@ -164,11 +166,86 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - `collection` matches `^[a-z0-9][a-z0-9_-]{0,31}$` (e.g. `submissions`, `contact`); one file per collection.
 - Each line has exactly the envelope `{id, collection, submitted_at, data}`: `id` server-generated UUIDv4, `collection` the slug, `submitted_at` server ISO 8601 UTC time, and `data` the client-submitted JSON object as a parsed JSON value re-serialized compactly (no fields added/renamed; whitespace normalized; key order preserved). Lines are written as valid UTF-8 compact JSON with `ensure_ascii=false` and a trailing newline.
 - Storage is platform-owned and backend-only: in production the backend API (root) creates `data/session-storage/` and each session folder as real directories mode `0700` owned `root:root`, and `.jsonl` files mode `0600` owned `root:root`; it is the only reader/writer. The backend uses path-safe I/O: validate the slug, resolve/create via directory file descriptors (`openat`/`O_NOFOLLOW`), verify the storage directory and file are real directories/regular files with expected owner/mode (reject symlinks, hard-link tricks or wrong-owner entries), and append with `O_APPEND` single write under a per-session lock (no interleaving; an incomplete/torn trailing line from a crash is ignored as malformed on read; malformed lines are never rewritten). In local/dev/test runs without root capabilities, the same folder uses the backend process uid/gid with mode `0700`/`0600` and the same symlink/ownership checks relative to that uid. Ops may set ownership/mode explicitly; no new mount/compose change is needed (backend already mounts the data dir; worker has no access to `session-storage/`). Storage is never copied into `published/<id>/` or served by `/p/<id>/`; publishing/rebuilding leaves storage unchanged.
-- Privacy/capability model (explicit): this demo has **no accounts/auth**; console APIs (including `GET /api/sessions`, messages, turns, and `GET /api/sessions/{id}/data`) are unauthenticated under the existing session-UUID capability model, and the session UUID appears in the public site path `/p/<id>/`, so data is **not creator-private** and must not be described as such. The public site helper only calls the write endpoint and never embeds/displays a read URL; read API responses and public write responses carry `Cache-Control: no-store`; submitted data values are never logged (no request bodies/PII in logs/errors), never written into messages/WS frames/turns, and never placed in URLs. A future auth feature could add creator-only read auth; not in scope.
+- Privacy/capability model (explicit): console APIs (including `GET /api/sessions`, messages, turns, and `GET /api/sessions/{id}/data`) now require a logged-in session (single shared console workspace; accounts are **not** isolated per user — any logged-in account can view/control all sessions), while the public site path `/p/<id>/` and the public write endpoint stay unauthenticated. The session UUID appears in the public site path, so submitted website data is **not per-account or creator-private** and must not be described as such. The public site helper only calls the write endpoint and never embeds/displays a read URL; read API responses and public write responses carry `Cache-Control: no-store`; submitted data values are never logged (no request bodies/PII in logs/errors), never written into messages/WS frames/turns, and never placed in URLs. Per-user isolation and registration are out of scope.
 - Deletion: `clean_files` removes `data/session-storage/<id>/` along with the workspace/staging/backups; final `DELETE` removes session DB rows (messages/turns/plans); after cleanup, public POST for deletion statuses returns `404 session_not_found` and `GET /api/sessions/{id}/data` returns `200` empty while the session row still exists (`deleting`/`delete_ready`/`delete_failed`) and `404` after final delete; if `delete_failed` leaves storage, GET returns whatever remains and retry cleanup removes it.
 - Limits (enforced server-side; exact): HTTP request body ≤16 KiB (bytes of raw body; global request-size middleware may reject larger bodies earlier with `413 payload_too_large`); `Content-Type` must be `application/json` (charset param allowed; otherwise `400 invalid_request`); body must be one strict JSON object (not array/null/primitive; reject duplicate top-level/nested keys, `NaN`/`Infinity`, and unpaired UTF-16 surrogates with `400 invalid_request`); `data` has ≤50 top-level keys and nesting depth ≤4 (top-level object = depth 1; each nested object/array increments); serialized `data` (compact UTF-8 JSON without envelope) ≤8 KiB measured in bytes; max 1000 valid records per collection file and max 5 MiB total bytes of all `.jsonl` files per session (checked atomically with the append under per-session lock; over → `413 storage_quota_exceeded`); no cap on number of collections other than total storage and slug rules. Rate limit 60 public submissions per minute per (client IP, session) using a Redis fixed-window counter (`ratelimit:data:<session>:<ip>:<window>` TTL ≈ 2 windows) so it survives API restarts; if the limiter store is unavailable, fail closed with `503 service_unavailable`. Stored data values are plain JSON; the console renders them as safe plain text (no HTML injection).
 
+## Authentication
+
+- **Model (simple single-file accounts):** the console and every non-public `/api/*` endpoint require a logged-in user. Accounts live in one server-side users file (`ATOMS_BACKEND_AUTH_USERS_FILE`; default `backend/auth_users.json` relative to the repo root, present in the release/image), a JSON object:
+  ```json
+  {"users": [{"username": "tester", "password_hash": "pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>"}]}
+  ```
+  - Each entry: `username` (non-empty string, ≤128 chars, unique) and `password_hash` (required string). Plaintext passwords never appear in the repo, users file, logs, error messages, issues, PRs, or HTTP responses.
+  - Hash format (exact): `pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>` — PBKDF2-HMAC-SHA256 with the stored decimal iteration count (seeded entry ≥600000), random salt ≥16 bytes, derived key ≥32 bytes, standard base64 (`+`, `/`, `=`); verify with a constant-time comparison (`hmac.compare_digest`). Unknown scheme/field shapes, duplicate usernames, or a missing/unreadable/invalid users file are a configuration error → `503 service_unavailable` on login (log only a safe config error, never file contents or credentials); never fall back to allowing login.
+  - The users file is loaded/validated on each login (and account entries may be added by editing it); it is never served by the frontend/static or API routes.
+  - Seeded owner-requested demo account: username `tester` with the owner-specified test password (only its hash is committed in `backend/auth_users.json`). Additional accounts are added by appending file entries (hash generated out-of-band).
+- **Session cookie + server-side session:** on successful login create a random opaque session token (≥256 bits, e.g. `secrets.token_urlsafe(32)`), store the session in Redis under prefix `auth:session:` keyed by the SHA-256 hex digest of the token with value the username and TTL **604800 s (7 days)** (`SET ... EX 604800`), and set the cookie:
+  `atoms_session=<token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` plus `Secure` when `ATOMS_BACKEND_ENVIRONMENT=production` (HTTPS deployed demo); omit `Secure` in local/dev/test. Session TTL is fixed from login (no sliding refresh required). A request is authenticated only if its cookie token's digest exists in Redis; missing/invalid/expired → `401 not_authenticated`. Logout deletes the Redis session (revocation is immediate for that token) and clears the cookie (`Max-Age=0`).
+- **Public allowlist (no login):** exactly these routes stay unauthenticated:
+  - `GET /api/health`
+  - `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` (`/me` itself returns `401 not_authenticated` when not logged in)
+  - `POST /api/public/sessions/{id}/data/{collection}` (public published-site data submit; canonical path pattern `^/api/public/sessions/[^/]+/data/[^/]+$`, POST only)
+  - Non-API routes: console static shell/assets (`/`, `/login`, `/assets/*`), published static sites under `/p/<id>/`, and `/internal/*` (private, 404 at the public proxy).
+- **Protected scope (fail-closed):** every other `/api/*` HTTP request (any method) and every `/api/*` WebSocket upgrade requires a valid `atoms_session` cookie. Unauthenticated/invalid HTTP requests return `401` with the error envelope `{"error":{"code":"not_authenticated","message":"Authentication required."}}` and `Cache-Control: no-store`, before route matching or any handler/DB/worker side effect (never `404`/`405`/route data; no session/message/data leakage). Unauthenticated WebSocket upgrades are denied with HTTP `401` and the same JSON envelope before upgrade (close code `1008` fallback if denial response cannot be sent); no session frames or snapshots are ever sent to an unauthenticated socket. Allowlist matching uses the canonical request path: normalize duplicate slashes and dot segments (or reject non-canonical/ambiguous paths) consistently with routing so variants such as `/api//sessions`, `/api/health/../sessions`, `/api/public/../sessions`, percent-encoded dot/slash tricks, or trailing-slash variants can never bypass authentication. Auth middleware/routes must add `Cache-Control: no-store` to `/api/auth/*` responses.
+- **Login rate limit:** `POST /api/auth/login` applies a Redis fixed-window per-client-IP limit (same trusted client-IP rule as public data: Caddy-overwritten `X-Real-IP` only from the trusted proxy, else direct peer), max **20 login attempts per IP per 60 s** (every body-valid attempt counts, successful or failed; key e.g. `ratelimit:auth:login:<ip>:<window>` with TTL ≈2 windows). Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no password check; Redis unavailable → `503 service_unavailable` (fail closed). Login/logout/me never log passwords, password hashes, cookies, or session tokens.
+- **Console UX rules (frontend):**
+  - New public route `/login`: centered login card with the Atoms branding, labeled username field (`autocomplete="username"`), labeled password field (`type="password"`, `autocomplete="current-password"`), and a **Sign in** button; Enter submits; button/inputs disabled or busy state while submitting; responsive (mobile + desktop, no horizontal overflow), accessible labels/focus/visible focus. Server/auth errors render inline in a `role="alert"` region: invalid credentials show the generic message `Invalid username or password.` (no account enumeration); network/server/rate-limit errors show a clear retryable message. Never echo the password or store credentials/tokens in localStorage/sessionStorage.
+  - Auth gate: on app boot (before rendering the console or calling any session API) call `GET /api/auth/me` (same-origin credentials/cookies). Show a lightweight loading/auth-checking state with no console/session-content flash. `200` → render the console and show the signed-in username plus a keyboard-accessible **Sign out** control in the console chrome (reachable on desktop and mobile). `401` → redirect to `/login?next=<urlencoded current path+search>` (history replace; default next `/`). `next` is honored only after login when it is a same-origin relative path starting with a single `/` and not `//`, not containing `\` or control chars, and not a scheme; otherwise navigate to `/`. An already-authenticated user opening `/login` is redirected to `/` (or a safe `next`).
+  - Session expiry / logout elsewhere: any protected API call returning `401 not_authenticated` at any time must clear client auth state (disconnect WebSockets, stop reconnects, drop session caches/list/chat state), then redirect to `/login?next=<current path+search>`; do not display the raw 401 as a console error. If a WebSocket connection fails/closes unexpectedly, check `GET /api/auth/me` before scheduling a reconnect: on `401` redirect to login and stop reconnecting; otherwise keep the existing bounded-backoff reconnect behavior.
+  - Sign out: calls `POST /api/auth/logout`; on success or `401` clear client state and navigate to `/login` (replace); on network/server error show an inline error near the control and remain signed in. All console fetches and WebSocket connections use same-origin cookies (no credential headers/tokens in URLs); redirects keep `next` safe as above.
+
 ## Endpoints
+
+### POST /api/auth/login
+
+- Purpose: authenticate a username/password against the users file and start a browser session.
+- Auth: none.
+- Request body: JSON object `{"username": "<string>", "password": "<string>"}`; both required non-empty strings, username ≤128 chars, password ≤256 chars; extra fields ignored. Malformed JSON, non-object, missing/non-string/empty/over-limit fields → `400 invalid_request` (never echo submitted values or hashes).
+- Behavior/order: (1) validate body (`400 invalid_request`); (2) per-IP rate limit (`429 rate_limited` with `Retry-After`, or `503 service_unavailable` if Redis unavailable); (3) load/validate users file (`503 service_unavailable` on config error); (4) constant-time password hash verification; mismatch (unknown username or wrong password) → `401 invalid_credentials` with message `Invalid username or password.` and no cookie; (5) on match generate session token, store Redis session (7-day TTL, SHA-256 digest key), set `Set-Cookie: atoms_session=<token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` (`Secure` in production), return `200`. Response `Cache-Control: no-store`.
+- Success response:
+  - Status: `200`
+  - Body: `{"user": {"username": "tester"}}` (never includes password hash)
+  - Header: `Set-Cookie` as above.
+- Error responses:
+  - `400 invalid_request`
+  - `401 invalid_credentials` — `{"error":{"code":"invalid_credentials","message":"Invalid username or password."}}`
+  - `429 rate_limited` — with `Retry-After`; no password check, no cookie
+  - `503 service_unavailable` — Redis session/rate-limit store or users file unavailable
+  - `500 internal_error`
+- Acceptance examples:
+  - `POST /api/auth/login` `{"username":"tester","password":"<owner-specified test password>"}` → `200 {"user":{"username":"tester"}}` + `Set-Cookie: atoms_session=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`; with that cookie `GET /api/sessions` → `200`.
+  - Wrong password or unknown username → identical `401 invalid_credentials` envelope and no usable cookie. 21st attempt from one IP within 60 s → `429 rate_limited` + `Retry-After`.
+
+### POST /api/auth/logout
+
+- Purpose: end the current browser session (revoke the server-side session and clear the cookie).
+- Auth: none required; if a valid `atoms_session` cookie is present its session is deleted; missing/invalid cookie is still `204` (idempotent).
+- Request: no body.
+- Behavior: if cookie token is present, delete its Redis session key; on Redis unavailability return `503 service_unavailable` without clearing the cookie (revocation failed); otherwise clear cookie `atoms_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0` (+ `Secure` in production) and return `204`.
+- Success response:
+  - Status: `204` (no body).
+- Error responses:
+  - `503 service_unavailable` — session store unavailable (cookie not cleared)
+  - `500 internal_error`
+- Acceptance examples:
+  - Logged-in `POST /api/auth/logout` → `204` + expired cookie; subsequent `GET /api/sessions` with the old cookie → `401 not_authenticated`.
+  - Without a cookie: `POST /api/auth/logout` → `204` + cleared cookie.
+
+### GET /api/auth/me
+
+- Purpose: current login state for the console auth gate.
+- Auth: session cookie required; this endpoint returns `401 not_authenticated` when absent/invalid/expired.
+- Request: none.
+- Success response:
+  - Status: `200`
+  - Body: `{"user": {"username": "tester"}}` with `Cache-Control: no-store`.
+- Error responses:
+  - `401 not_authenticated` — `{"error":{"code":"not_authenticated","message":"Authentication required."}}`
+  - `503 service_unavailable` — session store unavailable
+  - `500 internal_error`
+- Acceptance examples:
+  - Valid cookie → `200 {"user":{"username":"tester"}}`; no cookie / expired / logged-out cookie → `401 not_authenticated`.
 
 ### GET /api/health
 
@@ -186,7 +263,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### POST /api/sessions
 
 - Purpose: create a new session and initialize its workspace from `templates/site-starter/`.
-- Auth: none.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request body: optional JSON. An absent/empty body, `{}` or `{"title": "..."}` are accepted.
   - `title` (optional): string, trimmed; max 200 characters after trim; empty/whitespace is treated as absent.
 - Behavior: generate UUIDv4 `id`; create `/opt/atoms-demo/data/workspaces/<id>/` containing `requirements.md`, `publish.json` (`{"session_id":"<id>","published_url":null,"published_at":null,"version":null}`), `logs/`, and `app/` copied from `templates/site-starter/`.
@@ -207,7 +284,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### GET /api/sessions
 
 - Purpose: list sessions for the console sidebar.
-- Auth: none.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: none.
 - Success response:
   - Status: `200`
@@ -220,6 +297,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### GET /api/sessions/{id}
 
 - Purpose: read one session's current state (initial load, polling, reconnect).
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: path parameter `id` (session UUID).
 - Success response:
   - Status: `200`
@@ -230,6 +308,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### GET /api/sessions/{id}/messages
 
 - Purpose: full message history for rendering a session after reload.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: path parameter `id`.
 - Success response:
   - Status: `200`
@@ -242,6 +321,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### GET /api/sessions/{id}/turns
 
 - Purpose: full persisted turn history for restoring plan cards, progress cards, and Technical details after reload, session switching, or reconnect.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: path parameter `id` (session UUID).
 - Success response:
   - Status: `200`
@@ -271,7 +351,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### GET /api/sessions/{id}/data
 
 - Purpose: console read API for the Data tab: list session storage collections and records.
-- Auth: none (same unauthenticated session-id capability model as all console APIs; this demo has no auth and `GET /api/sessions` is also unauthenticated, so data is not creator-private; see Stored data record privacy note). Responses carry `Cache-Control: no-store`; request/response data values are never logged; published static sites never call the read API and it is not embedded in published pages.
+- Auth: requires valid `atoms_session` cookie (see Authentication). Responses carry `Cache-Control: no-store`; request/response data values are never logged; published static sites never call the read API and it is not embedded in published pages.
 - Request: path parameter `id`; optional query `collection=<slug>` (filter to one valid collection; invalid → `400 invalid_request`), `limit=<integer 1..500>` (default `200`; invalid/out of range → `400 invalid_request`). No offset; returns the newest `limit` matching records.
 - Success response `200`:
   ```json
@@ -299,8 +379,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### WebSocket /api/sessions/{id}/ws
 
 - Purpose: live chat and session status stream for one session.
-- Auth: none (session id in path).
-- Upgrade: if the session does not exist, reject the upgrade with HTTP `404` and JSON error envelope `session_not_found` (no WebSocket opened).
+- Auth: requires valid `atoms_session` cookie (see Authentication); an unauthenticated/invalid upgrade is denied before upgrade with HTTP `401` and JSON error envelope `not_authenticated` (close `1008` fallback), and no frames are sent.
+- Upgrade: after auth passes, if the session does not exist, reject the upgrade with HTTP `404` and JSON error envelope `session_not_found` (no WebSocket opened).
 - Protocol: JSON text frames, UTF-8. Binary frames are not used.
 - **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `progress`, `plan`, `assistant_message`, `turn_finished`, `published`, `delete_progress`, `session_deleted`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
 - On connect, the server sends:
@@ -523,7 +603,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### POST /api/sessions/{id}/plans/{plan_id}/approve
 
 - Purpose: approve the current pending plan and start the execution turn that implements it.
-- Auth: none.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions/error precedence (deterministic check order): (1) session exists, else `404 session_not_found`; (2) session status in `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`; (3) session status `publishing` → `409 publish_in_progress`; (4) session status `queued`/`generating` → `409 turn_in_progress`; (5) plan exists in the session, else `404 plan_not_found`; (6) session status must be `awaiting_plan` and `plan_id` must be the current pending plan, else `409 plan_not_pending`; (7) unexpected → `500 internal_error`. (`turn_in_progress`/`publish_in_progress` are reachable while e.g. a planning turn remains generating after `propose_plan`, or a publish is running; UI refreshes state on conflicts.)
 - Behavior: marks the plan `approved` (`decided_at` set), persists an approval user message (`role: "user"`, content `"Approve plan: <plan title>"`, `turn_id` = new execution turn id), clears `last_error`, accepts a new execution turn (`kind: "execution"`; status becomes `generating`, or `queued` if 3 turns are already generating, subject to the global max-3/FIFO rules), updates `updated_at`, and returns `202` with the updated Session. The execution turn's agent task context is the Turn task context (requirement text from the planning turn whose plan was approved + approved plan title/summary/steps); normal mutation tools and `report_progress` are enabled. Broadcasts (in order): (1) `plan` frame with `status:"approved"`; (2) `user_message` frame (`turn_kind:"execution"`, approval user message); (3) `session`; (4) `status` (`queued`|`generating`); (5) initial derived `progress` for the execution turn. Plan approval is atomic and idempotence is not assumed (a second call sees `plan_not_pending`/`turn_in_progress` per precedence).
@@ -544,7 +624,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### POST /api/sessions/{id}/publish
 
 - Purpose: manually build the session's `app/` site and publish it to its public URL.
-- Auth: none.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; session status must be `idle` or `failed`; no other session's publish build is running (global publish limit 1). Sessions in `awaiting_plan` reject publish with `409 plan_pending`; sessions in `deleting`, `delete_ready`, or `delete_failed` reject publish with `409 session_deleting`.
 - Behavior: sets session `status` to `publishing`, clears `last_error`, returns `202` immediately, and runs the build asynchronously: the backend API calls the internal worker to run `pnpm install --frozen-lockfile && pnpm build` as the session uid in `workspaces/<id>/app/` with a bounded timeout (e.g. 300s; logs under `workspaces/<id>/logs/`). On success the worker copies `dist/` into `staging/<id>/`; the backend API verifies `index.html`, atomically replaces `published/<id>/` with the staging snapshot (previous snapshot stays readable until the swap), writes `publish.json` (including `version`), updates the session (`published_url`, `published_at`, `status: "idle"`, `last_error: null`), and broadcasts frames per the WebSocket section. Publishing never copies the platform storage folder (`data/session-storage/<id>/`) into `published/` and never clears or modifies website data; storage persists across rebuilds/publishes. On failure the previous `published/<id>/` and `publish.json` remain untouched; session `status` becomes `failed` with a build error summary in `last_error`.
@@ -567,7 +647,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### POST /api/sessions/{id}/delete
 
 - Purpose: start (or retry) the staged deletion cleanup for a session: take its website offline, clean related files, and remove publication configuration/metadata. The session row and messages remain until the final `DELETE /api/sessions/{id}` confirmation.
-- Auth: none.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; `status` must be `idle`, `failed`, `awaiting_plan`, or `delete_failed`.
 - Behavior: if the session was `awaiting_plan` with a pending plan, marks that plan `superseded` (`decided_at` set), persists it, and broadcasts a `plan` superseded frame before the deletion start frames. Then sets `status` to `deleting`, clears `last_error`, bumps `updated_at`, returns `202` immediately with the updated Session, and runs the cleanup steps asynchronously in this fixed order (missing paths/files count as success, making every step idempotent):
@@ -592,7 +672,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ### DELETE /api/sessions/{id}
 
 - Purpose: final cleanup confirmation — permanently delete the session record and its messages after the staged cleanup completed. This is the only action wired to the "Final cleanup / Delete session" button.
-- Auth: none.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; `status` must be `delete_ready`.
 - Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, and progress/activity history rows in one transaction (DB cascade/FKs; pending/decided plan rows included). Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
@@ -608,7 +688,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ## Site data storage and Data tab behavior
 
-- **Storage semantics:** website data lives only in `data/session-storage/<session-id>/<collection>.jsonl` (JSON Lines, envelope and path-safe/ownership rules in Stored data record) owned by the platform backend and inaccessible to the session uid/agent/generated site/Vite build. Generated/published sites never read or write storage files directly; they submit via `POST /api/public/sessions/{id}/data/{collection}`. Publishing copies only the built app into `published/<id>/` and does not clear or include storage; `clean_files` removes `data/session-storage/<id>/`; final `DELETE` removes session DB records (messages/turns/plans) and data endpoints return 404. `GET /api/sessions/{id}/data` is unauthenticated under the existing capability model (no creator-only privacy claim; no read URL embedded in published pages; `Cache-Control: no-store`; no PII logging). Data is read-only in the console v1 (no edit/delete record UI/API).
+- **Storage semantics:** website data lives only in `data/session-storage/<session-id>/<collection>.jsonl` (JSON Lines, envelope and path-safe/ownership rules in Stored data record) owned by the platform backend and inaccessible to the session uid/agent/generated site/Vite build. Generated/published sites never read or write storage files directly; they submit via `POST /api/public/sessions/{id}/data/{collection}`. Publishing copies only the built app into `published/<id>/` and does not clear or include storage; `clean_files` removes `data/session-storage/<id>/`; final `DELETE` removes session DB records (messages/turns/plans) and data endpoints return 404. `GET /api/sessions/{id}/data` requires a logged-in console session (shared console workspace; not per-account private; no read URL embedded in published pages; `Cache-Control: no-store`; no PII logging). Data is read-only in the console v1 (no edit/delete record UI/API).
 - **Template helper + agent guidance:** `templates/site-starter/` ships a trusted helper (e.g. `src/lib/atomsData.js`) exporting `submitFormData(collection, data)` with exact behavior: derive the session UUID from `window.location.pathname` matching `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` (not naive splitting; dev may provide `import.meta.env.VITE_SESSION_ID`, otherwise helper throws a clear error), POST JSON to the **root-relative** `/api/public/sessions/<session-id>/data/<collection>` with `Content-Type: application/json` (never a relative path that breaks under `/p/<id>/`), parse the JSON response (`201 {ok,id,collection,submitted_at}`) or throw an `Error` with status/code/message from the error envelope (400/413/429/500/network); no retries with unbounded loops; returns the parsed result. Existing/legacy workspaces without the helper: guidance tells the agent to copy the template helper or implement the same root-relative fetch. The always-on worker prompt prefix/guidance (planning and execution) requires: when the user's requirements involve storing data (form submissions, contact/signup/newsletter/order/feedback etc.), build forms that use this platform storage API/helper with a clear collection slug (e.g. `submissions`) and show success/error feedback to the visitor; do not rely on `localStorage`/mailto-only or invent a custom backend; do not add storage when not needed; mention in the final answer that submissions are viewable in the console Data tab. Site/agent must never attempt to write storage files directly or include hidden server secrets/paths; plain text only.
 - **Data tab UI behavior (console):**
   - The main content pane (right side) gets top-level accessible tabs: **Chat** (default) and **Data** (`role="tablist"`/`tab`, `aria-selected`, keyboard arrow/Home/End, `role="tabpanel"`). Switching to Data does not disconnect the selected session's WebSocket or clear chat/progress/activity state; chat updates continue in the background. Tab selection persists across session switches within the same page session; default Chat after full reload; if the selected session is deleted or the user returns to welcome, reset to Chat. Mobile layout keeps both tabs reachable (e.g. below the session header) without horizontal overflow.
@@ -623,7 +703,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - At most 3 concurrent generation turns across all sessions; at most **10 retained sessions** (`POST /api/sessions` returns `409 session_limit_reached` while 10 retained sessions exist; a slot is freed only by a successful final `DELETE /api/sessions/{id}`). One active turn per session.
 - At most 1 publish build at a time across all sessions (`409 publish_busy` for others).
 - Turns and publish never run together for the same session; overlapping requests get `409` as defined above. Staged deletion cleanup requires the session to be `idle`/`failed`/`awaiting_plan`/`delete_failed` (no active turn or publish) and is serialized per session; `delete_ready`/`deleting`/`delete_failed` sessions reject chat and publish with `session_deleting`; starting deletion from `awaiting_plan` supersedes the pending plan.
-- No auth/accounts; session UUID is the capability token. The console is served at the same origin; no cross-origin access is required.
+- Login is required for the console and all non-public `/api/*` HTTP/WebSocket endpoints (see Authentication); `/api/health` and `POST /api/public/sessions/{id}/data/{collection}` plus published sites under `/p/<id>/` remain public. Sessions/data are shared across accounts (no per-user isolation); the session UUID is still the published-site capability token. The console is served at the same origin; no cross-origin access is required.
 - Publishing is manual only; there is no auto-publish on turn end.
 - `POST /api/sessions/{id}/delete` is allowed while another session's publish build is running (there is no global cleanup limit); conflict checks for turn/publish/delete are per-session status checks before any global `publish_busy` check. `cancel` on a `deleting`/`delete_ready`/`delete_failed` session is a no-op (no active turn). The `status` WS frame carries any Session status, including the deletion statuses.
 - `GET /api/sessions` continues to list `deleting`/`delete_ready`/`delete_failed` sessions (until the final `DELETE`) with their `status`, and `GET /api/sessions/{id}/messages` continues to return retained messages until final deletion (404 afterwards); the sidebar should show these states (`Deleting`, `Ready to delete`, `Delete failed`).
