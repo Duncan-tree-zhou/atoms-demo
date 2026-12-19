@@ -12,34 +12,54 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
      - no secret value from `/opt/atoms-demo/.env` (`ATOMS_BACKEND_DEEPSEEK_API_KEY`, DB/Redis passwords, `ATOMS_BACKEND_INTERNAL_TOKEN`, `ATOMS_BACKEND_WORKER_TOKEN`) appears in any compose log; print only count/names (expect zero).
      - to exercise the abort path, cancel a streaming turn (or abort a `/internal/llm/*` request from the worker network), then re-scan logs and confirm no secret/header line appeared.
      - Docker `json-file` logs are bounded by compose (`max-size 10m`, `max-file 3`) and written `root:root` mode `0640`; never enable Caddy `log_credentials`.
-2. Check the health endpoint on the public URL from outside:
+2. Check the health endpoint on the canonical public URL from outside:
    ```bash
-   curl -fsS https://atoms.treezh.com/api/health
+   curl -fsS https://aether.treezh.com/api/health
    # expect HTTP 200 and {"status":"ok"}
    ```
    Use the health/smoke endpoints the backend defines; never report a fabricated result.
-3. Check the console and TLS edge:
+3. Check the console, TLS edge, legacy-host redirect, and dual-address env:
    ```bash
-   curl -sSI http://atoms.treezh.com/ | head -3            # 301/308 to https://
-   curl -fsS https://atoms.treezh.com/ | head -5           # built console HTML
-   openssl s_client -connect atoms.treezh.com:443 -servername atoms.treezh.com </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+   # Canonical host: HTTP 80 -> 301/308 to HTTPS; HTTPS serves the console/login.
+   curl -sSI http://aether.treezh.com/ | head -3            # 301/308 to https://
+   curl -fsS https://aether.treezh.com/ | head -5           # built console HTML
+   curl -fsS https://aether.treezh.com/login | head -5      # built console HTML (login route)
+   openssl s_client -connect aether.treezh.com:443 -servername aether.treezh.com </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+
+   # Legacy host (#88): every atoms.treezh.com path returns 308 to aether with
+   # exact path+query preserved (redirect runs before API/published/console/404).
+   for p in '/' '/login' '/api/health' '/p/00000000-0000-4000-8000-000000000000/?x=1' '/internal'; do
+     curl -sS -o /dev/null -D - "https://atoms.treezh.com$p" | grep -Ei '^(HTTP/|location:)'
+   done
+   # expect HTTP/2 308 (or HTTP/1.1 308) and Location: https://aether.treezh.com<same path?query> for each.
+   curl -sS -o /dev/null -D - -X POST \
+     'https://atoms.treezh.com/api/public/sessions/<id>/data/submissions?q=1' | grep -Ei '^(HTTP/|location:)'
+   # expect 308 and Location: https://aether.treezh.com/api/public/sessions/<id>/data/submissions?q=1
+   # (308 preserves the POST method; do not follow with a GET-only client expectation).
+
+   # Dual-address env remains in place (print names/values only, no secrets):
+   # ATOMS_DOMAIN="aether.treezh.com, atoms.treezh.com" and
+   # ATOMS_BACKEND_PUBLIC_ORIGIN=https://aether.treezh.com in /opt/atoms-demo/.env;
+   # the proxy container receives ATOMS_DOMAIN and serves ACME for both hosts.
+   docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml config | grep -E '^( +)?(ATOMS_DOMAIN|ATOMS_BACKEND_PUBLIC_ORIGIN):'
    ```
-   Open the public demo in a browser and exercise the core flow end to end. Take a screenshot when UI changed. A healthy container with a broken page is a failed deploy.
+   Open the public demo at `https://aether.treezh.com` in a browser and exercise the core flow end to end. Take a screenshot when UI changed. A healthy container with a broken page is a failed deploy.
 4. Check the internal trust boundary is not public:
    ```bash
    for p in /internal /internal/llm/v1/models /internal/worker/health; do
-     curl -sS -o /dev/null -w "$p -> %{http_code}\n" "https://atoms.treezh.com$p"
+     curl -sS -o /dev/null -w "$p -> %{http_code}\n" "https://aether.treezh.com$p"
    done
-   # expect 404 for every /internal* path (never 200/401/502 from backend/worker)
+   # expect 404 for every /internal* path on aether (never 200/401/502 from backend/worker).
+   # On the legacy host, /internal* is matched by the host redirect first and returns 308 to aether.
    ```
 5. Check published-site routing safely (plain static files, no listing, no SPA fallback):
    ```bash
    # Unknown session id must not list directories or expose files.
-   curl -sS -o /dev/null -w '%{http_code}\n' https://atoms.treezh.com/p/00000000-0000-4000-8000-000000000000/
+   curl -sS -o /dev/null -w '%{http_code}\n' https://aether.treezh.com/p/00000000-0000-4000-8000-000000000000/
    # Expect 404 (not 200 directory listing, not 502/500).
    # For a published session: /p/<session-id>/ serves its index.html and assets;
    # a missing subpath under it returns 404 (no history fallback to index.html).
-   curl -sS -o /dev/null -w '%{http_code}\n' https://atoms.treezh.com/p/<session-id>/does-not-exist
+   curl -sS -o /dev/null -w '%{http_code}\n' https://aether.treezh.com/p/<session-id>/does-not-exist
    # Expect 404.
    ```
 6. Check WebSocket upgrade through the proxy:
@@ -47,7 +67,7 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
    curl -sS -i --max-time 10 \
      -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
      -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-     https://atoms.treezh.com/api/sessions/00000000-0000-4000-8000-000000000000/ws | head -15
+     https://aether.treezh.com/api/sessions/00000000-0000-4000-8000-000000000000/ws | head -15
    ```
    With the session lifecycle merged, expect the backend's WS upgrade denial (`404` / JSON `session_not_found`) produced by the backend, not a proxy 502/400/connection failure; on older base stacks, expect a backend-produced HTTP response for the missing route.
 7. Run a short API smoke test for the changed area with real HTTP requests. Record status codes and representative responses (redact secrets).
@@ -80,7 +100,7 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
    - **Internal gateway**: unauthenticated `curl` on the private network to `http://backend:8000/internal/llm/v1/models` returns 401; with the current worker token from `/opt/atoms-demo/.env` (never echo it) `http://internal-gateway:8080/internal/llm/v1/models` returns 200 model metadata; public `/internal/*` is 404. After rotating `ATOMS_BACKEND_WORKER_TOKEN`, verify the new token returns 200, while unauthenticated and the previous token return 401, and the log secret scan stays at zero.
 10. Verify the public website-data + real-IP/trusted-proxy contract (#60/#62/#63) when that batch is deployed:
    - **Proxy/peer config**: `docker network inspect atoms-demo_api-proxy` shows internal subnet `172.30.0.0/24`, proxy `172.30.0.2`, backend `172.30.0.3`; `docker compose config` / `docker inspect` confirm backend `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS=172.30.0.2/32`; existing `atoms-demo_edge` is unchanged. Caddy `/api/*` has `header_up X-Real-IP {remote_host}`, `header_up X-Forwarded-For {remote_host}`, `header_up -Forwarded`, and the pinned upstream `172.30.0.3:8000`.
-   - **Spoof resistance / real visitor IP**: send a public `POST /api/public/sessions/<id>/data/submissions` through `https://atoms.treezh.com` with fake headers (`X-Real-IP: 203.0.113.9`, `X-Forwarded-For: 203.0.113.9`, `Forwarded: for=203.0.113.9`) and valid JSON; expect `201` and `Cache-Control: no-store`. On the server only, inspect Redis limiter keys (e.g. `--scan --pattern 'ratelimit:data:<id>:*'`; never print submitted values/PII) and confirm the key uses the real visitor IP — not Caddy's `172.30.0.2` and not the spoofed `203.0.113.9`. In a controlled temp container on an untrusted network, a direct request to `backend:8000` with a spoofed `X-Real-IP` must be keyed on its direct peer IP (ignored header), not the spoofed value.
+   - **Spoof resistance / real visitor IP**: send a public `POST /api/public/sessions/<id>/data/submissions` through `https://aether.treezh.com` with fake headers (`X-Real-IP: 203.0.113.9`, `X-Forwarded-For: 203.0.113.9`, `Forwarded: for=203.0.113.9`) and valid JSON; expect `201` and `Cache-Control: no-store`. On the server only, inspect Redis limiter keys (e.g. `--scan --pattern 'ratelimit:data:<id>:*'`; never print submitted values/PII) and confirm the key uses the real visitor IP — not Caddy's `172.30.0.2` and not the spoofed `203.0.113.9`. In a controlled temp container on an untrusted network, a direct request to `backend:8000` with a spoofed `X-Real-IP` must be keyed on its direct peer IP (ignored header), not the spoofed value.
    - **Rate limit / size / validation**: from the same visitor IP and session, the 61st POST in the same minute returns `429 rate_limited` with `Retry-After` (seconds) and writes no extra JSONL line; a body >16 KiB returns `413 payload_too_large` (or the global body-size `413`); invalid JSON/duplicate keys/NaN/wrong content-type returns `400 invalid_request`; missing/unknown/deleting session returns `404 session_not_found`. `503 service_unavailable` fail-closed when the Redis limiter store is unavailable is verified in local/tests or an owner-approved controlled maintenance check (do not stop Redis casually; restore and re-verify immediately if done live).
    - **Storage isolation/ownership**: after a `201`, `stat -c '%a %U:%G %n' /opt/atoms-demo/data/session-storage/<id> /opt/atoms-demo/data/session-storage/<id>/<collection>.jsonl` shows `700 root:root` dir and `600 root:root` file (JSONL envelope line appended with `data` intact). The worker has no `session-storage` mount and a session-uid process cannot see it; the proxy mounts only `published/`; `published/<id>/` contains no storage and `GET /p/<id>/<collection>.jsonl` is `404`; publishing/rebuilding preserves storage. `GET /api/sessions/<id>/data` returns the record(s) newest-first with `Cache-Control: no-store`.
    - **Cleanup**: staged session deletion `clean_files` removes `data/session-storage/<id>/`; POST returns `404` during `deleting`/`delete_ready`/`delete_failed`/after final `DELETE`; after final `DELETE`, `GET /api/sessions/<id>/data` is `404`. Verify no leftover folder in `data/session-storage/`.
@@ -88,4 +108,4 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
    - **No PII/secret logs**: scan all service logs for the submitted test values and for request-header/body dumps (none expected); re-run the secret/header scan above (zero).
 11. Post evidence on each affected issue (and in Orca): deployed SHA, URL, timestamp, commands run, observed results, and any caveats. Set the issue to `ready-for-qa` for the PO's product acceptance; Ops does not close it.
 
-If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md).
+If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md). For a rollback of the #88 legacy-host redirect, restore the previous release/Caddyfile as described in [Deployment](deployment.md#public-host-and-legacy-redirect-88); keep the `atoms.treezh.com` DNS record, and after the revert expect `https://atoms.treezh.com/api/health` to serve `200` directly again (dual-serve) while `https://aether.treezh.com` keeps working.
