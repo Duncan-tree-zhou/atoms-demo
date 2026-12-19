@@ -112,15 +112,23 @@ def is_public_data_submit_path(path: str) -> bool:
 
 
 def is_internal_llm_path(path: str) -> bool:
-    """Return whether a path targets the trusted internal model gateway.
+    """Return whether a path canonically targets the internal model gateway.
 
-    Matches exact ``/internal/llm`` and the canonical ``/internal/llm/`` prefix
-    only; lookalikes such as ``/internal/llm-evil`` stay on the public limit.
+    Matches exact ``/internal/llm`` (and the bare ``/internal/llm/``) or
+    canonical ``/internal/llm/<segments>`` strings on the ASGI path without
+    slash/dot normalization. Noncanonical variants, double/backslash/percent
+    segments, dot segments, trailing slashes on subpaths, and lookalikes such
+    as ``/internal/llm-evil`` stay on the public limit/fail-closed scope.
     """
-    normalized = _normalized_request_path(path)
-    return normalized == _INTERNAL_LLM_PREFIX or normalized.startswith(
-        f"{_INTERNAL_LLM_PREFIX}/",
-    )
+    if path in {_INTERNAL_LLM_PREFIX, f"{_INTERNAL_LLM_PREFIX}/"}:
+        return True
+    prefix = f"{_INTERNAL_LLM_PREFIX}/"
+    if not path.startswith(prefix):
+        return False
+    if "//" in path or "\\" in path or "%" in path:
+        return False
+    remainder = path[len(prefix) :]
+    return all(segment not in {"", ".", ".."} for segment in remainder.split("/"))
 
 
 def data_endpoint_headers(

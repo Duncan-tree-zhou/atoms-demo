@@ -154,6 +154,49 @@ def test_result_from_exception_maps_oversized_model_errors() -> None:
     }
 
 
+def test_result_from_run_does_not_reclassify_generic_tool_text() -> None:
+    """Generic too-large wording in unrelated agent/tool errors stays unchanged."""
+    agent_message = "User wrote: my tool said content too large"
+    mapped = harness_child.result_from_run(
+        "",
+        "error",
+        [_turn_end_error(agent_message, code="AGENT")],
+    )
+    assert mapped == {
+        "type": "result",
+        "outcome": "error",
+        "code": "agent_error",
+        "message": agent_message,
+    }
+
+    rpc = type("JsonRpcError", (Exception,), {})(
+        "tool failed: content too large for disk",
+    )
+    rpc_mapped = harness_child.result_from_exception(rpc)
+    assert rpc_mapped == {
+        "type": "result",
+        "outcome": "error",
+        "code": "internal_error",
+        "message": "The agent runtime rejected the request.",
+    }
+
+    explicit = harness_child.result_from_run(
+        "",
+        "error",
+        [_turn_end_error("Provider reported request too large", code="AGENT")],
+    )
+    assert explicit["code"] == "model_error"
+    assert explicit["message"] == MODEL_REQUEST_TOO_LARGE_MESSAGE
+
+    numbered = harness_child.result_from_run(
+        "",
+        "error",
+        [_turn_end_error("HTTP error 413: content too large", code="AGENT")],
+    )
+    assert numbered["code"] == "model_error"
+    assert numbered["message"] == MODEL_REQUEST_TOO_LARGE_MESSAGE
+
+
 def test_normalize_model_failure_preserves_other_errors() -> None:
     """The shared normalizer only rewrites oversized-model failures."""
     assert normalize_model_failure("model_error", "Rate limited") == (
@@ -163,6 +206,18 @@ def test_normalize_model_failure_preserves_other_errors() -> None:
     assert normalize_model_failure(
         "agent_error",
         "The request body is too large.",
+    ) == ("model_error", MODEL_REQUEST_TOO_LARGE_MESSAGE)
+    assert normalize_model_failure(
+        "agent_error",
+        "User wrote: my tool said request too large",
+    ) == ("agent_error", "User wrote: my tool said request too large")
+    assert normalize_model_failure(
+        "agent_error",
+        "Model provider reported request too large",
+    ) == ("model_error", MODEL_REQUEST_TOO_LARGE_MESSAGE)
+    assert normalize_model_failure(
+        "model_error",
+        "content too large",
     ) == ("model_error", MODEL_REQUEST_TOO_LARGE_MESSAGE)
     assert normalize_model_failure(
         "model_error",

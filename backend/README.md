@@ -167,9 +167,14 @@ The internal API is intentionally not part of the public frontend contract.
   `POST /internal/llm/v1/chat/completions`, `GET /internal/llm/v1/models`, and
   any `/internal/llm` or canonical `/internal/llm/` path use
   `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES` (default `16777216` = 16 MiB,
-  validated `ge=1, le=67108864`). Path matching is canonical: exact
-  `/internal/llm` and prefix `/internal/llm/` only; `/internal/llm-evil` and
-  other lookalikes keep the public 1 MiB limit. Public `/api/*`,
+  validated `ge=1, le=67108864`). Path matching is canonical string matching on
+  the ASGI path: exact `/internal/llm` (and bare `/internal/llm/`) or
+  `/internal/llm/<segments>` with no `//`, backslash, `%`, empty/dot/dot-dot
+  segments, or trailing subpath slash. Noncanonical variants
+  (`/internal//llm/...`, `/internal/llm//...`, `/internal/llm/../...`,
+  `/internal/llm/./...`), lookalikes (`/internal/llm-evil`, `/internal/llm_extra`,
+  `/internal/llmx/...`, `/api/internal/llm/...`), and other paths keep the
+  public 1 MiB limit/fail-closed scope. Public `/api/*`,
   `/internal/worker/*`, and all other paths keep
   `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES` (1 MiB); public data POST keeps its
   exact 16 KiB bounded-streaming limit and storage keeps 5 MiB. No env change is
@@ -189,12 +194,17 @@ The internal API is intentionally not part of the public frontend contract.
   exceed the limit (no unbounded read/buffer, remaining chunks are not
   consumed). Rejection happens in middleware before the gateway route runs, so
   an oversized model request is never forwarded to DeepSeek/upstream. At most
-  the 3 concurrent turns (and per-request limit) bound memory; the buffered
-  body is delivered as one chunk to avoid extra reassembly copies. Public API
-  and public data POST behavior is unchanged.
+  the 3 concurrent turns (and per-request limit) bound memory; the first chunk
+  uses the no-copy single-chunk fast path, and on a second chunk buffering
+  coalesces into one `bytearray` converted once to `bytes` at the end (no
+  retained per-chunk object list, so memory stays bounded by a constant
+  multiple of the limit even for one-byte ASGI chunks). The buffered body is
+  delivered as one chunk to avoid extra reassembly copies. Public API and
+  public data POST behavior is unchanged.
 - **Friendly user-facing 413 mapping:** raw gateway/provider 413 failures
-  (HTTP 413, `payload_too_large`, or `"The request body is too large."`) are
-  mapped to the sanitized contract error
+  (HTTP 413 status, `payload_too_large`/`HTTP_413` code, raw `"The request body
+  is too large."`, or generic too-large phrases with numeric 413/model-provider
+  context) are mapped to the sanitized contract error
   `{"code":"model_error","message":"The model request grew too large to process. Please retry or start a new session."}`
   in the Harness child result/exception path (`worker/harness_child.py`) with
   defense-in-depth mapping in the worker supervisor
@@ -202,9 +212,12 @@ The internal API is intentionally not part of the public frontend contract.
   (`services/turn_coordinator.py`). DB `session.last_error`, `turn_finished`
   error message, WebSocket `session`/`status` frames, and the UI therefore
   never show `"The request body is too large."` for an oversized model request;
-  upstream/provider 413s through the same gateway path map identically. Public
-  API 413 envelopes remain exactly `payload_too_large` + `"The request body is
-  too large."`; public data storage errors are unchanged. Existing timeout
+  upstream/provider 413s through the same gateway path map identically. Generic
+  wording such as `content too large`/`request too large` without a 413
+  status/code or model/provider/gateway context does not reclassify unrelated
+  tool/agent errors (their original codes/messages stay unchanged). Public API
+  413 envelopes remain exactly `payload_too_large` + `"The request body is too
+  large."`; public data storage errors are unchanged. Existing timeout
   behavior remains `timeout` + `"The generation timed out."` (coordinator) /
   `"The model request timed out."` (model call timeout), and #57/#62/#75/#81
   error codes/messages are preserved. Issue #94 context/tool-output guards are

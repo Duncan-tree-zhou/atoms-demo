@@ -55,7 +55,7 @@ class BodySizeLimitMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(  # noqa: C901, PLR0912
+    async def __call__(
         self,
         scope: dict[str, Any],
         receive: Callable[[], Awaitable[dict[str, Any]]],
@@ -101,41 +101,24 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            message = await receive()
-            if message.get("type") == "http.disconnect":
-                return
-            raw_body = message.get("body", b"")
-            chunk: bytes | None = None
-            if isinstance(raw_body, bytes):
-                chunk = raw_body
-            elif isinstance(raw_body, bytearray):
-                chunk = bytes(raw_body)
-            if chunk:
-                total += len(chunk)
-                if total > limit:
-                    await self._send_too_large(
-                        send,
-                        no_store=no_store,
-                        method=method,
-                        path=path,
-                        limit=limit,
-                        content_length=content_length,
-                        observed_bytes=total,
-                        reason="stream_limit",
-                        request_scope=request_scope,
-                    )
-                    return
-                chunks.append(chunk)
-            if not message.get("more_body", False):
-                break
-
-        # Deliver one buffered chunk so Starlette/FastAPI does not have to
-        # reassemble/copy it; clear the chunk list before invoking the app.
-        body_bytes = chunks[0] if len(chunks) == 1 else b"".join(chunks)
-        chunks.clear()
+        body_bytes, observed_bytes, read_reason = await self._read_body_bounded(
+            receive,
+            limit=limit,
+        )
+        if body_bytes is None:
+            if read_reason == "stream_limit":
+                await self._send_too_large(
+                    send,
+                    no_store=no_store,
+                    method=method,
+                    path=path,
+                    limit=limit,
+                    content_length=content_length,
+                    observed_bytes=observed_bytes,
+                    reason="stream_limit",
+                    request_scope=request_scope,
+                )
+            return
         delivered = False
 
         async def buffered_receive() -> dict[str, Any]:
@@ -146,6 +129,52 @@ class BodySizeLimitMiddleware:
             return await receive()
 
         await self.app(scope, buffered_receive, send)
+
+    @staticmethod
+    async def _read_body_bounded(  # noqa: C901
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        limit: int,
+    ) -> tuple[bytes | None, int, str]:
+        """Read a request body up to ``limit`` without per-chunk object growth.
+
+        The first chunk is kept as the no-copy single-chunk fast path. On a
+        second chunk the buffered data coalesces into one ``bytearray`` (and is
+        converted to ``bytes`` once at the end), so memory stays bounded by a
+        constant multiple of ``limit`` regardless of how many tiny ASGI chunks
+        a client sends. Returns ``(body, observed_bytes, reason)`` where body is
+        ``None`` on disconnect or when the stream exceeds ``limit``.
+        """
+        first_chunk: bytes | None = None
+        buffer: bytearray | None = None
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return None, total, "disconnect"
+            raw_body = message.get("body", b"")
+            chunk: bytes | None = None
+            if isinstance(raw_body, bytes):
+                chunk = raw_body
+            elif isinstance(raw_body, bytearray):
+                chunk = bytes(raw_body)
+            if chunk:
+                total += len(chunk)
+                if total > limit:
+                    return None, total, "stream_limit"
+                if buffer is not None:
+                    buffer.extend(chunk)
+                elif first_chunk is None:
+                    first_chunk = chunk
+                else:
+                    buffer = bytearray(first_chunk)
+                    buffer.extend(chunk)
+                    first_chunk = None
+            if not message.get("more_body", False):
+                break
+        if buffer is not None:
+            return bytes(buffer), total, ""
+        return first_chunk or b"", total, ""
 
     @staticmethod
     def _extract_worker_token(scope: dict[str, Any]) -> str | None:

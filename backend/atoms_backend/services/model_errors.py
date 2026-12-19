@@ -1,5 +1,6 @@
 """Safe user-facing mapping for model gateway request-size failures (#93)."""
 
+import re
 from typing import Any
 
 MODEL_REQUEST_TOO_LARGE_CODE = "model_error"
@@ -7,18 +8,35 @@ MODEL_REQUEST_TOO_LARGE_MESSAGE = (
     "The model request grew too large to process. Please retry or start a new session."
 )
 
-_TOO_LARGE_PHRASES = (
+# Specific raw gateway wording or explicit HTTP-413 token: safe as a
+# phrase-only signal even without an error status/code.
+_SPECIFIC_TOO_LARGE_PHRASES = (
     "the request body is too large",
     "request body is too large",
+    "http_413",
+    "http 413",
+)
+# Generic English phrases require an explicit 413 status/code, a numeric 413
+# token in the message, or model/provider gateway context so unrelated tool or
+# agent errors quoting similar words are never reclassified (#93 review P2).
+_GENERIC_TOO_LARGE_PHRASES = (
     "payload_too_large",
     "payload too large",
     "request entity too large",
     "content too large",
     "request too large",
     "request is too large",
-    "http_413",
-    "http 413",
 )
+_MODEL_CONTEXT_KEYWORDS = (
+    "model",
+    "provider",
+    "gateway",
+    "llm",
+    "deepseek",
+    "anthropic",
+    "upstream",
+)
+_413_TOKEN = re.compile(r"(?<!\d)413(?!\d)")
 
 
 def _is_status_413(status: object) -> bool:
@@ -48,9 +66,13 @@ def is_model_request_too_large(
 ) -> bool:
     """Return whether a model-path failure means the request body was too big.
 
-    Matches HTTP 413 (integer or string), explicit 413/payload error codes, and
-    the backend/upstream raw wording. Only used for model-gateway/turn error
-    paths; public API 413 envelopes keep their frozen message unchanged.
+    Always matches HTTP 413 status (integer or string) and explicit
+    413/payload error codes. Phrase-only matching accepts specific raw gateway
+    wording (``The request body is too large.``) or explicit HTTP 413 wording
+    by itself; generic phrases such as ``content too large`` additionally
+    require a numeric 413 token or model/provider/gateway context. Only used
+    for model-gateway/turn error paths; public API 413 envelopes keep their
+    frozen message unchanged.
     """
     if _is_status_413(status):
         return True
@@ -59,7 +81,15 @@ def is_model_request_too_large(
         if lowered_code in {"payload_too_large", "http_413", "413"}:
             return True
     normalized = " ".join((message or "").split()).lower()
-    return any(phrase in normalized for phrase in _TOO_LARGE_PHRASES)
+    if any(phrase in normalized for phrase in _SPECIFIC_TOO_LARGE_PHRASES):
+        return True
+    if not any(phrase in normalized for phrase in _GENERIC_TOO_LARGE_PHRASES):
+        return False
+    context = f"{code or ''} {normalized}".lower()
+    return bool(
+        _413_TOKEN.search(normalized)
+        or any(keyword in context for keyword in _MODEL_CONTEXT_KEYWORDS)
+    )
 
 
 def normalize_model_failure(

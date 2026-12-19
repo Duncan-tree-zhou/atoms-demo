@@ -19,6 +19,7 @@ from pytest import MonkeyPatch
 from atoms_backend.errors import is_internal_llm_path
 from atoms_backend.settings import Settings, settings
 from atoms_backend.web.middleware import BodySizeLimitMiddleware
+from tests.auth_helpers import current_test_session_token
 
 WORKER_TOKEN = "worker-gateway-token-for-tests"  # noqa: S105
 REAL_KEY = "real-provider-key-for-tests-only"
@@ -134,7 +135,13 @@ def test_llm_body_limit_default_bounded_and_env_override(
         ("/internal/llm/", True),
         ("/internal/llm/v1/messages", True),
         ("/internal/llm/v1/chat/completions", True),
-        ("/internal//llm/v1/messages", True),
+        ("/internal//llm/v1/messages", False),
+        ("/internal/llm//v1/messages", False),
+        ("/internal/llm/../worker/turns", False),
+        ("/internal/llm/./v1/messages", False),
+        ("/internal/llm/v1/messages/", False),
+        ("/internal/llm/v1%2Fmessages", False),
+        ("/internal/llm\\v1\\messages", False),
         ("/internal/llm-evil", False),
         ("/internal/llm-evil/v1/messages", False),
         ("/internal/llm_extra", False),
@@ -145,7 +152,7 @@ def test_llm_body_limit_default_bounded_and_env_override(
     ],
 )
 def test_internal_llm_path_helper_boundaries(path: str, expected: bool) -> None:
-    """Only exact /internal/llm and canonical /internal/llm/ prefix match."""
+    """Only exact canonical /internal/llm and /internal/llm/<segments> match."""
     assert is_internal_llm_path(path) is expected
 
 
@@ -260,6 +267,11 @@ async def test_internal_llm_lookalike_paths_keep_public_limit(
         "/internal/llm_extra",
         "/internal/llmx/v1/messages",
         "/api/internal/llm/v1/messages",
+        "/internal//llm/v1/messages",
+        "/internal/llm//v1/messages",
+        "/internal/llm/../worker/turns",
+        "/internal/llm/./v1/messages",
+        "/internal/llm/v1/messages/",
     ):
         called = False
 
@@ -443,7 +455,8 @@ async def test_internal_llm_chunked_body_at_limit_accepted(
     monkeypatch.setattr(settings, "max_llm_request_body_bytes", 10)
     messages = [
         {"type": "http.request", "body": b"x" * 4, "more_body": True},
-        {"type": "http.request", "body": b"y" * 6, "more_body": True},
+        {"type": "http.request", "body": b"y" * 3, "more_body": True},
+        {"type": "http.request", "body": b"z" * 3, "more_body": True},
         {"type": "http.request", "body": b"", "more_body": False},
     ]
     seen: list[dict[str, Any]] = []
@@ -463,7 +476,7 @@ async def test_internal_llm_chunked_body_at_limit_accepted(
     )
     assert sent == []
     assert seen == [
-        {"type": "http.request", "body": b"xxxxyyyyyy", "more_body": False},
+        {"type": "http.request", "body": b"xxxxyyyzzz", "more_body": False},
     ]
 
 
@@ -497,6 +510,116 @@ async def test_internal_llm_supported_auth_headers(
     )
     assert sent == []
     assert seen == [b"{}"]
+
+
+@pytest.mark.parametrize(
+    "auth_headers",
+    [
+        [],
+        [(b"x-api-key", b"anything")],
+        [(b"x-internal-token", b"")],
+        [(b"authorization", b"Bearer anything")],
+    ],
+)
+async def test_internal_llm_unset_worker_token_fails_closed(
+    monkeypatch: MonkeyPatch,
+    auth_headers: list[tuple[bytes, bytes]],
+) -> None:
+    """An empty configured worker token fails closed before reading any body."""
+    monkeypatch.setattr(settings, "worker_token", "")
+    received = 0
+    called = False
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal received
+        received += 1
+        raise AssertionError("body must not be read for unset worker token")
+
+    async def inner(_scope: Any, _receive: Any, _send: Any) -> None:
+        nonlocal called
+        called = True
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/internal/llm/v1/messages",
+        "headers": [(b"content-length", b"100"), *auth_headers],
+    }
+    await BodySizeLimitMiddleware(inner)(scope, receive, send)
+    assert received == 0
+    assert called is False
+    assert _response_start(sent)["status"] == 401
+    assert _response_payload(sent)["error"]["code"] == "unauthorized"
+
+
+@pytest.mark.parametrize(
+    ("auth_headers", "accepted"),
+    [
+        ([(b"x-api-key", f"  {WORKER_TOKEN}  ".encode())], True),
+        (
+            [
+                (b"x-api-key", b""),
+                (b"x-internal-token", WORKER_TOKEN.encode()),
+            ],
+            True,
+        ),
+        (
+            [
+                (b"x-api-key", b"wrong-first"),
+                (b"x-api-key", WORKER_TOKEN.encode()),
+            ],
+            False,
+        ),
+        (
+            [
+                (b"x-api-key", WORKER_TOKEN.encode()),
+                (b"x-api-key", b"wrong-second"),
+            ],
+            True,
+        ),
+        (
+            [
+                (b"x-api-key", b"   "),
+                (b"x-internal-token", WORKER_TOKEN.encode()),
+            ],
+            False,
+        ),
+        ([(b"authorization", f"bearer   {WORKER_TOKEN}  ".encode())], True),
+        ([(b"authorization", b"Basic dXNlcjpwYXNz")], False),
+    ],
+)
+async def test_internal_llm_token_header_precedence_whitespace_and_fallback(
+    monkeypatch: MonkeyPatch,
+    auth_headers: list[tuple[bytes, bytes]],
+    accepted: bool,
+) -> None:
+    """Header precedence/whitespace/empty fallback matches route dependency."""
+    monkeypatch.setattr(settings, "worker_token", WORKER_TOKEN)
+    monkeypatch.setattr(settings, "max_llm_request_body_bytes", 100)
+    seen: list[bytes] = []
+
+    async def inner(_scope: Any, receive: Any, _send: Any) -> None:
+        message = await receive()
+        seen.append(message.get("body", b""))
+
+    headers = [(b"content-type", b"application/json"), *auth_headers]
+    sent, _ = await _run_middleware(
+        [{"type": "http.request", "body": b"{}", "more_body": False}],
+        inner,
+        path="/internal/llm/v1/messages",
+        headers=headers,
+    )
+    if accepted:
+        assert sent == []
+        assert seen == [b"{}"]
+    else:
+        assert seen == []
+        assert _response_start(sent)["status"] == 401
+        assert _response_payload(sent)["error"]["code"] == "unauthorized"
 
 
 async def test_rejection_logging_is_structured_and_safe(
@@ -602,7 +725,6 @@ async def test_three_concurrent_near_limit_requests_memory_bounded(
     limit = 256 * 1024
     chunk_size = 16 * 1024
     chunk_count = limit // chunk_size
-    shared_chunk = b"a" * chunk_size
     monkeypatch.setattr(settings, "max_llm_request_body_bytes", limit)
     monkeypatch.setattr(settings, "worker_token", WORKER_TOKEN)
     received_lengths: list[int] = []
@@ -615,9 +737,10 @@ async def test_three_concurrent_near_limit_requests_memory_bounded(
             nonlocal index
             if index < chunk_count:
                 index += 1
+                # Allocate a fresh chunk per ASGI message (no object reuse).
                 return {
                     "type": "http.request",
-                    "body": shared_chunk,
+                    "body": bytes([index % 256]) * chunk_size,
                     "more_body": True,
                 }
             return {"type": "http.request", "body": b"", "more_body": False}
@@ -716,6 +839,63 @@ async def test_three_concurrent_oversized_streams_memory_bounded(
     assert peak < current + 4 * 1024 * 1024
 
 
+async def test_many_tiny_one_byte_chunks_memory_bounded(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """256 KiB as 262,144 one-byte ASGI chunks stays bounded by the limit."""
+    limit = 256 * 1024
+    monkeypatch.setattr(settings, "max_llm_request_body_bytes", limit)
+    monkeypatch.setattr(settings, "max_request_body_bytes", limit)
+    monkeypatch.setattr(settings, "worker_token", WORKER_TOKEN)
+    received_lengths: list[int] = []
+    state = {"index": 0, "calls": 0}
+
+    async def receive() -> dict[str, Any]:
+        state["calls"] += 1
+        if state["index"] < limit:
+            state["index"] += 1
+            return {
+                "type": "http.request",
+                "body": bytes([state["index"] % 256]),
+                "more_body": True,
+            }
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    async def inner(_scope: Any, receive: Any, _send: Any) -> None:
+        message = await receive()
+        received_lengths.append(len(message.get("body", b"")))
+        assert message.get("more_body") is False
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/internal/llm/v1/messages",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"x-api-key", WORKER_TOKEN.encode()),
+        ],
+    }
+    gc.collect()
+    tracemalloc.start()
+    current, _peak = tracemalloc.get_traced_memory()
+    try:
+        await BodySizeLimitMiddleware(inner)(scope, receive, send)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert sent == []
+    assert state["index"] == limit
+    assert state["calls"] == limit + 1
+    assert received_lengths == [limit]
+    assert peak >= current + limit
+    assert peak < current + 4 * 1024 * 1024
+
+
 async def test_public_api_over_one_mib_returns_exact_413_envelope(
     client: AsyncClient,
 ) -> None:
@@ -772,6 +952,137 @@ async def test_internal_llm_accepts_over_one_mib_and_forwards_unchanged(
     assert str(upstream.url) == "http://upstream.test/anthropic/v1/messages"
     assert upstream.headers["x-api-key"] == REAL_KEY
     assert WORKER_TOKEN not in upstream.headers.values()
+
+
+async def test_internal_llm_full_app_default_16mib_boundary(
+    fastapi_app: FastAPI,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Default limit accepts exactly 16 MiB and rejects 16 MiB+1 before upstream."""
+    _configure_gateway(monkeypatch)
+    assert settings.max_llm_request_body_bytes == 16_777_216
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"ok")
+
+    _install_upstream(fastapi_app, handler)
+    prefix = b'{"model":"deepseek-flash","pad":"'
+    suffix = b'"}'
+    payload = prefix + b"a" * (16_777_216 - len(prefix) - len(suffix)) + suffix
+    assert len(payload) == 16_777_216
+    headers = {
+        "content-type": "application/json",
+        "x-api-key": WORKER_TOKEN,
+        "anthropic-version": "2023-06-01",
+    }
+    async with AsyncClient(
+        transport=ASGITransport(fastapi_app),
+        base_url="http://test",
+        timeout=30.0,
+    ) as client:
+        accepted = await client.post(
+            "/internal/llm/v1/messages",
+            content=payload,
+            headers=headers,
+        )
+        assert accepted.status_code == 200
+        assert len(captured) == 1
+        assert captured[0].content == payload
+        assert captured[0].headers["x-api-key"] == REAL_KEY
+        captured.clear()
+
+        rejected = await client.post(
+            "/internal/llm/v1/messages",
+            content=payload + b" ",
+            headers=headers,
+        )
+    assert rejected.status_code == 413
+    assert rejected.json() == {
+        "error": {
+            "code": "payload_too_large",
+            "message": RAW_TOO_LARGE_MESSAGE,
+        },
+    }
+    assert captured == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/internal/llm-evil",
+        "/internal/llm-evil/v1/messages",
+        "/internal/llm_extra",
+        "/internal/llmx/v1/messages",
+        "/api/internal/llm/v1/messages",
+        "/internal//llm/v1/messages",
+        "/internal/llm//v1/messages",
+        "/internal/llm/../worker/turns",
+        "/internal/llm/./v1/messages",
+        "/internal/llm/v1/messages/",
+    ],
+)
+async def test_full_app_lookalike_paths_keep_public_cap_no_upstream(
+    fastapi_app: FastAPI,
+    monkeypatch: MonkeyPatch,
+    path: str,
+) -> None:
+    """Full app classifies noncanonical/lookalike paths as public and 413s."""
+    _configure_gateway(monkeypatch)
+    monkeypatch.setattr(settings, "max_request_body_bytes", 64)
+    monkeypatch.setattr(settings, "max_llm_request_body_bytes", 1024)
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"unexpected")
+
+    _install_upstream(fastapi_app, handler)
+    payload = b"x" * 65
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"x-api-key", WORKER_TOKEN.encode()),
+            (b"cookie", f"atoms_session={current_test_session_token()}".encode()),
+            (b"content-length", str(len(payload)).encode()),
+        ],
+        "client": ("127.0.0.1", 45678),
+        "server": ("test", 80),
+        "state": {},
+    }
+    sent: list[dict[str, Any]] = []
+    delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    await fastapi_app(scope, receive, send)
+    assert _response_start(sent)["status"] == 413
+    assert _response_payload(sent) == {
+        "error": {
+            "code": "payload_too_large",
+            "message": RAW_TOO_LARGE_MESSAGE,
+        },
+    }
+    assert captured == []
 
 
 async def test_internal_llm_over_limit_rejected_before_upstream(
