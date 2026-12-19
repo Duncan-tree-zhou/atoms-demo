@@ -31,6 +31,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 409 | `turn_in_progress` | session has a `queued` or `generating` turn |
   | 409 | `publish_in_progress` | this session is already `publishing` |
   | 409 | `publish_busy` | another session's publish build is running (global limit 1) |
+  | 409 | `session_limit_reached` | creating a session would exceed the maximum of 10 retained sessions; delete a session first |
   | 409 | `session_deleting` | session is `deleting`, `delete_ready`, or `delete_failed` (chat/publish not allowed) |
   | 409 | `delete_in_progress` | staged deletion cleanup is already running for this session |
   | 409 | `cleanup_required` | final `DELETE` requested before staged cleanup completed |
@@ -189,14 +190,19 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Request body: optional JSON. An absent/empty body, `{}` or `{"title": "..."}` are accepted.
   - `title` (optional): string, trimmed; max 200 characters after trim; empty/whitespace is treated as absent.
 - Behavior: generate UUIDv4 `id`; create `/opt/atoms-demo/data/workspaces/<id>/` containing `requirements.md`, `publish.json` (`{"session_id":"<id>","published_url":null,"published_at":null,"version":null}`), `logs/`, and `app/` copied from `templates/site-starter/`.
+- **Session retention limit (exact):** at most **10 retained sessions** may exist at any time. A session is retained from creation until its final `DELETE /api/sessions/{id}` succeeds (`204`); every status counts (`idle`, `queued`, `generating`, `awaiting_plan`, `publishing`, `failed`, `deleting`, `delete_ready`, `delete_failed`). Starting or completing staged cleanup (`POST /api/sessions/{id}/delete`) does **not** free a slot; only the successful final `DELETE` does.
+  - Validation order: request validation (`400 invalid_request`) runs first regardless of the current count; then the limit check runs. If 10 retained sessions already exist, respond `409 session_limit_reached` with the error envelope and create nothing (no session row, workspace, or files).
+  - Concurrency: the retained-session count check and session creation must be serialized/atomic (e.g. a transaction-scoped PostgreSQL advisory lock or equivalent) so concurrent `POST /api/sessions` requests can never create an 11th retained session. When 9 exist and multiple creates race, exactly one returns `201` and the rest return `409 session_limit_reached`.
 - Success response:
   - Status: `201`
   - Body: Session object (`status: "idle"`, `published_url: null`, `published_at: null`, `last_error: null`).
 - Error responses:
   - `400 invalid_request` — body is malformed JSON, not a JSON object, or `title` is not a string / longer than 200 characters after trim.
+  - `409 session_limit_reached` — 10 retained sessions already exist; body `{"error":{"code":"session_limit_reached","message":"Session limit reached (10). Delete a session before creating a new one."}}`.
   - `500 internal_error`.
-- Acceptance example:
+- Acceptance examples:
   - `POST /api/sessions` with `{}` → `201` `{"id":"<uuid>","title":"New session","status":"idle","published_url":null,"published_at":null,"last_error":null,"created_at":"...","updated_at":"..."}`.
+  - With 10 retained sessions: `POST /api/sessions` `{}` → `409` `{"error":{"code":"session_limit_reached","message":"Session limit reached (10). Delete a session before creating a new one."}}` and no workspace/session is created; after one session's final `DELETE /api/sessions/{id}` succeeds (`204`), `POST /api/sessions` `{}` → `201`.
 
 ### GET /api/sessions
 
@@ -205,11 +211,11 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Request: none.
 - Success response:
   - Status: `200`
-  - Body: `{"sessions": [<Session>, ...]}` ordered by `updated_at` descending (empty array when none).
+  - Body: `{"sessions": [<Session>, ...], "limit": 10}` ordered by `updated_at` descending (empty array when none). `limit` is the enforced maximum number of retained sessions (constant `10`, always present; see `POST /api/sessions` retention limit). `sessions` lists every retained session (including `deleting`/`delete_ready`/`delete_failed`), so `sessions.length <= limit` always holds.
 - Error responses:
   - `500 internal_error`.
 - Acceptance example:
-  - `GET /api/sessions` → `200` `{"sessions":[]}` when none exist.
+  - `GET /api/sessions` → `200` `{"sessions":[],"limit":10}` when none exist.
 
 ### GET /api/sessions/{id}
 
@@ -446,6 +452,13 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - **Per-turn layout order:** inside each turn, render in order: (1) that turn's user message (a normal user message for a planning turn, or the approval user message for an execution turn), (2) the Progress card, (3) the Plan card (planning turns with a plan; primary content for that turn), (4) Technical details (only when the global switch is on), (5) the final assistant answer. Planning turns show the normal Progress card/placeholder while analyzing/proposing; approved/superseded plan cards remain in order in history without active buttons; reload/switch restores pending plan cards + enabled buttons from persisted turns/plan frame; legacy turns without plans show none.
   - **Accessibility:** plan card buttons are real keyboard-focusable buttons with clear accessible names and disabled states; status changes announced politely; focus remains sensible after approval/supersede; mobile layout keeps steps and buttons usable without horizontal overflow.
 
+- **Session limit UI behavior (console):**
+  - The session sidebar shows the retained session count against the limit (e.g. `Sessions 3/10`), computed from `GET /api/sessions` (`sessions.length` and its `limit`, falling back to `10` if a cached/older response lacks `limit`).
+  - When `sessions.length >= limit`, the **New session** control stays accessible but does not call `POST /api/sessions`; activating it shows a clear message that at most 10 sessions can be retained and an existing session must be deleted first (e.g. inline hint / toast: "Session limit reached (10). Delete a session before creating a new one."), directing the user to the existing staged + final delete flow. It must not create a phantom/empty session or navigate away from the current session.
+  - A session in `deleting`/`delete_ready`/`delete_failed` still counts; the count and New session availability update only after the final `DELETE` succeeds (`204` or `session_deleted` frame, or refreshed `GET /api/sessions`). After that, creating a session is enabled again.
+  - If `POST /api/sessions` returns `409 session_limit_reached` (e.g. stale count, another tab, or concurrent create), show the same clear message, refresh the session list, and keep the current session/welcome stable (no unhandled error, no phantom session).
+  - Accessibility: the limit message is announced politely (status/live region or alert) and the New session control's disabled/limit state is conveyed accessibly; layout stays mobile-safe.
+
 - **Deletion UI behavior (console):**
   - Each session exposes a delete action (e.g. sidebar/header control) that starts staged cleanup (`POST /api/sessions/{id}/delete`). Delete is allowed from `idle`, `failed`, `awaiting_plan`, and `delete_failed` (when `awaiting_plan`, starting cleanup marks the pending plan superseded and broadcasts a `plan` superseded frame before deletion frames; the plan card becomes historical with disabled/hidden approve buttons). When the session is `queued`/`generating`/`publishing`, show a clear conflict message from the `409` response instead of deleting; when `deleting`, starting again is refused but progress stays visible; when `delete_ready`/`delete_failed`, opening the deletion dialog shows the current state (final confirm enabled only for `delete_ready`; retry for `delete_failed`).
   - Show a real-time **flowchart** dialog/panel for the deletion with the three fixed ordered steps in order (`take_site_offline` → `clean_files` → `remove_config`) connected as a flow (nodes + connectors/arrows) and a per-step node state: `pending` (dim), `active` (spinner/pulse + current label), `done` (✓), `error` (✗ + short error message). Drive it live from `delete_progress`, `session`, and `status` frames. `delete_progress` is live-only and is NOT replayed on connect/reconnect/open; when the client has no `delete_progress` snapshot for the current cleanup, fall back deterministically from `session.status`:
@@ -607,7 +620,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ## Concurrency and limits
 
-- At most 3 concurrent generation turns across all sessions; the number of sessions is unlimited. One active turn per session.
+- At most 3 concurrent generation turns across all sessions; at most **10 retained sessions** (`POST /api/sessions` returns `409 session_limit_reached` while 10 retained sessions exist; a slot is freed only by a successful final `DELETE /api/sessions/{id}`). One active turn per session.
 - At most 1 publish build at a time across all sessions (`409 publish_busy` for others).
 - Turns and publish never run together for the same session; overlapping requests get `409` as defined above. Staged deletion cleanup requires the session to be `idle`/`failed`/`awaiting_plan`/`delete_failed` (no active turn or publish) and is serialized per session; `delete_ready`/`deleting`/`delete_failed` sessions reject chat and publish with `session_deleting`; starting deletion from `awaiting_plan` supersedes the pending plan.
 - No auth/accounts; session UUID is the capability token. The console is served at the same origin; no cross-origin access is required.
