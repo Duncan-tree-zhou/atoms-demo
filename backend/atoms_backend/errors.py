@@ -20,6 +20,7 @@ class ErrorCode(enum.StrEnum):
     TURN_IN_PROGRESS = "turn_in_progress"
     PUBLISH_IN_PROGRESS = "publish_in_progress"
     PUBLISH_BUSY = "publish_busy"
+    SESSION_LIMIT_REACHED = "session_limit_reached"
     SESSION_DELETING = "session_deleting"
     DELETE_IN_PROGRESS = "delete_in_progress"
     CLEANUP_REQUIRED = "cleanup_required"

@@ -7,12 +7,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.constants import (
     DEFAULT_SESSION_TITLE,
+    MAX_RETAINED_SESSIONS,
     MAX_TITLE_LENGTH,
+    SESSION_CREATION_ADVISORY_LOCK_KEY,
 )
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import (
@@ -103,6 +105,14 @@ async def _parse_create_body(request: Request) -> str | None:
     return title
 
 
+def _session_limit_message() -> str:
+    """Return the exact contract message for the retained-session limit."""
+    return (
+        f"Session limit reached ({MAX_RETAINED_SESSIONS}). "
+        "Delete a session before creating a new one."
+    )
+
+
 @router.post("/sessions", status_code=201)
 async def create_session(
     request: Request,
@@ -111,10 +121,23 @@ async def create_session(
 ) -> JSONResponse:
     """Create a new session and initialize its workspace."""
     title = await _parse_create_body(request)
+    await db_session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": SESSION_CREATION_ADVISORY_LOCK_KEY},
+    )
+    retained_count = await db_session.scalar(select(func.count()).select_from(Session))
+    if int(retained_count or 0) >= MAX_RETAINED_SESSIONS:
+        await db_session.rollback()
+        raise ApiError(
+            409,
+            ErrorCode.SESSION_LIMIT_REACHED,
+            _session_limit_message(),
+        )
     session_id = uuid.uuid4()
     try:
         workspace = workspace_service.create_session_workspace(session_id)
     except WorkspaceError as exc:
+        await db_session.rollback()
         raise ApiError(
             500,
             ErrorCode.INTERNAL_ERROR,
@@ -157,7 +180,10 @@ async def list_sessions(
         select(Session).order_by(Session.updated_at.desc(), Session.id.desc()),
     )
     sessions = list(rows.scalars().fetchall())
-    return {"sessions": [serialize_session(session) for session in sessions]}
+    return {
+        "sessions": [serialize_session(session) for session in sessions],
+        "limit": MAX_RETAINED_SESSIONS,
+    }
 
 
 @router.get("/sessions/{session_id}")

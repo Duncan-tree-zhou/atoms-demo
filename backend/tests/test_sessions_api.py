@@ -140,7 +140,9 @@ async def test_list_sessions_orders_by_updated_at_desc(
 
     response = await client.get("/api/sessions")
     assert response.status_code == 200
-    sessions = response.json()["sessions"]
+    body = response.json()
+    assert body["limit"] == 10
+    sessions = body["sessions"]
     assert [item["id"] for item in sessions] == [second["id"], first["id"]]
 
     base = datetime.now(UTC)

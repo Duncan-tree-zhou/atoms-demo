@@ -1,6 +1,10 @@
 """Shared constants for the atoms-demo backend."""
 
 DEFAULT_SESSION_TITLE = "New session"
+MAX_RETAINED_SESSIONS = 10
+# Transaction-scoped PostgreSQL advisory lock key that serializes retained
+# session counting and creation; big-endian ASCII bytes spell "atomsSes".
+SESSION_CREATION_ADVISORY_LOCK_KEY = 0x61746F6D73536573
 MAX_TITLE_LENGTH = 200
 MAX_AUTO_TITLE_LENGTH = 60
 PUBLISH_METADATA_FILENAME = "publish.json"
