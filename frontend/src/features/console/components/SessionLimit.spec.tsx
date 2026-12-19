@@ -722,4 +722,140 @@ describe('Session limit UI', () => {
       status: 409,
     });
   });
+
+  test('Should close the mobile drawer and keep one usable desktop sidebar when resizing to desktop', async () => {
+    await page.viewport(390, 844);
+    const sessions = makeSessions(10);
+    let postCalls = 0;
+    worker.use(
+      http.get(sessionsUrl, () => HttpResponse.json({ sessions, limit: 10 })),
+      http.post(sessionsUrl, () => {
+        postCalls += 1;
+        return HttpResponse.json(sessions[0], { status: 201 });
+      }),
+      ...sessionLookupHandlers(() => sessions),
+    );
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/' });
+
+    const openButton = await screen.findByRole('button', {
+      name: 'Open sessions',
+    });
+    await user.click(openButton);
+    const dialog = await screen.findByRole('dialog', { name: 'Sessions' });
+    expect(dialog).toBeVisible();
+    expect(await within(dialog).findByText('Sessions 10/10')).toBeVisible();
+    expect(
+      screen.queryByRole('complementary', { name: 'Session sidebar' }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      await page.viewport(1280, 800);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: 'Sessions' }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getAllByRole('complementary', { name: 'Session sidebar' }),
+      ).toHaveLength(1);
+    });
+    expect(
+      screen.queryByRole('button', { name: 'Close sessions overlay' }),
+    ).not.toBeInTheDocument();
+    const sidebars = screen.getAllByRole('complementary', {
+      name: 'Session sidebar',
+    });
+    const sidebar = sidebars[0];
+    if (!sidebar) throw new Error('Missing desktop sidebar');
+    expect(within(sidebar).getByText('Sessions 10/10')).toBeVisible();
+
+    const newButton = within(sidebar).getByRole('button', {
+      name: 'New session',
+    });
+    expect(newButton).toBeVisible();
+    newButton.focus();
+    await user.tab();
+    expect(sidebar.contains(document.activeElement)).toBe(true);
+
+    await user.click(newButton);
+    expect(await within(sidebar).findByText(LIMIT_MESSAGE_10)).toBeVisible();
+    expect(postCalls).toBe(0);
+
+    await user.click(
+      within(sidebar).getByRole('button', { name: rowName('Session 1') }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { level: 1, name: 'Session 1' }),
+      ).toBeInTheDocument(),
+    );
+
+    await act(async () => {
+      await page.viewport(390, 844);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('complementary', { name: 'Session sidebar' }),
+      ).not.toBeInTheDocument(),
+    );
+    const mobileOpenButton = screen.getByRole('button', {
+      name: 'Open sessions',
+    });
+    expect(mobileOpenButton).toBeVisible();
+    expect(window.matchMedia('(min-width: 768px)').matches).toBe(false);
+    await user.click(mobileOpenButton);
+    expect(mobileOpenButton).toHaveAttribute('aria-expanded', 'true');
+    const mobileDrawer = await screen.findByRole('dialog', {
+      name: 'Sessions',
+    });
+    expect(mobileDrawer).toBeVisible();
+    expect(within(mobileDrawer).getByText('Sessions 10/10')).toBeVisible();
+  });
+
+  test('Should keep the exact limit message visible on Welcome after closing the mobile drawer', async () => {
+    await page.viewport(390, 844);
+    const sessions = makeSessions(10);
+    let postCalls = 0;
+    worker.use(
+      http.get(sessionsUrl, () => HttpResponse.json({ sessions, limit: 10 })),
+      http.post(sessionsUrl, () => {
+        postCalls += 1;
+        return HttpResponse.json(sessions[0], { status: 201 });
+      }),
+      ...sessionLookupHandlers(() => sessions),
+    );
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/' });
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Open sessions' }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: 'Sessions' });
+    expect(await within(dialog).findByText('Sessions 10/10')).toBeVisible();
+    await user.click(
+      within(dialog).getByRole('button', { name: 'New session' }),
+    );
+    expect(await within(dialog).findByText(LIMIT_MESSAGE_10)).toBeVisible();
+    expect(postCalls).toBe(0);
+
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Close sessions' }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Sessions' }),
+      ).not.toBeInTheDocument(),
+    );
+    const message = await screen.findByText(LIMIT_MESSAGE_10);
+    expect(message).toBeVisible();
+    expect(screen.getAllByText(LIMIT_MESSAGE_10)).toHaveLength(1);
+    expect(screen.getByRole('status')).toHaveTextContent(LIMIT_MESSAGE_10);
+    expect(
+      screen.queryByRole('complementary', { name: 'Session sidebar' }),
+    ).not.toBeInTheDocument();
+    expect(postCalls).toBe(0);
+  });
 });
