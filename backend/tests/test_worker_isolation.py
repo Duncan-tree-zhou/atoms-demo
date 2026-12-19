@@ -161,6 +161,27 @@ def test_build_harness_prompt_frontloads_static_progress_directive() -> None:
     assert prefix.count("User request:\n") == 1
 
 
+def test_build_harness_prompt_uses_aether_brand_and_no_old_brand() -> None:
+    """Both model-visible prompt prefixes say Aether and never say Atoms."""
+    execution = build_harness_prompt("Build a tea shop", turn_kind="execution")
+    planning = build_harness_prompt("Build a tea shop", turn_kind="planning")
+    assert execution.startswith(
+        "You are building a website for this Aether session inside the current "
+        "workspace directory.\n",
+    )
+    assert planning.startswith(
+        "You are in read-only planning mode for an Aether website session.\n",
+    )
+    assert "Atoms" not in execution
+    assert "Atoms" not in planning
+    assert "read-only planning mode" not in execution
+    assert "READ-ONLY" in planning
+    assert "MUST call `propose_plan`" in planning
+    assert "MUST call `propose_plan`" not in execution
+    assert "src/lib/atomsData.js" in execution
+    assert "src/lib/atomsData.js" in planning
+
+
 def test_build_harness_prompt_includes_data_storage_guidance_for_both_modes() -> None:
     """Planning and execution prompts carry the always-on data-storage rules."""
     planning = build_harness_prompt(

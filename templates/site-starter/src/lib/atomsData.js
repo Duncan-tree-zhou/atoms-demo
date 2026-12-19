@@ -1,4 +1,4 @@
-// Trusted helper for submitting website form data to the Atoms platform
+// Trusted helper for submitting website form data to the Aether platform
 // storage API. Never write storage files directly and never call any backend
 // endpoint other than this documented public submission endpoint.
 
@@ -30,7 +30,7 @@ function readDevSessionId() {
 }
 
 /**
- * Determine the Atoms session UUID from the published pathname or dev env.
+ * Determine the Aether session UUID from the published pathname or dev env.
  *
  * @param {string} pathname current window.location.pathname
  * @param {string} devSessionId optional VITE_SESSION_ID fallback
