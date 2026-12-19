@@ -45,27 +45,40 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   attached per turn on the live page; historical reloads without a snapshot fabricate no
   card. The card is plain-text safe, responsive, uses a polite `aria-live` region for
   title/detail/stage changes only (not timer or checklist ticks), and shows an
-  accessible `role="timer"` elapsed indicator.
-- **Technical details (secondary live activity)** — transient live-only thinking
-  segments and tool calls render in arrival order above the final assistant answer
-  inside the current/last-turn **Technical details** panel with a compact count summary.
-  Per-turn Progress cards are retained on the live page, while Technical details remains
-  a single current/last-turn raw activity slot: its rows clear on the next turn and on
-  `ready`/reconnect (preserving existing #36 behavior), so earlier turns keep their
-  Progress card but not their raw Technical details rows. The panel
-  is collapsed by default in every state, updates live in the background and never
-  auto-expands while generating; manual panel/item toggles are respected for that turn
-  through `turn_finished` and reset collapsed on the next turn. When manually expanded,
-  thinking segments stream with an indicator, and running tool calls show their name +
-  a safe single-line opaque `arguments` preview (never JSON-parsed). `thinking_end` (or
-  the next non-thinking phase) collapses a thinking segment to a one-line summary;
-  `tool_result` collapses a tool row to name, success/error status and a result snippet,
-  visibly marking errors and safely rendering `summary` as plain text. Orphan
-  `tool_result` frames create standalone rows (`name` falls back to `unknown`), and
-  `report_progress` control calls are defensively filtered out. `ready`/reconnect clears
-  transient activity, turns with no activity frames render no panel, and activity frames
-  never enter the message history. Toggles are real accessible buttons with
-  `aria-expanded`/`aria-controls`, keyboard support and a polite live status.
+  accessible `role="timer"` elapsed indicator. The Progress card (or its queued/generating
+  placeholder) is the only waiting indicator: there is no standalone "…"/typing bubble
+  below it in any phase (queued, generating, done, error, cancelled), while streaming
+  assistant text still renders normally.
+- **Technical details (secondary live activity)** — visibility is controlled by an
+  accessible global **Technical details** switch in the chat header (`role="switch"`,
+  `aria-checked`, keyboard Space/Enter, visible label and focus ring, responsive on
+  mobile). The switch defaults **off** when no preference is saved; only its global
+  on/off state is persisted in `localStorage` under
+  `atoms.console.show-technical-details` (`"true"`/`"false"`, invalid/corrupt values fall
+  back off) and survives session switching and reloads. While off, all per-turn
+  Technical details panels/sections are hidden entirely (live and finished) with no
+  placeholder or layout gap, while activity frame collection/state/reconnect logic keeps
+  running unchanged. When on, transient live-only thinking segments and tool calls
+  render in arrival order above the final assistant answer inside the current/last-turn
+  **Technical details** panel with a compact count summary. Per-turn Progress cards are
+  retained on the live page, while Technical details remains a single current/last-turn
+  raw activity slot: its rows clear on the next turn and on `ready`/reconnect (preserving
+  existing #36 behavior), so earlier turns keep their Progress card but not their raw
+  Technical details rows. The panel is collapsed by default in every state, updates live
+  in the background and never auto-expands while generating; manual panel/item toggles
+  are respected for that turn through `turn_finished`, are preserved while toggling the
+  global switch in the same page session, and reset collapsed on the next turn. When
+  manually expanded, thinking segments stream with an indicator, and running tool calls
+  show their name + a safe single-line opaque `arguments` preview (never JSON-parsed).
+  `thinking_end` (or the next non-thinking phase) collapses a thinking segment to a
+  one-line summary; `tool_result` collapses a tool row to name, success/error status and
+  a result snippet, visibly marking errors and safely rendering `summary` as plain text.
+  Orphan `tool_result` frames create standalone rows (`name` falls back to `unknown`), and
+  `report_progress` and `propose_plan` control calls are defensively filtered out.
+  `ready`/reconnect clears transient activity, turns with no activity frames render no
+  panel, and activity frames never enter the message history. Toggles are real accessible
+  buttons with `aria-expanded`/`aria-controls`, keyboard support and a polite live
+  status.
 - **Staged session deletion** — the sidebar row and chat header expose an accessible
   delete action (`Delete session <title>`). Starting cleanup calls
   `POST /api/sessions/{id}/delete` (no body) and opens an accessible modal flowchart

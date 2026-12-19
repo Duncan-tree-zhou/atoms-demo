@@ -449,6 +449,16 @@ describe('Console page', () => {
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+    // The Progress placeholder card is the only waiting indicator; the old
+    // standalone typing/ellipsis bubble is gone.
+    expect(
+      screen.getByRole('region', {
+        name: 'Progress: Working on your request…',
+      }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText('Atoms is working')).not.toBeInTheDocument();
+    expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+    expect(chat.querySelector('.animate-bounce')).toBeNull();
 
     await emitFrame(socket, {
       type: 'status',
@@ -527,6 +537,9 @@ describe('Console page', () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled();
+    expect(screen.queryByLabelText('Atoms is working')).not.toBeInTheDocument();
+    expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+    expect(chat.querySelector('.animate-bounce')).toBeNull();
 
     const messages = within(chat).getAllByRole('article');
     expect(messages).toHaveLength(4);

@@ -1,5 +1,5 @@
 import { cn } from 'cn';
-import { Fragment, useEffect, useRef } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   AlertAction,
@@ -16,10 +16,14 @@ import {
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
 import { type ProgressCardModel, progressCardsForState } from '../chat-state';
+import {
+  readTechnicalDetailsPreference,
+  writeTechnicalDetailsPreference,
+} from '../technical-details-preference';
 import type { DeleteProgress, Session, SessionStatus } from '../types';
 import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
-import { ChatMessage, StreamingMessage, TypingIndicator } from './ChatMessage';
+import { ChatMessage, StreamingMessage } from './ChatMessage';
 import { Composer } from './Composer';
 import {
   CloseIcon,
@@ -31,6 +35,7 @@ import {
 import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
+import { TechnicalDetailsSwitch } from './TechnicalDetailsSwitch';
 
 type ChatViewProps = {
   sessionId: string;
@@ -163,12 +168,25 @@ export function ChatView({
     sessionId,
   });
 
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(
+    readTechnicalDetailsPreference,
+  );
+  const toggleTechnicalDetails = useCallback(() => {
+    setShowTechnicalDetails((current) => {
+      const next = !current;
+      writeTechnicalDetailsPreference(next);
+      return next;
+    });
+  }, []);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const session = state.session;
   const status = session?.status;
   const messageCount = state.messages.length;
   const visibleActivity =
-    state.activity !== null && state.activity.items.length > 0
+    showTechnicalDetails &&
+    state.activity !== null &&
+    state.activity.items.length > 0
       ? state.activity
       : null;
   const activityScrollKey =
@@ -336,8 +354,12 @@ export function ChatView({
           <h1 className="truncate text-base font-semibold">{session.title}</h1>
           <SessionStatusBadge status={currentStatus} />
         </div>
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
           <ConnectionBadge connection={state.connection} />
+          <TechnicalDetailsSwitch
+            checked={showTechnicalDetails}
+            onToggle={toggleTechnicalDetails}
+          />
           {showPublish && (
             <Button
               disabled={publishDisabled}
@@ -506,9 +528,6 @@ export function ChatView({
                 />
               )}
             {streamingText !== '' && <StreamingMessage text={streamingText} />}
-            {currentStatus === 'generating' && streamingText === '' && (
-              <TypingIndicator />
-            )}
           </div>
         )}
       </div>

@@ -528,6 +528,13 @@ function toolItemId(callId: string): string {
   return `tool:${callId}`;
 }
 
+// Control meta-tools are never rendered as Technical details rows, even if a
+// stray tool_call/tool_result frame reaches the client.
+function isHiddenControlTool(name: string): boolean {
+  const normalized = name.trim();
+  return normalized === 'report_progress' || normalized === 'propose_plan';
+}
+
 function endStreamingThinking(activity: TurnActivity): TurnActivity {
   const hasStreaming = activity.items.some(
     (item) => item.kind === 'thinking' && item.status === 'streaming',
@@ -649,7 +656,7 @@ function applyToolCallFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'tool_call' }>,
 ): ChatState {
-  if (frame.name.trim() === 'report_progress') return state;
+  if (isHiddenControlTool(frame.name)) return state;
   const ensured = ensureActivityTurn(state, frame.turn_id);
   if (!ensured) return state;
   const activity = endStreamingThinking(ensured.activity);
@@ -695,7 +702,7 @@ function applyToolResultFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'tool_result' }>,
 ): ChatState {
-  if (frame.name.trim() === 'report_progress') return state;
+  if (isHiddenControlTool(frame.name)) return state;
   const ensured = ensureActivityTurn(state, frame.turn_id);
   if (!ensured) return state;
   const activity = endStreamingThinking(ensured.activity);

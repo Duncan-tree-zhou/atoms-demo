@@ -1032,6 +1032,70 @@ describe('Chat state reducer', () => {
     });
   });
 
+  test('Should defensively filter report_progress and propose_plan control tool frames', () => {
+    const base = activeTurnState();
+    let state = apply(base, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'progress-call',
+      name: 'report_progress',
+      arguments: '{"stage":"planning"}',
+    });
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 1,
+      call_id: 'progress-call',
+      name: 'report_progress',
+      is_error: false,
+      summary: '{"ok":true}',
+    });
+    expect(state.activity?.items ?? []).toHaveLength(0);
+
+    // Frames for either control tool (including padded names) are ignored for
+    // both calls and orphan results, so they can never become rows.
+    for (const name of ['propose_plan', ' propose_plan ']) {
+      state = apply(state, {
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 2,
+        call_id: `plan-call-${name.length}`,
+        name,
+        arguments: '{"title":"Plan"}',
+      });
+      state = apply(state, {
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 2,
+        call_id: `plan-result-${name.length}`,
+        name,
+        is_error: false,
+        summary: '{"ok":true}',
+      });
+      expect(state.activity?.items ?? []).toHaveLength(0);
+    }
+    expect(state.activity).toBeNull();
+
+    // Real tools still produce rows after the ignored control frames.
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 3,
+      call_id: 'read-1',
+      name: 'read_file',
+      arguments: '{"path":"src/App.tsx"}',
+    });
+    const items = state.activity?.items ?? [];
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: 'tool',
+      callId: 'read-1',
+      name: 'read_file',
+      status: 'running',
+    });
+  });
+
   test('Should ignore stale, other-turn, post-finish and idle activity frames', () => {
     const base = activeTurnState();
     const thinking = apply(base, {
