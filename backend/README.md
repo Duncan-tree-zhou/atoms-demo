@@ -1090,7 +1090,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_WORKER_PORT` | `8001` | Worker | Worker uvicorn port |
 | `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | API | Published URL origin: `<origin>/p/<session-id>/` (trailing slashes stripped) |
 | `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` | `600` | API/worker | Bounded publish build timeout in seconds (`30..3600`); default 600 gives slow-network install margin; env override; worker kills the build process group on timeout; set the same value on API and worker |
-| `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` | `https://registry.npmmirror.com` | Worker (publish subprocess only) | Publish-only npm registry mirror; validated http(s) URL without credentials/query/fragment; passed only to publish builds (preserves worker/agent env); no Ops env change required for the default |
+| `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` | `https://registry.npmmirror.com` | Worker (publish subprocess only) | Publish-only npm registry mirror; validated http(s) URL without credentials/query/fragment; passed only to publish builds (preserves worker/agent env); no Ops env change required for the default. A non-default mirror must also be added to the worker service `environment` in `ops/compose.yaml` because the worker has no `env_file` (the API reads `/opt/atoms-demo/.env`, the worker does not) |
 | `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` | unset/empty (production `172.30.0.2/32`) | API | Comma-separated IPv4/IPv6 CIDRs allowed to supply `X-Real-IP`; empty means peer IP only; production Ops #63 sets `172.30.0.2/32` on `api-proxy` `172.30.0.0/24`; malformed entries are ignored/never trusted (fail-closed) with a generic warning (no raw values/IPs) |
 | `ATOMS_BACKEND_DATA_RATE_LIMIT_PER_MINUTE` | `60` | API | Fixed-window website-data submissions per (client IP, session) per contract |
 | `ATOMS_BACKEND_DATA_GLOBAL_RATE_LIMIT_PER_MINUTE` | `300` | API | Global per-IP fixed-window website-data cap bounding random-session UUID/key-cardinality abuse |
@@ -2186,7 +2186,14 @@ docker compose down
   intended margin); the worker enforces the timeout and kills the build process
   group. Publish builds default to the `https://registry.npmmirror.com` mirror
   through `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` and reuse the session
-  `.dsh-home` pnpm store/cache with no Ops env change needed for the registry.
+  `.dsh-home` pnpm store/cache with no Ops env change needed for the default
+  registry. If a non-default `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` is configured,
+  it must be set on both the API (server `.env`) and the worker environment in
+  `ops/compose.yaml` (the worker has no `env_file` and does not inherit the
+  server `.env`). Ops updates for the timeout default (`600`) belong in
+  `ops/compose.yaml` (worker fallback), `ops/.env.example`, and
+  `ops/aliyun/runtime.md` (merge/deploy together with this backend change and
+  set `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=600` in `/opt/atoms-demo/.env`).
   The API defaults `ATOMS_BACKEND_PUBLIC_ORIGIN` to
   `https://atoms.treezh.com`. Ops #19/#23 must keep `/internal/worker/*`
   forwarded by the internal gateway and ensure Node 26 + pnpm 12 are on the

@@ -228,7 +228,10 @@ def _directory_has_entries(path: Path) -> bool:
 def _read_modules_store_dir(modules_file: Path) -> str | None:
     """Safely read the recorded pnpm storeDir from node_modules/.modules.yaml."""
     try:
-        fd = os.open(modules_file, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(
+            modules_file,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
     except OSError:
         return None
     result: str | None = None
@@ -546,7 +549,8 @@ class PublishSupervisor:
             if invalid_app is not None:
                 return invalid_app
             try:
-                build_config = self._prepare_build_config(
+                build_config = await asyncio.to_thread(
+                    self._prepare_build_config,
                     context,
                     workspace,
                     build_home,
@@ -823,11 +827,13 @@ class PublishSupervisor:
         elif slow:
             logger.warning(
                 "publish build slow outcome=%s stage=%s total_ms=%s "
-                "install_ms=%s build_ms=%s registry_host=%s store_source=%s "
-                "store_status=%s timeout_seconds=%s",
+                "stage_elapsed_ms=%s install_ms=%s build_ms=%s "
+                "registry_host=%s store_source=%s store_status=%s "
+                "timeout_seconds=%s",
                 outcome,
                 stage,
                 total_ms,
+                stage_elapsed_ms,
                 install_ms,
                 build_ms,
                 build_config.registry_host,
@@ -1286,7 +1292,7 @@ class PublishSupervisor:
         budget: _CopyBudget,
     ) -> None:
         """Copy one regular file without following symlinks within the cap."""
-        src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(src_fd)
             if not stat.S_ISREG(info.st_mode):
@@ -1682,7 +1688,10 @@ class PublishSupervisor:
     def _read_backup_file(backup_path: Path) -> dict[str, Any] | None:
         """Read a backup snapshot JSON object, or return None if absent."""
         try:
-            fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(
+                backup_path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -1743,7 +1752,10 @@ class PublishSupervisor:
         """Read the current publish.json bytes without following symlinks."""
         publish_path = workspace / PUBLISH_METADATA_FILENAME
         try:
-            fd = os.open(publish_path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(
+                publish_path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
         except FileNotFoundError:
             return None
         except OSError as exc:

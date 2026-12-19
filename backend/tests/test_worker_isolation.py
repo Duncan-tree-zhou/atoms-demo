@@ -1266,6 +1266,33 @@ def test_publish_npm_registry_rejects_unsafe_urls(
     assert "secret" not in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://registry.example:8443/npm",
+        "https://registry.example/npm/",
+        "http://localhost:4873",
+        "https://[::1]:8080/npm",
+        "HTTPS://Registry.Example/NPM/",
+        "http://127.0.0.1:8080/",
+    ],
+)
+def test_publish_npm_registry_accepts_valid_url_variants(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    value: str,
+) -> None:
+    """Valid host/port/path/IPv6/uppercase/trailing-slash variants work."""
+    from atoms_backend.settings import Settings
+
+    for key in list(os.environ):
+        if key.startswith("ATOMS_BACKEND_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ATOMS_BACKEND_PUBLISH_NPM_REGISTRY", value)
+    assert Settings().publish_npm_registry == value
+
+
 def test_publish_client_timeout_uses_publish_setting(
     monkeypatch: MonkeyPatch,
 ) -> None:

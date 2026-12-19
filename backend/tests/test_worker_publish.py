@@ -1,6 +1,7 @@
 """Tests for the worker publish supervisor, staging, logs, and HTTP API."""
 
 import asyncio
+import contextlib
 import errno
 import io
 import json
@@ -10,6 +11,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -321,6 +323,153 @@ def test_inspect_publish_store_status_variants(tmp_path: Path) -> None:
     )
 
 
+def test_inspect_publish_store_status_fifo_returns_unknown_without_blocking(
+    tmp_path: Path,
+) -> None:
+    """A FIFO .modules.yaml is rejected before reading and cannot block."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    node_modules = workspace / "app" / "node_modules"
+    node_modules.mkdir(parents=True)
+    fifo = node_modules / ".modules.yaml"
+    os.mkfifo(fifo)
+    dsh_home = workspace / ".dsh-home"
+
+    started = time.monotonic()
+    status = publish_module.inspect_publish_store_status(workspace, dsh_home)
+    elapsed = time.monotonic() - started
+
+    assert status == "unknown"
+    assert elapsed < 1.0
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+def test_read_publish_bytes_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """A FIFO publish.json is rejected as invalid without blocking the loop."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    publish_path = workspace / "publish.json"
+    publish_path.unlink()
+    os.mkfifo(publish_path)
+
+    started = time.monotonic()
+    with pytest.raises(publish_module._PublishStageError) as exc_info:  # noqa: SLF001
+        PublishSupervisor._read_publish_bytes(workspace)  # noqa: SLF001
+    elapsed = time.monotonic() - started
+
+    assert exc_info.value.code == "metadata_error"
+    assert exc_info.value.message == (
+        "Publish failed: the publish metadata is invalid."
+    )
+    assert elapsed < 1.0
+
+
+async def test_fifo_modules_file_does_not_block_publish_or_heartbeat(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Full publish with a .modules.yaml FIFO returns and keeps event loop live."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    node_modules = workspace / "app" / "node_modules"
+    node_modules.mkdir(parents=True)
+    fifo = node_modules / ".modules.yaml"
+    os.mkfifo(fifo)
+    script = (
+        'cd -- "$1"\nsleep 0.3\nmkdir -p dist\n'
+        "printf '<html>fifo-safe</html>' > dist/index.html\n"
+    )
+    supervisor = PublishSupervisor(
+        service,
+        build_script=script,
+        timeout_seconds=5.0,
+    )
+    heartbeat_ticks = 0
+
+    async def heartbeat() -> None:
+        nonlocal heartbeat_ticks
+        while True:
+            heartbeat_ticks += 1
+            await asyncio.sleep(0.05)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        result = await asyncio.wait_for(
+            supervisor.publish(_metadata(session_id)),
+            timeout=3.0,
+        )
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+
+    assert result["outcome"] == "succeeded"
+    assert heartbeat_ticks >= 2
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "store_source=session store_status=unknown timeout_seconds=5" in log_text
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+async def test_prepare_build_config_runs_off_event_loop(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+) -> None:
+    """Slow store inspection runs in a thread and does not freeze the loop."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    heartbeat_ticks = 0
+    observed: list[tuple[int, int]] = []
+
+    def slow_inspect(_workspace: Path, _dsh_home: Path) -> str:
+        before = heartbeat_ticks
+        time.sleep(0.15)
+        after = heartbeat_ticks
+        observed.append((before, after))
+        return "unknown"
+
+    monkeypatch.setattr(
+        publish_module,
+        "inspect_publish_store_status",
+        slow_inspect,
+    )
+    script = (
+        'cd -- "$1"\nmkdir -p dist\n'
+        "printf '<html>off-loop</html>' > dist/index.html\n"
+    )
+    supervisor = PublishSupervisor(
+        service,
+        build_script=script,
+        timeout_seconds=5.0,
+    )
+
+    async def heartbeat() -> None:
+        nonlocal heartbeat_ticks
+        while True:
+            heartbeat_ticks += 1
+            await asyncio.sleep(0.01)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        result = await asyncio.wait_for(
+            supervisor.publish(_metadata(session_id)),
+            timeout=3.0,
+        )
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+
+    assert result["outcome"] == "succeeded"
+    assert observed and observed[0][1] > observed[0][0]
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "store_status=unknown" in log_text
+
+
 async def test_default_build_reuses_session_store_and_publish_registry(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
@@ -501,6 +650,106 @@ async def test_default_build_timeout_logs_stage_and_safe_fields(
         assert leaked not in caplog.text
 
 
+async def test_build_stage_timeout_logs_stage_build(
+    tmp_path: Path,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A timeout during the build stage logs stage=build and install_ms."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    script = (
+        'cd -- "$1"\n'
+        f"printf '%s\\n' '{publish_module.STAGE_MARKER_INSTALL_START}'\n"
+        f"printf '%s\\n' '{publish_module.STAGE_MARKER_INSTALL_DONE}'\n"
+        f"printf '%s\\n' '{publish_module.STAGE_MARKER_BUILD_START}'\n"
+        "sleep 30\n"
+    )
+    supervisor = PublishSupervisor(
+        service,
+        build_script=script,
+        timeout_seconds=0.2,
+        exit_grace_seconds=0.1,
+        kill_grace_seconds=0.1,
+    )
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "timeout"
+    assert result["message"] == (
+        "Publish failed: the build timed out after 0.2 seconds (see logs)."
+    )
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert re.search(
+        r"publish timing outcome=timeout stage=build total_ms=\d+ "
+        r"stage_elapsed_ms=\d+ install_ms=\d+ build_ms=na "
+        r"registry_host=registry\.npmmirror\.com store_source=session "
+        r"store_status=empty timeout_seconds=0\.2",
+        log_text,
+    )
+    assert "publish failed outcome=timeout stage=build" in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+        assert leaked not in log_text
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
+
+
+async def test_spawn_build_failure_logs_stage_spawn(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A build spawn failure logs safe stage=spawn timing/failure fields."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+
+    async def failing_spawn(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(errno.ENOENT, "no shell")
+
+    monkeypatch.setattr(
+        publish_module.asyncio,
+        "create_subprocess_exec",
+        failing_spawn,
+    )
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        result = await PublishSupervisor(service).publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "worker_error"
+    assert result["message"] == (
+        "Publish failed: the build process could not be started (see logs)."
+    )
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert re.search(
+        r"publish timing outcome=worker_error stage=spawn total_ms=\d+ "
+        r"stage_elapsed_ms=\d+ install_ms=na build_ms=na "
+        r"registry_host=registry\.npmmirror\.com store_source=session "
+        r"store_status=empty timeout_seconds=600",
+        log_text,
+    )
+    assert "publish failed outcome=worker_error stage=spawn" in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+        assert leaked not in log_text
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
+
+
 async def test_default_build_failure_logs_stage_and_slow_warning(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
@@ -560,7 +809,11 @@ async def test_default_build_failure_logs_stage_and_slow_warning(
     assert match is not None
     assert int(match.group(1)) >= 1
     assert int(match.group(2)) >= 1
-    assert "publish build slow outcome=succeeded stage=complete" in caplog.text
+    assert re.search(
+        r"publish build slow outcome=succeeded stage=complete "
+        r"total_ms=\d+ stage_elapsed_ms=na install_ms=\d+ build_ms=\d+",
+        caplog.text,
+    )
     assert "publish failed" not in caplog.text
     publish_logs = "\n".join(
         record.getMessage()
@@ -693,6 +946,15 @@ async def test_publish_failure_exit_code_retains_publish_json_and_cleans_staging
             ),
             "validation_error",
             "Publish failed: the build output contains symlinks (see logs).",
+        ),
+        (
+            (
+                'cd -- "$1"\nmkdir -p dist\n'
+                "echo ok > dist/index.html\n"
+                "mkfifo dist/pipe\n"
+            ),
+            "validation_error",
+            "Publish failed: the build output contains unsupported files (see logs).",
         ),
         (
             'mkdir -p "$1/dist"\necho ok > "$1/dist/index.html"\n',
