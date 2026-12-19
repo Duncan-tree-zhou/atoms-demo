@@ -5,6 +5,7 @@ import {
   describeConsoleError,
   isAbortError,
   isSessionNotFoundError,
+  isUnauthorizedError,
 } from './errors';
 import type { SiteDataResponse } from './types';
 
@@ -125,6 +126,7 @@ export function useSessionData({
           return;
         }
         if (isAbortError(caught)) return;
+        if (isUnauthorizedError(caught)) return;
         if (isSessionNotFoundError(caught)) {
           deletedRef.current = true;
           hasDataRef.current = false;

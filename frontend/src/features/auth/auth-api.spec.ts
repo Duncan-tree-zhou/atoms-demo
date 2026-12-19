@@ -1,0 +1,330 @@
+import {
+  AUTH_CHECK_ERROR_MESSAGE,
+  AUTH_CHECK_UNAVAILABLE_MESSAGE,
+  AuthApiError,
+  authErrorMessageFor,
+  createAuthApi,
+  INVALID_CREDENTIALS_MESSAGE,
+  isUnauthenticatedAuthError,
+  LOGIN_INVALID_REQUEST_MESSAGE,
+  LOGIN_NETWORK_MESSAGE,
+  LOGIN_UNAVAILABLE_MESSAGE,
+  LOGOUT_ERROR_MESSAGE,
+  LOGOUT_UNAVAILABLE_MESSAGE,
+  NETWORK_MESSAGE,
+  parseAuthUser,
+  rateLimitMessageFor,
+  retryAfterSeconds,
+} from './auth-api';
+
+const jsonResponse = (
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = {},
+) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+
+const errorBody = (code: string, message = 'detail') => ({
+  error: { code, message },
+});
+
+function setupFetch(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+) {
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    calls.push({ url, init });
+    return handler(url, init);
+  };
+  return { api: createAuthApi('/api', fetchImpl), calls };
+}
+
+describe('Auth REST client', () => {
+  test('Should fetch /me with same-origin credentials and no auth headers', async () => {
+    const { api, calls } = setupFetch(() =>
+      jsonResponse({ user: { username: 'fixture-user' } }),
+    );
+    await expect(api.me()).resolves.toEqual({ username: 'fixture-user' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe('/api/auth/me');
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.credentials).toBe('same-origin');
+    expect(calls[0]?.init?.headers).toMatchObject({
+      Accept: 'application/json',
+    });
+    expect(calls[0]?.init?.headers).not.toHaveProperty('Authorization');
+  });
+
+  test('Should pass an abort signal for /me and propagate aborts', async () => {
+    const controller = new AbortController();
+    const { api, calls } = setupFetch(() => {
+      throw new DOMException('aborted', 'AbortError');
+    });
+    await expect(api.me(controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(calls[0]?.init?.signal).toBe(controller.signal);
+  });
+
+  test('Should map /me 401 as unauthenticated and map 5xx/network/malformed errors', async () => {
+    const unauthorized = setupFetch(() =>
+      jsonResponse(
+        errorBody('not_authenticated', 'Authentication required.'),
+        401,
+      ),
+    ).api;
+    const authError = await unauthorized.me().catch((error: unknown) => error);
+    expect(authError).toBeInstanceOf(AuthApiError);
+    expect(isUnauthenticatedAuthError(authError)).toBe(true);
+    expect(authError).toMatchObject({ status: 401, code: 'not_authenticated' });
+
+    for (const [status, code, message] of [
+      [503, 'service_unavailable', AUTH_CHECK_UNAVAILABLE_MESSAGE],
+      [500, 'internal_error', AUTH_CHECK_UNAVAILABLE_MESSAGE],
+      [400, 'invalid_request', AUTH_CHECK_ERROR_MESSAGE],
+    ] as const) {
+      const { api } = setupFetch(() => jsonResponse(errorBody(code), status));
+      await expect(api.me()).rejects.toMatchObject({
+        status,
+        code,
+        message,
+      });
+    }
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    }).api;
+    await expect(network.me()).rejects.toMatchObject({
+      status: 0,
+      code: 'network_error',
+      message: NETWORK_MESSAGE,
+    });
+
+    const malformed = setupFetch(() =>
+      jsonResponse({ user: { username: '' } }),
+    ).api;
+    await expect(malformed.me()).rejects.toMatchObject({
+      status: 200,
+      message: AUTH_CHECK_ERROR_MESSAGE,
+    });
+  });
+
+  test('Should log in with JSON body and same-origin credentials, never in the URL', async () => {
+    const { api, calls } = setupFetch(() =>
+      jsonResponse({ user: { username: 'fixture-user' } }),
+    );
+    await expect(
+      api.login({ username: 'fixture-user', password: 'secret-pass' }),
+    ).resolves.toEqual({ username: 'fixture-user' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe('/api/auth/login');
+    expect(calls[0]?.url).not.toContain('secret-pass');
+    expect(calls[0]?.url).not.toContain('fixture-user');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(calls[0]?.init?.credentials).toBe('same-origin');
+    expect(calls[0]?.init?.body).toBe(
+      JSON.stringify({ username: 'fixture-user', password: 'secret-pass' }),
+    );
+    expect(calls[0]?.init?.headers).toMatchObject({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('Should map login errors to exact generic and retryable messages', async () => {
+    const invalid = setupFetch(() =>
+      jsonResponse(
+        errorBody('invalid_credentials', 'Invalid username or password.'),
+        401,
+      ),
+    ).api;
+    await expect(
+      invalid.login({ username: 'fixture-user', password: 'wrong' }),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: 'invalid_credentials',
+      message: INVALID_CREDENTIALS_MESSAGE,
+    });
+
+    const rateLimited = setupFetch(() =>
+      jsonResponse(errorBody('rate_limited'), 429, { 'Retry-After': '45' }),
+    ).api;
+    await expect(
+      rateLimited.login({ username: 'fixture-user', password: 'wrong' }),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+      message: rateLimitMessageFor(45),
+    });
+    expect(rateLimitMessageFor(45)).toContain('45 seconds');
+
+    const rateLimitedNoHeader = setupFetch(() =>
+      jsonResponse(errorBody('rate_limited'), 429),
+    ).api;
+    await expect(
+      rateLimitedNoHeader.login({
+        username: 'fixture-user',
+        password: 'wrong',
+      }),
+    ).rejects.toMatchObject({
+      message: rateLimitMessageFor(null),
+    });
+
+    for (const [status, message] of [
+      [503, LOGIN_UNAVAILABLE_MESSAGE],
+      [500, LOGIN_UNAVAILABLE_MESSAGE],
+      [418, LOGIN_UNAVAILABLE_MESSAGE],
+    ] as const) {
+      const { api } = setupFetch(() =>
+        jsonResponse(errorBody('service_unavailable'), status),
+      );
+      await expect(
+        api.login({ username: 'fixture-user', password: 'wrong' }),
+      ).rejects.toMatchObject({ status, message });
+    }
+
+    const invalidRequest = setupFetch(() =>
+      jsonResponse(errorBody('invalid_request'), 400),
+    ).api;
+    await expect(
+      invalidRequest.login({ username: '', password: '' }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_request',
+      message: LOGIN_INVALID_REQUEST_MESSAGE,
+    });
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    }).api;
+    await expect(
+      network.login({ username: 'fixture-user', password: 'secret' }),
+    ).rejects.toMatchObject({
+      status: 0,
+      message: LOGIN_NETWORK_MESSAGE,
+    });
+
+    const malformed = setupFetch(() =>
+      jsonResponse({ user: { username: 1 } }),
+    ).api;
+    await expect(
+      malformed.login({
+        username: 'fixture-user',
+        password: 'fixture-pass-123',
+      }),
+    ).rejects.toMatchObject({ message: LOGIN_UNAVAILABLE_MESSAGE });
+  });
+
+  test('Should log out with POST and treat 401 as success', async () => {
+    const success = setupFetch(() => new Response(null, { status: 204 }));
+    await expect(success.api.logout()).resolves.toBeUndefined();
+    expect(success.calls[0]?.url).toBe('/api/auth/logout');
+    expect(success.calls[0]?.init?.method).toBe('POST');
+    expect(success.calls[0]?.init?.body).toBeUndefined();
+    expect(success.calls[0]?.init?.credentials).toBe('same-origin');
+
+    const unauthorized = setupFetch(() =>
+      jsonResponse(errorBody('not_authenticated'), 401),
+    );
+    await expect(unauthorized.api.logout()).resolves.toBeUndefined();
+
+    for (const [status, code, message] of [
+      [503, 'service_unavailable', LOGOUT_UNAVAILABLE_MESSAGE],
+      [500, 'internal_error', LOGOUT_UNAVAILABLE_MESSAGE],
+      [400, 'invalid_request', LOGOUT_ERROR_MESSAGE],
+    ] as const) {
+      const { api } = setupFetch(() => jsonResponse(errorBody(code), status));
+      await expect(api.logout()).rejects.toMatchObject({
+        status,
+        code,
+        message,
+      });
+    }
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    }).api;
+    await expect(network.logout()).rejects.toMatchObject({
+      status: 0,
+      code: 'network_error',
+      message: NETWORK_MESSAGE,
+    });
+  });
+
+  test('Should parse users, Retry-After and error messages defensively', () => {
+    expect(parseAuthUser({ user: { username: ' fixture-user ' } })).toEqual({
+      username: 'fixture-user',
+    });
+    expect(parseAuthUser({ user: { username: '   ' } })).toBeNull();
+    expect(parseAuthUser({ user: { username: 'a'.repeat(129) } })).toBeNull();
+    expect(parseAuthUser({ user: 'fixture-user' })).toBeNull();
+    expect(parseAuthUser({})).toBeNull();
+    expect(parseAuthUser(null)).toBeNull();
+
+    expect(retryAfterSeconds('12')).toBe(12);
+    expect(retryAfterSeconds(' 12 ')).toBe(12);
+    expect(retryAfterSeconds(null)).toBeNull();
+    expect(retryAfterSeconds('abc')).toBeNull();
+    expect(retryAfterSeconds('0')).toBeNull();
+    expect(retryAfterSeconds('-5')).toBeNull();
+    expect(rateLimitMessageFor(1)).toContain('1 second and');
+    expect(rateLimitMessageFor(null)).toContain('wait a moment');
+
+    expect(
+      authErrorMessageFor(
+        'login',
+        401,
+        { code: 'invalid_credentials', message: 'whatever' },
+        null,
+      ),
+    ).toEqual({
+      code: 'invalid_credentials',
+      message: INVALID_CREDENTIALS_MESSAGE,
+    });
+    expect(
+      authErrorMessageFor('login', 401, { code: null, message: null }, null),
+    ).toEqual({
+      code: 'invalid_credentials',
+      message: INVALID_CREDENTIALS_MESSAGE,
+    });
+    expect(
+      authErrorMessageFor('login', 500, { code: null, message: null }, null),
+    ).toEqual({
+      code: 'service_unavailable',
+      message: LOGIN_UNAVAILABLE_MESSAGE,
+    });
+    expect(
+      authErrorMessageFor('logout', 500, { code: null, message: null }, null),
+    ).toEqual({
+      code: 'service_unavailable',
+      message: LOGOUT_UNAVAILABLE_MESSAGE,
+    });
+    expect(
+      authErrorMessageFor('logout', 400, { code: null, message: null }, null),
+    ).toEqual({ code: 'logout_failed', message: LOGOUT_ERROR_MESSAGE });
+    expect(
+      authErrorMessageFor('me', 401, { code: null, message: null }, null),
+    ).toEqual({
+      code: 'not_authenticated',
+      message: 'Authentication required.',
+    });
+    expect(
+      authErrorMessageFor('me', 500, { code: null, message: null }, null),
+    ).toEqual({
+      code: 'service_unavailable',
+      message: AUTH_CHECK_UNAVAILABLE_MESSAGE,
+    });
+    expect(
+      authErrorMessageFor('me', 400, { code: null, message: null }, null),
+    ).toEqual({ code: 'auth_check_failed', message: AUTH_CHECK_ERROR_MESSAGE });
+  });
+});

@@ -1,3 +1,7 @@
+import {
+  currentAuthEpoch,
+  notifyUnauthorized,
+} from '@/features/auth/auth-session';
 import { env } from '@/shared/config/env';
 import {
   isDataCollectionSlug,
@@ -79,10 +83,12 @@ export function createConsoleApi(
     path: string,
     init: RequestInit = {},
   ): Promise<unknown> {
+    const requestEpoch = currentAuthEpoch();
     let response: Response;
     try {
       response = await fetchImpl(url(path), {
         ...init,
+        credentials: 'same-origin',
         headers: {
           Accept: 'application/json',
           ...(init.body === undefined
@@ -107,7 +113,11 @@ export function createConsoleApi(
     }
 
     if (!response.ok) {
-      throw errorFromEnvelope(payload, response.status);
+      const error = errorFromEnvelope(payload, response.status);
+      if (response.status === 401) {
+        notifyUnauthorized(requestEpoch);
+      }
+      throw error;
     }
     if (text !== '' && payload === null) {
       throw malformedResponseError();

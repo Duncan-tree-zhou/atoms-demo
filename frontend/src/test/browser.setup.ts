@@ -1,5 +1,5 @@
 import { worker } from '@/mocks/browser';
-import { resetMockStore } from '@/mocks/handlers';
+import { resetMockAuth, resetMockStore } from '@/mocks/handlers';
 import { expectNoUnhandledRequests, failUnhandledFrame } from './msw-unhandled';
 
 beforeAll(async () => {
@@ -9,12 +9,14 @@ beforeAll(async () => {
 afterEach(() => {
   worker.resetHandlers();
   localStorage.clear();
+  sessionStorage.clear();
   resetMockStore();
+  resetMockAuth();
   vi.unstubAllGlobals();
   expectNoUnhandledRequests();
 });
 
-afterAll(() => {
+afterAll(async () => {
   // A request sent after the last test's afterEach
   expectNoUnhandledRequests();
 });

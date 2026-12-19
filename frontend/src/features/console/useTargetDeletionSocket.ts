@@ -1,4 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import { authApi, isUnauthenticatedAuthError } from '@/features/auth/auth-api';
+import {
+  currentAuthEpoch,
+  notifyUnauthorized,
+} from '@/features/auth/auth-session';
 import { env } from '@/shared/config/env';
 import { type ConsoleApi, consoleApi } from './api';
 import type { ConnectionState } from './chat-state';
@@ -6,7 +11,11 @@ import {
   deleteProgressFromFrame,
   isConsistentDeleteProgress,
 } from './deletion';
-import { isAbortError, isSessionNotFoundError } from './errors';
+import {
+  isAbortError,
+  isSessionNotFoundError,
+  isUnauthorizedError,
+} from './errors';
 import { parseServerFrame } from './frames';
 import { reconnectDelay } from './timing';
 import type { DeleteProgress, Session, SessionStatus } from './types';
@@ -74,6 +83,8 @@ export function useTargetDeletionSocket({
     let reconnectAttempt = 0;
     let hasOpenedBefore = false;
     let activeController: AbortController | null = null;
+    let authCheckController: AbortController | null = null;
+    let authExpired = false;
     let epoch = 0;
     let snapshotRef: DeleteProgress | null = null;
     let activeSocket: WebSocket | null = null;
@@ -116,6 +127,50 @@ export function useTargetDeletionSocket({
       callbacksRef.current.onSessionDeleted?.(sessionId);
     }
 
+    function stopReconnectForAuthExpiry() {
+      authExpired = true;
+      clearReconnectTimer();
+      authCheckController?.abort();
+      authCheckController = null;
+      closeSocket();
+      setConnection('disconnected');
+    }
+
+    async function checkAuthBeforeReconnect() {
+      if (disposed || sessionGone || authExpired) return;
+      authCheckController?.abort();
+      const controller = new AbortController();
+      authCheckController = controller;
+      const checkEpoch = currentAuthEpoch();
+      try {
+        await authApi.me(controller.signal);
+      } catch (error) {
+        if (
+          disposed ||
+          sessionGone ||
+          authExpired ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (isAbortError(error)) return;
+        if (isUnauthenticatedAuthError(error)) {
+          if (authCheckController === controller) {
+            authCheckController = null;
+          }
+          stopReconnectForAuthExpiry();
+          notifyUnauthorized(checkEpoch);
+          return;
+        }
+        // Non-401 /me failure keeps the existing bounded-backoff reconnect.
+      }
+      if (authCheckController === controller) authCheckController = null;
+      if (disposed || sessionGone || authExpired || controller.signal.aborted) {
+        return;
+      }
+      scheduleReconnect();
+    }
+
     async function attemptReconnect() {
       if (disposed || sessionGone) return;
       const controller = new AbortController();
@@ -129,6 +184,7 @@ export function useTargetDeletionSocket({
         }
       } catch (error) {
         if (disposed || isAbortError(error)) return;
+        if (isUnauthorizedError(error)) return;
         if (isSessionNotFoundError(error)) {
           handleSessionGone();
           return;
@@ -247,10 +303,10 @@ export function useTargetDeletionSocket({
       nextSocket.onclose = () => {
         if (disposed || activeSocket !== nextSocket) return;
         activeSocket = null;
-        if (sessionGone) return;
+        if (sessionGone || authExpired) return;
         clearSnapshot();
         setConnection('reconnecting');
-        scheduleReconnect();
+        void checkAuthBeforeReconnect();
       };
 
       nextSocket.onerror = () => {
@@ -264,6 +320,8 @@ export function useTargetDeletionSocket({
       disposed = true;
       clearReconnectTimer();
       activeController?.abort();
+      authCheckController?.abort();
+      authCheckController = null;
       closeSocket();
       if (snapshotRef !== null) {
         snapshotRef = null;

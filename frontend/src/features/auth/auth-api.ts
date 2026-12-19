@@ -1,0 +1,284 @@
+import { env } from '@/shared/config/env';
+import { buildApiUrl } from '@/shared/helpers/api-url';
+
+export interface AuthUser {
+  username: string;
+}
+
+export type AuthOperation = 'me' | 'login' | 'logout';
+
+export const INVALID_CREDENTIALS_MESSAGE = 'Invalid username or password.';
+export const LOGIN_UNAVAILABLE_MESSAGE =
+  'Sign in is temporarily unavailable. Please try again.';
+export const LOGIN_NETWORK_MESSAGE =
+  'Could not reach the server. Check your connection and try again.';
+export const LOGIN_INVALID_REQUEST_MESSAGE =
+  'The sign-in request was not valid. Check your username and password and try again.';
+export const RATE_LIMIT_MESSAGE =
+  'Too many sign-in attempts. Please wait a moment and try again.';
+export const AUTH_CHECK_UNAVAILABLE_MESSAGE =
+  'The Atoms service is temporarily unavailable. Please try again.';
+export const AUTH_CHECK_ERROR_MESSAGE =
+  'Could not check your session. Please try again.';
+export const NETWORK_MESSAGE =
+  'Could not reach the server. Check your connection and try again.';
+export const LOGOUT_UNAVAILABLE_MESSAGE =
+  'Sign out is temporarily unavailable. Please try again.';
+export const LOGOUT_ERROR_MESSAGE = 'Could not sign out. Please try again.';
+
+export class AuthApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status = 0) {
+    super(message);
+    this.name = 'AuthApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export function isUnauthenticatedAuthError(error: unknown): boolean {
+  return (
+    error instanceof AuthApiError &&
+    (error.status === 401 || error.code === 'not_authenticated')
+  );
+}
+
+export function isAuthApiError(error: unknown): error is AuthApiError {
+  return error instanceof AuthApiError;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'AbortError') return true;
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function extractErrorEnvelope(payload: unknown): {
+  code: string | null;
+  message: string | null;
+} {
+  if (!isRecord(payload) || !isRecord(payload.error)) {
+    return { code: null, message: null };
+  }
+  const { code, message } = payload.error;
+  return {
+    code: typeof code === 'string' ? code : null,
+    message: typeof message === 'string' ? message : null,
+  };
+}
+
+export function parseAuthUser(payload: unknown): AuthUser | null {
+  if (!isRecord(payload) || !isRecord(payload.user)) return null;
+  const { username } = payload.user;
+  if (typeof username !== 'string') return null;
+  const trimmed = username.trim();
+  if (trimmed === '' || trimmed.length > 128) return null;
+  return { username: trimmed };
+}
+
+export function retryAfterSeconds(
+  retryAfterHeader: string | null,
+): number | null {
+  if (retryAfterHeader === null) return null;
+  const trimmed = retryAfterHeader.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const seconds = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  return seconds;
+}
+
+export function rateLimitMessageFor(seconds: number | null): string {
+  if (seconds === null) return RATE_LIMIT_MESSAGE;
+  const unit = seconds === 1 ? 'second' : 'seconds';
+  return `Too many sign-in attempts. Please wait ${seconds} ${unit} and try again.`;
+}
+
+export function authErrorMessageFor(
+  operation: AuthOperation,
+  status: number,
+  envelope: { code: string | null; message: string | null },
+  retryAfter: string | null,
+): { code: string; message: string } {
+  if (status === 0) {
+    return { code: 'network_error', message: NETWORK_MESSAGE };
+  }
+  if (operation === 'login') {
+    if (status === 400) {
+      return {
+        code: envelope.code ?? 'invalid_request',
+        message: LOGIN_INVALID_REQUEST_MESSAGE,
+      };
+    }
+    if (status === 401) {
+      return {
+        code: envelope.code ?? 'invalid_credentials',
+        message: INVALID_CREDENTIALS_MESSAGE,
+      };
+    }
+    if (status === 429) {
+      return {
+        code: envelope.code ?? 'rate_limited',
+        message: rateLimitMessageFor(retryAfterSeconds(retryAfter)),
+      };
+    }
+    if (status >= 500) {
+      return {
+        code: envelope.code ?? 'service_unavailable',
+        message: LOGIN_UNAVAILABLE_MESSAGE,
+      };
+    }
+    return {
+      code: envelope.code ?? 'login_failed',
+      message: LOGIN_UNAVAILABLE_MESSAGE,
+    };
+  }
+  if (operation === 'logout') {
+    if (status >= 500) {
+      return {
+        code: envelope.code ?? 'service_unavailable',
+        message: LOGOUT_UNAVAILABLE_MESSAGE,
+      };
+    }
+    return {
+      code: envelope.code ?? 'logout_failed',
+      message: LOGOUT_ERROR_MESSAGE,
+    };
+  }
+  if (status === 401) {
+    return {
+      code: envelope.code ?? 'not_authenticated',
+      message: 'Authentication required.',
+    };
+  }
+  if (status >= 500) {
+    return {
+      code: envelope.code ?? 'service_unavailable',
+      message: AUTH_CHECK_UNAVAILABLE_MESSAGE,
+    };
+  }
+  return {
+    code: envelope.code ?? 'auth_check_failed',
+    message: AUTH_CHECK_ERROR_MESSAGE,
+  };
+}
+
+export interface AuthApi {
+  me: (signal?: AbortSignal) => Promise<AuthUser>;
+  login: (credentials: {
+    username: string;
+    password: string;
+  }) => Promise<AuthUser>;
+  logout: () => Promise<void>;
+}
+
+const defaultFetch: typeof fetch = (input, init) =>
+  globalThis.fetch(input, init);
+
+export function createAuthApi(
+  apiBase: string = env.API_URL,
+  fetchImpl: typeof fetch = defaultFetch,
+): AuthApi {
+  const url = (path: string) => buildApiUrl(apiBase, path);
+
+  async function send(
+    operation: AuthOperation,
+    path: string,
+    init: RequestInit = {},
+  ): Promise<{ status: number; payload: unknown }> {
+    let response: Response;
+    try {
+      response = await fetchImpl(url(path), {
+        ...init,
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          ...(init.body === undefined
+            ? {}
+            : { 'Content-Type': 'application/json' }),
+          ...(init.headers ?? {}),
+        },
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      const mapped = authErrorMessageFor(
+        operation,
+        0,
+        { code: null, message: null },
+        null,
+      );
+      throw new AuthApiError(mapped.code, mapped.message, 0);
+    }
+
+    let payload: unknown = null;
+    if (response.status !== 204) {
+      const text = await response.text();
+      if (text !== '') {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+      }
+    }
+
+    if (!response.ok) {
+      const envelope = extractErrorEnvelope(payload);
+      const mapped = authErrorMessageFor(
+        operation,
+        response.status,
+        envelope,
+        response.headers.get('retry-after'),
+      );
+      throw new AuthApiError(mapped.code, mapped.message, response.status);
+    }
+    return { status: response.status, payload };
+  }
+
+  return {
+    async me(signal) {
+      const { payload } = await send('me', '/auth/me', { signal });
+      const user = parseAuthUser(payload);
+      if (!user) {
+        throw new AuthApiError(
+          'auth_check_failed',
+          AUTH_CHECK_ERROR_MESSAGE,
+          200,
+        );
+      }
+      return user;
+    },
+
+    async login({ username, password }) {
+      const { payload } = await send('login', '/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      });
+      const user = parseAuthUser(payload);
+      if (!user) {
+        throw new AuthApiError('login_failed', LOGIN_UNAVAILABLE_MESSAGE, 200);
+      }
+      return user;
+    },
+
+    async logout() {
+      try {
+        await send('logout', '/auth/logout', { method: 'POST' });
+      } catch (error) {
+        if (isAuthApiError(error) && error.status === 401) return;
+        throw error;
+      }
+    },
+  };
+}
+
+export const authApi = createAuthApi();

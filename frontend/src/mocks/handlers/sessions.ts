@@ -15,6 +15,7 @@ import {
   type TurnRecord,
 } from '@/features/console/types';
 import { env } from '@/shared/config/env';
+import { requireMockAuth } from './auth';
 
 export interface MockSessionDataSeed {
   collections?: SiteDataCollection[];
@@ -203,6 +204,8 @@ export const sessionsUrl = `${env.API_URL}/sessions`;
 
 export const sessionsHandlers = [
   http.get(sessionsUrl, () => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const sessions = [...store.values()]
       .map((record) => ({ ...record.session }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
@@ -216,6 +219,8 @@ export const sessionsHandlers = [
   }),
 
   http.post(sessionsUrl, async ({ request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     let body: unknown = {};
     const text = await request.text();
     if (text !== '') {
@@ -274,12 +279,16 @@ export const sessionsHandlers = [
   }),
 
   http.get(`${sessionsUrl}/:id`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     return HttpResponse.json({ ...record.session });
   }),
 
   http.get(`${sessionsUrl}/:id/messages`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     return HttpResponse.json({
@@ -288,6 +297,8 @@ export const sessionsHandlers = [
   }),
 
   http.get(`${sessionsUrl}/:id/data`, ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     const url = new URL(request.url);
@@ -339,6 +350,8 @@ export const sessionsHandlers = [
   }),
 
   http.get(`${sessionsUrl}/:id/turns`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     // Tests often override session/message routes without seeding the store;
     // the default turns response is always a valid empty history.
@@ -347,6 +360,8 @@ export const sessionsHandlers = [
   }),
 
   http.post(`${sessionsUrl}/:id/plans/:planId/approve`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     const { session } = record;
@@ -439,6 +454,8 @@ export const sessionsHandlers = [
   }),
 
   http.post(`${sessionsUrl}/:id/publish`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     const { session } = record;
@@ -488,6 +505,8 @@ export const sessionsHandlers = [
   }),
 
   http.post(`${sessionsUrl}/:id/delete`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     const { session } = record;
@@ -533,6 +552,8 @@ export const sessionsHandlers = [
   }),
 
   http.delete(`${sessionsUrl}/:id`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
     const id = String(params.id);
     const record = findRecord(id);
     if (!record) return sessionNotFound();

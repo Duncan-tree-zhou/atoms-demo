@@ -1,6 +1,13 @@
 import { act } from '@testing-library/react';
 import type { Session } from '@/features/console/types';
 import { worker } from '@/mocks/browser';
+import {
+  authLoginUrl,
+  authLogoutUrl,
+  authMeUrl,
+  configureMockAuth,
+  setMockAuthUser,
+} from '@/mocks/handlers';
 import { env } from '@/shared/config/env';
 import {
   makeActivitySnapshotFrame,
@@ -32,6 +39,10 @@ import {
 import { MockWebSocket } from './mock-websocket';
 
 export {
+  authLoginUrl,
+  authLogoutUrl,
+  authMeUrl,
+  configureMockAuth,
   makeActivitySnapshotFrame,
   makeDeleteProgress,
   makeDeleteProgressFrame,
@@ -57,6 +68,7 @@ export {
   PLAN_ID,
   publishedUrl,
   SESSION_ID,
+  setMockAuthUser,
   worker,
 };
 

@@ -1,16 +1,61 @@
 # atoms-demo frontend
 
-React console for `atoms-demo`, an Atoms-style AI app builder. The console lets a user
-create a session, chat with the Atoms agent while it builds a Vite + React site, watch
-live status and streaming output, and manually publish the site to a public URL. There
-are no accounts or login screens: the session UUID is the capability token and the
-console talks to the same-origin `/api` contract.
+React console for `atoms-demo`, an Atoms-style AI app builder. The console lets a signed-in
+user create a session, chat with the Atoms agent while it builds a Vite + React site,
+watch live status and streaming output, and manually publish the site to a public URL.
+It is gated by a simple single-file-account login (`/login`) backed by the same-origin
+HttpOnly `atoms_session` cookie from the `/api` contract; the console never stores
+credentials or session tokens in browser storage, URLs, or logs. Published public sites
+under `/p/<id>/` remain unauthenticated.
 
 The HTTP and WebSocket interface is defined by [`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md);
 the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 
 ## What the console does
 
+- **Login and auth gate** — `/login` is a public route with a centered Atoms-branded
+  card, labeled **Username** (`autocomplete="username"`, `autoCapitalize="none"`,
+  spellcheck off) and **Password** (`type="password"`,
+  `autocomplete="current-password"`) inputs, and a **Sign in** submit button. Enter
+  submits; inputs and the button are disabled/busy (`Signing in…`) while
+  `POST /api/auth/login` (JSON `{username, password}`, same-origin credentials) is in
+  flight. Server/auth errors render inline in a single `role="alert"` region: `401
+  invalid_credentials` shows the exact generic `Invalid username or password.` (without
+  echoing the submitted username or password), `429 rate_limited` shows a retry wait
+  using `Retry-After` when present, `503`/`500` show a retryable unavailable message,
+  `400 invalid_request` shows a validation message, and network failures show a
+  connection message. Stale errors clear on edit/resubmit and the form stays usable to
+  retry. On boot (for `/`, console routes and unknown paths, and while `/login` resolves)
+  the app calls `GET /api/auth/me` with same-origin credentials before rendering the
+  console, sidebar,
+  chat, Data tab, or calling any session API, showing a lightweight accessible
+  "Checking your session…" state with no console flash. A `200` renders the console with
+  the signed-in username and an accessible **Sign out** control in the desktop sidebar
+  and mobile header; a `401` redirects to `/login?next=<urlencoded current path+search>`
+  with history replace (default `next=/`); non-401 `/me` failures (500/503/network) show
+  a retryable auth-check error with **Retry** and never render the console or redirect to
+  login. An already-authenticated user opening `/login` is redirected to a safe `next` or
+  `/` with replace, without a login-form flash. `next` is open-redirect-safe: only a
+  same-origin relative path starting with a single `/` (not `//`, no `\`, control chars,
+  dot-segment/encoded variants, or scheme/`://`) is honored; anything else falls back to
+  `/`. Sign out calls `POST /api/auth/logout` with same-origin credentials; `204` or
+  `401` clears auth/client state, disconnects WebSockets and navigates to `/login` with
+  replace, while network/`5xx`/`503` errors show an inline `role="alert"` near the
+  control and keep the user signed in for retry. No credentials or session tokens are
+  written to `localStorage`/`sessionStorage`, URLs, or logs.
+- **Runtime 401 and WebSocket auth expiry** — the console API client centralizes
+  protected responses: any `401 not_authenticated` clears client auth state, disconnects
+  WebSockets, stops reconnects, aborts in-flight console work/timers and drops
+  session caches/list/selection/chat/plans/progress/activity/turns/Data tab state before
+  redirecting to `/login?next=<current path+search>` with replace; the raw 401 is never
+  rendered as a console error/toast/banner, and an auth-epoch guard ignores stale 401s
+  from a previous sign-in after sign-out/re-login. Login (`invalid_credentials`), logout
+  (`401` = success) and `/me` (handled by the gate) keep their special-case behavior.
+  When the selected session WebSocket (or the non-selected deletion WebSocket)
+  closes/fails unexpectedly, the hook calls `GET /api/auth/me` before scheduling a
+  reconnect: a `401`
+  stops reconnecting and redirects to login, while `200` or a non-401 failure preserves
+  the existing bounded-backoff reconnect with generation/unmount race guards.
 - **Session sidebar** — loads `GET /api/sessions` on mount, shows each session's title,
   status (`idle`, `queued`, `generating`, `awaiting_plan` shown as **Plan ready**,
   `publishing`, `failed`, `deleting`, `delete_ready`, `delete_failed`), a published-link
@@ -305,11 +350,34 @@ browser still talks to the same-origin `/api` base without CORS.
   pure logic/URLs/error mapping/reducer/API client tests, and `browser`
   (`src/**/*.spec.tsx`, headless Chromium via Playwright) for component/integration tests.
   Install Chromium once with `pnpm exec playwright install chromium`.
-- REST is mocked with MSW 3 handlers (`src/mocks/handlers/sessions.ts`) through the
-  browser service worker in tests; the defaults include `GET /turns` (empty history by
-  default, seeded via `seedMockSession`) and `POST /plans/{plan_id}/approve`. Tests
-  override handlers per scenario to return fixtures, 409/500 envelopes, deferred
-  responses, etc. No real backend is required.
+- REST is mocked with MSW 3 handlers (`src/mocks/handlers/sessions.ts` and
+  `src/mocks/handlers/auth.ts`) through the browser service worker in tests; the
+  defaults include `GET /turns` (empty history by default, seeded via `seedMockSession`)
+  and `POST /plans/{plan_id}/approve`. Auth handlers mock `GET /api/auth/me`,
+  `POST /api/auth/login` (configurable non-secret fixture account; wrong credentials →
+  `401 invalid_credentials` with the exact generic message) and `POST /api/auth/logout`
+  (`204`), with `configureMockAuth()` / `setMockAuthUser()` overrides for
+  unauthenticated, custom-user or custom-password fixture state plus
+  `meFailure`/`loginFailure`/`logoutFailure` (`unauthorized`, `unavailable`, `internal`,
+  `network`, and login `rate_limited` / `invalid_request`) and `retryAfterSeconds`.
+  Protected session handlers return `401 not_authenticated` when the mock session is
+  unauthenticated. `renderRoutes()` in
+  `src/test/render.tsx` defaults to an authenticated fixture user state (no `/me` request) so
+  existing console tests stay focused; pass `auth: 'boot'` to exercise the real
+  `/me` boot gate and `auth: 'unauthenticated'` for login-page tests. Tests override
+  handlers per scenario to return fixtures, 409/500/401 envelopes, deferred responses,
+  etc. No real backend is required. Auth coverage lives in `src/features/auth/*.spec.ts`,
+  `src/features/auth/components/LoginPage.spec.tsx` (form labels/autocomplete/Enter/busy,
+  exact invalid-credentials error without echo, 429/503/500/400/network mapping, safe and
+  unsafe `next`, authenticated `/login` redirect, 390px overflow),
+  `AuthGate.spec.tsx` (checking state/no session calls before `/me`, 200 username +
+  Sign out, 401 next/replace redirect, 500/503/network Retry, desktop/mobile chrome),
+  `SignOut.spec.tsx` (204/401 success clearing state and re-login with no stale data,
+  5xx/network inline error staying signed in, busy state, mobile) and
+  `RuntimeAuth.spec.tsx` (runtime 401 across sessions/messages/data/publish/create/delete
+  with state+WS cleanup and no raw error, WS close `/me` 401 stopping reconnect vs
+  `/me` 200/500 reconnect, target deletion socket, unmount races and duplicate-401
+  suppression).
 - WebSocket behavior is tested deterministically with `MockWebSocket`
   (`src/test/mock-websocket.ts`), a fake `WebSocket` installed with `vi.stubGlobal` that
   records sent frames and lets tests emit contract frames (including bursts via
@@ -329,23 +397,30 @@ browser still talks to the same-origin `/api` base without CORS.
 
 ```text
 src/
-├── main.tsx                 → entry point (router, styles, preload error handling)
+├── main.tsx                 → entry point (AuthProvider, router, styles, preload error handling)
 ├── AppProvider.tsx          → router provider
 ├── assets/images/logo.svg   → Atoms favicon
+├── features/auth/
+│   ├── AuthProvider.tsx     → boot `/me` auth state, unauthorized handler, sign-in/out transitions
+│   ├── auth-api.ts          → same-origin `/auth/me`, `/auth/login`, `/auth/logout` client + error mapping
+│   ├── auth-session.ts      → centralized unauthorized listener registry
+│   ├── next.ts              → open-redirect-safe `next` sanitization and login-path helper
+│   └── components/          → LoginPage, AuthGate (RequireAuth/checking/error screens), AuthSpinner
 ├── features/console/
 │   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
 │   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
 │   ├── sessions-state.ts    → pure session list helpers
 │   ├── useSessions.ts       → session list/create/poll/focus hook
-│   ├── useSessionChat.ts    → session load/WebSocket/reconnect/publish hook
+│   ├── useSessionChat.ts    → session load/WebSocket/reconnect/auth-check/publish hook
 │   ├── useSessionData.ts    → Data tab fetch/auto-refresh/abort hook
-│   └── components/          → ConsolePage, SessionSidebar, ChatView, DataPanel, Composer, PublishPanel, DeleteDialog…
-├── routes/                  → `/` console and `*` NotFound route
-├── mocks/                   → MSW handlers, browser worker
-├── shared/                  → config env, preload error helper
+│   ├── useTargetDeletionSocket.ts → non-selected deletion WebSocket with auth-check reconnect
+│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, DataPanel, Composer, PublishPanel, DeleteDialog…
+├── routes/                  → `/login` public, `/` console + `*` NotFound behind `RequireAuth`
+├── mocks/                   → MSW auth + session handlers, browser worker
+├── shared/                  → config env, API URL helper, preload error helper
 ├── UI/                      → shadcn/ui Base, Elements (Container, ErrorFallback, Text)
-└── test/                    → Vitest setup, render helpers, MSW unhandled check, mock WebSocket, fixtures
+└── test/                    → Vitest setup, render helpers (auth modes), MSW unhandled check, mock WebSocket, fixtures
 ```
 
 Frontend changes in this repository are verified with `pnpm check`, `pnpm test`,

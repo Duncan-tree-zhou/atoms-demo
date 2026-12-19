@@ -4,6 +4,7 @@ import {
   describeConsoleError,
   isAbortError,
   isSessionLimitReachedError,
+  isUnauthorizedError,
   sessionLimitReachedMessage,
   sessionLimitReachedMessageForError,
 } from './errors';
@@ -115,6 +116,7 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
       } catch (error) {
         if (
           isAbortError(error) ||
+          isUnauthorizedError(error) ||
           !mountedRef.current ||
           requestId !== requestIdRef.current
         ) {
@@ -214,7 +216,11 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
         setListError(null);
       }
     } catch (error) {
-      if (mountedRef.current && !isAbortError(error)) {
+      if (
+        mountedRef.current &&
+        !isAbortError(error) &&
+        !isUnauthorizedError(error)
+      ) {
         if (isSessionLimitReachedError(error)) {
           limitError = true;
           setCreateError(null);
