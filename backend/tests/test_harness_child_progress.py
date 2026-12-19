@@ -348,7 +348,7 @@ def test_activity_mapper_suppresses_report_progress_calls_and_results() -> None:
     ]
 
 
-def test_plugin_asset_precheck_patch_and_validation() -> None:
+def test_plugin_asset_precheck_patch_and_validation() -> None:  # noqa: PLR0915
     """The trusted plugin asset passes precheck and yields a read-only patch."""
     resolved, reason = progress_plugin.precheck_progress_plugin()
     assert reason is None
@@ -360,6 +360,9 @@ def test_plugin_asset_precheck_patch_and_validation() -> None:
         assert forbidden not in source
     assert "fetch(" not in source
     assert "require(" not in source
+    assert "Before using any other tool or writing any answer" in source
+    assert "MANDATORY first action on every user request" in source
+    assert "Planning the tea shop site" in source
 
     patch_path, reason = progress_plugin.create_progress_patch()
     assert reason is None

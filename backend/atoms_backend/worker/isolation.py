@@ -46,6 +46,20 @@ AGENT_INSTRUCTION_PREFIX = (
     "You are building a website for this Atoms session inside the current "
     "workspace directory.\n"
     "Non-negotiable rules:\n"
+    "- FIRST, before inspecting files, using any other tool, or writing any "
+    "user-facing answer, you MUST call the `report_progress` tool once with a "
+    "short user-facing title and a 3-5 step plan tailored to this request. "
+    "Then update it at each meaningful milestone and immediately before your "
+    "final answer (typically 3-6 calls; never skip the first call and do not "
+    "report every tool call). Use the user's language and concise plain text; "
+    "do not include commands, file paths, raw chain-of-thought, internal "
+    "errors, or secrets, and never claim a build or publish is done before it "
+    "is actually complete (publishing is user-triggered).\n"
+    "- Example first call: "
+    'report_progress({"stage":"planning","title":"Planning the tea shop site",'
+    '"plan":[{"id":"understand","label":"Understand the request","status":'
+    '"in_progress"},{"id":"build","label":"Build the site","status":"pending"},'
+    '{"id":"check","label":"Check the result","status":"pending"}]})\n'
     "- Work only inside the `app/` directory and the workspace-root "
     "`requirements.md` file. Never modify or read `.dsh-home/`, `logs/`, or "
     "paths outside the workspace.\n"

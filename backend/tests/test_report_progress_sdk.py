@@ -11,12 +11,23 @@ from typing import Any, Self
 from pytest import MonkeyPatch
 
 from atoms_backend.worker import progress_plugin
-from atoms_backend.worker.isolation import build_harness_env
+from atoms_backend.worker.isolation import build_harness_env, build_harness_prompt
 
 FAKE_TOKEN = "sk-fake-loopback-worker-token"  # noqa: S105
 FAKE_MODEL = "fake-sse-model"
 GUIDANCE_MARKER = "Reporting user-friendly progress"
 DESCRIPTION_MARKER = "user-facing progress"
+ORDINARY_TEA_SHOP_PROMPT = (
+    "Build a simple one-page website for a cozy tea shop with a hero, "
+    "a tea menu list, and opening hours."
+)
+PROGRESS_EXAMPLE_MARKER = (
+    'report_progress({"stage":"planning","title":"Planning the tea shop site",'
+    '"plan":[{"id":"understand","label":"Understand the request",'
+    '"status":"in_progress"},{"id":"build","label":"Build the site",'
+    '"status":"pending"},{"id":"check","label":"Check the result",'
+    '"status":"pending"}]})'
+)
 
 
 def _message_start() -> dict[str, object]:
@@ -223,6 +234,155 @@ def _runtime_env(tmp_path: Path, gateway_url: str) -> dict[str, str]:
         "DEEPSEEK_BASE_URL": gateway_url,
         "DEEPSEEK_API_KEY": FAKE_TOKEN,
     }
+
+
+def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """An ordinary prompt reaches the model with mandatory progress guidance."""
+    from deepseek_harness import DeepSeekHarness
+
+    _clear_proxy_env(monkeypatch)
+    prompt = ORDINARY_TEA_SHOP_PROMPT
+    assert "progress" not in prompt.lower()
+    assert "plan" not in prompt.lower()
+    patch, reason = progress_plugin.create_progress_patch()
+    assert reason is None
+    assert patch is not None
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    try:
+        with _FakeSSEServer([], "Captured") as server:
+            env = _runtime_env(tmp_path, server.url)
+            with DeepSeekHarness(
+                provider="deepseek-official",
+                model=FAKE_MODEL,
+                cwd=str(workspace),
+                dsh_home=env["DSH_HOME"],
+                patches=(str(patch),),
+                env=env,
+                api_key=FAKE_TOKEN,
+                base_url=server.url,
+                request_timeout_seconds=60,
+            ) as harness:
+                result = harness.run(
+                    build_harness_prompt(prompt),
+                    session_id="prompt-capture-session",
+                )
+            requests = server.requests
+    finally:
+        progress_plugin.cleanup_progress_patch(patch)
+
+    assert result.finish_reason == "completed"
+    assert result.final_response == "Captured"
+    assert len(requests) == 1
+    body = requests[0]["body"]
+    assert FAKE_TOKEN not in json.dumps(body)
+
+    system = body.get("system")
+    assert isinstance(system, str)
+    assert system.count(GUIDANCE_MARKER) == 1
+    guidance_index = system.index(GUIDANCE_MARKER)
+    assert 0 < guidance_index < len(system)
+    for expected in (
+        "### Reporting user-friendly progress (mandatory)",
+        "Before using any other tool or writing any answer on every user request",
+        "you MUST call `report_progress` once",
+        "short user-facing title and a 3-5 step plan tailored to this request",
+        "at each meaningful milestone or stage change",
+        "immediately before your final answer",
+        "Typical turn: 3-6 calls; never skip the initial call",
+        "Example first call: " + PROGRESS_EXAMPLE_MARKER,
+        "concise and non-technical plain text",
+        "commands, file paths, internal errors, raw chain-of-thought, or secrets",
+        "never claim a build or publish is done or published",
+        "(publishing is user-triggered).",
+    ):
+        assert expected in system
+    assert PROGRESS_EXAMPLE_MARKER in system[guidance_index:]
+    assert "(publishing is user-triggered)." in system[guidance_index:]
+    trailing_index = system.index("Prefer showing the primary results")
+    assert trailing_index > guidance_index
+
+    messages = body.get("messages")
+    assert isinstance(messages, list)
+    assert len(messages) == 1
+    message = messages[0]
+    assert isinstance(message, dict)
+    assert message.get("role") == "user"
+    content = message.get("content")
+    assert isinstance(content, list)
+    rendered_blocks = [
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and isinstance(block.get("text"), str)
+        and block["text"].endswith(f"User request:\n{prompt}")
+    ]
+    assert rendered_blocks == [build_harness_prompt(prompt)]
+    rendered_prompt = rendered_blocks[0]
+    progress_rule_index = rendered_prompt.index(
+        "MUST call the `report_progress` tool once",
+    )
+    progress_example_index = rendered_prompt.index(
+        "Example first call: " + PROGRESS_EXAMPLE_MARKER,
+    )
+    site_rule_index = rendered_prompt.index(
+        "- Work only inside the `app/` directory",
+    )
+    assert 0 <= progress_rule_index < progress_example_index < site_rule_index
+    for expected in (
+        "FIRST, before inspecting files, using any other tool, or writing any",
+        "short user-facing title and a 3-5 step plan tailored to this request",
+        "Then update it at each meaningful milestone",
+        "immediately before your final answer",
+        "typically 3-6 calls; never skip the first call",
+        "user's language",
+        "raw chain-of-thought",
+        "internal errors, or secrets",
+        "never claim a build or publish is done before it is actually complete",
+        "(publishing is user-triggered)",
+    ):
+        assert expected in rendered_prompt
+    assert rendered_prompt.endswith(f"User request:\n{prompt}")
+
+    tools = body.get("tools")
+    assert isinstance(tools, list)
+    report_tools = [
+        tool
+        for tool in tools
+        if isinstance(tool, dict) and tool.get("name") == "report_progress"
+    ]
+    assert len(report_tools) == 1
+    report_tool = report_tools[0]
+    description = report_tool.get("description")
+    assert isinstance(description, str)
+    assert DESCRIPTION_MARKER in description
+    for expected in (
+        "MANDATORY first action on every user request",
+        "before using any other tool or writing any answer",
+        "short user-facing title and a 3-5 step plan tailored to the request",
+        "Example first call: " + PROGRESS_EXAMPLE_MARKER,
+        "never skip the initial call",
+        "commands, file paths, internal errors, raw chain-of-thought, or secrets",
+    ):
+        assert expected in description
+    assert description.endswith("publishing is user-triggered.")
+    schema = report_tool.get("input_schema")
+    assert isinstance(schema, dict)
+    assert schema.get("required") == ["stage", "title"]
+    properties = schema.get("properties")
+    assert isinstance(properties, dict)
+    assert set(properties) == {"stage", "title", "detail", "plan"}
+    assert properties["stage"]["enum"] == [
+        "analyzing",
+        "planning",
+        "building",
+        "checking",
+        "wrapping_up",
+    ]
+    assert properties["plan"]["maxItems"] == 6
 
 
 def test_real_sdk_report_progress_success_and_invalid_via_fake_sse(
@@ -830,4 +990,17 @@ def test_real_harness_child_emits_progress_and_suppresses_tool_frames(  # noqa: 
     latest_result = _collect_latest_tool_result(requests[2]["body"])
     assert latest_result.get("is_error") is False
     assert _tool_result_text(latest_result) == '{"ok":true}'
-    assert GUIDANCE_MARKER in json.dumps(requests[0]["body"].get("system"))
+    first_body = requests[0]["body"]
+    first_system = first_body.get("system")
+    assert isinstance(first_system, str)
+    assert GUIDANCE_MARKER in first_system
+    assert "Before using any other tool or writing any answer" in first_system
+    assert PROGRESS_EXAMPLE_MARKER in first_system
+    first_user_blocks = first_body["messages"][0]["content"]
+    assert any(
+        isinstance(block, dict)
+        and isinstance(block.get("text"), str)
+        and "MUST call the `report_progress` tool once" in block["text"]
+        and PROGRESS_EXAMPLE_MARKER in block["text"]
+        for block in first_user_blocks
+    )

@@ -106,6 +106,41 @@ def test_build_harness_prompt_is_stable_and_contains_rules() -> None:
         assert required in first
 
 
+def test_build_harness_prompt_frontloads_static_progress_directive() -> None:
+    """The trusted user-prefix puts a concrete progress rule before site rules."""
+    user_text = "Build a simple one-page website for a cozy tea shop"
+    prompt = build_harness_prompt(user_text)
+    prefix = prompt[: -len(user_text)]
+    assert prompt == f"{prefix}{user_text}"
+    assert prompt.endswith(f"User request:\n{user_text}")
+    assert prefix.count("Non-negotiable rules:\n") == 1
+    progress_rule = prefix.index("MUST call the `report_progress` tool once")
+    progress_example = prefix.index(
+        'Example first call: report_progress({"stage":"planning"',
+    )
+    site_rule = prefix.index("- Work only inside the `app/` directory")
+    assert 0 <= progress_rule < progress_example < site_rule
+    for required in (
+        "FIRST, before inspecting files, using any other tool, or writing any",
+        "short user-facing title and a 3-5 step plan tailored to this request",
+        "Then update it at each meaningful milestone",
+        "immediately before your final answer",
+        "typically 3-6 calls",
+        "never skip the first call",
+        "user's language",
+        "raw chain-of-thought",
+        "internal errors, or secrets",
+        "never claim a build or publish is done before it is actually complete",
+        "(publishing is user-triggered)",
+        '"title":"Planning the tea shop site"',
+        '"label":"Understand the request"',
+        '"id":"build"',
+    ):
+        assert required in prefix
+    assert user_text not in prefix
+    assert prefix.count("User request:\n") == 1
+
+
 def test_parse_child_config_and_markers(tmp_path: Path) -> None:
     """Child start config validation and session marker round-trip."""
     valid: dict[str, object] = {
