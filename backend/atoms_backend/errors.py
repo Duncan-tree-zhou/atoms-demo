@@ -1,6 +1,7 @@
 """API error envelope helpers and exception handlers."""
 
 import enum
+import re
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -27,6 +28,8 @@ class ErrorCode(enum.StrEnum):
     PLAN_NOT_PENDING = "plan_not_pending"
     PLAN_NOT_FOUND = "plan_not_found"
     PAYLOAD_TOO_LARGE = "payload_too_large"
+    STORAGE_QUOTA_EXCEEDED = "storage_quota_exceeded"
+    RATE_LIMITED = "rate_limited"
     INTERNAL_ERROR = "internal_error"
     SERVICE_UNAVAILABLE = "service_unavailable"
 
@@ -79,6 +82,32 @@ def error_response(
     )
 
 
+_SESSION_ID_PATTERN = re.compile(r"^/api/sessions/[^/]+/data$")
+_PUBLIC_DATA_PATTERN = re.compile(
+    r"^/api/public/sessions/[^/]+/data/[^/]+$",
+)
+
+
+def is_data_endpoint_path(path: str) -> bool:
+    """Return whether a path is a website-data read/write endpoint."""
+    return bool(
+        _SESSION_ID_PATTERN.match(path) or _PUBLIC_DATA_PATTERN.match(path),
+    )
+
+
+def data_endpoint_headers(
+    request: Request,
+    headers: dict[str, str] | None,
+) -> dict[str, str] | None:
+    """Add ``Cache-Control: no-store`` for website-data responses."""
+    if not is_data_endpoint_path(request.url.path):
+        return headers
+    merged = dict(headers) if headers else {}
+    if not any(key.lower() == "cache-control" for key in merged):
+        merged["Cache-Control"] = "no-store"
+    return merged
+
+
 _HTTP_STATUS_CODES: dict[int, ErrorCode] = {
     400: ErrorCode.INVALID_REQUEST,
     404: ErrorCode.NOT_FOUND,
@@ -99,15 +128,26 @@ def _http_error_code(status_code: int) -> ErrorCode:
     return ErrorCode.INTERNAL_ERROR
 
 
-async def api_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
     """Render an :class:`ApiError` using the error envelope."""
     if not isinstance(exc, ApiError):
-        return error_response(500, ErrorCode.INTERNAL_ERROR, "Internal server error.")
-    return error_response(exc.status_code, exc.code, exc.message, headers=exc.headers)
+        headers = data_endpoint_headers(request, None)
+        return error_response(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=headers,
+        )
+    return error_response(
+        exc.status_code,
+        exc.code,
+        exc.message,
+        headers=data_endpoint_headers(request, exc.headers),
+    )
 
 
 async def validation_error_handler(
-    _request: Request,
+    request: Request,
     _exc: Exception,
 ) -> JSONResponse:
     """Render FastAPI/Pydantic validation errors as 400 invalid_request."""
@@ -115,6 +155,7 @@ async def validation_error_handler(
         400,
         ErrorCode.INVALID_REQUEST,
         "The request is invalid.",
+        headers=data_endpoint_headers(request, None),
     )
 
 
@@ -139,12 +180,15 @@ async def http_exception_handler(request: Request, exc: Exception) -> JSONRespon
         status_code,
         _http_error_code(status_code),
         message,
-        headers=dict(headers) if headers else None,
+        headers=data_endpoint_headers(
+            request,
+            dict(headers) if headers else None,
+        ),
     )
 
 
 async def unhandled_exception_handler(
-    _request: Request,
+    request: Request,
     _exc: Exception,
 ) -> JSONResponse:
     """Render unexpected errors as a generic 500 envelope without details."""
@@ -152,6 +196,7 @@ async def unhandled_exception_handler(
         500,
         ErrorCode.INTERNAL_ERROR,
         "Internal server error.",
+        headers=data_endpoint_headers(request, None),
     )
 
 

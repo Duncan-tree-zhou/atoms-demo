@@ -161,6 +161,81 @@ def test_build_harness_prompt_frontloads_static_progress_directive() -> None:
     assert prefix.count("User request:\n") == 1
 
 
+def test_build_harness_prompt_includes_data_storage_guidance_for_both_modes() -> None:
+    """Planning and execution prompts carry the always-on data-storage rules."""
+    planning = build_harness_prompt(
+        "Build a tea shop contact form",
+        turn_kind="planning",
+    )
+    execution = build_harness_prompt(
+        "Build a tea shop contact form",
+        turn_kind="execution",
+    )
+    for prompt in (planning, execution):
+        for required in (
+            "src/lib/atomsData.js",
+            "submitFormData(collection, data)",
+            "/api/public/sessions/<session-id>/data/<collection>",
+            "submissions",
+            "success and error feedback",
+            "`localStorage`-only",
+            "`mailto:`-only",
+            "custom backend",
+            "never write storage files directly",
+            "console Data tab",
+            "Legacy workspaces without `src/lib/atomsData.js`",
+            "copy it from the site-starter template",
+            "root-relative fetch",
+            "If the site does not need to store data, do not add storage",
+        ):
+            assert required in prompt
+    assert planning.endswith("Task context:\nBuild a tea shop contact form")
+    assert execution.endswith("User request:\nBuild a tea shop contact form")
+
+    # Existing #57 planning/read-only and progress guidance stays intact.
+    assert "You are in read-only planning mode" in planning
+    assert "MUST call `propose_plan`" in planning
+    assert "MUST call the `report_progress` tool once" in planning
+    assert "- This planning turn is READ-ONLY." in planning
+    assert "MUST call `propose_plan`" not in execution
+    assert "read-only planning mode" not in execution
+    assert "MUST call the `report_progress` tool once" in execution
+    assert "Work only inside the `app/` directory" in execution
+    assert "the only permitted runtime" not in execution
+    assert (
+        "must not call any backend endpoint except the documented platform" in execution
+    )
+
+
+def test_template_helper_and_docs_carry_legacy_data_guidance() -> None:
+    """The trusted site-starter ships atomsData.js, tests, and legacy docs."""
+    template = DEFAULT_TEMPLATE_DIR
+    helper = template / "src" / "lib" / "atomsData.js"
+    assert helper.is_file()
+    source = helper.read_text(encoding="utf-8")
+    assert "export async function submitFormData(collection, data)" in source
+    assert "^\\/p\\/(" in source
+    assert "VITE_SESSION_ID" in source
+    assert "Content-Type" in source
+    assert "/api/public/sessions/" in source
+    assert "fetch(" in source
+    readme = (template / "README.md").read_text(encoding="utf-8")
+    for required in (
+        "submitFormData",
+        "VITE_SESSION_ID",
+        "Data** tab",
+        "localStorage",
+        "Legacy workspaces",
+        "root-relative",
+        "No secrets",
+    ):
+        assert required in readme
+    package = (template / "package.json").read_text(encoding="utf-8")
+    assert "node --test tests/atomsData.test.mjs" in package
+    test_file = template / "tests" / "atomsData.test.mjs"
+    assert test_file.is_file()
+
+
 def test_parse_child_config_and_markers(tmp_path: Path) -> None:
     """Child start config validation and session marker round-trip."""
     valid: dict[str, object] = {

@@ -63,6 +63,22 @@ PROGRESS_REPORT_EXAMPLE = (
     '"in_progress"},{"id":"build","label":"Build the site","status":"pending"},'
     '{"id":"check","label":"Check the result","status":"pending"}]})\n'
 )
+DATA_STORAGE_GUIDANCE = (
+    "- When the user's requirements involve collecting or storing data (form "
+    "submissions, contact, signup, newsletter, order, feedback, etc.), build "
+    "real forms that submit through the trusted `src/lib/atomsData.js` helper "
+    "(`submitFormData(collection, data)`) or the same root-relative "
+    "`POST /api/public/sessions/<session-id>/data/<collection>` request, "
+    "with a clear lowercase collection slug (for example `submissions`), and "
+    "show success and error feedback to the visitor. Never use "
+    "`localStorage`-only or `mailto:`-only storage or invent a custom backend, "
+    "and never write storage files directly or include hidden server "
+    "secrets/paths. If the site does not need to store data, do not add "
+    "storage. Mention in the final answer that submissions are viewable in "
+    "the console Data tab. Legacy workspaces without `src/lib/atomsData.js` "
+    "must copy it from the site-starter template or implement the same "
+    "root-relative fetch.\n"
+)
 AGENT_INSTRUCTION_PREFIX = (
     "You are building a website for this Atoms session inside the current "
     "workspace directory.\n"
@@ -79,12 +95,14 @@ AGENT_INSTRUCTION_PREFIX = (
     "works under a published subpath.\n"
     "- Update `requirements.md` at the workspace root with the current "
     "requirements you implemented or changed.\n"
-    "- Never expose secrets, tokens, environment variables, or backend/API "
-    "calls in the site or its source; the generated site is static and must "
-    "not call the backend.\n"
+    "- Never expose secrets, tokens, environment variables, or API calls in "
+    "the site or its source; the generated site is static and must not call "
+    "any backend endpoint except the documented platform form data "
+    "submission helper/endpoint below.\n"
     "- Do not use network services other than the npm registry needed to "
-    "build.\n"
-    "\n"
+    "build and the documented platform data submission endpoint.\n"
+    + DATA_STORAGE_GUIDANCE
+    + "\n"
     "User request:\n"
 )
 PLANNING_INSTRUCTION_PREFIX = (
@@ -120,6 +138,10 @@ PLANNING_INSTRUCTION_PREFIX = (
     'starter and requirements","detail":null},{"id":"design","title":"Design '
     'the page structure and visual direction","detail":"Warm palette, hero, '
     'menu, hours."},{"id":"build","title":"Build the page","detail":null}]})\n'
+    + DATA_STORAGE_GUIDANCE
+    + "- Include the data-storage approach in the plan when the requirements "
+    "need it, and name the console Data tab as where submissions can be "
+    "viewed.\n"
     "\n"
     "Task context:\n"
 )

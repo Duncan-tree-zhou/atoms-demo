@@ -84,6 +84,15 @@ class Settings(BaseSettings):
     public_origin: str = "https://atoms.treezh.com"
     publish_timeout_seconds: float = Field(default=300.0, gt=0)
 
+    # Public website data submission (issue #62)
+    # Comma-separated IPv4/IPv6 CIDRs whose direct peer may supply X-Real-IP.
+    # Empty/unset means no trusted proxy (always use the ASGI peer address).
+    trusted_proxy_cidrs: str = ""
+    # Fixed-window Redis counters: per (client IP, session) per contract is 60,
+    # plus a global per-IP bucket bounding unknown-session/key-cardinality abuse.
+    data_rate_limit_per_minute: int = Field(default=60, ge=1)
+    data_global_rate_limit_per_minute: int = Field(default=300, ge=1)
+
     @property
     def db_url(self) -> URL:
         """

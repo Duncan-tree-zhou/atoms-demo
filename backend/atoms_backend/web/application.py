@@ -4,6 +4,7 @@ from atoms_backend.errors import register_exception_handlers
 from atoms_backend.services.deletion import DeletionCoordinator
 from atoms_backend.services.engine import WorkerTurnEngine
 from atoms_backend.services.publish import PublishCoordinator, WorkerPublishClient
+from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
@@ -35,6 +36,9 @@ def get_app() -> FastAPI:
 
     app.state.session_hub = SessionHub()
     app.state.workspace_service = WorkspaceService()
+    app.state.session_data_store = SessionDataStore(
+        workspace_service=app.state.workspace_service,
+    )
     app.state.turn_engine = WorkerTurnEngine()
     app.state.turn_coordinator = TurnCoordinator(
         hub=app.state.session_hub,
@@ -55,6 +59,7 @@ def get_app() -> FastAPI:
         workspace_service=app.state.workspace_service,
         turn_coordinator=app.state.turn_coordinator,
         get_session_factory=lambda: app.state.db_session_factory,
+        data_store=app.state.session_data_store,
     )
 
     # Public API prefix.

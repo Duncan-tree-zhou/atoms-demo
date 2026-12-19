@@ -14,6 +14,10 @@ def main() -> None:
         log_level=settings.log_level.value.lower(),
         access_log=True,
         factory=True,
+        # Never let uvicorn rewrite the ASGI peer from client-supplied
+        # X-Forwarded-For headers; data rate limiting resolves the client IP
+        # only from the direct peer and configured trusted-proxy allowlist.
+        proxy_headers=False,
     )
 
 

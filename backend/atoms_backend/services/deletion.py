@@ -25,6 +25,7 @@ from atoms_backend.db.models.session_model import (
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services import deletion_storage
 from atoms_backend.services.serialization import serialize_plan, serialize_session
+from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
@@ -201,11 +202,13 @@ class DeletionCoordinator:
         workspace_service: WorkspaceService,
         turn_coordinator: TurnCoordinator,
         get_session_factory: Callable[[], async_sessionmaker[AsyncSession]],
+        data_store: SessionDataStore | None = None,
     ) -> None:
         self._hub = hub
         self._workspace = workspace_service
         self._turn_coordinator = turn_coordinator
         self._get_session_factory = get_session_factory
+        self._data_store = data_store
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._admitting = 0
         self._admit_idle = asyncio.Event()
@@ -502,11 +505,7 @@ class DeletionCoordinator:
             await self._safe_broadcast(session_id, _deleting_progress(session_id, 1))
             return
         if step_id == STEP_CLEAN_FILES:
-            await asyncio.to_thread(
-                deletion_storage.remove_session_files,
-                self._workspace,
-                parsed,
-            )
+            await self._remove_session_cleanup_files(parsed)
             await self._safe_broadcast(session_id, _deleting_progress(session_id, 2))
             return
         await self._run_remove_config_step(session_id)
@@ -719,14 +718,38 @@ class DeletionCoordinator:
                 "Staged cleanup must complete before the session can be deleted.",
             )
 
-    async def _remove_residual_files(self, parsed: uuid.UUID) -> None:
-        """Run the residual artifact safety check before deleting DB rows."""
-        try:
+    async def _remove_session_cleanup_files(self, parsed: uuid.UUID) -> None:
+        """Remove session files plus storage under the per-session data lock."""
+        if self._data_store is None:
             await asyncio.to_thread(
-                deletion_storage.remove_residual_files,
+                deletion_storage.remove_session_files,
                 self._workspace,
                 parsed,
             )
+            return
+        async with self._data_store.session_lock(str(parsed)):
+            await asyncio.to_thread(
+                deletion_storage.remove_session_files,
+                self._workspace,
+                parsed,
+            )
+
+    async def _remove_residual_files(self, parsed: uuid.UUID) -> None:
+        """Run the residual artifact safety check before deleting DB rows."""
+        try:
+            if self._data_store is None:
+                await asyncio.to_thread(
+                    deletion_storage.remove_residual_files,
+                    self._workspace,
+                    parsed,
+                )
+            else:
+                async with self._data_store.session_lock(str(parsed)):
+                    await asyncio.to_thread(
+                        deletion_storage.remove_residual_files,
+                        self._workspace,
+                        parsed,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

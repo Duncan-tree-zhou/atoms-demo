@@ -67,6 +67,9 @@ services:
       - atoms-backend-workspaces:/data/workspaces
       - atoms-backend-staging:/data/staging
       - atoms-backend-published:/data/published
+      # Website data JSONL storage (root/backend-owned 0700/0600 outside
+      # worker mounts). The worker never mounts session-storage.
+      - atoms-backend-session-storage:/data/session-storage
     networks:
       - backend-data
       - worker-control
@@ -205,3 +208,5 @@ volumes:
     name: atoms-backend-16-staging
   atoms-backend-published:
     name: atoms-backend-16-published
+  atoms-backend-session-storage:
+    name: atoms-backend-16-session-storage

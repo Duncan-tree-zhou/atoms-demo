@@ -20,8 +20,8 @@ This repository contains two entrypoints built from the **same image**:
 
 | Service | Entrypoint | Trusted? | Owns / mounts |
 |---|---|---|---|
-| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, public REST + WebSocket (including `POST /api/sessions/{id}/publish`, staged deletion, and final `DELETE /api/sessions/{id}`), internal model gateway `/internal/llm/*`, publish staging→published atomic swap and `publish.json` handshake, staged deletion filesystem cleanup |
-| Generation worker | `python -m atoms_backend.worker` (`atoms_backend.worker.application:get_app`) | No (untrusted agent tool execution) | Mounts only `data/workspaces/` (rw) and `data/staging/` (rw supervisor-only); Node 26 + pnpm 12 build toolchain; runs turns and isolated site builds as the session uid; no `.env`, no `published/`, no repo/release dirs, no PostgreSQL/Redis credentials or network route, no real DeepSeek key |
+| Backend API | `python -m atoms_backend` (`atoms_backend.web.application:get_app`) | Yes | PostgreSQL/Redis credentials, server `.env`, `data/workspaces/`, `data/staging/`, `data/published/`, `data/session-storage/` (website data, backend-only 0700/0600), public REST + WebSocket (including `POST /api/public/sessions/{id}/data/{collection}`, `GET /api/sessions/{id}/data`, `POST /api/sessions/{id}/publish`, staged deletion, and final `DELETE /api/sessions/{id}`), internal model gateway `/internal/llm/*`, publish staging→published atomic swap and `publish.json` handshake, staged deletion filesystem cleanup |
+| Generation worker | `python -m atoms_backend.worker` (`atoms_backend.worker.application:get_app`) | No (untrusted agent tool execution) | Mounts only `data/workspaces/` (rw) and `data/staging/` (rw supervisor-only) — never `data/session-storage/`, `data/published/`, or `.env`; Node 26 + pnpm 12 build toolchain; runs turns and isolated site builds as the session uid; no `.env`, no `published/`, no repo/release dirs, no PostgreSQL/Redis credentials or network route, no real DeepSeek key |
 
 The backend API **never executes agent tool code**. Turn execution is delegated
 over a private internal HTTP API to the worker; the worker reaches the model
@@ -157,8 +157,9 @@ The internal API is intentionally not part of the public frontend contract.
   `405 method_not_allowed`, `409 turn_in_progress`, `409 publish_in_progress`,
   `409 publish_busy`, `409 session_deleting`, `409 plan_pending`,
   `409 plan_not_pending`, `404 plan_not_found`, `413 payload_too_large`,
-  `500 internal_error`, `503 service_unavailable` (not used for
-  `GET /api/health`, which keeps `{"status":"ok"}` / `{"status":"error"}`).
+  `413 storage_quota_exceeded`, `429 rate_limited`, `500 internal_error`,
+  `503 service_unavailable` (not used for `GET /api/health`, which keeps
+  `{"status":"ok"}` / `{"status":"error"}`).
 
 ### Session lifecycle and workspace
 
@@ -569,6 +570,220 @@ frozen staged-deletion contract in `docs/API_CONTRACT.md`:
   matches backup/temp/old siblings by exact session-id prefix, and treats
   missing paths as success.
 
+## Website data storage and Data tab backend (issue #62)
+
+Implements `docs/API_CONTRACT.md` §Stored data record,
+`POST /api/public/sessions/{id}/data/{collection}`, `GET /api/sessions/{id}/data`,
+and Site data storage / Data tab backend behavior. Contract behavior is frozen;
+no database migration is required (storage is filesystem JSONL, not DB rows).
+
+### Platform storage layout and path safety
+
+- **Root:** configured `ATOMS_BACKEND_DATA_DIR` + `/session-storage/`, per-session
+  folder `data/session-storage/<session-id>/<collection>.jsonl`. Collection slug
+  `^[a-z0-9][a-z0-9_-]{0,31}$`; session path component is a validated canonical
+  UUID. Storage is outside `workspaces/`, `staging/`, and `published/`, and the
+  worker never mounts it (worker mounts remain only `workspaces` + `staging`).
+- **Ownership/modes:** production API (root uid 0) creates
+  `session-storage/` and each `<session-id>/` as real directories mode `0700`
+  owned `root:root`, and `.jsonl` files mode `0600` owned `root:root`. Local
+  bare-process/dev/test runs use the backend process uid/gid with the same
+  `0700`/`0600` modes. No group/other access bits are accepted.
+- **Path-safe I/O** (`services/session_data_storage.py`): open directory chain
+  via `*at`/dirfd `os.open` with `O_DIRECTORY|O_NOFOLLOW`, `O_NOFOLLOW` for
+  every collection file, `O_EXCL` on create, strict `fstat` checks for real
+  directories, real single-link regular files (`st_nlink == 1` rejects hard-link
+  tricks), exact owner uid/gid, and exact `0700`/`0600` modes. Symlinks, wrong
+  owners, group/other accessible entries, non-regular entries, traversal, and
+  invalid session ids/slugs are rejected. Storage errors expose only safe
+  internal codes (never paths or data values) and map to generic
+  `500 internal_error`.
+- **Append:** one compact UTF-8 JSONL envelope
+  `{id,collection,submitted_at,data}` per line (`ensure_ascii=false`, trailing
+  newline, server UUIDv4 `id`, ISO UTC `submitted_at`, key order preserved);
+  written via `O_APPEND` in one write under a per-session in-process asyncio
+  lock (quota check + append serialized in one off-event-loop worker call; no
+  partial/interleaved lines). A torn unterminated trailing line from a crash is
+  terminated before the new line is appended, preserving prior bytes and
+  physical line numbers; existing lines are never rewritten.
+- **Quotas (atomic under the per-session lock):** max `1000` valid records per
+  collection file and max `5 MiB` (`5 * 1024 * 1024` bytes) total across all
+  `.jsonl` files in `data/session-storage/<session-id>/`; exceeded appends
+  return `413 storage_quota_exceeded` without writing. Exact boundary is
+  inclusive (1000th record and exact 5 MiB succeed; next fails). Cleanup removes
+  the session folder and frees the quota.
+- **Read:** scans collection files in deterministic sorted order within a
+  `5 MiB` read budget per GET; skips malformed/blank/unparseable lines and a
+  torn trailing line while retaining physical 1-based line numbers; returns all
+  existing `.jsonl` collections sorted by name with valid `record_count`,
+  `size_bytes`, and `updated_at` (or `null`), records newest-first
+  (`submitted_at` desc, then collection name desc, then line desc), and
+  `total_records`/`truncated` per contract (filtered total; unread budget data
+  sets `truncated: true` and makes `total_records` a lower bound). Missing
+  storage/session folder returns `200` empty; unsafe storage returns generic
+  `500`. Read responses and all data-endpoint errors include
+  `Cache-Control: no-store`.
+- **Accepted demo risk (P2 #5):** the contract explicitly sets no cap on the
+  number of collections other than total 5 MiB storage and slug rules. An
+  unauthenticated public POST with a public session UUID could create many tiny
+  `.jsonl` files (collection-selector/UI/read-scan cost). We do not add a
+  contract-deviating cap; the read scan is bounded by the 5 MiB budget and
+  `GET /data` latency/response for 150 tiny collections is covered by tests.
+- **Publish/cleanup isolation:** publishing swaps only `staging/<id>/` →
+  `published/<id>/` and never copies, clears, or modifies
+  `session-storage/<id>/`; `/p/<id>/` never serves storage. `clean_files`
+  removes `data/session-storage/<id>/` alongside workspace/staging/backups
+  (under the same per-session data lock as appends); final `DELETE` residual
+  best-effort cleanup also includes it. `delete_failed` leaves whatever remains
+  visible to GET (200) while public POST returns `404 session_not_found`; retry
+  cleanup removes the rest. GET during `deleting`/`delete_ready`/`delete_failed`
+  returns `200` with remaining/empty storage; after final `DELETE` both data
+  endpoints return `404 session_not_found`.
+- **Local dev compose/fallback:** `backend/docker-compose.yml` adds the named
+  volume `atoms-backend-session-storage` (`atoms-backend-16-session-storage`)
+  mounted at `/data/session-storage` on the API only; the worker still mounts
+  only workspaces/staging. A bare host API process uses `ATOMS_BACKEND_DATA_DIR`
+  directly (default fallback is a writable local data dir) with its own
+  process uid/gid `0700`/`0600`; `.env.example` and README document the layout.
+  Production `ops/compose.yaml` already mounts the full data dir on the API and
+  must keep it root-owned `0700`/`0600` (`session-storage` created/maintained
+  by the root API process); no ops change is made by #62. Ops batch deploy
+  should verify `data/session-storage` is root:root `0700` and files `0600` on
+  Linux, and that the worker container cannot see it.
+
+### Public submit API `POST /api/public/sessions/{id}/data/{collection}`
+
+- **Strict processing order:** (1) collection slug syntax (`400 invalid_request`,
+  before any Redis/DB work; invalid slugs do not consume rate budget) →
+  (2) trusted client IP + Redis fixed-window rate check/increment (all attempts
+  reaching this step count, including later-invalid/oversized/quota/
+  unknown-session ones; `429 rate_limited` with `Retry-After` or fail-closed
+  `503 service_unavailable`) → (3) session exists and is not in
+  `deleting`/`delete_ready`/`delete_failed` (`404 session_not_found`) →
+  (4) raw body ≤16 KiB (`413 payload_too_large` before parsing), Content-Type
+  `application/json` with optional UTF-8 charset, strict JSON object (not
+  array/null/primitive; duplicate keys at any nesting level, `NaN`/`Infinity`/
+  `-Infinity`/non-finite numbers, unpaired UTF-16 surrogates, invalid UTF-8 →
+  `400 invalid_request`; ≤50 top-level keys; nesting depth ≤4 with top-level
+  object = depth 1; compact serialized `data` ≤8 KiB) → (5) atomic quota check +
+  path-safe append (re-checks session status under the storage lock) →
+  (6) `201 {"ok":true,"id":"<uuid>","collection":"<slug>","submitted_at":"<ISO UTC>"}`
+  with `Cache-Control: no-store`. Malformed/duplicate/NaN/surrogate/oversized
+  JSON never returns 500.
+- **Errors:** `400 invalid_request`, `404 session_not_found`, `413
+  payload_too_large`, `413 storage_quota_exceeded`, `429 rate_limited` + numeric
+  `Retry-After` (ceil seconds until next aligned window, at least 1),
+  `503 service_unavailable`, `500 internal_error`. Error messages are generic;
+  no submitted values, PII, raw IPs, or server paths appear in errors, logs,
+  messages, turns, or WebSocket frames. Data is never placed in URLs. Tested
+  with caplog/WS/messages/turns capture.
+
+### Trusted client IP + Redis rate limiter
+
+- **Env:** canonical `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` — comma-separated
+  IPv4/IPv6 CIDRs, whitespace trimmed; a single CIDR is allowed; empty/unset
+  means no trusted proxy and the direct ASGI peer (`request.client.host`) is
+  used. Production expected: `172.30.0.2/32` on the dedicated internal
+  `api-proxy` network `172.30.0.0/24` (proxy static `172.30.0.2`, backend
+  static `172.30.0.3`); Ops #63 (`ops/compose.yaml`, `ops/proxy/Caddyfile`)
+  already pins this network/IPs, sets `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS`
+  default `172.30.0.2/32`, and makes Caddy overwrite/strip inbound
+  `X-Real-IP`/`X-Forwarded-For`/`Forwarded` while setting
+  `X-Real-IP {remote_host}` on `/api/*`. Local/dev/tests leave it unset (peer
+  IP only). No Ops changes are made by #62; if Ops changes the subnet/IPs this
+  env must match.
+- **Resolution** (`services/trusted_proxy.py`): trust `X-Real-IP` only when the
+  direct ASGI peer is inside the configured allowlist; require exactly one
+  header value that is a single literal IPv4/IPv6 address (missing, malformed,
+  comma-list, duplicate header, or port-bearing values fall back to the peer
+  IP); never parse `X-Forwarded-For` or `Forwarded`; spoofed headers from
+  untrusted peers are ignored. `atoms_backend/__main__.py` passes
+  `proxy_headers=False` to uvicorn so uvicorn never rewrites the ASGI peer from
+  proxy headers.
+- **Limiter** (`services/data_rate_limit.py`): Redis fixed window aligned to
+  Unix epoch minutes (60 s). Two counters are atomically incremented via a Lua
+  script that always sets/repairs TTL (`120 s` ≈ 2 windows) on every key:
+  - `ratelimit:data:<canonical-session>:<canonical-client-ip>:<window>` —
+    contract budget `60`/min per (client IP, session); malformed session path
+    components use the bounded `invalid` bucket.
+  - `ratelimit:data-ip:<canonical-client-ip>:<window>` — global per-IP hard cap
+    default `300`/min (bounds random-session-UUID key cardinality and DB-404
+    floods). The global bucket increments first; once it exceeds its limit the
+    attempt is denied without creating/incrementing a per-session key, so an IP
+    can create at most the global cap's worth of new session keys per window;
+    every key expires.
+  Every attempt reaching step 2 counts (including invalid-body/oversized/
+  quota/unknown-session attempts). All limiter failures (connection refused,
+  timeout with bounded wait, invalid response) fail closed with
+  `503 service_unavailable`; raw IPs/Redis details are never logged or
+  returned. Limiter state lives in Redis (production Ops uses `--appendonly
+  yes`), so counters survive API restarts/window resets; tests cover fresh
+  limiter instances, TTLs, atomic concurrency, global cap/key cardinality, and
+  spoofed headers. Optional tuning envs:
+  `ATOMS_BACKEND_DATA_RATE_LIMIT_PER_MINUTE` (default 60) and
+  `ATOMS_BACKEND_DATA_GLOBAL_RATE_LIMIT_PER_MINUTE` (default 300).
+
+### Console read API `GET /api/sessions/{id}/data`
+
+- Query `collection=<slug>` (optional; invalid → `400 invalid_request`) and
+  `limit=<int 1..500>` default `200` (invalid/out of range/duplicate → `400
+  invalid_request`). Response `{collections, records, total_records, truncated}`;
+  `collections` is always all existing `.jsonl` files sorted by name (regardless
+  of filter); `records` contains physical 1-based `line`, `id`, `submitted_at`,
+  `data`, `collection`, `file`; `total_records` is the matching filtered count
+  within the read budget (not the all-collections summary total);
+  `truncated` is true when more matching records exist than returned (limit or
+  read cap/unread budget data). Unknown session/UUID → `404 session_not_found`;
+  storage path-safety/internal errors → safe `500 internal_error`; responses
+  carry `Cache-Control: no-store`. Read API is unauthenticated under the
+  existing session-UUID capability model (data is not creator-private; the
+  public helper never embeds/displays a read URL; no values are logged).
+- Data is read-only in console v1 (no edit/delete record API). Frontend #64 Data
+  tab consumes this endpoint; backend tests verify filtered totals, all-
+  collections summary, ordering, line numbers, malformed/torn skipping, limit/
+  truncation, 5 MiB budget, deletion states, final 404, `no-store`, and
+  no-PII logging.
+
+### Template helper + worker guidance
+
+- `templates/site-starter/src/lib/atomsData.js` exports
+  `submitFormData(collection, data)`:
+  - Validates the collection slug and JSON-object payload; resolves the
+    session UUID from `window.location.pathname` with exact regex
+    `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/`
+    (not naive splitting), else dev fallback `import.meta.env.VITE_SESSION_ID`,
+    else throws a clear Error.
+  - Sends one root-relative `POST /api/public/sessions/<uuid>/data/<collection>`
+    with `Content-Type: application/json` and JSON body; no retries/unbounded
+    loops; returns the parsed 201 `{ok,id,collection,submitted_at}` envelope or
+    throws an `Error` with `status`/`code`/`message` from the contract error
+    envelope for non-201, malformed responses, and network failures.
+  - Note: the repository root `.gitignore` has a broad Python `lib/` ignore
+    pattern; `templates/site-starter/src/lib/atomsData.js` is explicitly
+    force-tracked (`git add -f`) so it ships in the template.
+- Template docs (`templates/site-starter/README.md`) show a success/error form
+  UI pattern, `VITE_SESSION_ID` dev fallback, legacy workspace copy guidance,
+  and the `pnpm test` command. JS tests use Node's built-in test runner
+  (`tests/atomsData.test.mjs`) covering pathname regex/dev fallback, root-
+  relative URL selection, 201 parsing, 400/404/413/429/500/network/malformed
+  errors, slug/data validation, and single-fetch/no-retry behavior.
+- **Always-on worker prompt prefix** (`worker/isolation.py`,
+  `DATA_STORAGE_GUIDANCE`) is appended to both planning and execution prompts:
+  when requirements involve storing data (forms/contact/signup/newsletter/
+  order/feedback etc.), build forms using the trusted
+  `src/lib/atomsData.js` helper (`submitFormData(collection, data)`) or the same
+  root-relative `POST /api/public/sessions/<session-id>/data/<collection>` with a
+  clear lowercase slug (e.g. `submissions`), show success/error feedback, never
+  rely on `localStorage`-only/`mailto:`-only/custom backend, never write storage
+  files directly, do not add storage when not needed, mention the console Data
+  tab in the final answer, and for legacy workspaces copy the helper from the
+  site-starter template or implement the same root-relative fetch. Existing
+  #57 plan-first/read-only/propose_plan/progress/activity/WS behavior is
+  unchanged; no plugin asset/plugin hash/Dockerfile asset packaging change was
+  needed (only prompt text and the template helper changed). Real-SDK fake-SSE
+  prompt-capture tests assert the guidance reaches planning and execution
+  prompts; unit tests assert prefix content/order and template/legacy docs.
+
 ## Environment variables
 
 All settings are defined in `atoms_backend/settings.py` and read with the
@@ -594,7 +809,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_REDIS_USER` | unset | API | Optional Redis ACL user |
 | `ATOMS_BACKEND_REDIS_PASS` | unset | API | Optional Redis password |
 | `ATOMS_BACKEND_REDIS_BASE` | unset | API | Optional Redis logical database index |
-| `ATOMS_BACKEND_DATA_DIR` | `/opt/atoms-demo/data` | API/worker | Persistent data root (`workspaces/`, `staging/`, `published/`) |
+| `ATOMS_BACKEND_DATA_DIR` | `/opt/atoms-demo/data` | API/worker | Persistent data root (`workspaces/`, `staging/`, `published/`, backend-only `session-storage/`) |
 | `ATOMS_BACKEND_TEMPLATE_DIR` | repo `templates/site-starter/` | API | Site starter template copied on session creation (container example: `/app/templates/site-starter`) |
 | `ATOMS_BACKEND_DEEPSEEK_API_KEY` | unset/empty | API only | Real DeepSeek API key; never passed to worker or logs; no default secret |
 | `ATOMS_BACKEND_DEEPSEEK_MODEL` | `deepseek-flash` | API/worker | Harness model id (verified against DeepSeek `GET /models` on 2026-12-18: `deepseek-flash`, `deepseek-v4-pro`; Ops compose uses `deepseek-flash`) |
@@ -612,6 +827,9 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_WORKER_PORT` | `8001` | Worker | Worker uvicorn port |
 | `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | API | Published URL origin: `<origin>/p/<session-id>/` (trailing slashes stripped) |
 | `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` | `300` | API/worker | Bounded publish build timeout in seconds; worker kills the build process group on timeout; set the same value on API and worker |
+| `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` | unset/empty (production `172.30.0.2/32`) | API | Comma-separated IPv4/IPv6 CIDRs allowed to supply `X-Real-IP`; empty means peer IP only; production Ops #63 sets `172.30.0.2/32` on `api-proxy` `172.30.0.0/24` |
+| `ATOMS_BACKEND_DATA_RATE_LIMIT_PER_MINUTE` | `60` | API | Fixed-window website-data submissions per (client IP, session) per contract |
+| `ATOMS_BACKEND_DATA_GLOBAL_RATE_LIMIT_PER_MINUTE` | `300` | API | Global per-IP fixed-window website-data cap bounding random-session UUID/key-cardinality abuse |
 
 The `ATOMS_BACKEND_DB_PASS` default inside `settings.py` is the template's local
 development placeholder; do not use it outside local dev. No real `.env`,
@@ -932,8 +1150,11 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
     until its reaper observes exit.
 - **Prompt**: a stable prefix instructs the agent to work only in `app/` and
   workspace-root `requirements.md`, keep a buildable Vite + React site with
-  relative asset paths (`base: './'`), never expose secrets or call the backend,
-  and use only the npm registry needed for builds.
+  relative asset paths (`base: './'`), never expose secrets or call backend
+  endpoints except the documented platform website-data submission helper/API
+  for forms, and use only the npm registry needed for builds (plus that data
+  submission endpoint). Both planning and execution prefixes include the
+  always-on data-storage guidance (see issue #62 section above).
 - **Live limitation**: no live DeepSeek API call was run locally (no real token
   on this host). The real SDK child was exercised end-to-end through the live
   backend API + live worker + internal gateway against a local fake
@@ -1635,7 +1856,11 @@ docker compose down
 
 - Compose project name: `atoms-backend-16`; volume names:
   `atoms-backend-16-db-data`, `atoms-backend-16-workspaces`,
-  `atoms-backend-16-staging`, `atoms-backend-16-published`.
+  `atoms-backend-16-staging`, `atoms-backend-16-published`,
+  `atoms-backend-16-session-storage`.
+- Website data storage persistence (#62): the API mounts
+  `atoms-backend-session-storage` at `/data/session-storage` (backend-only
+  JSONL files `0700` dirs/`0600` files). The worker does not mount it.
 - Host ports default to non-standard values (`18084`/`15432`/`16379`) and are
   overridable with `ATOMS_BACKEND_API_HOST_PORT`,
   `ATOMS_BACKEND_DB_HOST_PORT`, and `ATOMS_BACKEND_REDIS_HOST_PORT`; every
@@ -1647,7 +1872,8 @@ docker compose down
 - The API mounts `../templates/site-starter` read-only at
   `/app/templates/site-starter` and sets `ATOMS_BACKEND_TEMPLATE_DIR`
   accordingly; the worker does not mount the template or the repo.
-- The worker mounts only `workspaces` and `staging`; it has no `env_file`,
+- The worker mounts only `workspaces` and `staging` (never
+  `session-storage` or `published`); it has no `env_file`,
   receives only internal/gateway tokens + model settings, and runs with
   `cap_drop: [ALL]`, `cap_add: [SETUID, SETGID, CHOWN, KILL]`,
   `security_opt: [no-new-privileges:true]`. The local compose worker sets
@@ -1714,6 +1940,24 @@ uv run pytest
 ```
 
 `pre-commit` is configured in `.pre-commit-config.yaml` and runs Ruff and mypy.
+
+For issue #62 verification, targeted backend tests add:
+
+```bash
+cd backend
+uv run pytest -q tests/test_session_data_storage.py tests/test_data_api.py \
+  tests/test_data_rate_limit.py tests/test_trusted_proxy.py
+uv run pytest -q tests/test_worker_isolation.py tests/test_plan_sdk.py \
+  tests/test_report_progress_sdk.py
+cd ../templates/site-starter
+pnpm test   # or: node --test tests/atomsData.test.mjs
+```
+
+Local runs require real PostgreSQL 16 and Redis 7 (Redis 7.2.5 was used
+locally; the limiter relies on standard INCR/TTL/EXPIRE/EVAL Lua support). No
+schema migration was added. Docker image/compose changes (`backend/docker-compose.yml`
+session-storage volume) remain statically reviewed locally and need Linux Ops
+verification in the batch deploy alongside #63/#64/#57/#58/#59.
 
 ## Template origin
 

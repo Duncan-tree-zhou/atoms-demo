@@ -343,6 +343,11 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "internal errors, or secrets",
         "never claim a build or publish is done before it is actually complete",
         "(publishing is user-triggered)",
+        "src/lib/atomsData.js",
+        "submitFormData(collection, data)",
+        "/api/public/sessions/<session-id>/data/<collection>",
+        "`localStorage`-only",
+        "console Data tab",
     ):
         assert expected in rendered_prompt
     assert rendered_prompt.endswith(f"User request:\n{prompt}")

@@ -39,15 +39,20 @@ def remove_published_site(workspace: WorkspaceService, session_id: uuid.UUID) ->
 
 
 def remove_session_files(workspace: WorkspaceService, session_id: uuid.UUID) -> None:
-    """Remove every session-owned workspace, staging, and publish artifact.
+    """Remove every session-owned workspace, storage, staging, publish artifact.
 
-    Covers ``workspaces/<id>``, ``staging/<id>``, publish backups
+    Covers ``workspaces/<id>``, ``staging/<id>``, website data
+    ``session-storage/<id>/`` (all collection files), publish backups
     ``staging/.publish-backups/<id>.json`` plus temp siblings
     ``staging/.publish-backups/.<id>.json.tmp-*``, and stale published-swap
     siblings ``published/.<id>.old-*``.
     """
     session_name = str(session_id)
-    for root in (workspace.workspaces_root(), workspace.staging_root()):
+    for root in (
+        workspace.workspaces_root(),
+        workspace.session_storage_root(),
+        workspace.staging_root(),
+    ):
         target = _direct_child(root, session_name)
         if target is not None:
             _remove_entry(target)
