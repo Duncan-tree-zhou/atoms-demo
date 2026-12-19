@@ -21,27 +21,50 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 - **Live chat** — loads session state and message history, then connects to
   WebSocket `/api/sessions/{id}/ws` (derived from the page origin and API base). It
   handles `ready`, `user_message`, `session`, `status`, `assistant_delta`,
-  `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `assistant_message`,
-  `turn_finished`, `published`, `delete_progress`, `session_deleted` and `error`
-  frames, renders history + live messages in order without duplicates, shows streaming
-  assistant text, supports best-effort Cancel while a turn is active, and reconnects
-  with bounded backoff (1s → 2s → 4s, capped) while re-fetching session + messages to
-  recover missed state. Session switches close the old socket and ignore stale
-  events/loads; `session_deleted` removes that session's state and never reconnects.
-- **Collapsible live activity** — transient live-only thinking segments and tool calls
-  render in arrival order above the final assistant answer inside a per-turn expandable
-  activity panel. While a turn is generating the panel is expanded and auto-scrolls,
+  `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `progress`,
+  `assistant_message`, `turn_finished`, `published`, `delete_progress`,
+  `session_deleted` and `error` frames, renders history + live messages in order
+  without duplicates, shows streaming assistant text, supports best-effort Cancel while
+  a turn is active, and reconnects with bounded backoff (1s → 2s → 4s, capped) while
+  re-fetching session + messages to recover missed state. Progress frames are strictly
+  validated (normalized plain-text bounds in Unicode code points, plan/id/status rules,
+  malformed frames ignored) and tracked per `turn_id` with monotonic `seq`; after a
+  reconnect `ready`, the active-turn snapshot is applied authoritatively. Session
+  switches close the old socket and ignore stale events/loads; `session_deleted`
+  removes that session's state and never reconnects.
+- **Friendly progress card** — each live turn shows a primary user-friendly **Progress
+  card** in the chat flow (after the user message, above Technical details and above the
+  final assistant answer): title, optional detail, ordered plan checklist/stepper
+  (`pending` dim, `in_progress` spinner/highlight current, `done` ✓), and an overall
+  running indicator with a client-side elapsed timer. The timer starts from the turn's
+  user-message accepted time (or persisted user message `created_at` after reload),
+  never from `progress.updated_at`, and reconnect snapshots do not reset it. Before the
+  first progress frame a friendly queued/generating placeholder updates in place; done,
+  error and cancelled states are distinct, keep the latest server plan unchanged, stop
+  spinners, and never fake ✓ marks for pending/in-progress steps. Finished cards remain
+  attached per turn on the live page; historical reloads without a snapshot fabricate no
+  card. The card is plain-text safe, responsive, uses a polite `aria-live` region for
+  title/detail/stage changes only (not timer or checklist ticks), and shows an
+  accessible `role="timer"` elapsed indicator.
+- **Technical details (secondary live activity)** — transient live-only thinking
+  segments and tool calls render in arrival order above the final assistant answer
+  inside the current/last-turn **Technical details** panel with a compact count summary.
+  Per-turn Progress cards are retained on the live page, while Technical details remains
+  a single current/last-turn raw activity slot: its rows clear on the next turn and on
+  `ready`/reconnect (preserving existing #36 behavior), so earlier turns keep their
+  Progress card but not their raw Technical details rows. The panel
+  is collapsed by default in every state, updates live in the background and never
+  auto-expands while generating; manual panel/item toggles are respected for that turn
+  through `turn_finished` and reset collapsed on the next turn. When manually expanded,
   thinking segments stream with an indicator, and running tool calls show their name +
-  a safe single-line opaque `arguments` preview (never JSON-parsed). `thinking_end`
-  (or the next non-thinking phase) collapses a thinking segment to a one-line summary;
+  a safe single-line opaque `arguments` preview (never JSON-parsed). `thinking_end` (or
+  the next non-thinking phase) collapses a thinking segment to a one-line summary;
   `tool_result` collapses a tool row to name, success/error status and a result snippet,
   visibly marking errors and safely rendering `summary` as plain text. Orphan
-  `tool_result` frames create standalone rows (`name` falls back to `unknown`). On
-  `turn_finished` (any outcome) the whole panel auto-collapses while retaining the
-  finished turn's rows for inspection; manual panel/item toggles take precedence over
-  automatic defaults until the next turn. `ready`/reconnect clears transient activity,
-  turns with no activity frames render no panel, and activity frames never enter the
-  message history. Toggles are real accessible buttons with
+  `tool_result` frames create standalone rows (`name` falls back to `unknown`), and
+  `report_progress` control calls are defensively filtered out. `ready`/reconnect clears
+  transient activity, turns with no activity frames render no panel, and activity frames
+  never enter the message history. Toggles are real accessible buttons with
   `aria-expanded`/`aria-controls`, keyboard support and a polite live status.
 - **Staged session deletion** — the sidebar row and chat header expose an accessible
   delete action (`Delete session <title>`). Starting cleanup calls

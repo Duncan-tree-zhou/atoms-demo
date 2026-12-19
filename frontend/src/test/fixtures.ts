@@ -1,6 +1,7 @@
 import type {
   DeleteProgress,
   Message,
+  ProgressSnapshot,
   ServerFrame,
   Session,
 } from '@/features/console/types';
@@ -125,4 +126,35 @@ export function makeSessionDeletedFrame(
   sessionId = SESSION_ID,
 ): Extract<ServerFrame, { type: 'session_deleted' }> {
   return { type: 'session_deleted', session_id: sessionId };
+}
+
+export function makeProgress(
+  overrides: Partial<ProgressSnapshot> = {},
+): ProgressSnapshot {
+  return {
+    stage: 'analyzing',
+    title: 'Working on your request',
+    detail: null,
+    plan: [],
+    status: 'running',
+    source: 'derived',
+    updated_at: '2026-12-18T12:01:00Z',
+    ...overrides,
+  };
+}
+
+export function makeProgressFrame(
+  overrides: Partial<
+    Omit<Extract<ServerFrame, { type: 'progress' }>, 'progress'>
+  > & { progress?: Partial<ProgressSnapshot> } = {},
+): Extract<ServerFrame, { type: 'progress' }> {
+  const { progress, ...frame } = overrides;
+  return {
+    type: 'progress',
+    session_id: SESSION_ID,
+    turn_id: 't1',
+    seq: 1,
+    ...frame,
+    progress: makeProgress(progress),
+  };
 }

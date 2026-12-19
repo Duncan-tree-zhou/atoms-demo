@@ -15,6 +15,7 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
+import { type ProgressCardModel, progressCardsForState } from '../chat-state';
 import type { DeleteProgress, Session, SessionStatus } from '../types';
 import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
@@ -27,6 +28,7 @@ import {
   TrashIcon,
   UploadIcon,
 } from './Icons';
+import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
 
@@ -179,13 +181,57 @@ export function ChatView({
               : `u${item.id}:${item.status}:${item.arguments.length}:${item.summary.length}`,
           )
           .join('|')}`;
+  const progressCards = progressCardsForState(state);
+  let lastUserMessageIndex = -1;
+  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+    if (state.messages[index]?.role === 'user') {
+      lastUserMessageIndex = index;
+      break;
+    }
+  }
+  const progressCardsByIndex = new Map<number, ProgressCardModel[]>();
+  for (const card of progressCards) {
+    let targetIndex = -1;
+    if (card.userMessageId !== null) {
+      targetIndex = state.messages.findIndex(
+        (message) => message.id === card.userMessageId,
+      );
+    }
+    if (targetIndex === -1) {
+      targetIndex =
+        lastUserMessageIndex !== -1
+          ? lastUserMessageIndex
+          : state.messages.length;
+    }
+    const bucket = progressCardsByIndex.get(targetIndex);
+    if (bucket) {
+      bucket.push(card);
+    } else {
+      progressCardsByIndex.set(targetIndex, [card]);
+    }
+  }
+  const progressScrollKey = progressCards
+    .map((card) =>
+      card.progress
+        ? `${card.key}:${card.progress.status}:${card.progress.stage}:${card.progress.title}:${card.progress.detail ?? ''}:${card.progress.plan
+            .map((item) => `${item.id}:${item.status}:${item.label}`)
+            .join(',')}`
+        : `${card.key}:${card.placeholder ?? ''}`,
+    )
+    .join('|');
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to the newest message when history, status, streaming or activity changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to the newest message when history, status, streaming, activity or progress changes
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
     element.scrollTop = element.scrollHeight;
-  }, [messageCount, status, streamingText, activityScrollKey]);
+  }, [
+    messageCount,
+    status,
+    streamingText,
+    activityScrollKey,
+    progressScrollKey,
+  ]);
 
   if (state.sessionDeleted) return null;
 
@@ -249,15 +295,8 @@ export function ChatView({
 
   let activityInsertIndex = -1;
   if (visibleActivity) {
-    let lastUserIndex = -1;
-    for (let index = state.messages.length - 1; index >= 0; index -= 1) {
-      if (state.messages[index]?.role === 'user') {
-        lastUserIndex = index;
-        break;
-      }
-    }
-    if (lastUserIndex !== -1) {
-      activityInsertIndex = lastUserIndex + 1;
+    if (lastUserMessageIndex !== -1) {
+      activityInsertIndex = lastUserMessageIndex + 1;
     } else {
       const lastMessage = state.messages.at(-1);
       activityInsertIndex =
@@ -412,7 +451,8 @@ export function ChatView({
         {messageCount === 0 &&
         streamingText === '' &&
         !isTurnActive &&
-        visibleActivity === null ? (
+        visibleActivity === null &&
+        progressCards.length === 0 ? (
           <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
             <Empty className="border-0 p-0">
               <EmptyHeader className="gap-2">
@@ -439,7 +479,23 @@ export function ChatView({
                   />
                 )}
                 <ChatMessage message={message} />
+                {progressCardsByIndex.get(index)?.map((card) => (
+                  <ProgressCard
+                    key={card.key}
+                    placeholder={card.placeholder}
+                    progress={card.progress}
+                    startedAt={card.startedAt}
+                  />
+                ))}
               </Fragment>
+            ))}
+            {progressCardsByIndex.get(state.messages.length)?.map((card) => (
+              <ProgressCard
+                key={card.key}
+                placeholder={card.placeholder}
+                progress={card.progress}
+                startedAt={card.startedAt}
+              />
             ))}
             {visibleActivity &&
               activityInsertIndex >= state.messages.length && (

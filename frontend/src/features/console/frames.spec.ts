@@ -317,6 +317,314 @@ describe('Contract frame parsing', () => {
     ).toBeNull();
   });
 
+  test('Should parse valid progress frames and normalize bounded plain text', () => {
+    const minimal = {
+      type: 'progress',
+      session_id: 's1',
+      turn_id: 't1',
+      seq: 1,
+      progress: {
+        stage: 'analyzing',
+        title: 'Working on your request',
+        status: 'running',
+        source: 'derived',
+        updated_at: '2026-12-18T12:00:00Z',
+      },
+    };
+    expect(parseServerFrame(JSON.stringify(minimal))).toEqual({
+      ...minimal,
+      progress: { ...minimal.progress, detail: null, plan: [] },
+    });
+
+    const full = {
+      type: 'progress',
+      session_id: 's1',
+      turn_id: 't1',
+      seq: 3,
+      progress: {
+        stage: 'building',
+        title: 'Building your site',
+        detail: 'Writing pages and components',
+        plan: [
+          { id: 'analyze', label: 'Understand request', status: 'done' },
+          { id: 'build_1', label: 'Generate pages', status: 'in_progress' },
+          { id: 'wrap', label: 'Check the result', status: 'pending' },
+        ],
+        status: 'running',
+        source: 'model',
+        updated_at: '2026-12-18T12:00:03Z',
+      },
+    };
+    expect(parseServerFrame(JSON.stringify(full))).toEqual(full);
+    expect(
+      parseServerFrameObject({
+        ...minimal,
+        progress: { ...minimal.progress, detail: null, plan: null },
+      }),
+    ).toEqual({
+      ...minimal,
+      progress: { ...minimal.progress, detail: null, plan: [] },
+    });
+
+    for (const status of ['done', 'error', 'cancelled']) {
+      expect(
+        parseServerFrameObject({
+          ...minimal,
+          progress: { ...minimal.progress, status },
+        }),
+      ).not.toBeNull();
+    }
+
+    const spaced = {
+      ...minimal,
+      progress: {
+        ...minimal.progress,
+        title: '  Plan \n the\t site  ',
+        detail: '  First line\n\nsecond\tline  ',
+        plan: [
+          {
+            id: 'step-1',
+            label: '  Read   requirements \n now  ',
+            status: 'done',
+          },
+        ],
+      },
+    };
+    expect(parseServerFrameObject(spaced)).toEqual({
+      ...minimal,
+      progress: {
+        ...minimal.progress,
+        title: 'Plan the site',
+        detail: 'First line second line',
+        plan: [
+          { id: 'step-1', label: 'Read requirements now', status: 'done' },
+        ],
+      },
+    });
+
+    const ignored = {
+      ...minimal,
+      extra: 'ignored',
+      progress: {
+        ...minimal.progress,
+        extra: 1,
+        plan: [{ id: 'a1', label: 'Step', status: 'pending', extra: true }],
+      },
+    };
+    expect(parseServerFrameObject(ignored)).toEqual({
+      ...minimal,
+      progress: {
+        ...minimal.progress,
+        detail: null,
+        plan: [{ id: 'a1', label: 'Step', status: 'pending' }],
+      },
+    });
+  });
+
+  test('Should enforce Unicode code point bounds and plan id rules on progress frames', () => {
+    const base = {
+      type: 'progress',
+      session_id: 's1',
+      turn_id: 't1',
+      seq: 1,
+      progress: {
+        stage: 'analyzing',
+        title: 'Title',
+        detail: null,
+        plan: [],
+        status: 'running',
+        source: 'derived',
+        updated_at: '2026-12-18T12:00:00Z',
+      },
+    };
+    const withProgress = (patch: Record<string, unknown>) => ({
+      ...base,
+      progress: { ...base.progress, ...patch },
+    });
+    const withPlanItem = (item: Record<string, unknown>) =>
+      withProgress({
+        plan: [{ id: 'step', label: 'Label', status: 'pending', ...item }],
+      });
+
+    // Emoji each count as one Unicode code point even though they are two
+    // UTF-16 code units; leading/trailing whitespace is trimmed first.
+    expect(
+      parseServerFrameObject(
+        withProgress({ title: '🚀'.repeat(80), detail: '✨'.repeat(240) }),
+      ),
+    ).not.toBeNull();
+    expect(
+      parseServerFrameObject(withProgress({ title: ` ${'🚀'.repeat(80)} ` })),
+    ).not.toBeNull();
+    expect(
+      parseServerFrameObject(withProgress({ title: '🚀'.repeat(81) })),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject(withProgress({ detail: '✨'.repeat(241) })),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject(withPlanItem({ label: '🚀'.repeat(60) })),
+    ).not.toBeNull();
+    expect(
+      parseServerFrameObject(withPlanItem({ label: '🚀'.repeat(61) })),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject(withPlanItem({ id: 'a'.repeat(24) })),
+    ).not.toBeNull();
+    expect(
+      parseServerFrameObject(withPlanItem({ id: 'a'.repeat(25) })),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject(withPlanItem({ id: '0_ok-id' })),
+    ).not.toBeNull();
+    expect(parseServerFrameObject(withPlanItem({ id: '-bad' }))).toBeNull();
+    expect(parseServerFrameObject(withPlanItem({ id: '_bad' }))).toBeNull();
+    expect(parseServerFrameObject(withPlanItem({ id: 'Bad' }))).toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...base,
+        progress: {
+          ...base.progress,
+          plan: [
+            { id: 'a', label: 'One', status: 'in_progress' },
+            { id: 'b', label: 'Two', status: 'in_progress' },
+          ],
+        },
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...base,
+        progress: {
+          ...base.progress,
+          plan: Array.from({ length: 6 }, (_, index) => ({
+            id: `s${index}`,
+            label: `Step ${index}`,
+            status: 'pending',
+          })),
+        },
+      }),
+    ).not.toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...base,
+        progress: {
+          ...base.progress,
+          plan: Array.from({ length: 7 }, (_, index) => ({
+            id: `s${index}`,
+            label: `Step ${index}`,
+            status: 'pending',
+          })),
+        },
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...base,
+        progress: {
+          ...base.progress,
+          plan: [
+            { id: 'dup', label: 'One', status: 'pending' },
+            { id: 'dup', label: 'Two', status: 'done' },
+          ],
+        },
+      }),
+    ).toBeNull();
+  });
+
+  test('Should ignore malformed progress frames', () => {
+    const base = {
+      type: 'progress',
+      session_id: 's1',
+      turn_id: 't1',
+      seq: 1,
+      progress: {
+        stage: 'analyzing',
+        title: 'Title',
+        detail: null,
+        plan: [],
+        status: 'running',
+        source: 'derived',
+        updated_at: '2026-12-18T12:00:00Z',
+      },
+    };
+    const withFrame = (patch: Record<string, unknown>) => ({
+      ...base,
+      ...patch,
+    });
+    const withProgress = (patch: Record<string, unknown>) => ({
+      ...base,
+      progress: { ...base.progress, ...patch },
+    });
+    const withPlan = (plan: unknown) => withProgress({ plan });
+
+    const malformed = [
+      null,
+      [],
+      withFrame({ session_id: '' }),
+      withFrame({ session_id: '   ' }),
+      withFrame({ session_id: 1 }),
+      withFrame({ session_id: null }),
+      withFrame({ turn_id: '' }),
+      withFrame({ turn_id: '  ' }),
+      withFrame({ turn_id: 1 }),
+      withFrame({ turn_id: undefined }),
+      withFrame({ seq: 0 }),
+      withFrame({ seq: -1 }),
+      withFrame({ seq: 1.5 }),
+      withFrame({ seq: '1' }),
+      withFrame({ seq: true }),
+      withFrame({ seq: Number.NaN }),
+      withFrame({ seq: undefined }),
+      withFrame({ progress: null }),
+      withFrame({ progress: [] }),
+      withFrame({ progress: 'progress' }),
+      withProgress({ stage: 'unknown' }),
+      withProgress({ stage: undefined }),
+      withProgress({ title: '' }),
+      withProgress({ title: '   ' }),
+      withProgress({ title: 42 }),
+      withProgress({ title: undefined }),
+      withProgress({ detail: 42 }),
+      withProgress({ detail: true }),
+      withProgress({ detail: {} }),
+      withPlan('not-an-array'),
+      withPlan({ length: 1 }),
+      withPlan([null]),
+      withPlan(['item']),
+      withPlan([[{ id: 'a', label: 'A', status: 'pending' }]]),
+      withPlan([{ id: '', label: 'A', status: 'pending' }]),
+      withPlan([{ id: 'a', label: '', status: 'pending' }]),
+      withPlan([{ id: 'a', label: '   ', status: 'pending' }]),
+      withPlan([{ id: 'a', label: 42, status: 'pending' }]),
+      withPlan([{ id: 'a', label: 'A', status: 'active' }]),
+      withPlan([{ id: 'a', label: 'A' }]),
+      withPlan([{ id: 1, label: 'A', status: 'pending' }]),
+      withPlan([{ label: 'A', status: 'pending' }]),
+      withProgress({ status: 'pending' }),
+      withProgress({ status: 'failed' }),
+      withProgress({ status: undefined }),
+      withProgress({ source: 'human' }),
+      withProgress({ source: undefined }),
+      withProgress({ updated_at: '' }),
+      withProgress({ updated_at: '   ' }),
+      withProgress({ updated_at: 1 }),
+      withProgress({ updated_at: 'not-a-timestamp' }),
+      withProgress({ updated_at: '2026-12-18' }),
+      withProgress({ updated_at: '2026-12-18T12:00:00' }),
+      withProgress({ updated_at: undefined }),
+    ];
+    for (const frame of malformed) {
+      expect(parseServerFrameObject(frame)).toBeNull();
+    }
+    expect(
+      parseServerFrameObject({
+        ...base,
+        progress: withProgress({ stage: 'planning' }).progress,
+      }),
+    ).not.toBeNull();
+  });
+
   test('Should validate new deletion statuses on Session objects', () => {
     for (const status of ['deleting', 'delete_ready', 'delete_failed']) {
       expect(isSession({ ...session, status })).toBe(true);

@@ -282,6 +282,7 @@ export function useSessionChat({
           (frame.type === 'status' ||
             frame.type === 'published' ||
             frame.type === 'delete_progress' ||
+            frame.type === 'progress' ||
             frame.type === 'session_deleted') &&
           frame.session_id !== sessionId
         ) {

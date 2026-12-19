@@ -84,6 +84,57 @@ export interface TurnError {
   message: string;
 }
 
+export const ProgressStages = [
+  'analyzing',
+  'planning',
+  'building',
+  'checking',
+  'wrapping_up',
+] as const;
+
+export type ProgressStage = (typeof ProgressStages)[number];
+
+export const ProgressStatuses = [
+  'running',
+  'done',
+  'error',
+  'cancelled',
+] as const;
+
+export type ProgressStatus = (typeof ProgressStatuses)[number];
+
+export const ProgressSources = ['model', 'derived'] as const;
+
+export type ProgressSource = (typeof ProgressSources)[number];
+
+export const ProgressPlanStatuses = ['pending', 'in_progress', 'done'] as const;
+
+export type ProgressPlanStatus = (typeof ProgressPlanStatuses)[number];
+
+export interface ProgressPlanItem {
+  id: string;
+  label: string;
+  status: ProgressPlanStatus;
+}
+
+export interface ProgressSnapshot {
+  stage: ProgressStage;
+  title: string;
+  detail: string | null;
+  plan: ProgressPlanItem[];
+  status: ProgressStatus;
+  source: ProgressSource;
+  updated_at: string;
+}
+
+export interface ProgressFrame {
+  type: 'progress';
+  session_id: string;
+  turn_id: string;
+  seq: number;
+  progress: ProgressSnapshot;
+}
+
 export type ServerFrame =
   | { type: 'ready'; session: Session }
   | {
@@ -114,6 +165,7 @@ export type ServerFrame =
       is_error: boolean;
       summary: string;
     }
+  | ProgressFrame
   | { type: 'assistant_message'; turn_id: string; message: Message }
   | {
       type: 'turn_finished';
@@ -168,6 +220,36 @@ export function isDeleteProgressStatus(
   return (
     typeof value === 'string' &&
     (DeleteProgressStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isProgressStage(value: unknown): value is ProgressStage {
+  return (
+    typeof value === 'string' &&
+    (ProgressStages as readonly string[]).includes(value)
+  );
+}
+
+export function isProgressStatus(value: unknown): value is ProgressStatus {
+  return (
+    typeof value === 'string' &&
+    (ProgressStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isProgressSource(value: unknown): value is ProgressSource {
+  return (
+    typeof value === 'string' &&
+    (ProgressSources as readonly string[]).includes(value)
+  );
+}
+
+export function isProgressPlanStatus(
+  value: unknown,
+): value is ProgressPlanStatus {
+  return (
+    typeof value === 'string' &&
+    (ProgressPlanStatuses as readonly string[]).includes(value)
   );
 }
 
