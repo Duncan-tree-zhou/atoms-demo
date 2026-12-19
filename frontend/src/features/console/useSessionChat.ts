@@ -192,6 +192,7 @@ export function useSessionChat({
     let needsRefreshOnReady = false;
     let sessionGone = false;
     let activeController: AbortController | null = null;
+    let refreshGeneration = 0;
     wsEpochRef.current = 0;
     deleteSnapshotRef.current = null;
 
@@ -227,8 +228,28 @@ export function useSessionChat({
       }
     }
 
+    // A 404 on load/reconnect/refresh means the session was removed (final
+    // deletion or cleanup race): clear local state/cache and route through the
+    // same removal path as session_deleted/final DELETE.
+    function handleSessionGone() {
+      if (sessionGone) return;
+      sessionGone = true;
+      needsRefreshOnReady = false;
+      clearReconnectTimer();
+      wsEpochRef.current += 1;
+      deleteSnapshotRef.current = null;
+      closeSocket();
+      dispatch({
+        type: 'server_frame',
+        frame: { type: 'session_deleted', session_id: sessionId },
+      });
+      callbacksRef.current.onSessionDeleted?.(sessionId);
+    }
+
     async function refreshData() {
       if (disposed || sessionGone) return;
+      const generation = refreshGeneration + 1;
+      refreshGeneration = generation;
       const controller = new AbortController();
       activeController = controller;
       const startedEpoch = wsEpochRef.current;
@@ -239,7 +260,11 @@ export function useSessionChat({
           api.getMessages(sessionId, controller.signal),
           api.getTurns(sessionId, controller.signal),
         ]);
-        if (disposed) return;
+        // A newer refresh (e.g. visibility after focus) superseded this one:
+        // never let an older out-of-order response overwrite newer history.
+        if (disposed || sessionGone || generation !== refreshGeneration) {
+          return;
+        }
         dispatch({ type: 'messages_refreshed', messages });
         dispatch({
           type: 'turns_refreshed',
@@ -254,14 +279,9 @@ export function useSessionChat({
         }
       } catch (error) {
         if (disposed || isAbortError(error)) return;
+        if (generation !== refreshGeneration) return;
         if (isSessionNotFoundError(error)) {
-          sessionGone = true;
-          clearReconnectTimer();
-          closeSocket();
-          dispatch({
-            type: 'fatal_error',
-            message: describeConsoleError(error),
-          });
+          handleSessionGone();
           return;
         }
         dispatch({
@@ -287,11 +307,7 @@ export function useSessionChat({
       } catch (error) {
         if (disposed || isAbortError(error)) return;
         if (isSessionNotFoundError(error)) {
-          sessionGone = true;
-          dispatch({
-            type: 'fatal_error',
-            message: describeConsoleError(error),
-          });
+          handleSessionGone();
           return;
         }
         scheduleReconnect();
@@ -466,12 +482,7 @@ export function useSessionChat({
       } catch (error) {
         if (disposed || isAbortError(error)) return;
         if (isSessionNotFoundError(error)) {
-          sessionGone = true;
-          dispatch({
-            type: 'load_failed',
-            message: describeConsoleError(error),
-            fatal: true,
-          });
+          handleSessionGone();
           return;
         }
         dispatch({
@@ -580,10 +591,15 @@ export function useSessionChat({
       } catch (error) {
         if (!mountedRef.current || isAbortError(error)) return;
         const message = describeConsoleError(error);
-        dispatch({ type: 'approve_failed', message });
-        await refreshRef.current?.();
-        if (mountedRef.current) {
-          dispatch({ type: 'action_error', message });
+        // Keep the approve buttons pending/disabled while the post-error
+        // refresh is in flight so stale actions cannot be clicked.
+        dispatch({ type: 'approve_failed', message, keepPending: true });
+        try {
+          await refreshRef.current?.();
+        } finally {
+          if (mountedRef.current) {
+            dispatch({ type: 'approve_failed', message });
+          }
         }
       } finally {
         if (approveAbortRef.current === controller) {

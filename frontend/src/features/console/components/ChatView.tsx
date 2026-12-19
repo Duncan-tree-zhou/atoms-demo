@@ -380,6 +380,10 @@ export function ChatView({
           const message = messageById.get(messageId);
           if (
             message?.role === 'user' &&
+            // Legacy fallback only claims unassigned legacy messages that no
+            // other turn already owns/rendered.
+            turnIdForMessage(message) === null &&
+            !consumed.has(message.id) &&
             !userMessages.some((m) => m.id === message.id)
           ) {
             userMessages.push(message);

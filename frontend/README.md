@@ -25,22 +25,25 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   `ready`, `user_message` (including `turn_kind`), `session`, `status`,
   `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`,
   `progress`, `plan`, `activity_snapshot`, `assistant_message`, `turn_finished`,
-  `published`, `delete_progress`, `session_deleted` and `error` frames, renders history
-  - live messages in order without duplicates, shows streaming assistant text, supports
-    best-effort Cancel while a turn is active, and reconnects with bounded backoff
-    (1s → 2s → 4s, capped) while re-fetching session + messages + turns to recover missed
-    state. Messages, plans, progress and activity are strictly validated (normalized
-    plain-text bounds in Unicode code points, plan/step id and uniqueness rules, activity
-    item bounds/200-item cap, malformed/unknown/stale frames ignored) and tracked per
-    `turn_id` with monotonic `seq`; `Message.turn_id` associates persisted messages with
-    turns while legacy messages without `turn_id` still render. Session switches use a
-    per-session in-memory cache so plan cards, progress cards and Technical details for
-    other sessions are preserved; switching back shows the cache immediately and then
-    refreshes session + messages + turns (latest persisted history wins, active WS
-    snapshot/live frames override). Window focus/visibility and reconnect also refresh
-    turns for the selected session, and only the selected session keeps a WebSocket.
-    `session_deleted` / final deletion clears that session's cache and state and never
-    reconnects.
+  `published`, `delete_progress`, `session_deleted` and `error` frames, and renders
+  history plus live messages in order without duplicates. It shows streaming assistant
+  text, supports best-effort Cancel while a turn is active, and reconnects with bounded
+  backoff (1s → 2s → 4s, capped) while re-fetching session, messages and turns to
+  recover missed state. Messages, plans, progress and activity are strictly validated
+  (normalized plain-text bounds in Unicode code points, plan/step id and uniqueness
+  rules, activity item bounds/200-item cap, malformed/unknown/stale frames ignored) and
+  tracked per `turn_id` with monotonic `seq`; `Message.turn_id` associates persisted
+  messages with turns while legacy messages without `turn_id` still render (legacy
+  fallback only pairs unassigned messages). Session switches use a per-session in-memory
+  cache so plan cards, progress cards and Technical details for other sessions are
+  preserved; switching back shows the cache immediately and then refreshes session,
+  messages and turns (latest persisted history wins, active WS snapshot/live frames
+  override). Concurrent focus/visibility refreshes are request-sequence guarded so
+  older out-of-order responses cannot overwrite newer hydrated state. Window
+  focus/visibility and reconnect also refresh turns for the selected session, and only
+  the selected session keeps a WebSocket. `session_deleted`, final deletion, or a
+  `404 session_not_found` on load/reconnect/refresh clears that session's cache and
+  state, removes it from the sidebar, and never reconnects.
 - **Friendly progress card** — each live turn shows a primary user-friendly **Progress
   card** in the chat flow (after the user message, above Technical details and above the
   final assistant answer): title, optional detail, ordered plan checklist/stepper
@@ -109,8 +112,10 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   neutral (`name` + argument preview + `Activity truncated`) with no running spinner; a
   `truncated: true` flag shows a small truncated note. Live frames after a truncated
   snapshot still render in memory, and stale `GET /turns` responses started before a
-  snapshot/progress/plan frame are ignored. `report_progress` / `propose_plan` control
-  tools are filtered out of both live frames and hydrated history. Toggles are real
+  snapshot/progress/plan frame are ignored. Persisted empty/whitespace tool names
+  normalize to `unknown`, matching live frame and orphan-row handling.
+  `report_progress` / `propose_plan` control tools are filtered out of both live frames
+  and hydrated history. Toggles are real
   accessible buttons with `aria-expanded`/`aria-controls`, keyboard support and a polite
   live status; activity frames never enter the message history.
 - **Staged session deletion** — the sidebar row and chat header expose an accessible

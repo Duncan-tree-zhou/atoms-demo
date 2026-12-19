@@ -236,11 +236,14 @@ function readActivityItem(value: unknown): ActivityItem | null {
       return { kind: 'thinking', step: value.step, text: value.text };
     }
     case 'tool_call': {
+      if (typeof value.name !== 'string') return null;
+      // Empty/whitespace persisted tool names normalize to "unknown",
+      // matching live frame/orphan handling and the backend fallback.
+      const name = value.name.trim() === '' ? 'unknown' : value.name;
       if (
         !isNonEmptyString(value.call_id) ||
         codePointLength(value.call_id) > MAX_TOOL_CALL_ID ||
-        !isNonEmptyString(value.name) ||
-        codePointLength(value.name) > MAX_TOOL_NAME ||
+        codePointLength(name) > MAX_TOOL_NAME ||
         typeof value.arguments !== 'string' ||
         codePointLength(value.arguments) > MAX_TOOL_ARGUMENTS
       ) {
@@ -250,16 +253,19 @@ function readActivityItem(value: unknown): ActivityItem | null {
         kind: 'tool_call',
         step: value.step,
         call_id: value.call_id,
-        name: value.name,
+        name,
         arguments: value.arguments,
       };
     }
     case 'tool_result': {
+      if (typeof value.name !== 'string') return null;
+      // Persisted tool_result names use the same "unknown" fallback as live
+      // frame and orphan rows so both paths validate/display consistently.
+      const name = value.name.trim() === '' ? 'unknown' : value.name;
       if (
         !isNonEmptyString(value.call_id) ||
         codePointLength(value.call_id) > MAX_TOOL_CALL_ID ||
-        !isNonEmptyString(value.name) ||
-        codePointLength(value.name) > MAX_TOOL_NAME ||
+        codePointLength(name) > MAX_TOOL_NAME ||
         typeof value.is_error !== 'boolean' ||
         typeof value.summary !== 'string' ||
         codePointLength(value.summary) > MAX_TOOL_SUMMARY
@@ -270,7 +276,7 @@ function readActivityItem(value: unknown): ActivityItem | null {
         kind: 'tool_result',
         step: value.step,
         call_id: value.call_id,
-        name: value.name,
+        name,
         is_error: value.is_error,
         summary: value.summary,
       };

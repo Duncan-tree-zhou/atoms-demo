@@ -1423,6 +1423,44 @@ describe('Contract frame parsing', () => {
       ]),
     ).toEqual([{ kind: 'thinking', step: 1, text: 'x' }]);
 
+    // Empty/whitespace persisted tool names normalize to "unknown", matching
+    // the live frame/orphan fallback instead of rejecting the whole row.
+    expect(
+      readActivityItems([
+        {
+          kind: 'tool_call',
+          step: 1,
+          call_id: 'c',
+          name: '',
+          arguments: '{}',
+        },
+        {
+          kind: 'tool_result',
+          step: 1,
+          call_id: 'c',
+          name: '   ',
+          is_error: false,
+          summary: 'ok',
+        },
+      ]),
+    ).toEqual([
+      {
+        kind: 'tool_call',
+        step: 1,
+        call_id: 'c',
+        name: 'unknown',
+        arguments: '{}',
+      },
+      {
+        kind: 'tool_result',
+        step: 1,
+        call_id: 'c',
+        name: 'unknown',
+        is_error: false,
+        summary: 'ok',
+      },
+    ]);
+
     const snapshot = {
       type: 'activity_snapshot',
       session_id: 's1',
@@ -1434,6 +1472,24 @@ describe('Contract frame parsing', () => {
     expect(
       parseServerFrameObject({ ...snapshot, activity: [], truncated: false }),
     ).toEqual({ ...snapshot, activity: [], truncated: false });
+    expect(
+      parseServerFrameObject({
+        ...snapshot,
+        activity: [
+          {
+            kind: 'tool_result',
+            step: 1,
+            call_id: 'c',
+            name: '',
+            is_error: true,
+            summary: 'failed',
+          },
+        ],
+        truncated: false,
+      }),
+    ).toMatchObject({
+      activity: [{ kind: 'tool_result', name: 'unknown', is_error: true }],
+    });
     expect(
       parseServerFrameObject({ ...snapshot, truncated: 'true' }),
     ).toBeNull();

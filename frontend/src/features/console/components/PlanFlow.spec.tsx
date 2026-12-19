@@ -31,6 +31,7 @@ import {
   messagesUrl,
   OTHER_SESSION_ID,
   PLAN_ID,
+  SESSION_ID,
   sessionsUrl,
   sessionUrl,
   turnsUrl,
@@ -986,15 +987,26 @@ describe('Plan-first console flow', () => {
       await user.click(
         within(planCard).getByRole('button', { name: 'Start implementation' }),
       );
+      // A 404 session_not_found is routed through deletion cleanup: the
+      // session leaves the sidebar and the console returns to welcome.
       expect(
-        await screen.findByText('Session unavailable'),
+        await screen.findByRole('heading', {
+          name: 'Build a site with Atoms',
+        }),
       ).toBeInTheDocument();
       expect(
-        screen.getByText(/no longer exists\. start a new session/i),
+        screen.getByRole('button', { name: 'Start a new session' }),
       ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: /^Gone approve session/ }),
+      ).not.toBeInTheDocument();
       expect(
         screen.queryByRole('button', { name: 'Start implementation' }),
       ).not.toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      });
+      expect(MockWebSocket.instances).toHaveLength(1);
     }
 
     // 500 internal error refreshes state (still pending -> retryable buttons).
@@ -2191,5 +2203,374 @@ describe('Plan-first console flow', () => {
       screen.getByText(/Approve the plan first before publishing/i),
     ).toBeInTheDocument();
     expect(within(chat).getByText('Idle')).toBeInTheDocument();
+  });
+  test('Should keep approve actions pending/disabled until the post-error refresh settles', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      title: 'Deferred approve error',
+      status: 'awaiting_plan',
+      updated_at: '2026-12-19T04:10:00Z',
+    });
+    const turns = [planningTurn({ plan: pendingPlan() })];
+    const messages = [turnMessage('u1', 'user', 'Build site', 't1')];
+    let sessionCalls = 0;
+    let refreshStarted = false;
+    let releaseRefresh: (() => void) | undefined;
+    worker.use(
+      http.get(sessionsUrl, () => HttpResponse.json({ sessions: [session] })),
+      http.get(sessionUrl(session.id), async () => {
+        sessionCalls += 1;
+        if (sessionCalls === 1) return HttpResponse.json(session);
+        refreshStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        });
+        return HttpResponse.json({
+          ...session,
+          status: 'generating',
+          updated_at: '2026-12-19T04:11:00Z',
+        });
+      }),
+      http.get(messagesUrl(session.id), () => HttpResponse.json({ messages })),
+      http.get(turnsUrl(session.id), () => HttpResponse.json({ turns })),
+      http.post(approvePlanUrl(PLAN_ID, session.id), () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'turn_in_progress',
+              message: 'A turn is already in progress.',
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderRoutes(createRoutes, { route: '/' });
+    await openSession(user, session);
+    const chat = getChat();
+    const planCard = await within(chat).findByRole('region', {
+      name: 'Plan: Cozy tea shop layout',
+    });
+    await user.click(
+      within(planCard).getByRole('button', { name: 'Start implementation' }),
+    );
+    await waitFor(() => expect(refreshStarted).toBe(true));
+    expect(
+      await within(chat).findByText(/turn is already in progress/i),
+    ).toBeInTheDocument();
+    const startButton = within(planCard).getByRole('button', {
+      name: 'Start implementation',
+    });
+    expect(startButton).toBeDisabled();
+    expect(startButton).toHaveAttribute('aria-busy', 'true');
+    expect(
+      within(planCard).getByRole('button', { name: 'Modify plan' }),
+    ).toBeDisabled();
+    expect(
+      within(planCard).getByText('Starting implementation…'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+
+    await act(async () => {
+      releaseRefresh?.();
+    });
+    await waitFor(() =>
+      expect(
+        within(getChat()).queryByRole('button', {
+          name: 'Start implementation',
+        }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      within(getChat()).getByText(/turn is already in progress/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+  });
+
+  test('Should ignore an older out-of-order refresh response after a newer focus/visibility refresh', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      title: 'Refresh race',
+      status: 'awaiting_plan',
+      updated_at: '2026-12-19T04:10:00Z',
+    });
+    const messages = [turnMessage('u1', 'user', 'Build site', 't1')];
+    const initialTurns = [
+      planningTurn({
+        plan: pendingPlan({ title: 'Initial plan' }),
+        progress: doneProgress('Initial progress'),
+        activity: [makePersistedThinking(1, 'Initial thought')],
+      }),
+    ];
+    const olderTurns = [
+      planningTurn({
+        plan: pendingPlan({ title: 'Older stale plan' }),
+        progress: doneProgress('Older stale progress'),
+        activity: [makePersistedThinking(1, 'Older stale thought')],
+      }),
+    ];
+    const newerTurns = [
+      planningTurn({
+        plan: pendingPlan({ title: 'Newer fresh plan' }),
+        progress: doneProgress('Newer fresh progress'),
+        activity: [makePersistedThinking(1, 'Newer fresh thought')],
+      }),
+    ];
+    let turnsCalls = 0;
+    let olderStarted = false;
+    let releaseOlder: (() => void) | undefined;
+    worker.use(
+      http.get(sessionsUrl, () => HttpResponse.json({ sessions: [session] })),
+      http.get(sessionUrl(session.id), () => HttpResponse.json(session)),
+      http.get(messagesUrl(session.id), () => HttpResponse.json({ messages })),
+      http.get(turnsUrl(session.id), async () => {
+        turnsCalls += 1;
+        if (turnsCalls === 1) {
+          return HttpResponse.json({ turns: initialTurns });
+        }
+        if (turnsCalls === 2) {
+          olderStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseOlder = resolve;
+          });
+          return HttpResponse.json({ turns: olderTurns });
+        }
+        return HttpResponse.json({ turns: newerTurns });
+      }),
+    );
+    renderRoutes(createRoutes, { route: '/' });
+    await openSession(user, session);
+    const chat = getChat();
+    await enableTechnicalDetails(user);
+    expect(
+      await within(chat).findByRole('region', {
+        name: 'Progress: Initial progress',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await within(chat).findByRole('region', { name: 'Plan: Initial plan' }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => expect(olderStarted).toBe(true));
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() =>
+      expect(
+        within(chat).getByRole('region', {
+          name: 'Progress: Newer fresh progress',
+        }),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(chat).getByRole('region', { name: 'Plan: Newer fresh plan' }),
+    ).toBeInTheDocument();
+    expect(chat).toMatchTextContent(/Newer fresh thought/);
+    expect(turnsCalls).toBeGreaterThanOrEqual(3);
+
+    await act(async () => {
+      releaseOlder?.();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(
+      within(getChat()).getByRole('region', {
+        name: 'Progress: Newer fresh progress',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(getChat()).getByRole('region', { name: 'Plan: Newer fresh plan' }),
+    ).toBeInTheDocument();
+    expect(getChat()).toMatchTextContent(/Newer fresh thought/);
+    expect(getChat()).not.toMatchTextContent(/Older stale/);
+    expect(
+      within(getChat()).queryByRole('region', { name: /^Progress: Older/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  test('Should route a 404 session_not_found on load, reconnect and focus to session removal and another session', async () => {
+    const user = userEvent.setup();
+    const scenarios = ['load', 'reconnect', 'focus'] as const;
+    for (const scenario of scenarios) {
+      cleanup();
+      installMockWebSocket();
+      worker.resetHandlers();
+      const sessionA = makeSession({
+        id: SESSION_ID,
+        title: 'Gone app',
+        status: 'idle',
+        updated_at: '2026-12-19T04:10:00Z',
+      });
+      const sessionB = makeSession({
+        id: OTHER_SESSION_ID,
+        title: 'Survivor app',
+        status: 'idle',
+        updated_at: '2026-12-19T04:09:00Z',
+      });
+      const notFound = () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'session_not_found',
+              message: 'Session not found.',
+            },
+          },
+          { status: 404 },
+        );
+      let gone = scenario === 'load';
+      worker.use(
+        http.get(sessionsUrl, () =>
+          HttpResponse.json({ sessions: [sessionA, sessionB] }),
+        ),
+        http.get(sessionUrl(sessionA.id), () =>
+          gone ? notFound() : HttpResponse.json(sessionA),
+        ),
+        http.get(messagesUrl(sessionA.id), () =>
+          gone ? notFound() : HttpResponse.json({ messages: [] }),
+        ),
+        http.get(turnsUrl(sessionA.id), () =>
+          gone ? notFound() : HttpResponse.json({ turns: [] }),
+        ),
+        http.get(sessionUrl(sessionB.id), () => HttpResponse.json(sessionB)),
+        http.get(messagesUrl(sessionB.id), () =>
+          HttpResponse.json({ messages: [] }),
+        ),
+        http.get(turnsUrl(sessionB.id), () => HttpResponse.json({ turns: [] })),
+      );
+      renderRoutes(createRoutes, { route: '/' });
+      const nav = await screen.findByRole('navigation', { name: 'Sessions' });
+      let firstSocket: ReturnType<typeof latestSocket> | null = null;
+      if (scenario !== 'load') {
+        await user.click(
+          within(nav).getByRole('button', { name: /^Gone app/ }),
+        );
+        await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+        firstSocket = latestSocket();
+        await connectSocket(firstSocket, sessionA);
+        expect(await screen.findByText('Connected')).toBeInTheDocument();
+        gone = true;
+        if (scenario === 'reconnect') {
+          await closeSocketFromServer(firstSocket);
+        } else {
+          await act(async () => {
+            window.dispatchEvent(new Event('focus'));
+          });
+        }
+      } else {
+        await user.click(
+          within(nav).getByRole('button', { name: /^Gone app/ }),
+        );
+      }
+
+      expect(
+        await screen.findByRole('heading', { level: 1, name: 'Survivor app' }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: /^Gone app/ }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText('Session unavailable')).not.toBeInTheDocument();
+      const expectedSockets = scenario === 'load' ? 1 : 2;
+      await waitFor(() =>
+        expect(MockWebSocket.instances).toHaveLength(expectedSockets),
+      );
+      if (firstSocket) {
+        expect(firstSocket.readyState).toBe(MockWebSocket.CLOSED);
+      }
+      await connectSocket(latestSocket(), sessionB);
+      expect(await screen.findByText('Connected')).toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+      expect(MockWebSocket.instances).toHaveLength(expectedSockets);
+    }
+  });
+
+  test('Should restrict legacy fallback user-message pairing to unassigned legacy messages in mixed turns', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      title: 'Mixed turns',
+      status: 'idle',
+      updated_at: '2026-12-19T04:10:00Z',
+    });
+    const messages = [
+      makeMessage(
+        'm-legacy-user',
+        'user',
+        'Legacy user',
+        '2026-12-18T12:00:00Z',
+        null,
+      ),
+      makeMessage(
+        'm-legacy-assistant',
+        'assistant',
+        'Legacy answer',
+        '2026-12-18T12:00:01Z',
+        null,
+      ),
+      turnMessage(
+        'm-assigned-user',
+        'user',
+        'Assigned user',
+        't-a',
+        '2026-12-18T12:01:00Z',
+      ),
+      turnMessage(
+        'm-assigned-assistant',
+        'assistant',
+        'Assigned answer',
+        't-a',
+        '2026-12-18T12:01:01Z',
+      ),
+    ];
+    const turns = [
+      makeTurnRecord({
+        turn_id: 't-a',
+        kind: 'planning',
+        status: 'completed',
+        plan: makePlan({
+          plan_id: PLAN_ID,
+          turn_id: 't-a',
+          title: 'Assigned plan',
+          status: 'approved',
+        }),
+        progress: null,
+        activity: [],
+        truncated: false,
+        created_at: '2026-12-18T12:01:00Z',
+        updated_at: '2026-12-18T12:01:01Z',
+      }),
+      makeTurnRecord({
+        turn_id: 't-b',
+        kind: 'execution',
+        status: 'completed',
+        plan: null,
+        progress: doneProgress('Legacy progress'),
+        activity: [],
+        truncated: false,
+        created_at: '2026-12-18T12:00:00Z',
+        updated_at: '2026-12-18T12:00:01Z',
+      }),
+    ];
+    seedMockSession({ session, messages, turns });
+    renderRoutes(createRoutes, { route: '/' });
+    await openSession(user, session);
+    const chat = getChat();
+    const planCard = await within(chat).findByRole('region', {
+      name: 'Plan: Assigned plan',
+    });
+    const legacyProgress = await within(chat).findByRole('region', {
+      name: 'Progress: Legacy progress',
+    });
+    const articles = within(chat).getAllByRole('article');
+    expect(articles).toHaveLength(4);
+    expect(within(chat).getAllByText('Assigned user')).toHaveLength(1);
+    expect(within(chat).getAllByText('Legacy user')).toHaveLength(1);
+    expect(within(chat).getAllByText('Assigned answer')).toHaveLength(1);
+    expect(within(chat).getAllByText('Legacy answer')).toHaveLength(1);
+    expectFollowing(planCard, articles[2] as Node);
+    expectFollowing(articles[3] as Node, planCard);
+    expectFollowing(legacyProgress, articles[3] as Node);
   });
 });

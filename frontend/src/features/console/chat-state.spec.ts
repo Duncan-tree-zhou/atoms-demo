@@ -3899,7 +3899,17 @@ describe('Plan-first and persisted turn history state', () => {
     expect(succeeded.session?.status).toBe('generating');
     expect(succeeded.actionError).toBeNull();
 
-    const failed = chatReducer(approving, {
+    const failedWhileRefreshing = chatReducer(approving, {
+      type: 'approve_failed',
+      message: 'Plan is no longer pending.',
+      keepPending: true,
+    });
+    expect(failedWhileRefreshing.planApprovePending).toBe(PLAN_ID);
+    expect(failedWhileRefreshing.actionError).toBe(
+      'Plan is no longer pending.',
+    );
+
+    const failed = chatReducer(failedWhileRefreshing, {
       type: 'approve_failed',
       message: 'Plan is no longer pending.',
     });

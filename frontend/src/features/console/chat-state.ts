@@ -179,7 +179,7 @@ export type ChatAction =
   | { type: 'approve_started'; planId: string }
   | { type: 'approve_succeeded'; session: Session }
   | { type: 'approve_settled' }
-  | { type: 'approve_failed'; message: string }
+  | { type: 'approve_failed'; message: string; keepPending?: boolean }
   | { type: 'publish_started' }
   | { type: 'publish_succeeded'; session: Session }
   | { type: 'publish_settled' }
@@ -781,13 +781,14 @@ function convertPersistedActivityItems(
         existing.kind === 'tool' && existing.callId === item.call_id,
     );
     if (item.kind === 'tool_call') {
+      const displayName = item.name.trim() === '' ? 'unknown' : item.name;
       if (index === -1) {
         items.push({
           kind: 'tool',
           id: toolItemId(item.call_id),
           callId: item.call_id,
           step: item.step,
-          name: item.name,
+          name: displayName,
           arguments: item.arguments,
           status: 'truncated',
           isError: false,
@@ -2098,7 +2099,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'approve_failed':
       return {
         ...state,
-        planApprovePending: null,
+        planApprovePending: action.keepPending
+          ? state.planApprovePending
+          : null,
         actionError: action.message,
       };
     case 'publish_started':
