@@ -13,9 +13,9 @@ from pytest import MonkeyPatch
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from starlette.websockets import WebSocket
 
-from atoms_backend.db.models.session_model import Session
+from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.services.serialization import serialize_session
-from atoms_backend.services.session_hub import SessionHub
+from atoms_backend.services.session_hub import SessionHub, encode_frame
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
@@ -725,6 +725,275 @@ async def test_many_reconnects_during_turn_never_duplicate_seq(  # noqa: C901, P
         for sock in [observer, *sockets]:
             with contextlib.suppress(Exception):
                 await hub.disconnect(session_id, cast(WebSocket, sock))
+        await coordinator.shutdown()
+        await hub.shutdown()
+        await db_engine.dispose()
+
+
+async def test_encode_frame_and_hub_broadcast_neutralize_surrogates() -> None:
+    """WS frame encoding and hub broadcast handle lone surrogates without raising."""
+    hub = SessionHub()
+    socket = FakeWebSocket()
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    frame: dict[str, Any] = {
+        "type": "tool_call",
+        "turn_id": "turn-surrogate",
+        "text": f"bad{high}value{low}",
+        "nested": {"labels": [f"item{high}", "😀"]},
+        "emoji": "😀",
+    }
+    encoded = encode_frame(frame)
+    encoded.encode("utf-8")
+    parsed = json.loads(encoded)
+    assert high not in parsed["text"]
+    assert low not in parsed["text"]
+    assert chr(0xFFFD) in parsed["text"]
+    assert high not in parsed["nested"]["labels"][0]
+    assert parsed["nested"]["labels"][1] == "😀"
+    assert parsed["emoji"] == "😀"
+    assert "😀" in encoded
+    try:
+        await hub.connect(
+            "session-surrogate",
+            cast(WebSocket, socket),
+            {
+                "type": "ready",
+                "session": {"id": "session-surrogate", "status": "generating"},
+            },
+        )
+        await hub.broadcast("session-surrogate", frame)
+        await _wait_until(lambda: len(socket.sent) >= 2)
+        received = json.loads(socket.sent[1])
+        assert high not in json.dumps(received, ensure_ascii=False)
+        assert low not in json.dumps(received, ensure_ascii=False)
+        assert chr(0xFFFD) in received["text"]
+    finally:
+        with contextlib.suppress(Exception):
+            await hub.disconnect("session-surrogate", cast(WebSocket, socket))
+        await hub.shutdown()
+
+
+async def test_connect_during_queued_cancel_serialized(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A connect racing queued cancel waits and sees terminal ready only."""
+    monkeypatch.setattr(settings, "max_concurrent_turns", 1)
+    app, fake, hub, coordinator, factory, db_engine = await _build_async_coordinator()
+    observer = FakeWebSocket()
+    cancel_socket = FakeWebSocket()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    cancel_task: asyncio.Task[None] | None = None
+    connect_task: asyncio.Task[None] | None = None
+    session_a = ""
+    session_b = ""
+    try:
+        session_a = (await _create_async_session(app))["id"]
+        session_b = (await _create_async_session(app))["id"]
+        parsed_b = uuid.UUID(session_b)
+        await hub.connect(
+            session_b,
+            cast(WebSocket, observer),
+            ready_provider=_ready_provider(parsed_b, factory),
+        )
+        assert (
+            await coordinator.handle_user_message(
+                session_a,
+                "gate-run",
+                None,
+            )
+            is None
+        )
+        assert await asyncio.to_thread(fake.wait_started, "gate-run", 5.0)
+        assert (
+            await coordinator.handle_user_message(
+                session_b,
+                "queued-cancel",
+                None,
+            )
+            is None
+        )
+        await _wait_until(
+            lambda: any(
+                frame.get("type") == "progress" and frame.get("seq") == 1
+                for frame in observer.frames()
+            ),
+        )
+        original_update = coordinator._update_session_status  # noqa: SLF001
+
+        async def gated_update(
+            session_id: str,
+            status: SessionStatus,
+            last_error: str | None,
+        ) -> dict[str, object] | None:
+            if session_id == session_b and status == SessionStatus.IDLE:
+                entered.set()
+                await release.wait()
+            return await original_update(session_id, status, last_error)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_update_session_status",
+            gated_update,
+        )
+        cancel_task = asyncio.create_task(coordinator.cancel(session_b))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        connect_task = asyncio.create_task(
+            hub.connect(
+                session_b,
+                cast(WebSocket, cancel_socket),
+                ready_provider=_ready_provider(parsed_b, factory),
+            ),
+        )
+        await asyncio.sleep(0.05)
+        assert not connect_task.done()
+        assert cancel_socket.sent == []
+        release.set()
+        await asyncio.wait_for(cancel_task, timeout=3.0)
+        await asyncio.wait_for(connect_task, timeout=3.0)
+        await _wait_until(lambda: len(cancel_socket.sent) >= 1)
+        observer_frames = observer.frames()
+        progress = [
+            frame for frame in observer_frames if frame.get("type") == "progress"
+        ]
+        assert [frame["seq"] for frame in progress] == [1, 2]
+        assert [frame["progress"]["status"] for frame in progress] == [
+            "running",
+            "cancelled",
+        ]
+        turn_finished_index = next(
+            index
+            for index, frame in enumerate(observer_frames)
+            if frame.get("type") == "turn_finished"
+        )
+        progress_indexes = [
+            index
+            for index, frame in enumerate(observer_frames)
+            if frame.get("type") == "progress"
+        ]
+        assert max(progress_indexes) < turn_finished_index
+        assert observer_frames[-1]["type"] == "status"
+        assert observer_frames[-1]["status"] == "idle"
+        connect_frames = cancel_socket.frames()
+        assert len(connect_frames) == 1
+        assert connect_frames[0]["type"] == "ready"
+        assert connect_frames[0]["session"]["status"] == "idle"
+    finally:
+        release.set()
+        for task in (cancel_task, connect_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if session_b:
+            with contextlib.suppress(Exception):
+                await coordinator.cancel(session_b)
+        if session_a:
+            with contextlib.suppress(Exception):
+                await coordinator.cancel(session_a)
+        for sock in (observer, cancel_socket):
+            with contextlib.suppress(Exception):
+                await hub.disconnect(session_b, cast(WebSocket, sock))
+        await coordinator.shutdown()
+        await hub.shutdown()
+        await db_engine.dispose()
+
+
+async def test_connect_during_queued_start_serialized(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A connect racing queued->generating start waits for working snapshot."""
+    monkeypatch.setattr(settings, "max_concurrent_turns", 1)
+    app, fake, hub, coordinator, factory, db_engine = await _build_async_coordinator()
+    connect_socket = FakeWebSocket()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    connect_task: asyncio.Task[None] | None = None
+    session_a = ""
+    session_b = ""
+    try:
+        session_a = (await _create_async_session(app))["id"]
+        session_b = (await _create_async_session(app))["id"]
+        parsed_b = uuid.UUID(session_b)
+        assert (
+            await coordinator.handle_user_message(
+                session_a,
+                "gate-run",
+                None,
+            )
+            is None
+        )
+        assert await asyncio.to_thread(fake.wait_started, "gate-run", 5.0)
+        assert (
+            await coordinator.handle_user_message(
+                session_b,
+                "gate-second",
+                None,
+            )
+            is None
+        )
+        original_update = coordinator._update_session_status  # noqa: SLF001
+
+        async def gated_update(
+            session_id: str,
+            status: SessionStatus,
+            last_error: str | None,
+        ) -> dict[str, object] | None:
+            if session_id == session_b and status == SessionStatus.GENERATING:
+                entered.set()
+                await release.wait()
+            return await original_update(session_id, status, last_error)
+
+        monkeypatch.setattr(
+            coordinator,
+            "_update_session_status",
+            gated_update,
+        )
+        fake.release("gate-run")
+        await asyncio.wait_for(entered.wait(), timeout=3.0)
+        connect_task = asyncio.create_task(
+            hub.connect(
+                session_b,
+                cast(WebSocket, connect_socket),
+                ready_provider=_ready_provider(parsed_b, factory),
+            ),
+        )
+        await asyncio.sleep(0.05)
+        assert not connect_task.done()
+        assert connect_socket.sent == []
+        release.set()
+        await asyncio.wait_for(connect_task, timeout=3.0)
+        await _wait_until(lambda: len(connect_socket.sent) >= 2)
+        frames = connect_socket.frames()
+        assert frames[0]["type"] == "ready"
+        assert frames[0]["session"]["status"] == "generating"
+        assert frames[1]["type"] == "progress"
+        assert frames[1]["seq"] == 2
+        assert frames[1]["progress"]["status"] == "running"
+        assert frames[1]["progress"]["source"] == "derived"
+        assert frames[1]["progress"]["stage"] == "analyzing"
+        assert "Waiting" not in frames[1]["progress"]["title"]
+        assert [
+            frame["seq"] for frame in frames if frame.get("type") == "progress"
+        ] == [
+            2,
+        ]
+        assert await asyncio.to_thread(fake.wait_started, "gate-second", 2.0)
+    finally:
+        release.set()
+        if connect_task is not None and not connect_task.done():
+            connect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await connect_task
+        if session_b:
+            with contextlib.suppress(Exception):
+                await coordinator.cancel(session_b)
+        if session_a:
+            with contextlib.suppress(Exception):
+                await coordinator.cancel(session_a)
+        with contextlib.suppress(Exception):
+            await hub.disconnect(session_b, cast(WebSocket, connect_socket))
         await coordinator.shutdown()
         await hub.shutdown()
         await db_engine.dispose()

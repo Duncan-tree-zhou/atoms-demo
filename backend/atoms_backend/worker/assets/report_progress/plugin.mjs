@@ -42,6 +42,21 @@ function charLength(value) {
   return Array.from(value).length;
 }
 
+function hasUnpairedSurrogate(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (index + 1 >= value.length) return true;
+      const next = value.charCodeAt(index + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function fail(error) {
   return { ok: false, error };
 }
@@ -53,6 +68,7 @@ function validateArgs(input) {
 
   const rawTitle = input.title;
   if (typeof rawTitle !== 'string') return fail('invalid_title');
+  if (hasUnpairedSurrogate(rawTitle)) return fail('invalid_unicode');
   const title = normalizeText(rawTitle);
   if (!title) return fail('title_required');
   if (charLength(title) > MAX_TITLE) return fail('title_too_long');
@@ -61,6 +77,7 @@ function validateArgs(input) {
   const rawDetail = input.detail;
   if (rawDetail !== undefined && rawDetail !== null) {
     if (typeof rawDetail !== 'string') return fail('invalid_detail');
+    if (hasUnpairedSurrogate(rawDetail)) return fail('invalid_unicode');
     const normalizedDetail = normalizeText(rawDetail);
     if (normalizedDetail) {
       if (charLength(normalizedDetail) > MAX_DETAIL) return fail('detail_too_long');
@@ -82,6 +99,7 @@ function validateArgs(input) {
       if (seenIds.has(id)) return fail('duplicate_plan_id');
       const rawLabel = entry.label;
       if (typeof rawLabel !== 'string') return fail('invalid_plan_label');
+      if (hasUnpairedSurrogate(rawLabel)) return fail('invalid_unicode');
       const label = normalizeText(rawLabel);
       if (!label) return fail('plan_label_required');
       if (charLength(label) > MAX_LABEL) return fail('plan_label_too_long');

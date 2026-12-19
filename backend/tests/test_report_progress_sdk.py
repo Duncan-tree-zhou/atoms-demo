@@ -386,7 +386,79 @@ def test_real_sdk_report_progress_validation_matrix_via_fake_sse(
         "plan": None,
         "extra": "ignored",
     }
+    js_whitespace = "".join(
+        chr(code)
+        for code in [
+            0x9,
+            0xA,
+            0xB,
+            0xC,
+            0xD,
+            0x20,
+            0xA0,
+            0x1680,
+            *range(0x2000, 0x200B),
+            0x2028,
+            0x2029,
+            0x202F,
+            0x205F,
+            0x3000,
+            0xFEFF,
+        ]
+    )
+    valid_whitespace: dict[str, Any] = {
+        "stage": "planning",
+        "title": f"{js_whitespace}Plan{js_whitespace}it{js_whitespace}",
+        "detail": f"{chr(0x2003)} Detail\tline{chr(0x3000)}",
+        "plan": [
+            {
+                "id": "a",
+                "label": f"{chr(0x202F)}Step{chr(0x205F)}",
+                "status": "pending",
+            },
+        ],
+    }
+    valid_non_js_ws: dict[str, Any] = {
+        "stage": "planning",
+        "title": f"A{chr(0x85)}B",
+        "detail": f"D{chr(0x1C)}E",
+    }
+    high = chr(0xD800)
+    low = chr(0xDC00)
     failure_cases: list[tuple[dict[str, Any], str]] = [
+        (
+            {
+                "stage": "planning",
+                "title": "bad" + high + "title",
+            },
+            "invalid_unicode",
+        ),
+        (
+            {"stage": "planning", "title": "bad" + low + "title"},
+            "invalid_unicode",
+        ),
+        (
+            {
+                "stage": "planning",
+                "title": "Title",
+                "detail": "bad" + high + "detail",
+            },
+            "invalid_unicode",
+        ),
+        (
+            {
+                "stage": "planning",
+                "title": "Title",
+                "plan": [
+                    {"id": "a", "label": "bad" + low + "label", "status": "pending"},
+                ],
+            },
+            "invalid_unicode",
+        ),
+        (
+            {"stage": "planning", "title": chr(0xFEFF) * 10},
+            "title_required",
+        ),
         (
             {"stage": "planning", "title": "x" * 81},
             "title_too_long",
@@ -530,12 +602,16 @@ def test_real_sdk_report_progress_validation_matrix_via_fake_sse(
         ),
     ]
     scripted = [raw for raw, _ in failure_cases]
-    scripted.extend([valid_unicode, valid_normalized])
+    scripted.extend(
+        [valid_unicode, valid_normalized, valid_whitespace, valid_non_js_ws],
+    )
     expected_results = [
         json.dumps({"ok": False, "error": reason}, separators=(",", ":"))
         for _, reason in failure_cases
     ]
-    expected_results.extend(['{"ok":true}', '{"ok":true}'])
+    expected_results.extend(
+        ['{"ok":true}', '{"ok":true}', '{"ok":true}', '{"ok":true}'],
+    )
     patch, reason = progress_plugin.create_progress_patch()
     assert reason is None
     assert patch is not None
@@ -595,6 +671,22 @@ def test_real_sdk_report_progress_validation_matrix_via_fake_sse(
             "detail": None,
             "plan": [],
         },
+        {
+            "sessionId": "matrix-session",
+            "stage": "planning",
+            "title": "Plan it",
+            "detail": "Detail line",
+            "plan": [
+                {"id": "a", "label": "Step", "status": "pending"},
+            ],
+        },
+        {
+            "sessionId": "matrix-session",
+            "stage": "planning",
+            "title": f"A{chr(0x85)}B",
+            "detail": f"D{chr(0x1C)}E",
+            "plan": [],
+        },
     ]
 
 
@@ -621,8 +713,13 @@ def test_real_harness_child_emits_progress_and_suppresses_tool_frames(  # noqa: 
             {"id": "b", "label": "Generate pages", "status": "in_progress"},
         ],
     }
+    surrogate_args: dict[str, Any] = {
+        "stage": "planning",
+        "title": "bad" + chr(0xD800) + "title",
+        "detail": "bad" + chr(0xDC00) + "detail",
+    }
     try:
-        with _FakeSSEServer([valid_args], "Child final text") as server:
+        with _FakeSSEServer([surrogate_args, valid_args], "Child final text") as server:
             env = build_harness_env(
                 dsh_home,
                 server.url,
@@ -724,8 +821,13 @@ def test_real_harness_child_emits_progress_and_suppresses_tool_frames(  # noqa: 
         for line in parsed_lines
         if isinstance(line, dict)
     )
-    assert len(requests) == 2
-    latest_result = _collect_latest_tool_result(requests[1]["body"])
+    assert len(requests) == 3
+    surrogate_result = _collect_latest_tool_result(requests[1]["body"])
+    assert surrogate_result.get("is_error") is False
+    assert _tool_result_text(surrogate_result) == (
+        '{"ok":false,"error":"invalid_unicode"}'
+    )
+    latest_result = _collect_latest_tool_result(requests[2]["body"])
     assert latest_result.get("is_error") is False
     assert _tool_result_text(latest_result) == '{"ok":true}'
     assert GUIDANCE_MARKER in json.dumps(requests[0]["body"].get("system"))

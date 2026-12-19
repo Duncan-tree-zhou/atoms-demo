@@ -2,20 +2,21 @@
 
 import asyncio
 import contextlib
-import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from starlette.websockets import WebSocket
 
+from atoms_backend.services.activity_sanitize import encode_json_utf8_safe
+
 DEFAULT_SEND_TIMEOUT_SECONDS = 5.0
 DEFAULT_QUEUE_MAXSIZE = 1024
 
 
 def encode_frame(frame: dict[str, Any]) -> str:
-    """Encode a server frame as compact UTF-8 JSON text."""
-    return json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    """Encode a server frame as compact encoding-safe UTF-8 JSON text."""
+    return encode_json_utf8_safe(frame)
 
 
 @dataclass(slots=True)

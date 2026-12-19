@@ -1,6 +1,8 @@
 """Tests for harness child progress mapping, plugin asset, and fallback."""
 
 import hashlib
+import io
+import json
 import stat
 import threading
 from pathlib import Path
@@ -119,6 +121,154 @@ def test_activity_mapper_maps_root_progress_and_ignores_other_shapes() -> None:
         == []
     )
     assert mapper.lines_for("other.method", {"sessionId": "root-session"}) == []
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    assert (
+        mapper.lines_for(
+            "atoms.progress",
+            {
+                "sessionId": "root-session",
+                "stage": "planning",
+                "title": f"bad{high}title",
+            },
+        )
+        == []
+    )
+    assert (
+        mapper.lines_for(
+            "atoms.progress",
+            {
+                "sessionId": "root-session",
+                "stage": "planning",
+                "title": "Title",
+                "detail": f"bad{low}detail",
+            },
+        )
+        == []
+    )
+    assert (
+        mapper.lines_for(
+            "atoms.progress",
+            {
+                "sessionId": "root-session",
+                "stage": "planning",
+                "title": "Title",
+                "plan": [
+                    {
+                        "id": "a",
+                        "label": f"bad{high}label",
+                        "status": "pending",
+                    },
+                ],
+            },
+        )
+        == []
+    )
+
+
+def test_activity_mapper_neutralizes_surrogates_in_activity_text() -> None:
+    """Surrogate activity text is neutralized and never crashes mapping."""
+    mapper = HarnessActivityMapper(session_id="root-session")
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    call_payload = _tool_event_event(
+        "tool/call",
+        {
+            "step": 1,
+            "callId": f"call{high}id",
+            "name": f"read{low}",
+            "arguments": json.dumps({"file_path": f"bad{high}path"}),
+        },
+    )
+    call_lines = mapper.lines_for("session.event", call_payload)
+    assert len(call_lines) == 1
+    result_payload = _tool_event_event(
+        "tool/result",
+        {
+            "step": 1,
+            "message": {
+                "toolCallId": f"call{high}id",
+                "content": [{"type": "text", "text": f"summary{low}text"}],
+                "isError": False,
+            },
+        },
+    )
+    result_lines = mapper.lines_for("session.event", result_payload)
+    assert len(result_lines) == 1
+    assistant_payload = _tool_event_event(
+        "assistant/message",
+        {
+            "step": 1,
+            "stream": [
+                {"type": "reasoning-chunks", "texts": [f"think{high}more"]},
+                {"type": "text-chunks", "texts": [f"answer{low}text"]},
+            ],
+        },
+    )
+    assistant_lines = mapper.lines_for("session.event", assistant_payload)
+    assert assistant_lines
+    serialized = json.dumps(
+        [*call_lines, *result_lines, *assistant_lines],
+        ensure_ascii=False,
+    )
+    assert high not in serialized
+    assert low not in serialized
+    assert chr(0xFFFD) in serialized
+    serialized.encode("utf-8")
+
+
+def test_emit_line_neutralizes_surrogates_and_handles_non_utf8_stdout(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """emit_line writes valid UTF-8 for surrogate payloads and never raises."""
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="utf-8", write_through=True)
+    monkeypatch.setattr(harness_child.sys, "stdout", stream)
+    harness_child.emit_line(
+        {
+            "type": "delta",
+            "text": f"bad{high}and{low}text",
+            "nested": {"label": [f"value{high}", "😀"]},
+        },
+    )
+    stream.flush()
+    raw = buffer.getvalue().decode("utf-8")
+    parsed = json.loads(raw)
+    assert parsed["type"] == "delta"
+    assert high not in parsed["text"]
+    assert low not in parsed["text"]
+    assert chr(0xFFFD) in parsed["text"]
+    assert high not in parsed["nested"]["label"][0]
+    assert parsed["nested"]["label"][1] == "😀"
+    assert "😀" in raw
+
+    ascii_buffer = io.BytesIO()
+    ascii_stream = io.TextIOWrapper(
+        ascii_buffer,
+        encoding="ascii",
+        write_through=True,
+    )
+    monkeypatch.setattr(harness_child.sys, "stdout", ascii_stream)
+    harness_child.emit_line({"type": "delta", "text": "café"})
+    ascii_stream.flush()
+    ascii_payload = json.loads(ascii_buffer.getvalue().decode("ascii"))
+    assert ascii_payload == {"type": "delta", "text": "café"}
+
+
+def test_notification_callback_swallows_mapper_exceptions(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The child notification callback never propagates into the SDK loop."""
+    mapper = HarnessActivityMapper(session_id="root-session")
+
+    def boom(*_args: Any, **_kwargs: Any) -> list[dict[str, object]]:
+        raise RuntimeError("mapper failure")
+
+    monkeypatch.setattr(mapper, "lines_for", boom)
+    callback = harness_child._make_notification_callback(mapper)  # noqa: SLF001
+    callback(SimpleNamespace(method="atoms.progress", payload={"sessionId": "x"}))
 
 
 def _tool_event_event(
@@ -471,6 +621,81 @@ def test_harness_attempt_without_patch_runs_single_attempt(
     )
     assert started == [None]
     assert final["outcome"] == "completed"
+
+
+def test_harness_attempt_surrogate_notifications_never_fail_turn(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A surrogate activity notification and final text still complete safely."""
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="utf-8", write_through=True)
+    monkeypatch.setattr(harness_child.sys, "stdout", stream)
+    mapper = HarnessActivityMapper(session_id="root-session")
+    callback = harness_child._make_notification_callback(mapper)  # noqa: SLF001
+
+    class SurrogateSession:
+        def run(self, prompt: str, *, on_notification: Any = None) -> SimpleNamespace:
+            if on_notification is not None:
+                on_notification(
+                    SimpleNamespace(
+                        method="session.event",
+                        payload=_tool_event_event(
+                            "tool/call",
+                            {
+                                "step": 1,
+                                "callId": f"call{high}",
+                                "name": "read",
+                                "arguments": json.dumps({"file_path": f"bad{low}path"}),
+                            },
+                        ),
+                    ),
+                )
+            return SimpleNamespace(
+                final_response=f"final{high}answer",
+                finish_reason="completed",
+                events=[],
+            )
+
+    class SurrogateHarness(_FakeHarness):
+        pass
+
+    monkeypatch.setattr(
+        harness_child,
+        "_start_harness",
+        lambda *_args, **_kwargs: SurrogateHarness(),
+    )
+    monkeypatch.setattr(
+        harness_child,
+        "_select_session",
+        lambda *_args, **_kwargs: SurrogateSession(),
+    )
+    workspace = tmp_path / "workspace"
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(parents=True, exist_ok=True)
+    final = _run_harness_attempts(
+        config=_child_config(tmp_path),
+        dsh_home=dsh_home,
+        workspace=workspace,
+        closer=_HarnessCloser(),
+        cancel_event=threading.Event(),
+        done_event=threading.Event(),
+        on_notification=callback,
+        secrets=(),
+        patch_path=None,
+        owns_patch=False,
+    )
+    stream.flush()
+    assert final["outcome"] == "completed"
+    assert isinstance(final["final_text"], str)
+    assert high not in final["final_text"]
+    assert chr(0xFFFD) in final["final_text"]
+    raw_output = buffer.getvalue().decode("utf-8")
+    assert raw_output
+    assert high not in raw_output
+    assert low not in raw_output
 
 
 def test_parse_child_config_accepts_optional_progress_patch(

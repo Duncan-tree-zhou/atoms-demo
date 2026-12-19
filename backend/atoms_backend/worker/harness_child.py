@@ -16,7 +16,11 @@ from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
     build_path_rules,
     clean_secrets,
+    encode_json_utf8_safe,
+    has_unpaired_surrogate,
     is_non_text_stream_entry,
+    sanitize_json_encoding,
+    sanitize_text_encoding,
     valid_step,
 )
 from atoms_backend.services.progress import CONTROL_TOOL_NAME
@@ -35,11 +39,19 @@ _FORCE_EXIT_GRACE_SECONDS = 5.0
 
 
 def emit_line(line: dict[str, object]) -> None:
-    """Write one protocol line to stdout and flush it."""
-    payload = json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n"
+    """Write one encoding-safe protocol line to stdout and flush it."""
+    safe_line = sanitize_json_encoding(line)
+    payload = encode_json_utf8_safe(safe_line) + "\n"
     with _EMIT_LOCK:
-        sys.stdout.write(payload)
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(payload)
+            sys.stdout.flush()
+        except UnicodeEncodeError:
+            fallback = (
+                json.dumps(safe_line, ensure_ascii=True, separators=(",", ":")) + "\n"
+            )
+            sys.stdout.write(fallback)
+            sys.stdout.flush()
 
 
 def _chunk_text(value: dict[str, Any]) -> str | None:
@@ -160,9 +172,12 @@ class HarnessActivityMapper:
         method: str,
         payload: dict[str, Any],
     ) -> list[dict[str, object]]:
-        """Return ordered internal NDJSON activity/delta lines for a notification."""
+        """Return encoding-safe ordered internal NDJSON lines for a notification."""
         try:
-            return self._lines_for(method, payload)
+            lines = self._lines_for(method, payload)
+            return [
+                cast(dict[str, object], sanitize_json_encoding(line)) for line in lines
+            ]
         except Exception:
             return []
 
@@ -199,7 +214,10 @@ class HarnessActivityMapper:
                 return handler(data)
         return []
 
-    def _progress_lines(self, payload: dict[str, Any]) -> list[dict[str, object]]:
+    def _progress_lines(  # noqa: PLR0911
+        self,
+        payload: dict[str, Any],
+    ) -> list[dict[str, object]]:
         """Map a root-session progress notification to one internal line."""
         if payload.get("sessionId") != self._session_id:
             return []
@@ -211,6 +229,12 @@ class HarnessActivityMapper:
             not isinstance(stage, str)
             or not isinstance(title, str)
             or (detail is not None and not isinstance(detail, str))
+        ):
+            return []
+        if (
+            has_unpaired_surrogate(stage)
+            or has_unpaired_surrogate(title)
+            or (isinstance(detail, str) and has_unpaired_surrogate(detail))
         ):
             return []
         plan: list[dict[str, str]] = []
@@ -227,6 +251,12 @@ class HarnessActivityMapper:
                     not isinstance(item_id, str)
                     or not isinstance(label, str)
                     or not isinstance(status, str)
+                ):
+                    return []
+                if (
+                    has_unpaired_surrogate(item_id)
+                    or has_unpaired_surrogate(label)
+                    or has_unpaired_surrogate(status)
                 ):
                     return []
                 plan.append(
@@ -374,7 +404,7 @@ def _extract_turn_end_error(
 
 def sanitize_child_message(message: str | None, secrets: tuple[str, ...] = ()) -> str:
     """Collapse and bound an error message and redact known secret values."""
-    raw = message or ""
+    raw = sanitize_text_encoding(message or "")
     for secret in secrets:
         if secret:
             raw = raw.replace(secret, "[redacted]")
@@ -424,7 +454,11 @@ def result_from_run(
         return {
             "type": "result",
             "outcome": "completed",
-            "final_text": final_response if isinstance(final_response, str) else "",
+            "final_text": (
+                sanitize_text_encoding(final_response)
+                if isinstance(final_response, str)
+                else ""
+            ),
         }
     if finish_reason in {"aborted", "cancelled"}:
         return {"type": "result", "outcome": "cancelled"}
@@ -799,6 +833,22 @@ def _run_harness_attempts(  # noqa: PLR0912
     return final_line
 
 
+def _make_notification_callback(activity_mapper: HarnessActivityMapper) -> Any:
+    """Return a callback that can never raise into the SDK turn loop."""
+
+    def on_notification(notification: Any) -> None:
+        try:
+            payload = notification.payload
+            if not isinstance(payload, dict):
+                return
+            for line in activity_mapper.lines_for(notification.method, payload):
+                emit_line(line)
+        except Exception:
+            return
+
+    return on_notification
+
+
 def _run_child(config: ChildConfig) -> int:
     """Run one Harness turn from the start configuration and emit results."""
     workspace = config.workspace_path
@@ -831,12 +881,7 @@ def _run_child(config: ChildConfig) -> int:
     )
     reader.start()
 
-    def on_notification(notification: Any) -> None:
-        payload = notification.payload
-        if not isinstance(payload, dict):
-            return
-        for line in activity_mapper.lines_for(notification.method, payload):
-            emit_line(line)
+    on_notification = _make_notification_callback(activity_mapper)
 
     resolved = resolve_progress_patch(
         config.progress_patch_path,

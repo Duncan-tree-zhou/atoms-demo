@@ -5,6 +5,7 @@ import contextlib
 import json
 import threading
 from collections.abc import AsyncIterator, Callable
+from typing import cast
 
 from atoms_backend.services.engine import (
     EngineCancelled,
@@ -145,6 +146,10 @@ class FakeEngine:
             "progress-invalid": self._script_progress_invalid,
             "progress-repeat": self._script_progress_repeat,
             "progress-control-tool": self._script_progress_control_tool,
+            "progress-surrogate": self._script_progress_surrogate,
+            "malformed-control-events": self._script_malformed_control_events,
+            "surrogate-text": self._script_surrogate_text,
+            "surrogate-activity": self._script_surrogate_activity,
         }
         if prompt in exact:
             return exact[prompt]()
@@ -604,6 +609,89 @@ class FakeEngine:
             '{"ok":true}',
         )
         yield EngineCompleted("Control final")
+
+    async def _script_progress_surrogate(self) -> AsyncIterator[EngineEvent]:
+        """Emit model progress containing lone surrogates; server must ignore."""
+        high = chr(0xD800)
+        low = chr(0xDC00)
+        yield EngineProgress(
+            stage="planning",
+            title=f"bad{high}title",
+            detail=f"bad{low}detail",
+            plan=[
+                {"id": "a", "label": f"bad{high}label", "status": "pending"},
+            ],
+        )
+        yield EngineCompleted("Surrogate progress final")
+
+    async def _script_malformed_control_events(self) -> AsyncIterator[EngineEvent]:
+        """Emit malformed tool call/result shapes and valid control-tool events."""
+        yield EngineToolCall(
+            step=1,
+            call_id=cast(str, None),
+            name="read",
+            arguments="{}",
+        )
+        yield EngineToolCall(
+            step=1,
+            call_id=cast(str, 7),
+            name="read",
+            arguments="{}",
+        )
+        yield EngineToolResult(
+            step=1,
+            call_id=cast(str, None),
+            name="read",
+            is_error=False,
+            summary="bad",
+        )
+        yield EngineToolResult(
+            step=1,
+            call_id="call_progress",
+            name="report_progress",
+            is_error=cast(bool, "no"),
+            summary="bad",
+        )
+        yield EngineToolCall(
+            step=1,
+            call_id="call_progress",
+            name="report_progress",
+            arguments="{}",
+        )
+        yield EngineToolResult(
+            step=1,
+            call_id="call_progress",
+            name="report_progress",
+            is_error=False,
+            summary='{"ok":true}',
+        )
+        yield EngineCompleted("Malformed final")
+
+    async def _script_surrogate_text(self) -> AsyncIterator[EngineEvent]:
+        """Emit assistant/surrogate text to prove turn and frames stay safe."""
+        high = chr(0xD800)
+        low = chr(0xDC00)
+        yield EngineDelta(f"stream{high}delta")
+        yield EngineCompleted(f"final{low}text")
+
+    async def _script_surrogate_activity(self) -> AsyncIterator[EngineEvent]:
+        """Emit tool activity containing surrogates to prove frames stay safe."""
+        high = chr(0xD800)
+        low = chr(0xDC00)
+        yield EngineToolCall(
+            step=1,
+            call_id=f"call{high}",
+            name="read",
+            arguments='{"file_path":"bad' + low + '"}',
+        )
+        yield EngineToolResult(
+            step=1,
+            call_id=f"call{high}",
+            name="read",
+            is_error=False,
+            summary=f"sum{low}mary",
+        )
+        yield EngineCompleted("Activity final")
 
     async def _script_progress_gate(
         self,

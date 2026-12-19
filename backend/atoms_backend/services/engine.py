@@ -8,7 +8,10 @@ from typing import Protocol
 import httpx
 
 from atoms_backend.errors import ErrorCode
-from atoms_backend.services.activity_sanitize import valid_step
+from atoms_backend.services.activity_sanitize import (
+    has_unpaired_surrogate,
+    valid_step,
+)
 from atoms_backend.settings import settings
 
 ALLOWED_ENGINE_ERROR_CODES = frozenset(
@@ -361,7 +364,7 @@ class WorkerTurnEngine:
         )
 
     @staticmethod
-    def _parse_progress(
+    def _parse_progress(  # noqa: PLR0911
         data: dict[str, object],
     ) -> EngineProgress | _SkippedLine:
         """Parse one progress line strictly, skipping malformed lines."""
@@ -373,6 +376,12 @@ class WorkerTurnEngine:
             not isinstance(stage, str)
             or not isinstance(title, str)
             or (detail is not None and not isinstance(detail, str))
+        ):
+            return _SKIPPED_LINE
+        if (
+            has_unpaired_surrogate(stage)
+            or has_unpaired_surrogate(title)
+            or (isinstance(detail, str) and has_unpaired_surrogate(detail))
         ):
             return _SKIPPED_LINE
         plan: list[dict[str, str]] = []
@@ -389,6 +398,12 @@ class WorkerTurnEngine:
                     not isinstance(item_id, str)
                     or not isinstance(label, str)
                     or not isinstance(status, str)
+                ):
+                    return _SKIPPED_LINE
+                if (
+                    has_unpaired_surrogate(item_id)
+                    or has_unpaired_surrogate(label)
+                    or has_unpaired_surrogate(status)
                 ):
                     return _SKIPPED_LINE
                 plan.append(

@@ -254,6 +254,109 @@ def test_derived_text_with_tool_call_after_building_reaches_checking() -> None:
             _assert_ordering(frames)
 
 
+def test_surrogate_model_progress_and_text_never_fail_turn() -> None:
+    """Lone-surrogate progress is ignored; surrogate text is neutralized safely."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(
+            f"/api/sessions/{session['id']}/ws",
+        ) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "progress-surrogate"})
+            frames = recv_status(ws, "idle")
+            progress = _progress_frames(frames)
+            assert all(frame["progress"]["source"] == "derived" for frame in progress)
+            assert progress[-1]["progress"]["status"] == "done"
+            serialized = str(frames)
+            assert high not in serialized
+            assert low not in serialized
+            assert "bad" not in serialized
+            _assert_ordering(frames)
+
+            ws.send_json({"type": "user_message", "text": "surrogate-text"})
+            frames = recv_status(ws, "idle")
+            delta = next(
+                frame for frame in frames if frame.get("type") == "assistant_delta"
+            )
+            assert high not in str(delta)
+            assert chr(0xFFFD) in str(delta)
+            assistant = next(
+                frame for frame in frames if frame.get("type") == "assistant_message"
+            )
+            content = assistant["message"]["content"]
+            assert low not in content
+            assert chr(0xFFFD) in content
+            messages = get_messages(client, session["id"])
+            assert low not in str(messages)
+            assert get_session(client, session["id"])["status"] == "idle"
+
+
+def test_surrogate_activity_frames_never_fail_turn() -> None:
+    """Surrogate tool activity is neutralized in frames and turn still completes."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(
+            f"/api/sessions/{session['id']}/ws",
+        ) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "surrogate-activity"})
+            frames = recv_status(ws, "idle")
+            assert any(frame.get("type") == "tool_call" for frame in frames)
+            assert any(frame.get("type") == "tool_result" for frame in frames)
+            assert high not in str(frames)
+            assert low not in str(frames)
+            assert chr(0xFFFD) in str(frames)
+            assert any(
+                frame.get("type") == "turn_finished"
+                and frame.get("finish_reason") == "completed"
+                for frame in frames
+            )
+            assert get_session(client, session["id"])["status"] == "idle"
+            _assert_ordering(frames)
+
+
+def test_malformed_coordinator_activity_events_ignored_safely() -> None:
+    """Malformed tool call/result shapes never fail the turn via sanitizer guard."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(
+            f"/api/sessions/{session['id']}/ws",
+        ) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "malformed-control-events"})
+            frames = recv_status(ws, "idle")
+            assert all(
+                frame.get("type") not in {"tool_call", "tool_result"}
+                for frame in frames
+            )
+            assert "report_progress" not in str(frames)
+            assert any(
+                frame.get("type") == "turn_finished"
+                and frame.get("finish_reason") == "completed"
+                for frame in frames
+            )
+            assert not any(
+                frame.get("type") == "turn_finished"
+                and frame.get("finish_reason") == "error"
+                for frame in frames
+            )
+            assistant = next(
+                frame for frame in frames if frame.get("type") == "assistant_message"
+            )
+            assert assistant["message"]["content"] == "Malformed final"
+            _assert_ordering(frames)
+
+
 def test_model_progress_is_authoritative_and_invalid_events_ignored() -> None:
     """Accepted model progress wins; invalid model events are ignored safely."""
     prepare_test_database()

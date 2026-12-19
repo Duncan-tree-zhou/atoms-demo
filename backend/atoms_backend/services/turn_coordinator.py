@@ -30,6 +30,7 @@ from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
     build_path_rules,
     clean_secrets,
+    sanitize_text_encoding,
     valid_step,
 )
 from atoms_backend.services.engine import (
@@ -99,7 +100,7 @@ def auto_title_for_message(text: str) -> str:
 
 def sanitize_error_message(message: str | None) -> str:
     """Return a short single-line error summary with secrets redacted."""
-    raw = message or ""
+    raw = sanitize_text_encoding(message or "")
     for secret in (
         settings.deepseek_api_key,
         settings.worker_token,
@@ -1114,7 +1115,7 @@ class TurnCoordinator:
         elif isinstance(event, EngineError):
             raw.error = event
 
-    async def _handle_activity_event(
+    async def _handle_activity_event(  # noqa: C901
         self,
         turn: ActiveTurn,
         event: EngineActivity,
@@ -1134,6 +1135,13 @@ class TurnCoordinator:
                     },
                 )
         elif isinstance(event, EngineToolCall):
+            if (
+                valid_step(event.step) is None
+                or not isinstance(event.call_id, str)
+                or not isinstance(event.name, str)
+                or not isinstance(event.arguments, str)
+            ):
+                return
             if event.name == CONTROL_TOOL_NAME:
                 call_id = sanitizer.call_id(event.call_id)
                 if call_id:
@@ -1146,6 +1154,14 @@ class TurnCoordinator:
                 event.arguments,
             )
         elif isinstance(event, EngineToolResult):
+            if (
+                valid_step(event.step) is None
+                or not isinstance(event.call_id, str)
+                or not isinstance(event.name, str)
+                or not isinstance(event.is_error, bool)
+                or not isinstance(event.summary, str)
+            ):
+                return
             call_id = sanitizer.call_id(event.call_id)
             if event.name == CONTROL_TOOL_NAME or (
                 call_id and call_id in turn.control_call_ids
@@ -1346,6 +1362,7 @@ class TurnCoordinator:
     ) -> list[dict[str, object]]:
         """Persist a completed turn (assistant row only for non-empty text)."""
         now = utc_now()
+        final_text = sanitize_text_encoding(final_text)
         assistant_json: dict[str, object] | None = None
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(turn.session_id))

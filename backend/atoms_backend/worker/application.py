@@ -1,7 +1,6 @@
 """Internal HTTP API for the generation worker service."""
 
 import asyncio
-import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -16,6 +15,7 @@ from atoms_backend.errors import (
     register_exception_handlers,
 )
 from atoms_backend.internal_auth import tokens_match
+from atoms_backend.services.activity_sanitize import encode_json_escape_safe
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
     WorkspaceService,
@@ -139,7 +139,7 @@ async def start_worker_turn(
 
     async def ndjson_body() -> AsyncIterator[bytes]:
         async for frame in stream:
-            line = json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
+            line = encode_json_escape_safe(frame) + "\n"
             yield line.encode("utf-8")
 
     return StreamingResponse(ndjson_body(), media_type="application/x-ndjson")

@@ -70,6 +70,46 @@ def _run_prompt(workspace: Path, prompt: str) -> None:
         time.sleep(0.8)
     elif "fake-group" in prompt:
         _run_group_script(workspace)
+    elif "fake-surrogate" in prompt:
+        high = chr(0xD800)
+        low = chr(0xDC00)
+        emit({"type": "delta", "text": f"fake{high}delta"})
+        emit({"type": "thinking_delta", "step": 1, "text": f"think{high}"})
+        emit(
+            {
+                "type": "tool_call",
+                "step": 1,
+                "call_id": f"call{high}",
+                "name": "read",
+                "arguments": json.dumps({"file_path": f"bad{low}path"}),
+            },
+        )
+        emit(
+            {
+                "type": "tool_result",
+                "step": 1,
+                "call_id": f"call{high}",
+                "name": "read",
+                "is_error": False,
+                "summary": f"sum{low}mary",
+            },
+        )
+        emit(
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": f"bad{high}progress",
+                "detail": None,
+                "plan": [],
+            },
+        )
+        emit(
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": f"final{high}text",
+            },
+        )
     elif "fake-progress" in prompt:
         emit({"type": "delta", "text": "fake-progress "})
         emit(

@@ -56,6 +56,40 @@ def test_normalize_progress_text_collapses_whitespace_and_trims() -> None:
     assert normalize_progress_text(" \t\n ") == ""
 
 
+def test_whitespace_normalization_matches_ecmascript_semantics() -> None:
+    """Server normalization matches JS whitespace/trim for FEFF and Unicode spaces."""
+    js_whitespace = (
+        "\t\n\x0b\x0c\r \u00a0\u1680"
+        "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+        "\u2028\u2029\u202f\u205f\u3000\ufeff"
+    )
+    for char in js_whitespace:
+        title = f"{char}Plan{char}the{char}page{char}"
+        assert normalize_progress_text(title) == "Plan the page"
+        payload, reason = normalize_and_validate_progress(
+            {"stage": "planning", "title": title},
+        )
+        assert reason is None
+        assert payload is not None
+        assert payload.title == "Plan the page"
+    assert normalize_progress_text("\ufeff" * 10) == ""
+    _payload, reason = normalize_and_validate_progress(
+        {"stage": "planning", "title": "\ufeff" * 10},
+    )
+    assert reason == "title_required"
+    # Characters Python split() treats as whitespace but JS whitespace/trim do
+    # not must stay intact so plugin and console frames parse identically.
+    for char in ("\u0085", "\u001c", "\u001d", "\u001e", "\u001f"):
+        text = f"A{char}B"
+        assert normalize_progress_text(text) == text
+        payload, reason = normalize_and_validate_progress(
+            {"stage": "planning", "title": text},
+        )
+        assert reason is None
+        assert payload is not None
+        assert payload.title == text
+
+
 def test_normalize_and_validate_valid_unknown_fields_and_nulls() -> None:
     """Valid raw input normalizes strings, nulls, and ignores extra fields."""
     payload, reason = normalize_and_validate_progress(
@@ -193,6 +227,22 @@ def test_unicode_code_point_boundaries() -> None:
         ({"stage": "analyzing", "title": 5}, "invalid_title"),
         ({"stage": "analyzing", "title": "   \n\t "}, "title_required"),
         ({"stage": "analyzing", "title": "x" * 81}, "title_too_long"),
+        ({"stage": "analyzing", "title": "bad\ud800title"}, "invalid_unicode"),
+        ({"stage": "analyzing", "title": "bad\udc00title"}, "invalid_unicode"),
+        (
+            {"stage": "analyzing", "title": "Title", "detail": "bad\ud800detail"},
+            "invalid_unicode",
+        ),
+        (
+            {
+                "stage": "analyzing",
+                "title": "Title",
+                "plan": [
+                    {"id": "a", "label": "bad\udc00label", "status": "pending"},
+                ],
+            },
+            "invalid_unicode",
+        ),
         ({"stage": "analyzing", "title": "Title", "detail": 5}, "invalid_detail"),
         ({"stage": "analyzing", "title": "Title", "detail": ["x"]}, "invalid_detail"),
         (
@@ -469,30 +519,93 @@ def test_sanitize_invalid_or_over_limit_raw_is_ignored_not_truncated(
     )
 
 
-def test_progress_sanitization_fuzz_properties(tmp_path: Path) -> None:
-    """Randomized valid inputs keep bounds and never leak secrets or paths."""
+def test_progress_sanitization_fuzz_properties(  # noqa: C901, PLR0915
+) -> None:
+    """Randomized inputs keep bounds and never leak fragments/secrets/paths."""
     rng = random.Random(4921)  # noqa: S311
-    workspace = tmp_path / "data" / "workspaces" / "session-1"
     secret = "S3CR3T"  # noqa: S105
+    workspace = "/private/tmp/atoms-progress-fuzz/workspaces/session-1"
+    data_dir = "/private/tmp/atoms-progress-fuzz"
+    server_path = "/opt/atoms-demo"
     sanitizer = ActivitySanitizer(
         secrets=(secret, WORKSPACE_SECRET),
         path_rules=build_path_rules(
             workspace_path=workspace,
             session_id="session-1",
-            data_dir=tmp_path / "data",
+            data_dir=data_dir,
         ),
     )
+    fragments = [
+        secret,
+        "S3C",
+        "R3T",
+        WORKSPACE_SECRET,
+        "deepseek",
+        "secret-value",
+        server_path,
+        f"{server_path}/.env",
+        workspace,
+        "/private/tmp",
+        data_dir,
+        "\ufeff",
+        "\u00a0",
+        "\u2003",
+        "\u3000",
+        "\u2028",
+        "A",
+        "B",
+        "a",
+        " ",
+        "\n",
+        "\t",
+        "😀",
+        "é",
+        "中",
+    ]
     alphabet = ["a", "B", " ", "\n", "\t", "😀", "é", "中"]
-    for _ in range(80):
-        title = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 80)))
+
+    def pick_text(max_len: int) -> str:
+        pieces: list[str] = []
+        while True:
+            token = rng.choice(fragments if rng.random() < 0.45 else alphabet)
+            candidate_len = len("".join(pieces)) + len(token) + 1
+            if pieces and candidate_len > max_len:
+                break
+            if not pieces and len(token) > max_len:
+                pieces.append(token[:max_len])
+                break
+            pieces.append(token)
+            if len(pieces) >= rng.randint(1, 6):
+                break
+        return " ".join(pieces)[:max_len]
+
+    def contains_known_secret(text: str) -> bool:
+        return secret in text or WORKSPACE_SECRET in text
+
+    def contains_known_path(text: str) -> bool:
+        return any(path in text for path in (server_path, workspace, data_dir))
+
+    valid_with_secret = 0
+    valid_with_path = 0
+    valid_with_redacted = 0
+    title: str
+    detail: str | None
+    label: str
+    for iteration in range(140):
+        if iteration % 7 == 0:
+            title = "A" * (80 - len(secret)) + secret
+            detail = "B" * (240 - len(secret)) + secret
+            label = "C" * (60 - len(secret)) + secret
+        elif iteration % 11 == 0:
+            title = f"Edit {workspace} {WORKSPACE_SECRET}"
+            detail = f"Read {server_path}/.env {secret}"
+            label = f"Remove {secret} from {workspace}"
+        else:
+            title = pick_text(80)
+            detail = None if rng.random() < 0.25 else pick_text(240)
+            label = pick_text(60) or "label"
         if not normalize_progress_text(title):
             title = "fallback"
-        detail = (
-            None
-            if rng.random() < 0.25
-            else "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 240)))
-        )
-        label = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 60)))
         if not normalize_progress_text(label):
             label = "label"
         raw = {
@@ -505,6 +618,9 @@ def test_progress_sanitization_fuzz_properties(tmp_path: Path) -> None:
                 {"id": "step", "label": label, "status": "pending"},
             ],
         }
+        raw_texts = (str(title), str(detail or ""), str(label))
+        raw_secret = any(contains_known_secret(text) for text in raw_texts)
+        raw_path = any(contains_known_path(text) for text in raw_texts)
         payload, reason = normalize_and_validate_progress(raw)
         if reason is not None:
             assert sanitize_progress_payload(raw, sanitizer) is None
@@ -522,10 +638,29 @@ def test_progress_sanitization_fuzz_properties(tmp_path: Path) -> None:
         assert isinstance(plan, list)
         assert 1 <= len(str(plan[0]["label"])) <= MAX_PROGRESS_LABEL_CHARS
         serialized = str(result)
-        # No known secret or workspace path can survive sanitization.
+        assert chr(0xD800) not in serialized
+        assert chr(0xDC00) not in serialized
         assert secret not in serialized
         assert WORKSPACE_SECRET not in serialized
-        assert str(workspace) not in serialized
+        assert server_path not in serialized
+        assert workspace not in serialized
+        assert data_dir not in serialized
+        if raw_secret:
+            valid_with_secret += 1
+            if "[redacted]" in serialized:
+                valid_with_redacted += 1
+        if raw_path:
+            valid_with_path += 1
+        if iteration % 7 == 0:
+            assert str(result["title"]).endswith(TRUNCATION_MARKER)
+            assert len(str(result["title"])) == MAX_PROGRESS_TITLE_CHARS
+            assert str(result["detail"]).endswith(TRUNCATION_MARKER)
+            assert len(str(result["detail"])) == MAX_PROGRESS_DETAIL_CHARS
+            assert str(plan[0]["label"]).endswith(TRUNCATION_MARKER)
+            assert len(str(plan[0]["label"])) == MAX_PROGRESS_LABEL_CHARS
+    assert valid_with_secret > 0
+    assert valid_with_path > 0
+    assert valid_with_redacted > 0
 
 
 def test_derived_progress_helpers() -> None:

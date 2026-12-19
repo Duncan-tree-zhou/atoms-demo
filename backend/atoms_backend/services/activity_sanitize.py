@@ -11,6 +11,7 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 MAX_ARGUMENTS_CHARS = 4000
 MAX_SUMMARY_CHARS = 1000
@@ -87,6 +88,85 @@ def clean_secrets(secrets: Iterable[str | None]) -> tuple[str, ...]:
     """Deduplicate non-empty secret values, longest first for literal redaction."""
     unique = {secret for secret in secrets if isinstance(secret, str) and secret != ""}
     return tuple(sorted(unique, key=len, reverse=True))
+
+
+def has_unpaired_surrogate(text: str) -> bool:
+    """Return whether text contains an unpaired UTF-16 surrogate code unit."""
+    index = 0
+    length = len(text)
+    while index < length:
+        code = ord(text[index])
+        if 0xD800 <= code <= 0xDBFF:
+            if index + 1 < length and 0xDC00 <= ord(text[index + 1]) <= 0xDFFF:
+                index += 2
+                continue
+            return True
+        if 0xDC00 <= code <= 0xDFFF:
+            return True
+        index += 1
+    return False
+
+
+def sanitize_text_encoding(text: str) -> str:
+    """Replace unpaired surrogates with U+FFFD, combining valid pairs."""
+    if not any(0xD800 <= ord(char) <= 0xDFFF for char in text):
+        return text
+    result: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        code = ord(text[index])
+        if 0xD800 <= code <= 0xDBFF:
+            if index + 1 < length:
+                low = ord(text[index + 1])
+                if 0xDC00 <= low <= 0xDFFF:
+                    result.append(
+                        chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)),
+                    )
+                    index += 2
+                    continue
+            result.append("\ufffd")
+        elif 0xDC00 <= code <= 0xDFFF:
+            result.append("\ufffd")
+        else:
+            result.append(text[index])
+        index += 1
+    return "".join(result)
+
+
+def sanitize_json_encoding(value: Any) -> Any:
+    """Return a JSON-compatible copy with unpaired surrogates neutralized."""
+    if isinstance(value, str):
+        return sanitize_text_encoding(value)
+    if isinstance(value, list):
+        return [sanitize_json_encoding(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (
+                sanitize_text_encoding(key) if isinstance(key, str) else key
+            ): sanitize_json_encoding(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def encode_json_utf8_safe(value: Any) -> str:
+    """Encode compact JSON keeping valid Unicode literal and neutralizing surrogates."""
+    return json.dumps(
+        sanitize_json_encoding(value),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def encode_json_escape_safe(value: Any) -> str:
+    """Encode compact JSON, escaping surrogates only when literal UTF-8 fails."""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        encoded.encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+    return encoded
 
 
 def _normalize_prefix(value: Path | str) -> str:

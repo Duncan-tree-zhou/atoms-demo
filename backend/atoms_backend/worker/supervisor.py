@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from atoms_backend.errors import ErrorCode
-from atoms_backend.services.activity_sanitize import valid_step
+from atoms_backend.services.activity_sanitize import (
+    encode_json_escape_safe,
+    has_unpaired_surrogate,
+    sanitize_text_encoding,
+    valid_step,
+)
 from atoms_backend.services.engine import ALLOWED_ENGINE_ERROR_CODES
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -88,7 +93,7 @@ def default_child_command() -> list[str]:
 
 def _sanitize_worker_message(message: str | None) -> str:
     """Shorten and redact internal tokens from a worker error summary."""
-    raw = message or ""
+    raw = sanitize_text_encoding(message or "")
     for secret in (settings.worker_token, settings.internal_token):
         if secret:
             raw = raw.replace(secret, "[redacted]")
@@ -302,9 +307,7 @@ class TurnSupervisor:
         stdin = active.process.stdin
         if stdin is None or stdin.is_closing():
             raise OSError("Child stdin is closed")
-        payload = (
-            json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
-        ).encode()
+        payload = (encode_json_escape_safe(message) + "\n").encode()
         async with active.stdin_lock:
             stdin.write(payload)
             await stdin.drain()
@@ -383,7 +386,7 @@ class TurnSupervisor:
             if frame_type == "delta":
                 text = data.get("text")
                 if isinstance(text, str) and text:
-                    yield {"type": "delta", "text": text}
+                    yield {"type": "delta", "text": sanitize_text_encoding(text)}
             elif frame_type in {
                 "thinking_delta",
                 "thinking_end",
@@ -414,7 +417,11 @@ class TurnSupervisor:
         if frame_type == "thinking_delta":
             text = data.get("text")
             if isinstance(text, str) and text:
-                frame = {"type": "thinking_delta", "step": step, "text": text}
+                frame = {
+                    "type": "thinking_delta",
+                    "step": step,
+                    "text": sanitize_text_encoding(text),
+                }
         elif frame_type == "thinking_end":
             frame = {"type": "thinking_end", "step": step}
         elif frame_type == "tool_call":
@@ -431,9 +438,9 @@ class TurnSupervisor:
                 frame = {
                     "type": "tool_call",
                     "step": step,
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": arguments,
+                    "call_id": sanitize_text_encoding(call_id),
+                    "name": sanitize_text_encoding(name),
+                    "arguments": sanitize_text_encoding(arguments),
                 }
         elif frame_type == "tool_result":
             call_id = data.get("call_id")
@@ -451,15 +458,17 @@ class TurnSupervisor:
                 frame = {
                     "type": "tool_result",
                     "step": step,
-                    "call_id": call_id,
-                    "name": name,
+                    "call_id": sanitize_text_encoding(call_id),
+                    "name": sanitize_text_encoding(name),
                     "is_error": is_error,
-                    "summary": summary,
+                    "summary": sanitize_text_encoding(summary),
                 }
         return frame
 
     @staticmethod
-    def _normalize_progress(data: dict[str, Any]) -> dict[str, Any] | None:
+    def _normalize_progress(  # noqa: PLR0911
+        data: dict[str, Any],
+    ) -> dict[str, Any] | None:
         """Validate and relay one child progress line, skipping malformed lines."""
         stage = data.get("stage")
         title = data.get("title")
@@ -469,6 +478,12 @@ class TurnSupervisor:
             not isinstance(stage, str)
             or not isinstance(title, str)
             or (detail is not None and not isinstance(detail, str))
+        ):
+            return None
+        if (
+            has_unpaired_surrogate(stage)
+            or has_unpaired_surrogate(title)
+            or (isinstance(detail, str) and has_unpaired_surrogate(detail))
         ):
             return None
         plan: list[dict[str, str]] = []
@@ -485,6 +500,12 @@ class TurnSupervisor:
                     not isinstance(item_id, str)
                     or not isinstance(label, str)
                     or not isinstance(status, str)
+                ):
+                    return None
+                if (
+                    has_unpaired_surrogate(item_id)
+                    or has_unpaired_surrogate(label)
+                    or has_unpaired_surrogate(status)
                 ):
                     return None
                 plan.append({"id": item_id, "label": label, "status": status})
@@ -522,7 +543,11 @@ class TurnSupervisor:
             return {
                 "type": "result",
                 "outcome": "completed",
-                "final_text": final_text if isinstance(final_text, str) else "",
+                "final_text": (
+                    sanitize_text_encoding(final_text)
+                    if isinstance(final_text, str)
+                    else ""
+                ),
             }
         if outcome == "cancelled":
             return {"type": "result", "outcome": "cancelled"}

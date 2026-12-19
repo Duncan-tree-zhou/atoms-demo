@@ -837,7 +837,9 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
       to plain literal replacement (plain-spelled literal secrets are still
       redacted, but escaped spellings in invalid JSON are not decoded), and
       changed JSON keys/values are re-encoded with `ensure_ascii=False` (lone
-      surrogate escapes remain an exotic malformed-Unicode residual); benign
+      surrogate escapes may remain in the in-memory string until protocol
+      boundaries neutralize/escape them as described under progress reporting);
+      benign
       names matching `*_KEY`/`*_key`/camelCase `*Key` (for example
       `public-key`, `sort_key`, `publicKey`) are also redacted by the
       pre-existing credential-name pattern (configured literal secret values are
@@ -935,7 +937,10 @@ progress and never fails a turn.
   Guidance and the plugin are worker-shipped and not session-modifiable; no
   skill is required.
 - **Phase 1 (tool-side)**: raw strings are trimmed and whitespace runs
-  (including newlines/tabs) collapsed; lengths count Unicode code points; all
+  (including newlines/tabs) collapsed using ECMAScript whitespace semantics
+  matching the plugin and console frontend (including U+FEFF; U+0085/U+001C–1F
+  stay intact); lengths count Unicode code points; unpaired UTF-16 surrogates
+  are rejected (`invalid_unicode`); all
   types/enums/limits are validated (`stage`, title 1–80, optional detail
   null/≤240 with empty→null, optional plan null→[]/max 6 unique ids matching
   `^[a-z0-9][a-z0-9_-]{0,23}$`, labels 1–60, statuses
@@ -952,8 +957,9 @@ progress and never fails a turn.
   no progress data is persisted in messages).
 - **Phase 2 (server-side authoritative sanitization)**: the coordinator
   defensively re-validates raw internal progress events (shape/types/limits;
-  malformed or over-limit raw internal events are ignored safely without
-  broadcast or turn failure), normalizes whitespace, redacts all configured
+  malformed, over-limit, or lone-surrogate raw internal events are ignored
+  safely without broadcast or turn failure), normalizes ECMAScript whitespace,
+  redacts all configured
   known secrets (`clean_secrets`/`redact_text` in
   `services/activity_sanitize.py`, including DeepSeek, worker, internal, DB,
   Redis, and credential patterns), replaces/strips known server absolute path
@@ -961,7 +967,12 @@ progress and never fails a turn.
   root), and **then** bounds title ≤80, detail ≤240, and plan labels ≤60 code
   points using `…[truncated]` with the marker counting inside the bound
   (redaction/path replacement happen before truncation). Server processing
-  never changes the tool result or fails the turn.
+  never changes the tool result or fails the turn. Protocol boundaries are
+  encoding-safe: child/worker NDJSON and WebSocket JSON encoding neutralizes
+  or escapes unpaired surrogates and guards child notification callbacks so
+  arbitrary model/activity/progress text cannot raise `UnicodeEncodeError` or
+  fail a turn/frame enqueue (normal valid Unicode remains literal where
+  expected).
 - **Coordinator progress state and derivation**: a per-turn in-memory snapshot
   `{stage,title,detail,plan,status,source,seq,updated_at}` lives in
   `ActiveTurn` (no DB migration/persistence). Seq starts at 1 and increases

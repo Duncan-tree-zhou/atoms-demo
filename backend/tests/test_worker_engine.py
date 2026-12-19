@@ -158,6 +158,29 @@ def _script_lines(prompt: str) -> list[dict[str, object]]:
             {"type": "result", "outcome": "completed", "final_text": "x"},
         ],
         "progress-malformed": [
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "bad" + chr(0xD800) + "title",
+            },
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "Title",
+                "detail": "bad" + chr(0xDC00) + "detail",
+            },
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "Title",
+                "plan": [
+                    {
+                        "id": "a",
+                        "label": "bad" + chr(0xD800) + "label",
+                        "status": "pending",
+                    },
+                ],
+            },
             {"type": "progress", "stage": 1, "title": "bad"},
             {"type": "progress", "stage": "planning"},
             {"type": "progress", "stage": "planning", "title": "T", "detail": 5},

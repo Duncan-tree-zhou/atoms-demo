@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
+    has_unpaired_surrogate,
     truncate_with_marker,
 )
 
@@ -32,6 +33,15 @@ MAX_PROGRESS_LABEL_CHARS = 60
 MAX_PROGRESS_PLAN_ITEMS = 6
 PLAN_ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 CONTROL_TOOL_NAME = "report_progress"
+
+# ECMAScript WhiteSpace + LineTerminator characters matched by JS ``/\s/``
+# (used by the worker plugin and console frontend) so normalization agrees.
+JS_WHITESPACE_CHARS = (
+    "\t\n\x0b\x0c\r \u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_JS_WHITESPACE_RE = re.compile("[" + re.escape(JS_WHITESPACE_CHARS) + "]+")
 
 QUEUED_PROGRESS_TITLE = "Waiting to start"
 QUEUED_PROGRESS_DETAIL = "Your request is queued and will start shortly."
@@ -93,8 +103,8 @@ class ProgressPayload:
 
 
 def normalize_progress_text(value: str) -> str:
-    """Trim and collapse internal whitespace runs to single plain spaces."""
-    return " ".join(value.split())
+    """Trim and collapse ECMAScript whitespace runs to single plain spaces."""
+    return _JS_WHITESPACE_RE.sub(" ", value).strip(JS_WHITESPACE_CHARS)
 
 
 class _ProgressValidationError(Exception):
@@ -109,6 +119,8 @@ def _validate_title(raw: object) -> str:
     """Normalize and validate a progress title, raising on failure."""
     if not isinstance(raw, str):
         raise _ProgressValidationError("invalid_title")
+    if has_unpaired_surrogate(raw):
+        raise _ProgressValidationError("invalid_unicode")
     normalized = normalize_progress_text(raw)
     if not normalized:
         raise _ProgressValidationError("title_required")
@@ -123,6 +135,8 @@ def _validate_detail(raw: object) -> str | None:
         return None
     if not isinstance(raw, str):
         raise _ProgressValidationError("invalid_detail")
+    if has_unpaired_surrogate(raw):
+        raise _ProgressValidationError("invalid_unicode")
     normalized = normalize_progress_text(raw)
     if not normalized:
         return None
@@ -147,6 +161,8 @@ def _validate_plan_item(
     raw_label = raw.get("label")
     if not isinstance(raw_label, str):
         raise _ProgressValidationError("invalid_plan_label")
+    if has_unpaired_surrogate(raw_label):
+        raise _ProgressValidationError("invalid_unicode")
     label = normalize_progress_text(raw_label)
     if not label:
         raise _ProgressValidationError("plan_label_required")
