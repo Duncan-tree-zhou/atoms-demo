@@ -658,3 +658,76 @@ async def test_worker_http_api_auth_streaming_and_errors(  # noqa: PLR0915
         rest = [frame async for frame in iterator]
         assert rest[-1]["outcome"] == "cancelled"
         assert supervisor.active_count() == 0
+
+
+async def test_supervisor_relays_progress_and_skips_malformed(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Progress lines relay raw accepted fields; malformed progress lines skip."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-progress",
+        )
+    ]
+    assert frames == [
+        {"type": "delta", "text": "fake-progress "},
+        {
+            "type": "progress",
+            "stage": "planning",
+            "title": "Planning the page",
+            "detail": None,
+            "plan": [
+                {
+                    "id": "analyze",
+                    "label": "Understand request",
+                    "status": "done",
+                },
+            ],
+        },
+        {"type": "delta", "text": "done"},
+        {
+            "type": "result",
+            "outcome": "completed",
+            "final_text": "Fake final: fake-progress",
+        },
+    ]
+    meta = _read_meta(service.workspace_path(session_id))
+    patch_path = meta["start"].get("progress_patch_path")
+    assert isinstance(patch_path, str) and patch_path
+    assert not Path(patch_path).exists()
+
+
+async def test_supervisor_turn_succeeds_when_progress_plugin_unavailable(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A rejected progress plugin omits the patch and still runs the turn."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    monkeypatch.setattr(
+        supervisor_module,
+        "create_progress_patch",
+        lambda **_kwargs: (None, "hash_mismatch"),
+    )
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "hello worker",
+        )
+    ]
+    assert frames[-1]["outcome"] == "completed"
+    meta = _read_meta(service.workspace_path(session_id))
+    assert "progress_patch_path" not in meta["start"]

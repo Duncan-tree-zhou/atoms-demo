@@ -12,6 +12,7 @@ from atoms_backend.services.engine import (
     EngineDelta,
     EngineError,
     EngineEvent,
+    EngineProgress,
     EngineThinkingDelta,
     EngineThinkingEnd,
     EngineToolCall,
@@ -113,7 +114,7 @@ class FakeEngine:
                 cancel_event.set()
             return self._started.setdefault(request.prompt, threading.Event())
 
-    def _select_script(
+    def _select_script(  # noqa: PLR0911
         self,
         request: TurnRequest,
         release_event: asyncio.Event,
@@ -137,6 +138,12 @@ class FakeEngine:
             "activity-redaction-multiline": (self._script_activity_redaction_multiline),
             "activity-redaction-round5": self._script_activity_redaction_round5,
             "activity-multistep": self._script_activity_multistep,
+            "progress-mixed": self._script_progress_mixed,
+            "progress-text-write": self._script_progress_text_write,
+            "progress-model": self._script_progress_model,
+            "progress-invalid": self._script_progress_invalid,
+            "progress-repeat": self._script_progress_repeat,
+            "progress-control-tool": self._script_progress_control_tool,
         }
         if prompt in exact:
             return exact[prompt]()
@@ -144,6 +151,16 @@ class FakeEngine:
             return self._script_error(prompt)
         if prompt == "gate-activity":
             return self._script_gate_activity(release_event, cancel_event)
+        if prompt == "progress-gate":
+            return self._script_progress_gate(
+                request,
+                release_event,
+                cancel_event,
+            )
+        if prompt == "progress-model-sensitive":
+            return self._script_progress_model_sensitive(request)
+        if prompt == "progress-model-expansion":
+            return self._script_progress_model_expansion()
         if prompt.startswith("gate-"):
             return self._script_gate(prompt, release_event, cancel_event)
         return self._script_default(prompt)
@@ -420,6 +437,193 @@ class FakeEngine:
             yield EngineThinkingEnd(2)
             yield EngineDelta("done")
             yield EngineCompleted("Released: gate-activity")
+
+    async def _script_progress_mixed(self) -> AsyncIterator[EngineEvent]:
+        """Emit tool stages then final text for derived progress coverage."""
+        yield EngineDelta("Checking the workspace")
+        yield EngineToolCall(1, "toolu_read", "read", '{"file_path":"requirements.md"}')
+        yield EngineToolResult(1, "toolu_read", "read", False, "requirements")
+        yield EngineToolCall(
+            2, "toolu_write", "write", '{"file_path":"app/src/App.tsx"}'
+        )
+        yield EngineToolResult(2, "toolu_write", "write", False, "written")
+        yield EngineToolCall(3, "toolu_bash", "bash", '{"command":"pnpm build"}')
+        yield EngineToolResult(3, "toolu_bash", "bash", False, "built")
+        yield EngineDelta("All done")
+        yield EngineCompleted("Mixed final")
+
+    async def _script_progress_text_write(self) -> AsyncIterator[EngineEvent]:
+        """Emit intermediate text before a write tool call in the same step."""
+        yield EngineDelta("Let me write the page")
+        yield EngineToolCall(1, "toolu_w", "write", '{"file_path":"app/src/App.tsx"}')
+        yield EngineToolResult(1, "toolu_w", "write", False, "written")
+        yield EngineCompleted("Write final")
+
+    async def _script_progress_model(self) -> AsyncIterator[EngineEvent]:
+        """Emit valid and invalid model progress around derived-eligible tools."""
+        yield EngineToolCall(1, "toolu_read", "read", '{"file_path":"requirements.md"}')
+        yield EngineToolResult(1, "toolu_read", "read", False, "requirements")
+        yield EngineProgress(
+            stage="planning",
+            title="Planning the page",
+            detail="  Drafting   the layout  ",
+            plan=[
+                {"id": "analyze", "label": "Understand request", "status": "done"},
+                {"id": "build", "label": "Generate pages", "status": "in_progress"},
+            ],
+        )
+        yield EngineProgress(stage="not_a_stage", title="Bad stage")
+        yield EngineProgress(stage="building", title="x" * 81)
+        yield EngineProgress(
+            stage="building",
+            title="Two active steps",
+            plan=[
+                {"id": "a", "label": "One", "status": "in_progress"},
+                {"id": "b", "label": "Two", "status": "in_progress"},
+            ],
+        )
+        yield EngineToolCall(
+            2, "toolu_write", "write", '{"file_path":"app/src/App.tsx"}'
+        )
+        yield EngineToolResult(2, "toolu_write", "write", False, "written")
+        yield EngineProgress(
+            stage="building",
+            title="Building the pages",
+            detail=None,
+            plan=[],
+        )
+        yield EngineCompleted("Model final")
+
+    async def _script_progress_invalid(self) -> AsyncIterator[EngineEvent]:
+        """Emit only invalid model progress; derived progress must still apply."""
+        yield EngineProgress(stage="bad", title="Bad")
+        yield EngineProgress(stage="planning", title="")
+        yield EngineProgress(
+            stage="planning",
+            title="Duplicate ids",
+            plan=[
+                {"id": "a", "label": "One", "status": "done"},
+                {"id": "a", "label": "Two", "status": "pending"},
+            ],
+        )
+        yield EngineCompleted("Invalid final")
+
+    async def _script_progress_repeat(self) -> AsyncIterator[EngineEvent]:
+        """Repeat same-stage tool calls; derived progress must not spam."""
+        yield EngineToolCall(1, "r1", "read", '{"file_path":"a"}')
+        yield EngineToolResult(1, "r1", "read", False, "a")
+        yield EngineToolCall(1, "r2", "glob", '{"pattern":"*"}')
+        yield EngineToolResult(1, "r2", "glob", False, "files")
+        yield EngineToolCall(2, "w1", "write", '{"file_path":"a"}')
+        yield EngineToolResult(2, "w1", "write", False, "written")
+        yield EngineToolCall(2, "w2", "edit", '{"file_path":"a"}')
+        yield EngineToolResult(2, "w2", "edit", False, "edited")
+        yield EngineToolCall(3, "c1", "bash", '{"command":"pnpm build"}')
+        yield EngineToolResult(3, "c1", "bash", False, "built")
+        yield EngineToolCall(3, "c2", "bash", '{"command":"pnpm test"}')
+        yield EngineToolResult(3, "c2", "bash", False, "tested")
+        yield EngineCompleted("Repeat final")
+
+    async def _script_progress_model_sensitive(
+        self,
+        request: TurnRequest,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit model progress carrying known secrets and server paths."""
+        workspace = settings.data_dir / "workspaces" / request.session_id
+        yield EngineProgress(
+            stage="building",
+            title=("Editing /opt/atoms-demo/data/workspaces/" + request.session_id),
+            detail=(f"Workspace {workspace} token {ACTIVITY_BACKEND_SECRETS[0]}"),
+            plan=[
+                {
+                    "id": "clean",
+                    "label": f"Remove {ACTIVITY_BACKEND_SECRETS[1]}",
+                    "status": "in_progress",
+                },
+            ],
+        )
+        yield EngineCompleted("Sensitive final")
+
+    async def _script_progress_model_expansion(self) -> AsyncIterator[EngineEvent]:
+        """Emit near-limit model progress whose redaction expands past bounds."""
+        secret = settings.deepseek_api_key or "S3CR3T"
+        yield EngineProgress(
+            stage="building",
+            title="A" * (80 - len(secret)) + secret,
+            detail="B" * (240 - len(secret)) + secret,
+            plan=[
+                {
+                    "id": "expand",
+                    "label": "C" * (60 - len(secret)) + secret,
+                    "status": "in_progress",
+                },
+            ],
+        )
+        yield EngineCompleted("Expansion final")
+
+    async def _script_progress_control_tool(self) -> AsyncIterator[EngineEvent]:
+        """Emit a model progress update plus a control-tool call/result pair."""
+        yield EngineProgress(
+            stage="planning",
+            title="Planning the page",
+            detail=None,
+            plan=[],
+        )
+        yield EngineToolCall(
+            1,
+            "call_progress",
+            "report_progress",
+            '{"stage":"planning","title":"Planning the page"}',
+        )
+        yield EngineToolResult(
+            1,
+            "call_progress",
+            "report_progress",
+            False,
+            '{"ok":true}',
+        )
+        yield EngineCompleted("Control final")
+
+    async def _script_progress_gate(
+        self,
+        request: TurnRequest,
+        release_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit one accepted model progress update then wait for release."""
+        yield EngineProgress(
+            stage="planning",
+            title="Planning the page",
+            detail="Reviewing the starter",
+            plan=[
+                {"id": "analyze", "label": "Understand request", "status": "done"},
+                {"id": "build", "label": "Generate pages", "status": "in_progress"},
+            ],
+        )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+            return
+        release_task = asyncio.create_task(release_event.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            await asyncio.wait(
+                {release_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (release_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                release_task,
+                cancel_task,
+                return_exceptions=True,
+            )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+        else:
+            yield EngineDelta("done")
+            yield EngineCompleted("Released: progress-gate")
 
     async def _script_default(self, prompt: str) -> AsyncIterator[EngineEvent]:
         """Echo the prompt in a completed outcome."""

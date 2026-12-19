@@ -14,6 +14,7 @@ from atoms_backend.services.engine import (
     EngineDelta,
     EngineError,
     EngineEvent,
+    EngineProgress,
     EngineThinkingDelta,
     EngineThinkingEnd,
     EngineToolCall,
@@ -136,6 +137,46 @@ def _script_lines(prompt: str) -> list[dict[str, object]]:
         "activity-then-weird": [
             {"type": "thinking_delta", "step": 1, "text": "plan"},
             {"type": "weird"},
+        ],
+        "progress": [
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "Planning the page",
+                "detail": "Reviewing starter",
+                "plan": [
+                    {
+                        "id": "a",
+                        "label": "Understand request",
+                        "status": "in_progress",
+                        "extra": "ignored",
+                    },
+                ],
+                "ignored": True,
+            },
+            {"type": "delta", "text": "x"},
+            {"type": "result", "outcome": "completed", "final_text": "x"},
+        ],
+        "progress-malformed": [
+            {"type": "progress", "stage": 1, "title": "bad"},
+            {"type": "progress", "stage": "planning"},
+            {"type": "progress", "stage": "planning", "title": "T", "detail": 5},
+            {"type": "progress", "stage": "planning", "title": "T", "plan": "x"},
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "T",
+                "plan": [{"id": "a", "label": "b"}],
+            },
+            {"type": "progress", "stage": "planning", "title": "T", "plan": [1]},
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "T",
+                "detail": None,
+                "plan": [],
+            },
+            {"type": "result", "outcome": "completed", "final_text": "ok"},
         ],
     }
     return scripts.get(prompt, [{"type": "weird"}])
@@ -369,3 +410,46 @@ async def test_worker_engine_parses_activity_and_skips_malformed_lines() -> None
         assert len(weird) == 2
         assert isinstance(weird[1], EngineError)
         assert weird[1].code == "internal_error"
+
+
+async def test_worker_engine_parses_progress_and_skips_malformed_lines() -> None:
+    """Progress lines become EngineProgress; malformed progress lines are skipped."""
+    app, _calls = _make_fake_worker()
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        engine = WorkerTurnEngine(
+            base_url="http://worker.test",
+            token=INTERNAL_TOKEN,
+            http_client=client,
+        )
+        progress = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t1", prompt="progress"),
+        )
+        assert progress == [
+            EngineProgress(
+                stage="planning",
+                title="Planning the page",
+                detail="Reviewing starter",
+                plan=[
+                    {
+                        "id": "a",
+                        "label": "Understand request",
+                        "status": "in_progress",
+                    },
+                ],
+            ),
+            EngineDelta("x"),
+            EngineCompleted("x"),
+        ]
+
+        malformed = await _collect(
+            engine,
+            TurnRequest(session_id="s1", turn_id="t2", prompt="progress-malformed"),
+        )
+        assert malformed == [
+            EngineProgress(stage="planning", title="T", detail=None, plan=[]),
+            EngineCompleted("ok"),
+        ]

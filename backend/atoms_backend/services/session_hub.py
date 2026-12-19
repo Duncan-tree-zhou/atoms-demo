@@ -26,6 +26,37 @@ class _FlushBarrier:
 
 
 @dataclass(slots=True)
+class _LockedSession:
+    """Per-session operations performed while holding the hub ordering lock."""
+
+    hub: "SessionHub"
+    session_id: str
+
+    async def broadcast(self, frame: dict[str, Any]) -> None:
+        """Enqueue one frame to every current connection without relocking."""
+        await self.hub._broadcast_locked(  # noqa: SLF001
+            self.session_id,
+            encode_frame(frame),
+        )
+
+    async def publish_progress(self, frame: dict[str, Any]) -> None:
+        """Store the running snapshot and broadcast its frame atomically."""
+        self.hub._progress_snapshots[self.session_id] = frame  # noqa: SLF001
+        await self.broadcast(frame)
+
+    async def finalize_progress(self, frame: dict[str, Any]) -> None:
+        """Broadcast a terminal progress frame and remove the snapshot atomically."""
+        try:
+            await self.broadcast(frame)
+        finally:
+            self.hub._progress_snapshots.pop(self.session_id, None)  # noqa: SLF001
+
+    def clear_progress(self) -> None:
+        """Remove the active progress snapshot for this session."""
+        self.hub._progress_snapshots.pop(self.session_id, None)  # noqa: SLF001
+
+
+@dataclass(slots=True)
 class HubConnection:
     """A registered WebSocket connection with its own outgoing queue/task."""
 
@@ -72,6 +103,9 @@ class SessionHub:
         self._connecting = 0
         self._connect_idle = asyncio.Event()
         self._connect_idle.set()
+        self._progress_snapshots: dict[str, dict[str, Any]] = {}
+        self._lock_owners: dict[str, asyncio.Task[Any]] = {}
+        self._lock_depths: dict[str, int] = {}
         self._shutting_down = False
 
     @contextlib.asynccontextmanager
@@ -107,7 +141,54 @@ class SessionHub:
         if lock is not None and not lock.locked():
             self._session_locks.pop(session_id, None)
 
-    async def connect(
+    @contextlib.asynccontextmanager
+    async def locked(self, session_id: str) -> AsyncIterator[_LockedSession]:
+        """Hold the session ordering lock and yield atomic snapshot helpers.
+
+        Calls are reentrant for the same task so coordinator code can compose
+        a session-scoped state transition with nested broadcast helpers while
+        still serializing against ``connect`` and ordinary broadcasts.
+        """
+        task = asyncio.current_task()
+        if task is not None and self._lock_owners.get(session_id) is task:
+            depth = self._lock_depths.get(session_id, 1)
+            self._lock_depths[session_id] = depth + 1
+            try:
+                yield _LockedSession(self, session_id)
+            finally:
+                remaining = self._lock_depths.get(session_id, depth + 1) - 1
+                if remaining <= 0:
+                    self._lock_depths.pop(session_id, None)
+                else:
+                    self._lock_depths[session_id] = remaining
+            return
+        try:
+            async with self._session_lock_guard(session_id):
+                if task is not None:
+                    self._lock_owners[session_id] = task
+                    self._lock_depths[session_id] = 1
+                try:
+                    yield _LockedSession(self, session_id)
+                finally:
+                    self._lock_owners.pop(session_id, None)
+                    self._lock_depths.pop(session_id, None)
+        finally:
+            self._evict_session_lock_if_idle(session_id)
+
+    async def _broadcast_locked(self, session_id: str, text: str) -> None:
+        """Enqueue already-encoded text once per connection under the lock."""
+        dead: list[HubConnection] = []
+        async with self._registry_lock:
+            connections = list(self._connections.get(session_id, []))
+        for connection in connections:
+            if connection.finalizing:
+                continue
+            if not self._enqueue(connection, text):
+                dead.append(connection)
+        for connection in dead:
+            await self._remove_connection(connection)
+
+    async def connect(  # noqa: PLR0912
         self,
         session_id: str,
         websocket: WebSocket,
@@ -142,6 +223,7 @@ class SessionHub:
                     ready = ready_frame
                 else:
                     raise ValueError("connect requires ready_frame or ready_provider")
+                snapshot = self._snapshot_for_ready(session_id, ready)
                 connection = HubConnection(
                     session_id=session_id,
                     websocket=websocket,
@@ -153,6 +235,8 @@ class SessionHub:
                     self._connections.setdefault(session_id, []).append(connection)
                     self._by_websocket[websocket] = connection
                     connection.queue.put_nowait(encode_frame(ready))
+                    if snapshot is not None:
+                        connection.queue.put_nowait(encode_frame(snapshot))
                     connection.sender_task = asyncio.create_task(
                         self._sender_loop(connection),
                         name=f"ws-sender-{session_id}",
@@ -170,6 +254,34 @@ class SessionHub:
                 self._connecting = max(0, self._connecting - 1)
                 if self._connecting == 0:
                     self._connect_idle.set()
+
+    async def clear_all_progress_snapshots(self) -> None:
+        """Drop every active progress snapshot during shutdown/reconciliation."""
+        for session_id in list(self._progress_snapshots):
+            async with self._session_lock_guard(session_id):
+                self._progress_snapshots.pop(session_id, None)
+            self._evict_session_lock_if_idle(session_id)
+
+    def _snapshot_for_ready(
+        self,
+        session_id: str,
+        ready: object,
+    ) -> dict[str, Any] | None:
+        """Return the active progress snapshot only for an active ready status."""
+        if not isinstance(ready, dict) or ready.get("type") != "ready":
+            return None
+        session = ready.get("session")
+        if not isinstance(session, dict):
+            return None
+        if session.get("status") not in {"queued", "generating"}:
+            return None
+        snapshot = self._progress_snapshots.get(session_id)
+        if not isinstance(snapshot, dict):
+            return None
+        progress = snapshot.get("progress")
+        if not isinstance(progress, dict) or progress.get("status") != "running":
+            return None
+        return snapshot
 
     async def disconnect(self, session_id: str, websocket: WebSocket) -> None:
         """Remove a disconnected connection, stop its sender, and close it."""
@@ -221,17 +333,8 @@ class SessionHub:
     async def broadcast(self, session_id: str, frame: dict[str, Any]) -> None:
         """Send a frame exactly once to every client connected to a session."""
         text = encode_frame(frame)
-        dead: list[HubConnection] = []
         async with self._session_lock_guard(session_id):
-            async with self._registry_lock:
-                connections = list(self._connections.get(session_id, []))
-            for connection in connections:
-                if connection.finalizing:
-                    continue
-                if not self._enqueue(connection, text):
-                    dead.append(connection)
-        for connection in dead:
-            await self._remove_connection(connection)
+            await self._broadcast_locked(session_id, text)
         self._evict_session_lock_if_idle(session_id)
 
     async def broadcast_and_close_session(
@@ -272,6 +375,7 @@ class SessionHub:
                 connection.finalizing = True
                 marked.append(connection)
                 waiters.append(future)
+            self._progress_snapshots.pop(session_id, None)
         try:
             for connection in dead:
                 await self._remove_connection(connection)
@@ -399,6 +503,9 @@ class SessionHub:
         async with self._registry_lock:
             self._connections.clear()
             self._by_websocket.clear()
+            self._progress_snapshots.clear()
+            self._lock_owners.clear()
+            self._lock_depths.clear()
             for session_id, lock in list(self._session_locks.items()):
                 if (
                     self._session_lock_users.get(session_id, 0) == 0

@@ -70,6 +70,44 @@ def _run_prompt(workspace: Path, prompt: str) -> None:
         time.sleep(0.8)
     elif "fake-group" in prompt:
         _run_group_script(workspace)
+    elif "fake-progress" in prompt:
+        emit({"type": "delta", "text": "fake-progress "})
+        emit(
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "Planning the page",
+                "detail": None,
+                "plan": [
+                    {
+                        "id": "analyze",
+                        "label": "Understand request",
+                        "status": "done",
+                    },
+                ],
+                "ignored": "extra",
+            },
+        )
+        emit({"type": "progress", "stage": 1, "title": "bad-stage"})
+        emit(
+            {"type": "progress", "stage": "planning", "title": "bad-plan", "plan": "x"}
+        )
+        emit(
+            {
+                "type": "progress",
+                "stage": "planning",
+                "title": "ok",
+                "plan": [{"id": "a"}],
+            },
+        )
+        emit({"type": "delta", "text": "done"})
+        emit(
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": "Fake final: fake-progress",
+            },
+        )
     elif "fake-activity" in prompt:
         emit({"type": "delta", "text": "fake-activity "})
         emit({"type": "thinking_delta", "step": 1, "text": "plan-1"})

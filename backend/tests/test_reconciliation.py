@@ -222,15 +222,20 @@ def test_queued_start_db_failure_fails_session_instead_of_sticking(
         fake.release("gate-f1")
         failed_frames = recv_status(sockets[3], "failed")
         assert [frame["type"] for frame in failed_frames] == [
+            "progress",
+            "progress",
             "turn_finished",
             "session",
             "status",
         ]
-        finished = failed_frames[0]
+        assert failed_frames[0]["progress"]["status"] == "running"
+        assert failed_frames[1]["progress"]["status"] == "error"
+        assert failed_frames[1]["seq"] == 2
+        finished = failed_frames[2]
         assert finished["finish_reason"] == "error"
         assert finished["error"]["message"] == ("The queued turn could not be started.")
-        assert failed_frames[1]["session"]["status"] == "failed"
-        assert failed_frames[1]["session"]["last_error"] == (
+        assert failed_frames[3]["session"]["status"] == "failed"
+        assert failed_frames[3]["session"]["last_error"] == (
             "The queued turn could not be started."
         )
         stored = get_session(client, target_session_id)
@@ -314,16 +319,21 @@ def test_queued_cancel_db_failure_falls_back_to_failed_status(
         sockets[3].send_json({"type": "cancel"})
         frames = recv_status(sockets[3], "failed")
         assert [frame["type"] for frame in frames] == [
+            "progress",
+            "progress",
             "turn_finished",
             "session",
             "status",
         ]
-        assert frames[0]["finish_reason"] == "cancelled"
-        assert frames[1]["session"]["status"] == "failed"
-        assert frames[1]["session"]["last_error"] == (
+        assert frames[0]["progress"]["status"] == "running"
+        assert frames[1]["progress"]["status"] == "cancelled"
+        assert frames[1]["seq"] == 2
+        assert frames[2]["finish_reason"] == "cancelled"
+        assert frames[3]["session"]["status"] == "failed"
+        assert frames[3]["session"]["last_error"] == (
             "The cancelled turn status could not be saved."
         )
-        assert frames[2]["status"] == "failed"
+        assert frames[4]["status"] == "failed"
         stored = get_session(client, target_session_id)
         assert stored["status"] == "failed"
         assert stored["last_error"] == ("The cancelled turn status could not be saved.")

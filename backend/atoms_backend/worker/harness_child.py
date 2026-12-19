@@ -19,9 +19,14 @@ from atoms_backend.services.activity_sanitize import (
     is_non_text_stream_entry,
     valid_step,
 )
+from atoms_backend.services.progress import CONTROL_TOOL_NAME
 from atoms_backend.worker.isolation import (
     build_harness_env,
     build_harness_prompt,
+)
+from atoms_backend.worker.progress_plugin import (
+    cleanup_progress_patch,
+    resolve_progress_patch,
 )
 
 _EMIT_LOCK = threading.Lock()
@@ -148,6 +153,7 @@ class HarnessActivityMapper:
             ),
         )
         self._tool_names: dict[str, str] = {}
+        self._session_id = session_id
 
     def lines_for(
         self,
@@ -160,13 +166,17 @@ class HarnessActivityMapper:
         except Exception:
             return []
 
-    def _lines_for(
+    def _lines_for(  # noqa: PLR0911
         self,
         method: str,
         payload: dict[str, Any],
     ) -> list[dict[str, object]]:
         """Map recognized notifications; unknown or malformed shapes yield []."""
-        if method != "session.event" or not isinstance(payload, dict):
+        if not isinstance(payload, dict):
+            return []
+        if method == "atoms.progress":
+            return self._progress_lines(payload)
+        if method != "session.event":
             return []
         event = payload.get("event")
         if not isinstance(event, dict):
@@ -188,6 +198,49 @@ class HarnessActivityMapper:
             if handler is not None:
                 return handler(data)
         return []
+
+    def _progress_lines(self, payload: dict[str, Any]) -> list[dict[str, object]]:
+        """Map a root-session progress notification to one internal line."""
+        if payload.get("sessionId") != self._session_id:
+            return []
+        stage = payload.get("stage")
+        title = payload.get("title")
+        detail = payload.get("detail")
+        raw_plan = payload.get("plan")
+        if (
+            not isinstance(stage, str)
+            or not isinstance(title, str)
+            or (detail is not None and not isinstance(detail, str))
+        ):
+            return []
+        plan: list[dict[str, str]] = []
+        if raw_plan is not None:
+            if not isinstance(raw_plan, list):
+                return []
+            for entry in raw_plan:
+                if not isinstance(entry, dict):
+                    return []
+                item_id = entry.get("id")
+                label = entry.get("label")
+                status = entry.get("status")
+                if (
+                    not isinstance(item_id, str)
+                    or not isinstance(label, str)
+                    or not isinstance(status, str)
+                ):
+                    return []
+                plan.append(
+                    {"id": item_id, "label": label, "status": status},
+                )
+        return [
+            {
+                "type": "progress",
+                "stage": stage,
+                "title": title,
+                "detail": detail,
+                "plan": plan,
+            },
+        ]
 
     def _assistant_message_lines(
         self,
@@ -230,6 +283,9 @@ class HarnessActivityMapper:
         if not call_id:
             return []
         raw_name = data.get("name")
+        if raw_name == CONTROL_TOOL_NAME:
+            self._tool_names[call_id] = CONTROL_TOOL_NAME
+            return []
         if isinstance(raw_name, str) and raw_name.strip():
             name = self._sanitizer.tool_name(raw_name.strip()) or "unknown"
         else:
@@ -245,7 +301,10 @@ class HarnessActivityMapper:
             },
         ]
 
-    def _tool_result_lines(self, data: dict[str, Any]) -> list[dict[str, object]]:
+    def _tool_result_lines(  # noqa: C901
+        self,
+        data: dict[str, Any],
+    ) -> list[dict[str, object]]:
         """Map a tool/result event with correlated name and safe summary."""
         step = valid_step(data.get("step"))
         if step is None:
@@ -263,6 +322,8 @@ class HarnessActivityMapper:
         if not call_id:
             return []
         name = self._tool_names.get(call_id, "unknown")
+        if name == CONTROL_TOOL_NAME:
+            return []
         is_error = message.get("isError") is True or bool(data.get("error"))
         text_parts: list[str] = []
         content = message.get("content")
@@ -517,6 +578,7 @@ class ChildConfig:
     workspace_path: Path
     gateway_base_url: str
     gateway_token: str
+    progress_patch_path: Path | None = None
 
 
 def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
@@ -536,6 +598,10 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         "tuple[str, str, str, str, str, str]",
         tuple(values),
     )
+    raw_patch = config.get("progress_patch_path")
+    progress_patch_path = (
+        Path(raw_patch) if isinstance(raw_patch, str) and raw_patch else None
+    )
     return ChildConfig(
         session_id=typed[0],
         prompt=typed[1],
@@ -543,6 +609,7 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         workspace_path=Path(typed[3]),
         gateway_base_url=typed[4],
         gateway_token=typed[5],
+        progress_patch_path=progress_patch_path,
     )
 
 
@@ -558,6 +625,12 @@ class _HarnessCloser:
         """Register the Harness instance to close."""
         with self._lock:
             self._harness = harness
+
+    def clear_harness(self, harness: Any) -> None:
+        """Forget a specific Harness instance that was closed for fallback."""
+        with self._lock:
+            if self._harness is harness:
+                self._harness = None
 
     def close(self) -> None:
         """Close the registered Harness instance once."""
@@ -606,6 +679,126 @@ def _select_session(harness: Any, dsh_home: Path, session_id: str) -> Any:
     return harness.start_session(session_id)
 
 
+def _create_harness(
+    config: ChildConfig,
+    dsh_home: Path,
+    workspace: Path,
+    patch_path: Path | None,
+) -> DeepSeekHarness:
+    """Construct one Harness instance with or without the progress plugin patch."""
+    patches: tuple[str, ...] = (str(patch_path),) if patch_path is not None else ()
+    return DeepSeekHarness(
+        dsh_home=str(dsh_home),
+        cwd=str(workspace),
+        provider="deepseek-official",
+        model=config.model,
+        base_url=config.gateway_base_url,
+        api_key=config.gateway_token,
+        env={"DSH_HOME": str(dsh_home)},
+        patches=patches,
+    )
+
+
+def _start_harness(
+    config: ChildConfig,
+    dsh_home: Path,
+    workspace: Path,
+    patch_path: Path | None,
+    closer: _HarnessCloser,
+) -> Any:
+    """Create and start one Harness runtime, closing a failed instance."""
+    harness = _create_harness(config, dsh_home, workspace, patch_path)
+    closer.set_harness(harness)
+    try:
+        harness.start()
+    except BaseException:
+        closer.clear_harness(harness)
+        with contextlib.suppress(Exception):
+            harness.close()
+        raise
+    return harness
+
+
+def _run_harness_attempts(  # noqa: PLR0912
+    *,
+    config: ChildConfig,
+    dsh_home: Path,
+    workspace: Path,
+    closer: _HarnessCloser,
+    cancel_event: threading.Event,
+    done_event: threading.Event,
+    on_notification: Any,
+    secrets: tuple[str, ...],
+    patch_path: Path | None,
+    owns_patch: bool,
+) -> dict[str, object]:
+    """Run one turn, retrying without the progress patch on startup failure."""
+    attempts: list[Path | None] = (
+        [patch_path, None] if patch_path is not None else [None]
+    )
+    final_line: dict[str, object] = {
+        "type": "result",
+        "outcome": "error",
+        "code": "internal_error",
+        "message": "The agent turn failed.",
+    }
+    try:
+        for attempt_patch in attempts:
+            if cancel_event.is_set():
+                done_event.set()
+                final_line = {"type": "result", "outcome": "cancelled"}
+                break
+            try:
+                harness = _start_harness(
+                    config,
+                    dsh_home,
+                    workspace,
+                    attempt_patch,
+                    closer,
+                )
+            except BaseException as exc:
+                if attempt_patch is not None and not cancel_event.is_set():
+                    logging.getLogger(__name__).warning(
+                        "Progress plugin runtime startup failed; retrying without it",
+                    )
+                    continue
+                done_event.set()
+                if cancel_event.is_set():
+                    final_line = {"type": "result", "outcome": "cancelled"}
+                else:
+                    final_line = result_from_exception(exc, secrets=secrets)
+                break
+            try:
+                session = _select_session(harness, dsh_home, config.session_id)
+                result = session.run(
+                    build_harness_prompt(config.prompt),
+                    on_notification=on_notification,
+                )
+                done_event.set()
+                if cancel_event.is_set():
+                    final_line = {"type": "result", "outcome": "cancelled"}
+                else:
+                    final_line = result_from_run(
+                        result.final_response,
+                        result.finish_reason,
+                        result.events,
+                        secrets=secrets,
+                    )
+            except BaseException as exc:
+                done_event.set()
+                if cancel_event.is_set():
+                    final_line = {"type": "result", "outcome": "cancelled"}
+                else:
+                    final_line = result_from_exception(exc, secrets=secrets)
+            break
+    finally:
+        done_event.set()
+        closer.close()
+        if owns_patch:
+            cleanup_progress_patch(patch_path)
+    return final_line
+
+
 def _run_child(config: ChildConfig) -> int:
     """Run one Harness turn from the start configuration and emit results."""
     workspace = config.workspace_path
@@ -645,43 +838,26 @@ def _run_child(config: ChildConfig) -> int:
         for line in activity_mapper.lines_for(notification.method, payload):
             emit_line(line)
 
-    final_line: dict[str, object]
-    try:
-        harness = DeepSeekHarness(
-            dsh_home=str(dsh_home),
-            cwd=str(workspace),
-            provider="deepseek-official",
-            model=config.model,
-            base_url=config.gateway_base_url,
-            api_key=config.gateway_token,
-            env={"DSH_HOME": str(dsh_home)},
-        )
-        closer.set_harness(harness)
-        harness.start()
-        session = _select_session(harness, dsh_home, config.session_id)
-        result = session.run(
-            build_harness_prompt(config.prompt),
-            on_notification=on_notification,
-        )
-        done_event.set()
-        if cancel_event.is_set():
-            final_line = {"type": "result", "outcome": "cancelled"}
-        else:
-            final_line = result_from_run(
-                result.final_response,
-                result.finish_reason,
-                result.events,
-                secrets=secrets,
-            )
-    except BaseException as exc:
-        done_event.set()
-        if cancel_event.is_set():
-            final_line = {"type": "result", "outcome": "cancelled"}
-        else:
-            final_line = result_from_exception(exc, secrets=secrets)
-    finally:
-        done_event.set()
-        closer.close()
+    resolved = resolve_progress_patch(
+        config.progress_patch_path,
+        workspace_path=workspace,
+    )
+    patch_path: Path | None = None
+    owns_patch = False
+    if resolved is not None:
+        patch_path, owns_patch = resolved
+    final_line = _run_harness_attempts(
+        config=config,
+        dsh_home=dsh_home,
+        workspace=workspace,
+        closer=closer,
+        cancel_event=cancel_event,
+        done_event=done_event,
+        on_notification=on_notification,
+        secrets=secrets,
+        patch_path=patch_path,
+        owns_patch=owns_patch,
+    )
     # Close the Harness runtime before emitting the terminal line so the child
     # exits immediately after result handoff and the supervisor never has to
     # retain active tracking on normal completion.

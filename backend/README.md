@@ -74,15 +74,22 @@ The internal API is intentionally not part of the public frontend contract.
     - `{"type":"thinking_end","step":<int>}` — end of a step's reasoning segment.
     - `{"type":"tool_call","step":<int>,"call_id":"<str>","name":"<str>","arguments":"<str>"}`.
     - `{"type":"tool_result","step":<int>,"call_id":"<str>","name":"<str>","is_error":<bool>,"summary":"<str>"}`.
+    - `{"type":"progress","stage":"analyzing|planning|building|checking|wrapping_up","title":"<str>","detail":"<str>"|null,"plan":[{"id":"<str>","label":"<str>","status":"pending|in_progress|done"}]}`
+      — raw accepted fields from an accepted `report_progress` tool call
+      (issue #49); malformed progress lines are skipped by the supervisor and
+      never fail the turn.
     - Terminal: `{"type":"result","outcome":"completed","final_text":"..."}`,
       `{"type":"result","outcome":"cancelled"}`, or
       `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
-    The supervisor validates activity line shapes and relays valid lines
-    unchanged, skipping malformed or unrecognized lines. The backend engine
-    parses them into activity events and the turn coordinator broadcasts the
-    frozen public WS frames (`thinking_delta`/`thinking_end`/`tool_call`/
-    `tool_result`, adding `turn_id`) once per connected session client; activity
-    is transient and never persisted. Validation/auth/workspace errors happen
+    The supervisor validates activity/progress line shapes and relays valid
+    lines unchanged, skipping malformed or unrecognized lines. Calls to the
+    control tool `report_progress` are not relayed as `tool_call`/
+    `tool_result` activity lines by the child mapper. The backend engine
+    parses them into activity/progress events and the turn coordinator
+    broadcasts the frozen public WS frames (`thinking_delta`/`thinking_end`/
+    `tool_call`/`tool_result`/`progress`, adding `turn_id`) once per connected
+    session client; activity and progress are transient and never persisted.
+    Validation/auth/workspace errors happen
     before streaming and use the JSON error envelope (`400 invalid_request`,
     `401 unauthorized`, `404 workspace_not_found`,
     `409 turn_in_progress|worker_busy`).
@@ -895,6 +902,113 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
   verification. All public REST/WS, queue, cancel, persistence, gateway,
   env-scrubbing, and isolation logic is covered by automated tests with fakes.
 
+## User-friendly progress reporting and snapshot replay (issue #49)
+
+The worker ships a static trusted Cordis plugin asset at
+`atoms_backend/worker/assets/report_progress/plugin.mjs` (root-owned and
+`chmod 0444` in the worker image, outside session workspaces, never writable by
+a session uid). `atoms_backend/worker/progress_plugin.py` pins its SHA-256 hash
+and supported SDK version (`deepseek-harness-sdk==0.3.0rc2`), rejects missing,
+symlinked, non-regular, group/world-writable, in-workspace, hash-mismatched, or
+SDK-incompatible assets before launch, and builds a read-only Cordis patch YAML
+(`- insert: [{id: atoms-report-progress, name: "file:///.../plugin.mjs"}]`) in a
+temporary directory. The worker supervisor creates a per-turn patch and passes
+its path to the child; the child independently resolves/validates the plugin
+asset and patch content again, retries runtime startup **without** the patch if
+startup with the patch fails, and temporary patch directories are cleaned up
+when the turn ends.
+A missing/broken/unavailable plugin therefore degrades silently to derived
+progress and never fails a turn.
+
+- **Tool and guidance**: the plugin registers a custom `ToolDefinition` named
+  `report_progress` (not `defineTool` schema pre-validation, so invalid model
+  arguments return normal non-error JSON `{"ok":false,"error":"<short reason>"}`
+  with `isError:false`; valid input returns `{"ok":true}` with `isError:false`).
+  Its projected parameter schema carries the stage/status enums, plan limits,
+  id pattern, and descriptions. The tool description and an always-on
+  `guidance` system-prompt section (`TOOL_REPORT`) tell the model to call at
+  turn start with a short 3–5 step plan and initial title, again at meaningful
+  milestones/stage changes, and once before the final answer (typically 3–6
+  calls), in the user's language, concise plain text without commands, paths,
+  raw chain-of-thought, internal errors, or secrets; never claim a build or
+  publish is done/published before actual completion and server verification.
+  Guidance and the plugin are worker-shipped and not session-modifiable; no
+  skill is required.
+- **Phase 1 (tool-side)**: raw strings are trimmed and whitespace runs
+  (including newlines/tabs) collapsed; lengths count Unicode code points; all
+  types/enums/limits are validated (`stage`, title 1–80, optional detail
+  null/≤240 with empty→null, optional plan null→[]/max 6 unique ids matching
+  `^[a-z0-9][a-z0-9_-]{0,23}$`, labels 1–60, statuses
+  `pending|in_progress|done`, at most one `in_progress`; unknown extra fields
+  ignored at top level and inside plan items). Over-limit raw input always
+  fails validation and is never truncated tool-side, emits no notification,
+  and returns normal JSON. On valid input the plugin emits a custom JSON-RPC
+  notification `method:"atoms.progress"` with `params:{sessionId,stage,title,
+  detail,plan}` to the runtime stdout without any filesystem/network/secret
+  access. The child accepts only notifications for its root session id,
+  ignores malformed/unknown/non-root notifications safely, maps accepted fields
+  to the internal `progress` NDJSON line, and suppresses the `report_progress`
+  `tool/call` and its call-id-correlated `tool/result` from public activity (and
+  no progress data is persisted in messages).
+- **Phase 2 (server-side authoritative sanitization)**: the coordinator
+  defensively re-validates raw internal progress events (shape/types/limits;
+  malformed or over-limit raw internal events are ignored safely without
+  broadcast or turn failure), normalizes whitespace, redacts all configured
+  known secrets (`clean_secrets`/`redact_text` in
+  `services/activity_sanitize.py`, including DeepSeek, worker, internal, DB,
+  Redis, and credential patterns), replaces/strips known server absolute path
+  prefixes (`build_path_rules`/`normalize_paths`: workspace, data, server
+  root), and **then** bounds title ≤80, detail ≤240, and plan labels ≤60 code
+  points using `…[truncated]` with the marker counting inside the bound
+  (redaction/path replacement happen before truncation). Server processing
+  never changes the tool result or fails the turn.
+- **Coordinator progress state and derivation**: a per-turn in-memory snapshot
+  `{stage,title,detail,plan,status,source,seq,updated_at}` lives in
+  `ActiveTurn` (no DB migration/persistence). Seq starts at 1 and increases
+  monotonically per turn. After an accepted `user_message`/`session`/`status`
+  the initial derived `progress` is broadcast (`source:"derived"`,
+  `status:"running"`, `stage:"analyzing"`, seq 1; queued/waiting title while
+  `queued`, active/working title+detail once `generating`). A queued turn
+  changing to `generating` broadcasts the derived working update at seq+1
+  after the existing `session`/`status:generating` frames. Derived fallback
+  triggers are deterministic and monotonic (`analyzing < planning < building <
+  checking < wrapping_up`): first inspection tool (`read`/`glob`/`grep`/
+  `read_image`) before mutation → `planning`; mutation tool (`write`/`edit`/
+  `apply_patch`/`str_replace_editor`) → `building`; build/check/verification
+  tool or `bash`/`pwsh` command mentioning `build|test|lint|check|verify`
+  (case-insensitive) → `checking` (skipped if none occurs); final-answer phase
+  (`EngineCompleted`) → `wrapping_up`. Transient assistant text deltas do not
+  promote `wrapping_up` prematurely, so a step with text before a `tool_call`
+  still reaches `building`/`checking`. Friendly English titles/details are
+  fixed; derived plan is `[]`, no raw tool names/paths/arguments are exposed,
+  and derived frames emit only on snapshot change (no spam). Once an accepted
+  `report_progress` frame (`source:"model"`) is stored, derived updates never
+  overwrite its stage/title/detail/plan; only a final status update is allowed.
+- **Final progress on all finish paths**: completed, running-cancel,
+  queued-cancel, queued-start failure (both before and after working progress),
+  error, and outcome-persistence-failure paths broadcast a terminal `progress`
+  frame (`done`/`cancelled`/`error`) keeping the latest stage/title/detail/
+  plan/source (friendly fallback title/detail if none) with seq+1 immediately
+  before `turn_finished`; the active snapshot is cleared as part of that
+  serialized finalization step and no `progress` frame follows `turn_finished`.
+  Restart/shutdown reconciliation clears active snapshots and replays none.
+- **WebSocket replay and atomicity**: `progress` is included in the
+  broadcast scope once per connection. `SessionHub` stores the current
+  active-turn progress snapshot in memory and exposes a reentrant per-session
+  `locked()` scope (coordinator session lock → hub session lock → DB, with the
+  hub lock never waiting on the coordinator lock). Acceptance, queued→generating
+  start, queued cancel/failure, and finalization hold that scope while
+  committing the DB status transition, updating/clearing the snapshot, and
+  enqueueing progress/terminal frames. On connect, reading the DB ready
+  snapshot, reading the progress snapshot, enqueuing `ready`, registering the
+  connection, and enqueuing the current `progress` snapshot occur under the
+  same scope, so a given seq is never sent twice to one connection. A new
+  connection while the session is `queued`/`generating` receives `ready` then
+  exactly one current-seq snapshot frame to that connection only (never
+  re-broadcast); a non-active `ready.session.status` never receives a
+  snapshot; finished/cancelled/failed/reloaded/restarted turns do not replay;
+  `GET`/list/messages endpoints and the database schema are unchanged.
+
 ## Worker confinement and isolation
 
 - **Linux/ECS container (root supervisor)**: compose runs the worker as root
@@ -1107,7 +1221,9 @@ uv run alembic revision --autogenerate -m "message"
 The target database must exist before running migrations. Issue #17 adds no
 schema migration: the `sessions.published_url`, `published_at`, `status`
 (`publishing`), and `last_error` columns/types already exist from #16. Issue
-#39 adds only enum values (`c3d5e7f9a1b2`) and no table/column changes.
+#39 adds only enum values (`c3d5e7f9a1b2`) and no table/column changes. Issue
+#49 (progress reporting/snapshot replay) adds no schema migration: progress
+state and active-turn snapshots are in-memory only and never persisted.
 
 ## Local Docker Compose
 
