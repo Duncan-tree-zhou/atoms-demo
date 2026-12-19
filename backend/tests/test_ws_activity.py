@@ -22,7 +22,16 @@ from tests.ws_helpers import (
     prepare_test_database,
     recv_status,
     recv_until,
+    start_pending_execution,
 )
+
+
+def _user_turn_id(frames: list[dict[str, Any]]) -> str:
+    """Return the execution turn id from the approval user_message frame."""
+    frame = next(frame for frame in frames if frame.get("type") == "user_message")
+    value = frame["turn_id"]
+    assert isinstance(value, str)
+    return value
 
 
 def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
@@ -46,12 +55,13 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
             assert ready_b["session"]["id"] == first["id"]
             assert ready_other["session"]["id"] == other["id"]
 
-            ws_a.send_json({"type": "user_message", "text": "activity"})
+            start_pending_execution(client, first["id"], "activity")
             frames_a = recv_status(ws_a, "idle")
             frames_b = recv_status(ws_b, "idle")
 
             assert frames_a == frames_b
             assert [frame["type"] for frame in frames_a] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -70,25 +80,25 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "session",
                 "status",
             ]
-            turn_id = frames_a[0]["turn_id"]
-            assert frames_a[4] == {
+            turn_id = _user_turn_id(frames_a)
+            assert frames_a[5] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 1,
                 "text": "plan ",
             }
-            assert frames_a[5] == {
+            assert frames_a[6] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 1,
                 "text": "more",
             }
-            assert frames_a[6] == {
+            assert frames_a[7] == {
                 "type": "thinking_end",
                 "turn_id": turn_id,
                 "step": 1,
             }
-            assert frames_a[7] == {
+            assert frames_a[8] == {
                 "type": "tool_call",
                 "turn_id": turn_id,
                 "step": 1,
@@ -96,8 +106,8 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "name": "read",
                 "arguments": '{"file_path": "requirements.md"}',
             }
-            assert frames_a[8]["progress"]["stage"] == "planning"
-            assert frames_a[9] == {
+            assert frames_a[9]["progress"]["stage"] == "planning"
+            assert frames_a[10] == {
                 "type": "tool_result",
                 "turn_id": turn_id,
                 "step": 1,
@@ -106,14 +116,15 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "is_error": False,
                 "summary": "requirements text",
             }
-            assert frames_a[10] == {
+            assert frames_a[11] == {
                 "type": "assistant_delta",
                 "turn_id": turn_id,
                 "text": "Answer ",
             }
-            assert frames_a[14] == {
+            assert frames_a[15] == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
+                "turn_kind": "execution",
                 "finish_reason": "completed",
             }
 
@@ -147,6 +158,7 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 {
                     "type": "turn_finished",
                     "turn_id": turn_id,
+                    "turn_kind": "execution",
                     "finish_reason": "completed",
                 },
             ]
@@ -157,16 +169,14 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "user",
                 "assistant",
             ]
-            assert [message["content"] for message in messages] == [
-                "activity",
-                "Answer text",
-            ]
+            assert messages[-1]["content"] == "Answer text"
             assert get_session(client, first["id"])["status"] == "idle"
 
             # A turn with no activity and another session stay unchanged.
-            ws_other.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, other["id"], "hello")
             other_frames = recv_status(ws_other, "idle")
             assert [frame["type"] for frame in other_frames] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -196,9 +206,10 @@ def test_ws_activity_error_and_cancel_turns() -> None:
         errored = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{errored['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-error"})
+            start_pending_execution(client, errored["id"], "activity-error")
             frames = recv_status(ws, "failed")
             assert [frame["type"] for frame in frames] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -212,16 +223,16 @@ def test_ws_activity_error_and_cancel_turns() -> None:
                 "session",
                 "status",
             ]
-            turn_id = frames[0]["turn_id"]
-            assert frames[4] == {
+            turn_id = _user_turn_id(frames)
+            assert frames[5] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 1,
                 "text": "hmm",
             }
-            assert frames[6]["type"] == "tool_call"
-            assert frames[6]["call_id"] == "toolu_e"
-            assert frames[7] == {
+            assert frames[7]["type"] == "tool_call"
+            assert frames[7]["call_id"] == "toolu_e"
+            assert frames[8] == {
                 "type": "tool_result",
                 "turn_id": turn_id,
                 "step": 1,
@@ -230,10 +241,11 @@ def test_ws_activity_error_and_cancel_turns() -> None:
                 "is_error": True,
                 "summary": "boom",
             }
-            assert frames[8]["progress"]["status"] == "error"
-            assert frames[9] == {
+            assert frames[9]["progress"]["status"] == "error"
+            assert frames[10] == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
+                "turn_kind": "execution",
                 "finish_reason": "error",
                 "error": {
                     "code": "model_error",
@@ -248,9 +260,9 @@ def test_ws_activity_error_and_cancel_turns() -> None:
         cancelled = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{cancelled['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "gate-activity"})
+            start_pending_execution(client, cancelled["id"], "gate-activity")
             initial = recv_status(ws, "generating")
-            turn_id = initial[0]["turn_id"]
+            turn_id = _user_turn_id(initial)
             assert fake.wait_started("gate-activity")
             activity = recv_until(
                 ws,
@@ -279,6 +291,7 @@ def test_ws_activity_error_and_cancel_turns() -> None:
             assert finished == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
+                "turn_kind": "execution",
                 "finish_reason": "cancelled",
             }
             activity_after_terminal = [
@@ -305,9 +318,10 @@ def test_ws_activity_multi_step_ordering() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-multistep"})
+            start_pending_execution(client, session["id"], "activity-multistep")
             frames = recv_status(ws, "idle")
             assert [frame["type"] for frame in frames] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -330,7 +344,7 @@ def test_ws_activity_multi_step_ordering() -> None:
                 "session",
                 "status",
             ]
-            turn_id = frames[0]["turn_id"]
+            turn_id = _user_turn_id(frames)
             activity = [
                 frame
                 for frame in frames
@@ -398,10 +412,7 @@ def test_ws_activity_multi_step_ordering() -> None:
                 "user",
                 "assistant",
             ]
-            assert [message["content"] for message in messages] == [
-                "activity-multistep",
-                "Final answer",
-            ]
+            assert messages[-1]["content"] == "Final answer"
 
 
 def test_ws_activity_redaction_json_headers_in_public_frames() -> None:
@@ -419,7 +430,7 @@ def test_ws_activity_redaction_json_headers_in_public_frames() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-redaction-json"})
+            start_pending_execution(client, session["id"], "activity-redaction-json")
             frames = recv_status(ws, "idle")
             raw_frames = json.dumps(frames)
             for leaked in secret_values:
@@ -459,7 +470,7 @@ def test_ws_activity_redaction_folded_headers_in_public_frames() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-redaction-folded"})
+            start_pending_execution(client, session["id"], "activity-redaction-folded")
             frames = recv_status(ws, "idle")
             raw_frames = json.dumps(frames)
             for leaked in secret_values:
@@ -502,7 +513,7 @@ def test_ws_activity_redaction_wrapped_summary_in_public_frames() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-redaction-summary"})
+            start_pending_execution(client, session["id"], "activity-redaction-summary")
             frames = recv_status(ws, "idle")
             raw_frames = json.dumps(frames)
             for leaked in secret_values:
@@ -538,8 +549,8 @@ def test_ws_activity_redaction_json_nonstring_values_in_public_frames() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json(
-                {"type": "user_message", "text": "activity-redaction-nonstring"}
+            start_pending_execution(
+                client, session["id"], "activity-redaction-nonstring"
             )
             frames = recv_status(ws, "idle")
             tool_call = next(frame for frame in frames if frame["type"] == "tool_call")
@@ -576,8 +587,8 @@ def test_ws_activity_redaction_multiline_quoted_in_public_frames() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json(
-                {"type": "user_message", "text": "activity-redaction-multiline"}
+            start_pending_execution(
+                client, session["id"], "activity-redaction-multiline"
             )
             frames = recv_status(ws, "idle")
             raw_frames = json.dumps(frames)
@@ -621,7 +632,7 @@ def test_ws_activity_redaction_round5_shapes_in_public_frames() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "activity-redaction-round5"})
+            start_pending_execution(client, session["id"], "activity-redaction-round5")
             frames = recv_status(ws, "idle")
             raw_frames = json.dumps(frames)
             assert "S3CR3T" not in raw_frames
@@ -656,9 +667,9 @@ def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws_one:
             ws_one.receive_json()
-            ws_one.send_json({"type": "user_message", "text": "gate-activity"})
+            start_pending_execution(client, session["id"], "gate-activity")
             initial = recv_status(ws_one, "generating")
-            turn_id = initial[0]["turn_id"]
+            turn_id = _user_turn_id(initial)
             assert fake.wait_started("gate-activity")
             past = recv_until(
                 ws_one,
@@ -680,10 +691,23 @@ def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
             ready = ws_two.receive_json()
             assert ready["type"] == "ready"
             assert ready["session"]["status"] == "generating"
+            progress_snapshot = ws_two.receive_json()
+            assert progress_snapshot["type"] == "progress"
+            assert progress_snapshot["seq"] == 2
+            assert progress_snapshot["progress"]["source"] == "derived"
+            assert progress_snapshot["progress"]["stage"] == "planning"
+            activity_snapshot = ws_two.receive_json()
+            assert activity_snapshot["type"] == "activity_snapshot"
+            assert activity_snapshot["turn_id"] == turn_id
+            assert [item["kind"] for item in activity_snapshot["activity"]] == [
+                "thinking",
+                "tool_call",
+                "tool_result",
+            ]
+            assert activity_snapshot["truncated"] is False
             fake.release("gate-activity")
             frames = recv_status(ws_two, "idle")
             assert [frame["type"] for frame in frames] == [
-                "progress",
                 "thinking_delta",
                 "thinking_end",
                 "assistant_delta",
@@ -694,28 +718,26 @@ def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
                 "session",
                 "status",
             ]
-            assert frames[0]["seq"] == 2
-            assert frames[0]["progress"]["source"] == "derived"
-            assert frames[0]["progress"]["stage"] == "planning"
-            assert frames[1] == {
+            assert frames[0] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 2,
                 "text": "after reconnect",
             }
-            assert frames[2] == {
+            assert frames[1] == {
                 "type": "thinking_end",
                 "turn_id": turn_id,
                 "step": 2,
             }
-            assert frames[3] == {
+            assert frames[2] == {
                 "type": "assistant_delta",
                 "turn_id": turn_id,
                 "text": "done",
             }
-            assert frames[7] == {
+            assert frames[6] == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
+                "turn_kind": "execution",
                 "finish_reason": "completed",
             }
             assert all(
@@ -742,9 +764,9 @@ def test_ws_activity_shutdown_during_active_turn() -> None:
         session_id = session["id"]
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "gate-activity"})
+            start_pending_execution(client, session["id"], "gate-activity")
             initial = recv_status(ws, "generating")
-            turn_id = initial[0]["turn_id"]
+            turn_id = _user_turn_id(initial)
             assert fake.wait_started("gate-activity")
             activity = recv_until(
                 ws,
@@ -788,9 +810,9 @@ def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
             patch.setattr(settings, "redis_pass", ACTIVITY_BACKEND_SECRETS[4])
             with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
                 ws.receive_json()
-                ws.send_json({"type": "user_message", "text": "activity-secret"})
+                start_pending_execution(client, session["id"], "activity-secret")
                 frames = recv_status(ws, "idle")
-        turn_id = frames[0]["turn_id"]
+        turn_id = _user_turn_id(frames)
 
         thinking = [frame for frame in frames if frame["type"] == "thinking_delta"]
         assert len(thinking) >= 2
@@ -847,7 +869,4 @@ def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
             "user",
             "assistant",
         ]
-        assert [message["content"] for message in messages] == [
-            "activity-secret",
-            "Done",
-        ]
+        assert messages[-1]["content"] == "Done"

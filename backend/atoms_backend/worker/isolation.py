@@ -42,10 +42,7 @@ PUBLISH_ENV_PASSTHROUGH_KEYS = (
 
 logger = logging.getLogger(__name__)
 
-AGENT_INSTRUCTION_PREFIX = (
-    "You are building a website for this Atoms session inside the current "
-    "workspace directory.\n"
-    "Non-negotiable rules:\n"
+PROGRESS_REPORT_RULE = (
     "- FIRST, before inspecting files, using any other tool, or writing any "
     "user-facing answer, you MUST call the `report_progress` tool once with a "
     "short user-facing title and a 3-5 step plan tailored to this request. "
@@ -55,12 +52,21 @@ AGENT_INSTRUCTION_PREFIX = (
     "do not include commands, file paths, raw chain-of-thought, internal "
     "errors, or secrets, and never claim a build or publish is done before it "
     "is actually complete (publishing is user-triggered).\n"
+)
+PROGRESS_REPORT_EXAMPLE = (
     "- Example first call: "
     'report_progress({"stage":"planning","title":"Planning the tea shop site",'
     '"plan":[{"id":"understand","label":"Understand the request","status":'
     '"in_progress"},{"id":"build","label":"Build the site","status":"pending"},'
     '{"id":"check","label":"Check the result","status":"pending"}]})\n'
-    "- Work only inside the `app/` directory and the workspace-root "
+)
+AGENT_INSTRUCTION_PREFIX = (
+    "You are building a website for this Atoms session inside the current "
+    "workspace directory.\n"
+    "Non-negotiable rules:\n"
+    + PROGRESS_REPORT_RULE
+    + PROGRESS_REPORT_EXAMPLE
+    + "- Work only inside the `app/` directory and the workspace-root "
     "`requirements.md` file. Never modify or read `.dsh-home/`, `logs/`, or "
     "paths outside the workspace.\n"
     "- `app/` is a Vite + React project copied from the site starter. Keep it "
@@ -77,6 +83,42 @@ AGENT_INSTRUCTION_PREFIX = (
     "build.\n"
     "\n"
     "User request:\n"
+)
+PLANNING_INSTRUCTION_PREFIX = (
+    "You are in read-only planning mode for an Atoms website session.\n"
+    "Non-negotiable rules:\n"
+    + PROGRESS_REPORT_RULE
+    + PROGRESS_REPORT_EXAMPLE
+    + "- This planning turn is READ-ONLY. The only available tools are `read`, "
+    "`glob`, `grep`, `read_image`, `propose_plan`, and `report_progress`; every "
+    "other tool (write, edit, apply_patch, bash, pwsh, shell/exec, background "
+    "jobs, subagents, MCP/network, and any other tool) is blocked and must not "
+    "be used. Never try to implement, write files, update requirements.md, or "
+    "run commands before the user approves a plan.\n"
+    "- Inspect the requirements and starter template briefly using read-only "
+    "tools, then before attempting any implementation you MUST call "
+    "`propose_plan` with a concise overall plan tailored to the user's request: "
+    "a short title (1-120 characters), a 1-2 sentence summary (1-400 "
+    "characters), and 3-8 concrete steps with unique ids, short titles, and "
+    "optional details. Write in the user's language as plain non-technical "
+    "text; never include commands, file paths, internal errors, raw "
+    "chain-of-thought, or secrets, and never claim implementation is done.\n"
+    "- You MAY inspect the existing workspace/template read-only, and you MUST "
+    "call `propose_plan` before any implementation. If the user asked to revise "
+    "an existing plan, propose a revised plan only (do not implement it).\n"
+    "- After proposing a plan, end your turn briefly and wait for the user to "
+    "approve it or request changes; do not continue into implementation. A "
+    "second accepted `propose_plan` call in the same planning turn replaces the "
+    "earlier plan.\n"
+    "- Example plan proposal: "
+    'propose_plan({"title":"Cozy tea shop landing page",'
+    '"summary":"A single responsive page with a hero, tea menu, hours, and a '
+    'simple story section.","steps":[{"id":"inspect","title":"Review the '
+    'starter and requirements","detail":null},{"id":"design","title":"Design '
+    'the page structure and visual direction","detail":"Warm palette, hero, '
+    'menu, hours."},{"id":"build","title":"Build the page","detail":null}]})\n'
+    "\n"
+    "Task context:\n"
 )
 
 
@@ -205,8 +247,14 @@ def build_publish_env(build_home: Path) -> dict[str, str]:
     return env
 
 
-def build_harness_prompt(user_text: str) -> str:
-    """Prefix a user request with the stable Atoms site-building instructions."""
+def build_harness_prompt(
+    user_text: str,
+    *,
+    turn_kind: str = "execution",
+) -> str:
+    """Prefix a task context with the stable turn-kind worker instructions."""
+    if turn_kind == "planning":
+        return f"{PLANNING_INSTRUCTION_PREFIX}{user_text}"
     return f"{AGENT_INSTRUCTION_PREFIX}{user_text}"
 
 

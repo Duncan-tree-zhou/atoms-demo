@@ -9,16 +9,22 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from atoms_backend.db.models.session_model import (
     Message,
+    Plan,
+    PlanStatus,
     Session,
     SessionStatus,
+    Turn,
+    TurnActivity,
+    TurnProgress,
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services import deletion_storage
-from atoms_backend.services.serialization import serialize_session
+from atoms_backend.services.serialization import serialize_plan, serialize_session
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
@@ -201,6 +207,7 @@ class DeletionCoordinator:
         self._turn_coordinator = turn_coordinator
         self._get_session_factory = get_session_factory
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._pending_plan_frames: dict[str, dict[str, Any]] = {}
         self._admitting = 0
         self._admit_idle = asyncio.Event()
         self._admit_idle.set()
@@ -229,7 +236,11 @@ class DeletionCoordinator:
         self._admit_idle.clear()
         try:
             async with self._turn_coordinator.session_order_lock(session_id):
-                session_json = await self._admit_delete_locked(session_id)
+                async with self._hub.locked(session_id) as scope:
+                    session_json = await self._admit_delete_locked(session_id)
+                    plan_frame = self._pending_plan_frames.pop(session_id, None)
+                    if plan_frame is not None:
+                        await scope.broadcast(plan_frame)
                 await self._broadcast_delete_start(session_id, session_json)
                 self._start_cleanup_task(session_id)
             return session_json
@@ -274,7 +285,10 @@ class DeletionCoordinator:
         session.last_error = None
         session.updated_at = next_after(session.updated_at, utc_now())
 
-    async def _admit_delete_locked(self, session_id: str) -> dict[str, Any]:
+    async def _admit_delete_locked(  # noqa: C901
+        self,
+        session_id: str,
+    ) -> dict[str, Any]:
         """Validate state, persist deleting atomically, and heal orphan rows."""
         ambiguous = False
         try:
@@ -284,6 +298,7 @@ class DeletionCoordinator:
                     raise ApiError(
                         404, ErrorCode.SESSION_NOT_FOUND, "Session not found."
                     )
+                plan_frame: dict[str, Any] | None = None
                 if session.status == SessionStatus.DELETING:
                     if self._has_live_task(session_id):
                         raise ApiError(
@@ -297,7 +312,26 @@ class DeletionCoordinator:
                     self._apply_deleting_state(session)
                 else:
                     self._validate_delete_admission(session)
+                    pending_plan = await db.scalar(
+                        select(Plan)
+                        .where(
+                            Plan.session_id == session.id,
+                            Plan.status == PlanStatus.PENDING,
+                        )
+                        .with_for_update(),
+                    )
+                    if pending_plan is not None:
+                        pending_plan.status = PlanStatus.SUPERSEDED
+                        pending_plan.decided_at = utc_now()
+                        plan_frame = {
+                            "type": "plan",
+                            "session_id": session_id,
+                            "turn_id": str(pending_plan.turn_id),
+                            "plan": serialize_plan(pending_plan),
+                        }
                     self._apply_deleting_state(session)
+                if plan_frame is not None:
+                    self._pending_plan_frames[session_id] = plan_frame
                 try:
                     await db.commit()
                 except Exception as exc:
@@ -311,6 +345,7 @@ class DeletionCoordinator:
         except Exception as exc:
             if ambiguous:
                 return await self._recover_ambiguous_admission(session_id)
+            self._pending_plan_frames.pop(session_id, None)
             logger.error("Failed to start session deletion")
             raise ApiError(
                 500,
@@ -705,6 +740,25 @@ class DeletionCoordinator:
                         "Session not found.",
                     )
                 self._validate_final_delete(session.status)
+                turn_ids = select(Turn.turn_id).where(
+                    Turn.session_id == session.id,
+                )
+                await db.execute(
+                    sa_delete(TurnActivity).where(
+                        TurnActivity.turn_id.in_(turn_ids),
+                    ),
+                )
+                await db.execute(
+                    sa_delete(TurnProgress).where(
+                        TurnProgress.turn_id.in_(turn_ids),
+                    ),
+                )
+                await db.execute(
+                    sa_delete(Plan).where(Plan.session_id == session.id),
+                )
+                await db.execute(
+                    sa_delete(Turn).where(Turn.session_id == session.id),
+                )
                 await db.execute(
                     sa_delete(Message).where(Message.session_id == session.id),
                 )

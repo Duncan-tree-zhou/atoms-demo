@@ -6,6 +6,8 @@ import logging
 import os
 import sys
 import threading
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -23,10 +25,25 @@ from atoms_backend.services.activity_sanitize import (
     sanitize_text_encoding,
     valid_step,
 )
-from atoms_backend.services.progress import CONTROL_TOOL_NAME
+from atoms_backend.services.plan import (
+    CONTROL_TOOL_NAMES,
+    PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+    PLANNING_TOOL_ALLOWLIST,
+)
 from atoms_backend.worker.isolation import (
     build_harness_env,
     build_harness_prompt,
+)
+from atoms_backend.worker.plan_plugin import (
+    cleanup_plan_patch,
+    resolve_plan_patch,
+)
+from atoms_backend.worker.planning_guard import (
+    PLANNING_ALLOWLIST as GUARD_PLANNING_ALLOWLIST,
+)
+from atoms_backend.worker.planning_guard import (
+    cleanup_planning_guard_patch,
+    resolve_planning_guard_patch,
 )
 from atoms_backend.worker.progress_plugin import (
     cleanup_progress_patch,
@@ -156,6 +173,7 @@ class HarnessActivityMapper:
         workspace_path: Path | None = None,
         session_id: str | None = None,
         secrets: tuple[str, ...] = (),
+        turn_kind: str = "execution",
     ) -> None:
         self._sanitizer = ActivitySanitizer(
             secrets=clean_secrets(secrets),
@@ -165,7 +183,9 @@ class HarnessActivityMapper:
             ),
         )
         self._tool_names: dict[str, str] = {}
+        self._suppressed_call_ids: set[str] = set()
         self._session_id = session_id
+        self._planning_mode = turn_kind == "planning"
 
     def lines_for(
         self,
@@ -191,6 +211,8 @@ class HarnessActivityMapper:
             return []
         if method == "atoms.progress":
             return self._progress_lines(payload)
+        if method == "atoms.plan":
+            return self._plan_lines(payload)
         if method != "session.event":
             return []
         event = payload.get("event")
@@ -272,6 +294,53 @@ class HarnessActivityMapper:
             },
         ]
 
+    def _plan_lines(  # noqa: PLR0911
+        self,
+        payload: dict[str, Any],
+    ) -> list[dict[str, object]]:
+        """Map a root-session plan notification to one internal line."""
+        if payload.get("sessionId") != self._session_id:
+            return []
+        title = payload.get("title")
+        summary = payload.get("summary")
+        raw_steps = payload.get("steps")
+        if (
+            not isinstance(title, str)
+            or not isinstance(summary, str)
+            or not isinstance(raw_steps, list)
+        ):
+            return []
+        if has_unpaired_surrogate(title) or has_unpaired_surrogate(summary):
+            return []
+        steps: list[dict[str, object]] = []
+        for entry in raw_steps:
+            if not isinstance(entry, dict):
+                return []
+            step_id = entry.get("id")
+            step_title = entry.get("title")
+            detail = entry.get("detail")
+            if (
+                not isinstance(step_id, str)
+                or not isinstance(step_title, str)
+                or (detail is not None and not isinstance(detail, str))
+            ):
+                return []
+            if (
+                has_unpaired_surrogate(step_id)
+                or has_unpaired_surrogate(step_title)
+                or (isinstance(detail, str) and has_unpaired_surrogate(detail))
+            ):
+                return []
+            steps.append({"id": step_id, "title": step_title, "detail": detail})
+        return [
+            {
+                "type": "plan",
+                "title": title,
+                "summary": summary,
+                "steps": steps,
+            },
+        ]
+
     def _assistant_message_lines(
         self,
         data: dict[str, Any],
@@ -296,7 +365,9 @@ class HarnessActivityMapper:
             lines.append({"type": "delta", "text": text})
         return lines
 
-    def _tool_call_lines(self, data: dict[str, Any]) -> list[dict[str, object]]:
+    def _tool_call_lines(  # noqa: PLR0911
+        self, data: dict[str, Any]
+    ) -> list[dict[str, object]]:
         """Map a tool/call event, recording call_id -> name for tool/result."""
         step = valid_step(data.get("step"))
         if step is None:
@@ -313,14 +384,17 @@ class HarnessActivityMapper:
         if not call_id:
             return []
         raw_name = data.get("name")
-        if raw_name == CONTROL_TOOL_NAME:
-            self._tool_names[call_id] = CONTROL_TOOL_NAME
+        if isinstance(raw_name, str) and raw_name.strip() in CONTROL_TOOL_NAMES:
+            self._tool_names[call_id] = raw_name.strip()
             return []
         if isinstance(raw_name, str) and raw_name.strip():
             name = self._sanitizer.tool_name(raw_name.strip()) or "unknown"
         else:
             name = "unknown"
         self._tool_names[call_id] = name
+        if self._planning_mode and name not in PLANNING_TOOL_ALLOWLIST:
+            self._suppressed_call_ids.add(call_id)
+            return []
         return [
             {
                 "type": "tool_call",
@@ -331,7 +405,7 @@ class HarnessActivityMapper:
             },
         ]
 
-    def _tool_result_lines(  # noqa: C901
+    def _tool_result_lines(  # noqa: C901, PLR0911
         self,
         data: dict[str, Any],
     ) -> list[dict[str, object]]:
@@ -351,8 +425,12 @@ class HarnessActivityMapper:
         call_id = self._sanitizer.call_id(raw_call_id.strip())
         if not call_id:
             return []
+        if call_id in self._suppressed_call_ids:
+            return []
         name = self._tool_names.get(call_id, "unknown")
-        if name == CONTROL_TOOL_NAME:
+        if name in CONTROL_TOOL_NAMES:
+            return []
+        if self._planning_mode and name not in PLANNING_TOOL_ALLOWLIST:
             return []
         is_error = message.get("isError") is True or bool(data.get("error"))
         text_parts: list[str] = []
@@ -613,6 +691,10 @@ class ChildConfig:
     gateway_base_url: str
     gateway_token: str
     progress_patch_path: Path | None = None
+    plan_patch_path: Path | None = None
+    planning_guard_patch_path: Path | None = None
+    turn_kind: str = "execution"
+    guard_nonce: str | None = None
 
 
 def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
@@ -636,6 +718,23 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
     progress_patch_path = (
         Path(raw_patch) if isinstance(raw_patch, str) and raw_patch else None
     )
+    raw_plan_patch = config.get("plan_patch_path")
+    plan_patch_path = (
+        Path(raw_plan_patch)
+        if isinstance(raw_plan_patch, str) and raw_plan_patch
+        else None
+    )
+    raw_guard_patch = config.get("planning_guard_patch_path")
+    planning_guard_patch_path = (
+        Path(raw_guard_patch)
+        if isinstance(raw_guard_patch, str) and raw_guard_patch
+        else None
+    )
+    raw_turn_kind = config.get("turn_kind", "execution")
+    if raw_turn_kind not in {"planning", "execution"}:
+        return None
+    raw_nonce = config.get("guard_nonce")
+    guard_nonce = raw_nonce if isinstance(raw_nonce, str) and raw_nonce else None
     return ChildConfig(
         session_id=typed[0],
         prompt=typed[1],
@@ -644,6 +743,10 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         gateway_base_url=typed[4],
         gateway_token=typed[5],
         progress_patch_path=progress_patch_path,
+        plan_patch_path=plan_patch_path,
+        planning_guard_patch_path=planning_guard_patch_path,
+        turn_kind=cast(str, raw_turn_kind),
+        guard_nonce=guard_nonce,
     )
 
 
@@ -713,14 +816,26 @@ def _select_session(harness: Any, dsh_home: Path, session_id: str) -> Any:
     return harness.start_session(session_id)
 
 
+class _PlanningGuardUnavailableError(RuntimeError):
+    """Raised when the mandatory planning guard cannot be installed/verified."""
+
+
 def _create_harness(
     config: ChildConfig,
     dsh_home: Path,
     workspace: Path,
-    patch_path: Path | None,
+    patch_paths: tuple[Path, ...],
+    *,
+    guard_nonce: str | None = None,
 ) -> DeepSeekHarness:
-    """Construct one Harness instance with or without the progress plugin patch."""
-    patches: tuple[str, ...] = (str(patch_path),) if patch_path is not None else ()
+    """Construct one Harness instance with the requested Cordis patches."""
+    patches = tuple(str(path) for path in patch_paths)
+    harness_env: dict[str, str] = {
+        "DSH_HOME": str(dsh_home),
+        "ATOMS_TURN_MODE": config.turn_kind,
+    }
+    if config.turn_kind == "planning":
+        harness_env["ATOMS_PLANNING_GUARD_NONCE"] = guard_nonce or ""
     return DeepSeekHarness(
         dsh_home=str(dsh_home),
         cwd=str(workspace),
@@ -728,9 +843,40 @@ def _create_harness(
         model=config.model,
         base_url=config.gateway_base_url,
         api_key=config.gateway_token,
-        env={"DSH_HOME": str(dsh_home)},
+        env=harness_env,
         patches=patches,
     )
+
+
+def _wait_for_guard_ready(
+    subscription: Any,
+    nonce: str,
+    timeout_seconds: float = 5.0,
+) -> bool:
+    """Verify the trusted guard plugin emitted its readiness handshake."""
+    if subscription is None:
+        return False
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            notification = subscription.next(
+                timeout_seconds=min(remaining, 0.2),
+            )
+        except TimeoutError:
+            continue
+        payload = notification.payload
+        if not isinstance(payload, dict):
+            continue
+        allowlist = payload.get("allowlist")
+        if (
+            payload.get("nonce") == nonce
+            and payload.get("version") == 1
+            and allowlist == list(GUARD_PLANNING_ALLOWLIST)
+        ):
+            return True
 
 
 def _start_harness(
@@ -739,21 +885,84 @@ def _start_harness(
     workspace: Path,
     patch_path: Path | None,
     closer: _HarnessCloser,
+    *,
+    extra_patch_paths: tuple[Path, ...] = (),
+    verify_guard: bool = False,
+    guard_nonce: str | None = None,
 ) -> Any:
     """Create and start one Harness runtime, closing a failed instance."""
-    harness = _create_harness(config, dsh_home, workspace, patch_path)
+    patch_paths = tuple(
+        path for path in (patch_path, *extra_patch_paths) if path is not None
+    )
+    harness = _create_harness(
+        config,
+        dsh_home,
+        workspace,
+        patch_paths,
+        guard_nonce=guard_nonce,
+    )
     closer.set_harness(harness)
+    guard_subscription: Any = None
     try:
+        if verify_guard:
+            client = getattr(harness, "client", None)
+            if client is not None and hasattr(
+                client,
+                "subscribe_notifications",
+            ):
+                guard_subscription = client.subscribe_notifications(
+                    lambda notification: notification.method == "atoms.planning_guard",
+                )
+            if guard_subscription is None:
+                raise _PlanningGuardUnavailableError(
+                    "planning guard readiness channel is unavailable",
+                )
         harness.start()
+        if verify_guard and not _wait_for_guard_ready(
+            guard_subscription,
+            guard_nonce or "",
+        ):
+            raise _PlanningGuardUnavailableError(
+                "planning guard plugin did not report readiness",
+            )
     except BaseException:
         closer.clear_harness(harness)
         with contextlib.suppress(Exception):
             harness.close()
         raise
+    finally:
+        if guard_subscription is not None:
+            guard_subscription.close()
     return harness
 
 
-def _run_harness_attempts(  # noqa: PLR0912
+def _planning_guard_failure_line() -> dict[str, object]:
+    """Return the fail-closed planning guard unavailable result line."""
+    return {
+        "type": "result",
+        "outcome": "error",
+        "code": "planning_guard_unavailable",
+        "message": PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+    }
+
+
+def _optional_patch_combos(
+    plan_patch_path: Path | None,
+    progress_patch_path: Path | None,
+) -> list[tuple[Path, ...]]:
+    """Return optional plugin patch combinations from fullest to none."""
+    combos: list[tuple[Path, ...]] = []
+    if plan_patch_path is not None and progress_patch_path is not None:
+        combos.append((plan_patch_path, progress_patch_path))
+    if plan_patch_path is not None:
+        combos.append((plan_patch_path,))
+    if progress_patch_path is not None:
+        combos.append((progress_patch_path,))
+    combos.append(())
+    return combos
+
+
+def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
     *,
     config: ChildConfig,
     dsh_home: Path,
@@ -765,11 +974,21 @@ def _run_harness_attempts(  # noqa: PLR0912
     secrets: tuple[str, ...],
     patch_path: Path | None,
     owns_patch: bool,
+    plan_patch_path: Path | None = None,
+    owns_plan_patch: bool = False,
+    guard_patch_path: Path | None = None,
+    owns_guard_patch: bool = False,
+    guard_nonce: str | None = None,
 ) -> dict[str, object]:
-    """Run one turn, retrying without the progress patch on startup failure."""
-    attempts: list[Path | None] = (
-        [patch_path, None] if patch_path is not None else [None]
-    )
+    """Run one turn, retrying without optional plugin patches on startup failure.
+
+    Planning turns always keep the mandatory planning guard patch in every
+    attempt. If the guard cannot be resolved, installed, or verified, the turn
+    fails closed with ``planning_guard_unavailable`` before any model/tool run.
+    Optional report_progress/propose_plan patches are retried without them and
+    never disable the guard.
+    """
+    planning = config.turn_kind == "planning"
     final_line: dict[str, object] = {
         "type": "result",
         "outcome": "error",
@@ -777,35 +996,70 @@ def _run_harness_attempts(  # noqa: PLR0912
         "message": "The agent turn failed.",
     }
     try:
-        for attempt_patch in attempts:
+        if planning and guard_patch_path is None:
+            done_event.set()
+            return _planning_guard_failure_line()
+        planning_nonce = guard_nonce or uuid.uuid4().hex
+        optional_combos = _optional_patch_combos(plan_patch_path, patch_path)
+        for optional_paths in optional_combos:
             if cancel_event.is_set():
                 done_event.set()
                 final_line = {"type": "result", "outcome": "cancelled"}
                 break
+            primary_patch: Path | None
+            extra_patches: tuple[Path, ...]
+            if planning:
+                primary_patch = guard_patch_path
+                extra_patches = optional_paths
+            else:
+                primary_patch = optional_paths[0] if optional_paths else None
+                extra_patches = optional_paths[1:] if optional_paths else ()
             try:
-                harness = _start_harness(
-                    config,
-                    dsh_home,
-                    workspace,
-                    attempt_patch,
-                    closer,
-                )
+                if planning or extra_patches:
+                    harness = _start_harness(
+                        config,
+                        dsh_home,
+                        workspace,
+                        primary_patch,
+                        closer,
+                        extra_patch_paths=extra_patches,
+                        verify_guard=planning,
+                        guard_nonce=planning_nonce if planning else None,
+                    )
+                else:
+                    harness = _start_harness(
+                        config,
+                        dsh_home,
+                        workspace,
+                        primary_patch,
+                        closer,
+                    )
+            except _PlanningGuardUnavailableError:
+                done_event.set()
+                final_line = _planning_guard_failure_line()
+                break
             except BaseException as exc:
-                if attempt_patch is not None and not cancel_event.is_set():
+                if optional_paths and not cancel_event.is_set():
                     logging.getLogger(__name__).warning(
-                        "Progress plugin runtime startup failed; retrying without it",
+                        "Optional worker plugin runtime startup failed; "
+                        "retrying without it",
                     )
                     continue
                 done_event.set()
                 if cancel_event.is_set():
                     final_line = {"type": "result", "outcome": "cancelled"}
+                elif planning:
+                    final_line = _planning_guard_failure_line()
                 else:
                     final_line = result_from_exception(exc, secrets=secrets)
                 break
             try:
                 session = _select_session(harness, dsh_home, config.session_id)
                 result = session.run(
-                    build_harness_prompt(config.prompt),
+                    build_harness_prompt(
+                        config.prompt,
+                        turn_kind=config.turn_kind,
+                    ),
                     on_notification=on_notification,
                 )
                 done_event.set()
@@ -822,6 +1076,8 @@ def _run_harness_attempts(  # noqa: PLR0912
                 done_event.set()
                 if cancel_event.is_set():
                     final_line = {"type": "result", "outcome": "cancelled"}
+                elif isinstance(exc, _PlanningGuardUnavailableError):
+                    final_line = _planning_guard_failure_line()
                 else:
                     final_line = result_from_exception(exc, secrets=secrets)
             break
@@ -830,6 +1086,10 @@ def _run_harness_attempts(  # noqa: PLR0912
         closer.close()
         if owns_patch:
             cleanup_progress_patch(patch_path)
+        if owns_plan_patch:
+            cleanup_plan_patch(plan_patch_path)
+        if owns_guard_patch:
+            cleanup_planning_guard_patch(guard_patch_path)
     return final_line
 
 
@@ -852,62 +1112,97 @@ def _make_notification_callback(activity_mapper: HarnessActivityMapper) -> Any:
 def _run_child(config: ChildConfig) -> int:
     """Run one Harness turn from the start configuration and emit results."""
     workspace = config.workspace_path
-    dsh_home = _prepare_workspace(workspace)
-    if dsh_home is None:
+    turn_kind = config.turn_kind
+    guard_patch: Path | None = None
+    owns_guard = False
+    plan_patch: Path | None = None
+    owns_plan = False
+    progress_patch: Path | None = None
+    owns_progress = False
+    try:
+        if turn_kind == "planning":
+            resolved_guard = resolve_planning_guard_patch(
+                config.planning_guard_patch_path,
+                workspace_path=workspace,
+            )
+            if resolved_guard is None:
+                emit_line(_planning_guard_failure_line())
+                return 0
+            guard_patch, owns_guard = resolved_guard
+        resolved_plan = resolve_plan_patch(
+            config.plan_patch_path,
+            workspace_path=workspace,
+        )
+        if resolved_plan is not None:
+            plan_patch, owns_plan = resolved_plan
+        resolved_progress = resolve_progress_patch(
+            config.progress_patch_path,
+            workspace_path=workspace,
+        )
+        if resolved_progress is not None:
+            progress_patch, owns_progress = resolved_progress
+
+        dsh_home = _prepare_workspace(workspace)
+        if dsh_home is None:
+            return 0
+
+        clean_env = build_harness_env(
+            dsh_home,
+            config.gateway_base_url,
+            config.gateway_token,
+        )
+        os.environ.clear()
+        os.environ.update(clean_env)
+
+        secrets = (config.gateway_token,)
+        activity_mapper = HarnessActivityMapper(
+            workspace_path=workspace,
+            session_id=config.session_id,
+            secrets=secrets,
+            turn_kind=turn_kind,
+        )
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        closer = _HarnessCloser()
+        reader = threading.Thread(
+            target=_read_cancel_commands,
+            args=(cancel_event, closer.close, done_event),
+            name="atoms-harness-cancel-reader",
+            daemon=True,
+        )
+        reader.start()
+
+        on_notification = _make_notification_callback(activity_mapper)
+
+        final_line = _run_harness_attempts(
+            config=config,
+            dsh_home=dsh_home,
+            workspace=workspace,
+            closer=closer,
+            cancel_event=cancel_event,
+            done_event=done_event,
+            on_notification=on_notification,
+            secrets=secrets,
+            patch_path=progress_patch,
+            owns_patch=owns_progress,
+            plan_patch_path=plan_patch,
+            owns_plan_patch=owns_plan,
+            guard_patch_path=guard_patch,
+            owns_guard_patch=owns_guard,
+            guard_nonce=config.guard_nonce,
+        )
+        # Close the Harness runtime before emitting the terminal line so the
+        # child exits immediately after result handoff and the supervisor never
+        # has to retain active tracking on normal completion.
+        emit_line(final_line)
         return 0
-
-    clean_env = build_harness_env(
-        dsh_home,
-        config.gateway_base_url,
-        config.gateway_token,
-    )
-    os.environ.clear()
-    os.environ.update(clean_env)
-
-    secrets = (config.gateway_token,)
-    activity_mapper = HarnessActivityMapper(
-        workspace_path=workspace,
-        session_id=config.session_id,
-        secrets=secrets,
-    )
-    cancel_event = threading.Event()
-    done_event = threading.Event()
-    closer = _HarnessCloser()
-    reader = threading.Thread(
-        target=_read_cancel_commands,
-        args=(cancel_event, closer.close, done_event),
-        name="atoms-harness-cancel-reader",
-        daemon=True,
-    )
-    reader.start()
-
-    on_notification = _make_notification_callback(activity_mapper)
-
-    resolved = resolve_progress_patch(
-        config.progress_patch_path,
-        workspace_path=workspace,
-    )
-    patch_path: Path | None = None
-    owns_patch = False
-    if resolved is not None:
-        patch_path, owns_patch = resolved
-    final_line = _run_harness_attempts(
-        config=config,
-        dsh_home=dsh_home,
-        workspace=workspace,
-        closer=closer,
-        cancel_event=cancel_event,
-        done_event=done_event,
-        on_notification=on_notification,
-        secrets=secrets,
-        patch_path=patch_path,
-        owns_patch=owns_patch,
-    )
-    # Close the Harness runtime before emitting the terminal line so the child
-    # exits immediately after result handoff and the supervisor never has to
-    # retain active tracking on normal completion.
-    emit_line(final_line)
-    return 0
+    finally:
+        if owns_guard:
+            cleanup_planning_guard_patch(guard_patch)
+        if owns_plan:
+            cleanup_plan_patch(plan_patch)
+        if owns_progress:
+            cleanup_progress_patch(progress_patch)
 
 
 def main() -> None:

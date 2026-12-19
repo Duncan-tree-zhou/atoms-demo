@@ -7,11 +7,12 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
-from atoms_backend.db.models.session_model import Session
+from atoms_backend.db.models.session_model import Plan, PlanStatus, Session
 from atoms_backend.errors import ErrorCode, error_payload
-from atoms_backend.services.serialization import serialize_session
+from atoms_backend.services.serialization import serialize_plan, serialize_session
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import InvalidSessionIdError, parse_session_id
@@ -115,11 +116,40 @@ async def _register_connection(
                 raise _SessionGoneError
             return {"type": "ready", "session": serialize_session(session)}
 
+    async def snapshot_provider(
+        ready: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        session = ready.get("session")
+        status = session.get("status") if isinstance(session, dict) else None
+        if status not in {"awaiting_plan", "generating", "queued"}:
+            return []
+        async with factory() as db_session:
+            plan = await db_session.scalar(
+                select(Plan)
+                .where(
+                    Plan.session_id == parsed_session_id,
+                    Plan.status == PlanStatus.PENDING,
+                )
+                .order_by(Plan.created_at.desc())
+                .limit(1),
+            )
+            if plan is None:
+                return []
+            return [
+                {
+                    "type": "plan",
+                    "session_id": canonical_id,
+                    "turn_id": str(plan.turn_id),
+                    "plan": serialize_plan(plan),
+                },
+            ]
+
     try:
         await hub.connect(
             canonical_id,
             websocket,
             ready_provider=ready_provider,
+            snapshot_provider=snapshot_provider,
         )
     except _SessionGoneError:
         await _close_socket(websocket, 1008)

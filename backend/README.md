@@ -65,7 +65,9 @@ The internal API is intentionally not part of the public frontend contract.
   or `X-Internal-Token`, compared with `hmac.compare_digest`; fails closed `401`):
   - `GET /internal/worker/health` (liveness on the private port; also requires the internal token).
   - `POST /internal/worker/turns` with JSON
-    `{"session_id":"<uuid>","turn_id":"<uuid>","prompt":"<text>"}`. Returns
+    `{"session_id":"<uuid>","turn_id":"<uuid>","prompt":"<text>","turn_kind":"planning|execution"}`
+    (`turn_kind` defaults to `execution` for legacy internal callers; the backend
+    always sends the persisted turn kind). Returns
     `application/x-ndjson`: zero or more live lines in Harness arrival order
     (flushed per line), then exactly one terminal line:
     - `{"type":"delta","text":"..."}` — final-answer text chunk (existing).
@@ -78,17 +80,26 @@ The internal API is intentionally not part of the public frontend contract.
       — raw accepted fields from an accepted `report_progress` tool call
       (issue #49); malformed progress lines are skipped by the supervisor and
       never fail the turn.
+    - `{"type":"plan","title":"<str>","summary":"<str>","steps":[{"id":"<str>","title":"<str>","detail":"<str>"|null}]}`
+      — raw accepted fields from an accepted `propose_plan` tool call during a
+      planning turn (issue #57); malformed plan lines are skipped by the
+      supervisor/engine and never fail the turn.
     - Terminal: `{"type":"result","outcome":"completed","final_text":"..."}`,
       `{"type":"result","outcome":"cancelled"}`, or
-      `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error","message":"..."}`.
-    The supervisor validates activity/progress line shapes and relays valid
+      `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error|planning_guard_unavailable|plan_missing","message":"..."}`.
+    The supervisor validates activity/progress/plan line shapes and relays valid
     lines unchanged, skipping malformed or unrecognized lines. Calls to the
-    control tool `report_progress` are not relayed as `tool_call`/
-    `tool_result` activity lines by the child mapper. The backend engine
-    parses them into activity/progress events and the turn coordinator
-    broadcasts the frozen public WS frames (`thinking_delta`/`thinking_end`/
-    `tool_call`/`tool_result`/`progress`, adding `turn_id`) once per connected
-    session client; activity and progress are transient and never persisted.
+    control tools `report_progress`/`propose_plan` are not relayed as
+    `tool_call`/`tool_result` activity lines by the child mapper, and during a
+    planning turn the child also suppresses any blocked/non-allowlisted tool
+    events while the mandatory planning guard denies them before dispatch. The
+    backend engine parses them into activity/progress/plan events and the turn
+    coordinator broadcasts the frozen public WS frames (`thinking_delta`/
+    `thinking_end`/`tool_call`/`tool_result`/`progress`/`plan`, adding
+    `turn_id`) once per connected session client; live activity/progress frames
+    remain transient, while bounded activity, latest/final progress, and plans
+    are persisted per turn for `GET /api/sessions/{id}/turns` and connect
+    snapshots (see issue #57 below).
     Validation/auth/workspace errors happen
     before streaming and use the JSON error envelope (`400 invalid_request`,
     `401 unauthorized`, `404 workspace_not_found`,
@@ -144,7 +155,8 @@ The internal API is intentionally not part of the public frontend contract.
 - Backend API error codes (public `/api` endpoints) keep the frozen envelope:
   `400 invalid_request`, `404 session_not_found`, `404 not_found`,
   `405 method_not_allowed`, `409 turn_in_progress`, `409 publish_in_progress`,
-  `409 publish_busy`, `413 payload_too_large`,
+  `409 publish_busy`, `409 session_deleting`, `409 plan_pending`,
+  `409 plan_not_pending`, `404 plan_not_found`, `413 payload_too_large`,
   `500 internal_error`, `503 service_unavailable` (not used for
   `GET /api/health`, which keeps `{"status":"ok"}` / `{"status":"error"}`).
 
@@ -208,6 +220,24 @@ The internal API is intentionally not part of the public frontend contract.
   deletion tasks cancelled by shutdown skip failure writes so the
   `deleting` -> `delete_failed` reconcile is the single authoritative
   transition.
+
+### Plan-first session lifecycle (issue #57)
+
+Session status `awaiting_plan` means a planning turn completed with a current
+pending plan and no turn is running. Every accepted WS `user_message`
+(`idle`/`failed`/`awaiting_plan`) starts a **planning** turn with a new
+`turn_id` (revision while `awaiting_plan` first supersedes the old pending plan,
+persisted and broadcast before the new turn frames); execution turns start only
+through `POST /api/sessions/{id}/plans/{plan_id}/approve`, which requires
+`awaiting_plan` and the current pending plan (deterministic error precedence:
+`404 session_not_found` → `409 session_deleting` → `409 publish_in_progress` →
+`409 turn_in_progress` → `404 plan_not_found` → `409 plan_not_pending` → `500`).
+Publish returns `409 plan_pending` while `awaiting_plan`; staged deletion is
+allowed from `awaiting_plan` and supersedes the pending plan before deletion
+frames. `GET /api/sessions/{id}/messages` includes nullable `turn_id`;
+`GET /api/sessions/{id}/turns` returns persisted Turn records oldest first (see
+the issue #57 section below for guard, task context, persistence, snapshots,
+and migration details).
 
 ### Manual publish pipeline (issue #17)
 
@@ -986,7 +1016,10 @@ progress and never fails a turn.
   expected).
 - **Coordinator progress state and derivation**: a per-turn in-memory snapshot
   `{stage,title,detail,plan,status,source,seq,updated_at}` lives in
-  `ActiveTurn` (no DB migration/persistence). Seq starts at 1 and increases
+  `ActiveTurn`. Issue #49 itself added no schema migration; issue #57 now
+  persists each turn's latest/final progress snapshot (`turn_progress`) for
+  `GET /turns` and restart synthesis while live frames remain transient. Seq
+  starts at 1 and increases
   monotonically per turn. After an accepted `user_message`/`session`/`status`
   the initial derived `progress` is broadcast (`source:"derived"`,
   `status:"running"`, `stage:"analyzing"`, seq 1; queued/waiting title while
@@ -1030,6 +1063,212 @@ progress and never fails a turn.
   re-broadcast); a non-active `ready.session.status` never receives a
   snapshot; finished/cancelled/failed/reloaded/restarted turns do not replay;
   `GET`/list/messages endpoints and the database schema are unchanged.
+
+## Plan-first approval flow, read-only planning guard, and persistent turn history (issue #57)
+
+Implements contract #55/#57: every accepted user message is a read-only
+planning turn that must call `propose_plan`; only an approved plan starts an
+execution turn; per-turn plans, progress, and bounded activity are persisted
+and exposed via `GET /api/sessions/{id}/turns` plus WS connect snapshots.
+
+### Planning guard (mandatory, fail-closed, SDK-validated)
+
+The planning guard is a separate trusted static asset at
+`atoms_backend/worker/assets/planning_guard/plugin.mjs` (pin
+`85547dce59b2d4f0bb1d20621fb3819f7fc14623e4e04835b0e1c4464e3a4e9d`, SDK
+`deepseek-harness-sdk==0.3.0rc2`, root-owned `0444` in the image). It is
+**independent** of the optional `report_progress`/`propose_plan` plugin
+patches. The asset goes through the same precheck lifecycle as
+`report_progress` (regular file, not group/world-writable, not inside the
+workspace, bounded size, pinned SHA-256, supported SDK version) and gets its
+own read-only Cordis patch (`id: atoms-planning-guard`).
+
+For planning turns the supervisor/child always keeps this guard patch in every
+launch attempt. The guard plugin verifies that the SDK exposes
+`ctx.tools.guard()` (SDK 0.3.0rc2), registers a global pre-dispatch guard
+allowing exactly `read`, `glob`, `grep`, `read_image`, `propose_plan`, and
+`report_progress`, and emits a nonce-bearing JSON-RPC readiness notification
+`atoms.planning_guard` (version + exact allowlist) at apply time. The child
+subscribes to that notification before starting the Harness runtime and only
+runs the model after verifying the nonce/allowlist. Every other tool —
+`write`, `edit`, `apply_patch`, `bash`, `pwsh`, shell/exec/persistent-shell/
+background jobs, subagents, MCP/network, unknown tools — is denied before
+dispatch with no execution and returned to the model as a normal tool error
+(`isError: true`) instructing it to call `propose_plan` and wait for approval;
+the child mapper also suppresses those blocked tool events from public
+activity/frames so they never trigger derived `building`/`checking` stages or
+persist in `Turn.activity`.
+
+Fail-closed behavior: if the guard asset/patch cannot be resolved or verified
+before workspace/model work, the child emits
+`planning_guard_unavailable` (`"Planning mode is unavailable. Please try
+again."`) with no model/tool execution; if runtime startup/readiness
+verification fails, the turn also fails with that code before `session.run()`.
+`TurnCoordinator` then emits final progress `status:"error"` → `turn_finished`
+(`finish_reason:"error"`, `turn_kind:"planning"`, error code
+`planning_guard_unavailable`) → `session`/`status` `failed` with matching
+`last_error` (no plan/assistant rows). Optional plugin retry-without-patch logic
+never removes the guard: if `report_progress`/`propose_plan` is missing or
+broken, the planning turn still runs read-only and ends `plan_missing` without
+mutation. Real-SDK fake-SSE tests cover blocked write/bash/subagent calls (no
+disk changes, `is_error:true` results, no public frames), allowed
+read/glob/grep/read_image/`propose_plan`/`report_progress`, guard-only runs
+without optional plugins, readiness-verification failure before any model
+request, and prompt/guidance capture. Linux container validation of the
+root-owned `0444` assets and real-provider planning/approval remains an Ops
+verification item (Docker build was not run locally).
+
+### `propose_plan` static plugin and turn guidance
+
+`atoms_backend/worker/assets/propose_plan/plugin.mjs` (pin
+`c9a1af41322d149d23f6f2088184c18aadecec0770c6fee0912e5a148aaabf9c`) is a
+trusted static control-tool asset with the same precheck/patch/fallback
+lifecycle (`atoms_backend/worker/plan_plugin.py`, read-only patch
+`id: atoms-propose-plan`). It registers a custom `ToolDefinition` named
+`propose_plan` with a permissive descriptive schema (title/summary/steps,
+limits/pattern/descriptions/example) and execute-side synchronous validation so
+invalid raw input returns normal non-error JSON
+`{"ok":false,"error":"<reason>"}` with `isError:false` and emits no plan event;
+valid input returns `{"ok":true}` and emits root-session JSON-RPC
+`atoms.plan`. Rules match the contract: ECMAScript whitespace normalize,
+Unicode code-point lengths, `invalid_unicode` for unpaired UTF-16 surrogates,
+title 1–120, summary 1–400, steps 1–8 with unique regex ids
+`^[a-z0-9][a-z0-9_-]{0,23}$`, step title 1–80, detail null/≤240 (omitted/null/
+empty → null), extra fields ignored, over-limit raw fails (never tool-side
+truncated). In execution mode the tool returns
+`{"ok":false,"error":"plan_not_allowed_in_execution"}` with no state change.
+In planning mode the plugin registers an always-on `guidance` system-prompt
+section (`TOOL_REPORT` order, alongside the report_progress section) plus an
+imperative tool description; `worker/isolation.py` prepends
+`PLANNING_INSTRUCTION_PREFIX` (read-only allowlist, inspect briefly, call
+`propose_plan` before implementation, user-language plain text, end turn and
+wait) to the backend task context. Execution turns use
+`AGENT_INSTRUCTION_PREFIX` (no planning/propose-first instruction) and never
+prompt the model to propose a plan before implementing.
+
+Child mapping (`HarnessActivityMapper`) accepts only root-session
+`atoms.plan` notifications, ignores malformed/non-root/unknown shapes safely,
+maps valid plans to internal NDJSON `plan` lines, and suppresses
+`propose_plan` `tool/call` plus call-id-correlated `tool/result` from public
+activity. `TurnSupervisor._normalize_plan` and
+`WorkerTurnEngine._parse_plan` defensively validate and skip malformed lines.
+The coordinator's authoritative Phase 2 (`services/plan.py`) defensively
+revalidates shape/raw bounds/surrogates, redacts configured known secrets and
+replaces known server paths, then applies post-sanitization bounds with
+`…[truncated]` inside each bound, assigns a UUIDv4 `plan_id`, persists the
+latest plan for the turn (a newer same-turn proposal deletes/replaces the
+earlier pending row and broadcasts only the new pending `plan` frame; no
+superseded frame), and never changes the tool's `{ok:true}` result.
+
+### Plan-first coordinator state machine and approval
+
+- Every accepted WS `user_message` (`idle`/`failed`/`awaiting_plan`) creates a
+  `planning` turn (`turn_kind:"planning"` in `user_message`/`turn_finished`),
+  clears `last_error`, updates title/`updated_at` per contract, and emits the
+  accepted-message frames (including initial derived progress) in contract
+  order. If `awaiting_plan` with a pending plan, the old plan is marked
+  `superseded` with `decided_at` in the same acceptance transaction and a
+  `plan` superseded frame is broadcast before the acceptance frames; the new
+  planning turn's `requirement_history` is the old planning turn's history +
+  the revision message and its task context includes the old plan's sanitized
+  title/summary/steps.
+- A planning turn completing `completed` with a current pending plan emits
+  final progress `done` → `turn_finished` (`completed`, `turn_kind:"planning"`)
+  → `session`/`status` `awaiting_plan`, keeping the plan pending and clearing
+  `last_error`; non-empty assistant text is persisted with the planning
+  `turn_id`. Completed without an accepted pending plan becomes error
+  `plan_missing` (`"The agent did not propose a plan. Please try again."`) with
+  final progress `error` → `turn_finished` → `session`/`status` `failed`, no
+  assistant row.
+- All abnormal planning terminations (queued/running cancel, error, timeout,
+  persistence failure, normal finish without plan, `planning_guard_unavailable`)
+  supersede any pending plan (`decided_at` persisted) and broadcast a `plan`
+  superseded frame (when live) before final progress/turn_finished/session
+  status; queued cancel before a plan emits no plan frame. Startup
+  reconciliation marks interrupted running turns `error`, sets persisted
+  progress `status:"error"` with a friendly title, and supersedes pending plans
+  from interrupted/non-`awaiting_plan` turns with no broadcast.
+- `POST /api/sessions/{id}/plans/{plan_id}/approve` has no request body,
+  returns `202` with the updated Session, and enforces per-session
+  serialization/atomic single winner plus the exact precedence above. It marks
+  the plan `approved`/`decided_at`, persists the approval user message
+  `"Approve plan: <plan title>"` with the new execution turn's `turn_id`,
+  creates an `execution` turn (queued/generating under global max-3 FIFO),
+  clears `last_error`, bumps `updated_at`, and broadcasts in order: `plan`
+  approved → `user_message` (`turn_kind:"execution"`) → `session` → `status`
+  queued|generating → initial derived progress. Execution turns complete to
+  `idle`/`failed`/`cancelled` with `turn_kind:"execution"` and normal tools;
+  `propose_plan` returns `plan_not_allowed_in_execution`.
+- Task context is composed by the backend (`services/task_context.py`) and
+  passed as one prompt string to the worker (no DB/chat access in the worker).
+  Static instructions/framing are separate from a JSON data block delimited by
+  `<<<ATOMS_TASK_DATA_JSON>>>` / `<<<END_ATOMS_TASK_DATA_JSON>>>`; `<`/`>` in
+  user/plan data are JSON-escaped so user text cannot break the fence or
+  inject instructions. Initial planning = `[user message]`; revision =
+  accumulated `requirement_history` + `[revision]` + pending plan
+  title/summary/steps; execution = the approved plan's planning-turn full
+  `requirement_history` + approved plan title/summary/steps (not just the
+  approval message/plan), so revision details survive even when a concise plan
+  omits them. Planning `requirement_history` is stored internally on the turn
+  (JSONB), not as fabricated message rows.
+
+### Persisted turn history, activity bounds, and snapshots
+
+Alembic migration `d7f1a3c5e9b2` (see Migrations) adds `awaiting_plan` to the
+`session_status` enum, nullable `messages.turn_id`, and tables `turns`
+(`turn_id`, `session_id` FK cascade, `kind`, `status`, `requirement_history`
+JSONB, `activity_truncated`, timestamps, `finished_at`), `plans` (`plan_id`,
+`turn_id`/`session_id` FKs cascade, `title`, `summary`, `steps` JSONB,
+`status` pending|approved|superseded, timestamps, `decided_at`, partial unique
+index enforcing one pending plan per session), `turn_progress` (latest/final
+progress JSONB), and `turn_activity` (ordered bound rows: thinking/tool_call/
+tool_result fields; PK `(turn_id, position)`). Legacy sessions have no turns
+and keep messages with `turn_id: null`; no fabricated history. Final `DELETE`
+removes session + messages + turns + plans + progress/activity in one
+transaction (explicit deletes plus DB `ON DELETE CASCADE`); staged cleanup
+retains all history until final deletion.
+
+- Progress upserts occur best-effort on every change including final; failures
+  omit the update and never fail the turn. `GET /turns` returns
+  `{"turns":[...]}` oldest first with `turn_id, kind, status, plan, progress,
+  activity, truncated, created_at, updated_at`. `Turn.status` is authoritative:
+  if a terminal turn's persisted progress is still `running` (or best-effort
+  final persistence failed), the API returns synthesized terminal progress
+  (`done`/`cancelled`/`error`, read-time `updated_at`, keeping latest
+  stage/title/detail/plan/source or friendly fallback); a turn with no
+  persisted progress stays `null`.
+- Activity persistence matches live frame sanitization/bounds and exact
+  contract rules: thinking is aggregated per `(turn_id, step)` at the first
+  chunk's position up to 8000 code points with `…[truncated]` marker and
+  freeze; tool_call arguments ≤4000 and tool_result summary ≤1000 with marker;
+  arrival order preserved; max 200 items per turn (`truncated:true` only when
+  the 200-item cap drops items or thinking exceeds 8000; argument/summary
+  markers alone do not set `truncated`); an unmatched `tool_call` can remain if
+  the cap lands before its result; control tools and blocked planning denials
+  never persist. Persistence failures omit rows without setting `truncated` and
+  never fail the turn while live frames continue.
+
+### WebSocket connect snapshots and serialization
+
+After `ready`, connections receive connection-only snapshots in order: (1) the
+active turn's current `progress` snapshot (queued/generating only), (2) the
+current pending `plan` frame when the session is `awaiting_plan` or an active
+planning turn already accepted a plan (DB-backed query under the lock), (3) one
+`activity_snapshot` frame (`{type, session_id, turn_id, activity, truncated}`)
+for the active turn (`[]` allowed). The snapshot provider, `ready`, connection
+registration, plan/progress persistence+broadcast, activity
+persistence/broadcast, and pending-plan mutations (`user_message` accept/plan
+supersede, `propose_plan`, approval, delete supersede, queued start/cancel,
+finalization, startup/shutdown reconcile) are serialized under the existing
+per-session hub lock (`SessionHub.locked` / `scope`), so retained events are
+delivered exactly once per connection (snapshot or live, never both/skipped).
+Finalization persists/broadcasts the terminal progress immediately before
+`turn_finished` and clears progress/activity/active-turn snapshots; terminal
+`ready` states (`idle`/`failed`/`awaiting_plan`) never receive stale active
+snapshots. A `plan` frame is broadcast for accepted proposals (latest same-turn
+only), approval, revision/cross-turn supersede, abnormal termination, and
+deletion supersede; the final `activity_snapshot`/history uses the same
+sanitization/bounds/freeze/cap rules as live frames.
 
 ## Worker confinement and isolation
 
@@ -1213,6 +1452,35 @@ final-delete 204 with residual cleanup and DB rollback failure paths, WS
 isolation, WS chat rejection/publish 409/cancel no-op, startup/shutdown
 reconciliation (`deleting` -> `delete_failed`, `delete_ready` persisted),
 concurrent POST/DELETE/turn/publish races, and hub flush-barrier/close tests.
+Issue #57 adds plan-first/turn-history coverage: Alembic fresh/existing-schema
+upgrade → downgrade → re-upgrade with legacy messages/turn_id null, awaiting_plan
+mapping, new tables/enums, and FK cascade; planning/execution state machine,
+revision supersede ordering and requirement_history propagation into the
+execution prompt, registration of same-turn plan replacement, invalid/surrogate
+plan events ignored, plan_missing and planning_guard_unavailable fail-closed
+ordering, abnormal error/timeout/running-cancel/persistence-failure supersede
+before final progress/turn_finished, queued-cancel no-plan-frame, startup
+reconciliation of turns/progress/pending plans, approval precedence (all
+codes), concurrent single-winner atomic approval, immediate second approve
+`turn_in_progress`, post-finish `plan_not_pending`, 500 internal error, publish
+`plan_pending`, delete from `awaiting_plan` supersede + final cascade; static
+trusted-asset precheck/patch/hash/symlink/workspace/SDK validation for
+planning_guard and propose_plan, plugin validation matrix (unicode/surrogates/
+whitespace/limits/ids/steps/details/extra fields/execution rejection),
+real-SDK fake-SSE prompt capture for planning/revision/execution guidance and
+tool schema, guard allowlist allowing read/glob/grep/read_image/propose_plan/
+report_progress while denying write/bash/subagent without execution and
+suppressing public frames/activity/derived stages, guard-only independence
+from optional plugins, guard readiness failure with zero model requests,
+optional plugin retry never dropping the guard, and child mapper root-only plan
+mapping/suppression; persisted Turn DTO/status synthesis/null progress,
+thinking 8000-code-point freeze/marker, 200-item cap/orphan tool_call,
+argument/summary bounds without `truncated`, sanitization before persistence,
+best-effort activity/progress persistence failures, legacy empty turns/null
+message turn_id, 404 after final delete, mid-turn connect snapshot ordering
+(progress → pending plan → activity_snapshot) with no duplicate/gap, and
+existing progress/snapshot/queue/cancel regression suites migrated to the new
+planning/execution flow.
 
 ## Migrations
 
@@ -1225,8 +1493,17 @@ existing non-default titles as caller-sourced); migration `c3d5e7f9a1b2` (down
 revision `b7e4c2d91f03`) adds `deleting`, `delete_ready`, and `delete_failed`
 to the native `session_status` enum (existing rows/statuses untouched; its
 downgrade maps deletion-status rows to `failed` with a fallback `last_error`
-and recreates the five-value enum). The existing scaffold migrations and
-`GET /api/health` keep working. Backfill caveat: a
+and recreates the five-value enum). Migration `d7f1a3c5e9b2` (down revision
+`c3d5e7f9a1b2`, issue #57) adds `awaiting_plan` to `session_status`, nullable
+`messages.turn_id` (indexed, legacy rows stay null), and the `turns`, `plans`,
+`turn_progress`, and `turn_activity` tables (native `turn_kind`/`turn_status`/
+`plan_status` enums, JSONB fields, FKs with `ON DELETE CASCADE`, partial unique
+index for at most one pending plan per session). Its upgrade is safe on an
+existing schema with legacy messages/no turns (no data loss, no fabricated
+rows); its downgrade drops the new tables/column/enums and maps any
+`awaiting_plan` session to `failed` with a fallback `last_error` and recreates
+the previous eight-value `session_status` enum. The existing scaffold
+migrations and `GET /api/health` keep working. Backfill caveat: a
 pre-existing row created with a caller title literally `"New session"` cannot
 be distinguished from the default and becomes `default` (it would be
 auto-titled on its next message); there is no production database yet for this
@@ -1235,7 +1512,7 @@ first deployment, and a future migration cannot recover that lost provenance.
 ```bash
 cd backend
 uv run alembic upgrade head      # apply migrations to ATOMS_BACKEND_DB_BASE (idempotent)
-uv run alembic current           # show current revision (expected: c3d5e7f9a1b2 (head))
+uv run alembic current           # show current revision (expected: d7f1a3c5e9b2 (head))
 uv run alembic downgrade base    # revert all migrations
 uv run alembic revision --autogenerate -m "message"
 ```
@@ -1286,6 +1563,18 @@ docker compose down
   `security_opt: [no-new-privileges:true]`. The local compose worker sets
   `ATOMS_BACKEND_ENVIRONMENT` (default `dev`); production Ops must set a
   non-development value so a non-root worker refuses the unsafe fallback.
+- **Issue #57 Ops deploy notes:** after merging backend #57 (with frontend
+  #58/#59 etc. as scheduled), Ops must run `alembic upgrade head` (new
+  revision `d7f1a3c5e9b2` on the existing database; safe upgrade preserves
+  legacy sessions/messages), rebuild/redeploy the **backend image** so the two
+  new static assets (`worker/assets/planning_guard/plugin.mjs` and
+  `worker/assets/propose_plan/plugin.mjs`) are baked in root-owned `0444`
+  outside workspaces, and verify on Linux that the mandatory planning guard
+  loads and verifies on SDK 0.3.0rc2, blocked mutation tools cannot execute in
+  planning, `propose_plan`/approval works with the live provider, and
+  `GET /api/sessions/{id}/turns` + reconnect snapshots work in the deployed
+  stack. Docker image build with the new assets/0444 permissions was not run
+  locally and is a Linux Ops verification residual.
 - The API and worker both receive `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS`
   (default `300`); the worker enforces the timeout and kills the build process
   group. The API defaults `ATOMS_BACKEND_PUBLIC_ORIGIN` to
@@ -1312,9 +1601,14 @@ for the worker's Harness/build toolchain, and installs Python dependencies from
 `uv.lock` including `deepseek-harness-sdk==0.3.0rc2` (the lock includes the
 `manylinux_2_28_x86_64` runtime-bin wheel). The build context is `backend/`;
 the site starter template is mounted by compose (or handled by the Ops #19
-container layout) rather than baked into the image. The image build has not
-been run locally (no Docker); Ops #19 must verify the Linux x64 build, runtime
-user/capabilities, template path, and worker confinement.
+container layout) rather than baked into the image. The Dockerfile sets the
+three trusted worker static assets (`report_progress`, `propose_plan`,
+`planning_guard`) to root-owned `0444` outside session workspaces; missing
+group/world-writable or altered assets are rejected by the worker prechecks.
+The image build has not been run locally (no Docker); Ops #19 (and the #57
+deploy above) must verify the Linux x64 build, asset permissions, planning
+guard/real-provider planning+approval, runtime user/capabilities, template
+path, and worker confinement.
 
 ## Quality checks
 

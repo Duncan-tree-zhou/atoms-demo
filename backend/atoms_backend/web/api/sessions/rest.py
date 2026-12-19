@@ -17,15 +17,21 @@ from atoms_backend.constants import (
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import (
     Message,
+    Plan,
     Session,
     SessionStatus,
     TitleSource,
+    Turn,
+    TurnActivity,
+    TurnProgress,
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.serialization import (
     serialize_message,
     serialize_session,
+    serialize_turn,
 )
+from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
     WorkspaceError,
@@ -184,3 +190,97 @@ async def list_session_messages(
     )
     messages = list(rows.scalars().fetchall())
     return {"messages": [serialize_message(message) for message in messages]}
+
+
+@router.get("/sessions/{session_id}/turns")
+async def list_session_turns(
+    session_id: str,
+    db_session: AsyncSession = Depends(get_db_session),
+) -> dict[str, object]:
+    """Return a session's persisted turn history oldest first."""
+    parsed = _parse_session_id_or_404(session_id)
+    session = await db_session.get(Session, parsed)
+    if session is None:
+        raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+    rows = await db_session.execute(
+        select(Turn)
+        .where(Turn.session_id == parsed)
+        .order_by(Turn.created_at.asc(), Turn.turn_id.asc()),
+    )
+    turns = list(rows.scalars().fetchall())
+    if not turns:
+        return {"turns": []}
+    turn_ids = [turn.turn_id for turn in turns]
+    plan_rows = await db_session.execute(
+        select(Plan)
+        .where(Plan.session_id == parsed)
+        .order_by(Plan.created_at.asc(), Plan.plan_id.asc()),
+    )
+    plans_by_turn: dict[Any, Any] = {}
+    for plan in plan_rows.scalars().fetchall():
+        plans_by_turn[plan.turn_id] = plan
+    progress_rows = await db_session.execute(
+        select(TurnProgress).where(TurnProgress.turn_id.in_(turn_ids)),
+    )
+    progress_by_turn = {
+        row.turn_id: row.progress for row in progress_rows.scalars().fetchall()
+    }
+    activity_rows = await db_session.execute(
+        select(TurnActivity)
+        .where(TurnActivity.turn_id.in_(turn_ids))
+        .order_by(TurnActivity.turn_id.asc(), TurnActivity.position.asc()),
+    )
+    activity_by_turn: dict[Any, list[dict[str, object]]] = {}
+    for row in activity_rows.scalars().fetchall():
+        item: dict[str, object]
+        if row.kind == "thinking":
+            item = {
+                "kind": "thinking",
+                "step": row.step,
+                "text": row.text or "",
+            }
+        elif row.kind == "tool_call":
+            item = {
+                "kind": "tool_call",
+                "step": row.step,
+                "call_id": row.call_id or "",
+                "name": row.name or "unknown",
+                "arguments": row.arguments or "",
+            }
+        else:
+            item = {
+                "kind": "tool_result",
+                "step": row.step,
+                "call_id": row.call_id or "",
+                "name": row.name or "unknown",
+                "is_error": bool(row.is_error),
+                "summary": row.summary or "",
+            }
+        activity_by_turn.setdefault(row.turn_id, []).append(item)
+    now = utc_now()
+    return {
+        "turns": [
+            serialize_turn(
+                turn,
+                plan=plans_by_turn.get(turn.turn_id),
+                progress=progress_by_turn.get(turn.turn_id),
+                activity=activity_by_turn.get(turn.turn_id, []),
+                truncated=turn.activity_truncated,
+                now=now,
+            )
+            for turn in turns
+        ],
+    }
+
+
+@router.post("/sessions/{session_id}/plans/{plan_id}/approve", status_code=202)
+async def approve_plan(
+    session_id: str,
+    plan_id: str,
+    request: Request,
+) -> JSONResponse:
+    """Approve the current pending plan and start an execution turn."""
+    parsed = _parse_session_id_or_404(session_id)
+    coordinator: TurnCoordinator = request.app.state.turn_coordinator
+    session_json = await coordinator.approve_plan(str(parsed), plan_id)
+    return JSONResponse(status_code=202, content=session_json)

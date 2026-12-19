@@ -14,8 +14,17 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from atoms_backend.db.meta import meta
 from atoms_backend.db.models import load_all_models
-from atoms_backend.db.models.session_model import Session, SessionStatus
+from atoms_backend.db.models.session_model import (
+    Plan,
+    PlanStatus,
+    Session,
+    SessionStatus,
+    Turn,
+    TurnKind,
+    TurnStatus,
+)
 from atoms_backend.settings import settings
+from atoms_backend.time_utils import next_after, utc_now
 from atoms_backend.web.application import get_app
 from tests.fakes import FakeEngine
 
@@ -181,3 +190,115 @@ async def _get_session_row(session_id: uuid.UUID) -> dict[str, Any]:
             }
     finally:
         await engine.dispose()
+
+
+async def _seed_pending_plan_async(
+    session_id: uuid.UUID,
+    requirement: str,
+    title: str,
+    summary: str,
+    steps: list[dict[str, Any]],
+) -> str:
+    """Insert a completed planning turn and pending plan, awaiting approval."""
+    engine = create_async_engine(str(settings.db_url))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as db:
+            session = await db.get(Session, session_id)
+            assert session is not None
+            now = next_after(session.updated_at, utc_now())
+            session.status = SessionStatus.AWAITING_PLAN
+            session.last_error = None
+            session.updated_at = now
+            turn = Turn(
+                turn_id=uuid.uuid4(),
+                session_id=session_id,
+                kind=TurnKind.PLANNING,
+                status=TurnStatus.COMPLETED,
+                requirement_history=[requirement],
+                activity_truncated=False,
+                created_at=now,
+                updated_at=now,
+                finished_at=now,
+            )
+            db.add(turn)
+            await db.flush()
+            plan = Plan(
+                plan_id=uuid.uuid4(),
+                turn_id=turn.turn_id,
+                session_id=session_id,
+                title=title,
+                summary=summary,
+                steps=steps,
+                status=PlanStatus.PENDING,
+                created_at=now,
+                decided_at=None,
+            )
+            db.add(plan)
+            await db.commit()
+            return str(plan.plan_id)
+    finally:
+        await engine.dispose()
+
+
+async def seed_pending_plan_async(
+    session_id: str,
+    requirement: str,
+    *,
+    title: str = "Pending plan",
+    summary: str = "A pending test plan.",
+    steps: list[dict[str, Any]] | None = None,
+) -> str:
+    """Async version of seed_pending_plan for async coordinator tests."""
+    return await _seed_pending_plan_async(
+        uuid.UUID(session_id),
+        requirement,
+        title,
+        summary,
+        steps
+        if steps is not None
+        else [{"id": "step", "title": "Step one", "detail": None}],
+    )
+
+
+def seed_pending_plan(
+    session_id: str,
+    requirement: str,
+    *,
+    title: str = "Pending plan",
+    summary: str = "A pending test plan.",
+    steps: list[dict[str, Any]] | None = None,
+) -> str:
+    """Seed one awaiting_plan session/turn/plan directly for execution tests."""
+    return asyncio.run(
+        _seed_pending_plan_async(
+            uuid.UUID(session_id),
+            requirement,
+            title,
+            summary,
+            steps
+            if steps is not None
+            else [{"id": "step", "title": "Step one", "detail": None}],
+        ),
+    )
+
+
+def start_pending_execution(
+    client: TestClient,
+    session_id: str,
+    requirement: str,
+    *,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Seed a pending plan and approve it to start an execution turn."""
+    plan_id = seed_pending_plan(
+        session_id,
+        requirement,
+        title=title or f"Plan for {requirement}",
+    )
+    response = client.post(
+        f"/api/sessions/{session_id}/plans/{plan_id}/approve",
+    )
+    assert response.status_code == 202, response.text
+    result: dict[str, Any] = response.json()
+    return result

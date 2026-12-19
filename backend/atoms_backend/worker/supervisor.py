@@ -34,6 +34,14 @@ from atoms_backend.worker.isolation import (
     prepare_session_isolation,
     subprocess_privileges,
 )
+from atoms_backend.worker.plan_plugin import (
+    cleanup_plan_patch,
+    create_plan_patch,
+)
+from atoms_backend.worker.planning_guard import (
+    cleanup_planning_guard_patch,
+    create_planning_guard_patch,
+)
 from atoms_backend.worker.progress_plugin import (
     cleanup_progress_patch,
     create_progress_patch,
@@ -80,6 +88,8 @@ class ActiveWorkerTurn:
     cancel_requested: bool = False
     retained: bool = False
     progress_patch_path: Path | None = None
+    plan_patch_path: Path | None = None
+    planning_guard_patch_path: Path | None = None
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stderr_task: asyncio.Task[None] | None = None
     cancel_task: asyncio.Task[None] | None = None
@@ -144,6 +154,8 @@ class TurnSupervisor:
         session_id: str,
         turn_id: str,
         prompt: str,
+        *,
+        turn_kind: str = "execution",
     ) -> AsyncIterator[dict[str, Any]]:
         """Validate, isolate, spawn, and return a streaming turn iterator."""
         try:
@@ -162,6 +174,12 @@ class TurnSupervisor:
                 400,
                 ErrorCode.INVALID_REQUEST.value,
                 "prompt must not be empty.",
+            )
+        if turn_kind not in {"planning", "execution"}:
+            raise WorkerTurnError(
+                400,
+                ErrorCode.INVALID_REQUEST.value,
+                "turn_kind must be planning or execution.",
             )
 
         workspace = self._workspace_service.workspace_path(parsed_session)
@@ -190,17 +208,20 @@ class TurnSupervisor:
                 canonical_session,
                 canonical_turn,
                 prompt.strip(),
+                turn_kind=turn_kind,
             )
             self._active[canonical_turn] = active
             self._session_active[canonical_session] = canonical_turn
         return self._stream_turn(active)
 
-    async def _spawn_turn(
+    async def _spawn_turn(  # noqa: C901
         self,
         parsed_session: uuid.UUID,
         session_id: str,
         turn_id: str,
         prompt: str,
+        *,
+        turn_kind: str = "execution",
     ) -> ActiveWorkerTurn:
         """Prepare confinement and spawn the Harness child process."""
         try:
@@ -225,6 +246,14 @@ class TurnSupervisor:
         progress_patch_path, _reason = create_progress_patch(
             workspace_path=context.workspace_path,
         )
+        plan_patch_path, _plan_reason = create_plan_patch(
+            workspace_path=context.workspace_path,
+        )
+        guard_patch_path: Path | None = None
+        if turn_kind == "planning":
+            guard_patch_path, _guard_reason = create_planning_guard_patch(
+                workspace_path=context.workspace_path,
+            )
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
@@ -247,6 +276,8 @@ class TurnSupervisor:
             )
         except OSError as exc:
             cleanup_progress_patch(progress_patch_path)
+            cleanup_plan_patch(plan_patch_path)
+            cleanup_planning_guard_patch(guard_patch_path)
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
@@ -258,6 +289,8 @@ class TurnSupervisor:
             turn_id=turn_id,
             process=process,
             progress_patch_path=progress_patch_path,
+            plan_patch_path=plan_patch_path,
+            planning_guard_patch_path=guard_patch_path,
         )
         active.stderr_task = asyncio.create_task(self._drain_stderr(process))
         start_message: dict[str, object] = {
@@ -265,6 +298,7 @@ class TurnSupervisor:
             "session_id": str(parsed_session),
             "turn_id": turn_id,
             "prompt": prompt,
+            "turn_kind": turn_kind,
             "model": settings.deepseek_model,
             "workspace_path": str(context.workspace_path),
             "gateway_base_url": gateway_base_url(),
@@ -272,6 +306,12 @@ class TurnSupervisor:
         }
         if progress_patch_path is not None:
             start_message["progress_patch_path"] = str(progress_patch_path)
+        if plan_patch_path is not None:
+            start_message["plan_patch_path"] = str(plan_patch_path)
+        if guard_patch_path is not None:
+            start_message["planning_guard_patch_path"] = str(guard_patch_path)
+        if turn_kind == "planning":
+            start_message["guard_nonce"] = uuid.uuid4().hex
         try:
             await self._write_stdin(active, start_message)
         except OSError as exc:
@@ -280,6 +320,8 @@ class TurnSupervisor:
                 self._retain_alive_child(active)
             else:
                 cleanup_progress_patch(progress_patch_path)
+                cleanup_plan_patch(plan_patch_path)
+                cleanup_planning_guard_patch(guard_patch_path)
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
@@ -363,7 +405,7 @@ class TurnSupervisor:
         finally:
             await self._cleanup(active, terminal_emitted)
 
-    async def _iter_child_frames(  # noqa: C901
+    async def _iter_child_frames(  # noqa: C901, PLR0912
         self,
         active: ActiveWorkerTurn,
     ) -> AsyncIterator[dict[str, Any]]:
@@ -400,6 +442,10 @@ class TurnSupervisor:
                 progress = self._normalize_progress(data)
                 if progress is not None:
                     yield progress
+            elif frame_type == "plan":
+                plan = self._normalize_plan(data)
+                if plan is not None:
+                    yield plan
             elif frame_type == "result":
                 yield self._normalize_result(data, active)
                 return
@@ -515,6 +561,57 @@ class TurnSupervisor:
             "title": title,
             "detail": detail,
             "plan": plan,
+        }
+
+    @staticmethod
+    def _normalize_plan(data: dict[str, Any]) -> dict[str, Any] | None:
+        """Validate and relay one child plan line, skipping malformed lines."""
+        title = data.get("title")
+        summary = data.get("summary")
+        raw_steps = data.get("steps")
+        if (
+            not isinstance(title, str)
+            or not isinstance(summary, str)
+            or not isinstance(raw_steps, list)
+        ):
+            return None
+        if has_unpaired_surrogate(title) or has_unpaired_surrogate(summary):
+            return None
+        steps: list[dict[str, object]] = []
+        for entry in raw_steps:
+            if not isinstance(entry, dict):
+                return None
+            step_id = entry.get("id")
+            step_title = entry.get("title")
+            detail = entry.get("detail")
+            if (
+                not isinstance(step_id, str)
+                or not isinstance(step_title, str)
+                or (detail is not None and not isinstance(detail, str))
+            ):
+                return None
+            if (
+                has_unpaired_surrogate(step_id)
+                or has_unpaired_surrogate(step_title)
+                or (isinstance(detail, str) and has_unpaired_surrogate(detail))
+            ):
+                return None
+            steps.append(
+                {
+                    "id": sanitize_text_encoding(step_id),
+                    "title": sanitize_text_encoding(step_title),
+                    "detail": (
+                        sanitize_text_encoding(detail)
+                        if isinstance(detail, str)
+                        else None
+                    ),
+                },
+            )
+        return {
+            "type": "plan",
+            "title": sanitize_text_encoding(title),
+            "summary": sanitize_text_encoding(summary),
+            "steps": steps,
         }
 
     @staticmethod
@@ -695,6 +792,10 @@ class TurnSupervisor:
                 self._session_active.pop(active.session_id, None)
         cleanup_progress_patch(active.progress_patch_path)
         active.progress_patch_path = None
+        cleanup_plan_patch(active.plan_patch_path)
+        active.plan_patch_path = None
+        cleanup_planning_guard_patch(active.planning_guard_patch_path)
+        active.planning_guard_patch_path = None
 
     async def _reap_retained_turn(self, active: ActiveWorkerTurn) -> None:
         """Wait for a retained child to exit, then release its tracking."""

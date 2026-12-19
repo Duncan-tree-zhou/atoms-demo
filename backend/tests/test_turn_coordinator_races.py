@@ -168,7 +168,7 @@ async def test_new_turn_queues_behind_older_queued_turns_when_slot_frees(  # noq
 
         fake.release("gate-q1")
         assert await _wait_started(fake, "new-x", timeout=5.0)
-        prompts = [request.prompt for request in fake.run_requests]
+        prompts = fake.run_keys
         assert prompts.index("gate-q1") < prompts.index("new-x")
         assert prompts.index("gate-q2") < prompts.index("new-x")
     finally:

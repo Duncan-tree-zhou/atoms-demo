@@ -18,7 +18,20 @@ from tests.ws_helpers import (
     recv_status,
     recv_until,
     set_session_status,
+    start_pending_execution,
 )
+
+
+def _session_frame(
+    frames: list[dict[str, Any]], status: str | None = None
+) -> dict[str, Any]:
+    """Return the first session frame matching an optional status."""
+    for frame in frames:
+        if frame.get("type") != "session":
+            continue
+        if status is None or frame["session"]["status"] == status:
+            return frame
+    raise AssertionError("session frame not found")
 
 
 def _parse_ts(value: str) -> datetime:
@@ -65,15 +78,15 @@ def test_startup_reconciles_non_terminal_sessions() -> None:
             ready = ws.receive_json()
             assert ready["session"]["status"] == "failed"
             ws.send_json({"type": "user_message", "text": "hello"})
-            frames = recv_status(ws, "idle")
-            assert frames[1]["session"]["last_error"] is None
+            frames = recv_status(ws, "awaiting_plan")
+            assert _session_frame(frames)["session"]["last_error"] is None
             assert any(
                 frame.get("type") == "turn_finished"
                 and frame.get("finish_reason") == "completed"
                 for frame in frames
             )
         asserted = get_session(client, generating["id"])
-        assert asserted["status"] == "idle"
+        assert asserted["status"] == "awaiting_plan"
         assert asserted["last_error"] is None
 
 
@@ -130,7 +143,7 @@ def test_turn_outcome_persistence_failure_marks_session_failed(
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
             frames = recv_status(ws, "failed")
             assert "assistant_message" not in [frame["type"] for frame in frames]
             finished = next(
@@ -162,9 +175,11 @@ def test_turn_outcome_persistence_failure_marks_session_failed(
                 "_persist_completed",
                 original,
             )
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
             recovered = recv_status(ws, "idle")
-            assert recovered[1]["session"]["last_error"] is None
+            assert (
+                _session_frame(recovered, "generating")["session"]["last_error"] is None
+            )
             assert any(frame["type"] == "assistant_message" for frame in recovered)
             assert get_session(client, session["id"])["status"] == "idle"
 
@@ -186,14 +201,12 @@ def test_queued_start_db_failure_fails_session_instead_of_sticking(
         for ws in sockets:
             ws.receive_json()
         for index in range(3):
-            sockets[index].send_json(
-                {"type": "user_message", "text": f"gate-f{index + 1}"},
-            )
+            start_pending_execution(client, sessions[index]["id"], f"gate-f{index + 1}")
             recv_status(sockets[index], "generating")
             assert fake.wait_started(f"gate-f{index + 1}")
 
         target_session_id = sessions[3]["id"]
-        sockets[3].send_json({"type": "user_message", "text": "gate-target"})
+        start_pending_execution(client, target_session_id, "gate-target")
         recv_until(
             sockets[3],
             lambda frame: (
@@ -252,9 +265,9 @@ def test_queued_start_db_failure_fails_session_instead_of_sticking(
         for index in range(3):
             recv_status(sockets[index], "idle")
 
-        sockets[3].send_json({"type": "user_message", "text": "hello"})
+        start_pending_execution(client, target_session_id, "hello")
         recovered = recv_status(sockets[3], "idle")
-        assert recovered[1]["session"]["last_error"] is None
+        assert _session_frame(recovered, "generating")["session"]["last_error"] is None
         assert any(frame["type"] == "assistant_message" for frame in recovered)
         assert get_session(client, target_session_id)["status"] == "idle"
 
@@ -276,14 +289,12 @@ def test_queued_cancel_db_failure_falls_back_to_failed_status(
         for ws in sockets:
             ws.receive_json()
         for index in range(3):
-            sockets[index].send_json(
-                {"type": "user_message", "text": f"gate-f{index + 1}"},
-            )
+            start_pending_execution(client, sessions[index]["id"], f"gate-f{index + 1}")
             recv_status(sockets[index], "generating")
             assert fake.wait_started(f"gate-f{index + 1}")
 
         target_session_id = sessions[3]["id"]
-        sockets[3].send_json({"type": "user_message", "text": "gate-cancel-target"})
+        start_pending_execution(client, target_session_id, "gate-cancel-target")
         recv_until(
             sockets[3],
             lambda frame: (
