@@ -474,10 +474,10 @@ describe('Console progress card', () => {
     const heading = within(card).getByRole('heading', { level: 2 });
     const detail = within(card).getByText(longDetail);
     const item = within(card).getByRole('listitem');
+    const label = within(item).getByText(longLabel);
     expect(heading.className).toContain('wrap-break-word');
     expect(detail.className).toContain('wrap-break-word');
-    expect(item.querySelector('span')?.className ?? '').toBeDefined();
-    expect(item).toMatchTextContent(longLabel);
+    expect(label.className).toContain('wrap-break-word');
     expect(card).toMatchTextContent(longLabel);
   });
 
@@ -1042,5 +1042,90 @@ describe('Console progress card', () => {
       screen.queryByRole('region', { name: 'Progress: Wrong session' }),
     ).not.toBeInTheDocument();
     expect(within(card).getByRole('timer')).toBeInTheDocument();
+  });
+
+  test('Should show a generating placeholder after only user_message before session and status frames arrive', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Early placeholder' });
+    const socket = await openSession(user, session);
+
+    await emitFrame(socket, {
+      type: 'user_message',
+      turn_id: 't1',
+      message: makeMessage(
+        'u1',
+        'user',
+        'Build immediately',
+        '2026-12-18T12:01:00Z',
+      ),
+    });
+    // The session is still idle from the initial ready frame, but the
+    // accepted turn must not leave a blank progress gap.
+    expect(
+      screen.getByText('Ready for your next message.'),
+    ).toBeInTheDocument();
+    const placeholder = screen.getByRole('region', {
+      name: 'Progress: Working on your request…',
+    });
+    expect(within(placeholder).getByRole('timer')).toBeInTheDocument();
+    expect(within(placeholder).queryByRole('list')).not.toBeInTheDocument();
+
+    await emitFrame(
+      socket,
+      makeProgressFrame({
+        turn_id: 't1',
+        seq: 1,
+        progress: {
+          title: 'Started immediately',
+          source: 'derived',
+        },
+      }),
+    );
+    const progressCard = screen.getByRole('region', {
+      name: 'Progress: Started immediately',
+    });
+    expect(progressCard).toBe(placeholder);
+  });
+
+  test('Should synthesize a terminal fallback card for a placeholder-only turn with no progress frames', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Placeholder fallback' });
+    const socket = await openSession(user, session);
+    await startAcceptedTurn(socket);
+    expect(
+      screen.getByRole('region', {
+        name: 'Progress: Working on your request…',
+      }),
+    ).toBeInTheDocument();
+
+    await emitFrame(socket, {
+      type: 'assistant_message',
+      turn_id: 't1',
+      message: makeMessage('a1', 'assistant', 'Finished without progress'),
+    });
+    await emitFrame(socket, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    await emitFrame(socket, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'idle',
+    });
+    await emitFrame(socket, {
+      type: 'session',
+      session: makeSession({
+        title: 'Placeholder fallback',
+        status: 'idle',
+      }),
+    });
+
+    const card = screen.getByRole('region', { name: 'Progress: Completed' });
+    expect(within(card).getAllByText('Done').length).toBeGreaterThanOrEqual(1);
+    expect(within(card).queryByRole('list')).not.toBeInTheDocument();
+    expect(within(card).queryByRole('timer')).not.toBeInTheDocument();
+    expect(card.querySelector('[class*="animate-spin"]')).toBeNull();
+    expect(screen.getByText('Finished without progress')).toBeInTheDocument();
   });
 });

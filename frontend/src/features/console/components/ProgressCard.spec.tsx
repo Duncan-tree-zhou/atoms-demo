@@ -8,7 +8,7 @@ describe('ProgressCard component layout', () => {
     const longTitle = 'W'.repeat(80);
     const longDetail = 'D'.repeat(240);
     const longLabel = 'L'.repeat(60);
-    const { container } = render(
+    render(
       <div style={{ width: '320px' }}>
         <ProgressCard
           placeholder={null}
@@ -28,7 +28,8 @@ describe('ProgressCard component layout', () => {
     expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
     const heading = within(card).getByRole('heading', { level: 2 });
     expect(getComputedStyle(heading).overflowWrap).toBe('break-word');
-    expect(container.firstElementChild).not.toBeNull();
+    const label = within(card).getByText(longLabel);
+    expect(getComputedStyle(label).overflowWrap).toBe('break-word');
   });
 
   test('Should format elapsed values and render placeholder/safe text without elements', () => {

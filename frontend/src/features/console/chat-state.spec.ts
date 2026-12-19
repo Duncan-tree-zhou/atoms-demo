@@ -2488,7 +2488,7 @@ describe('Chat state reducer', () => {
     expect(state.progressByTurn.t7?.startedAt).not.toBe(
       Date.parse('2026-12-18T12:05:00Z'),
     );
-    expect(state.progressByTurn.t7?.userMessageId).toBeNull();
+    expect(state.progressByTurn.t7?.userMessageId).toBe('u1');
     cards = progressCardsForState(state);
     expect(cards).toHaveLength(1);
     expect(cards[0]?.progress?.title).toBe('Server snapshot');
@@ -2687,5 +2687,279 @@ describe('Chat state reducer', () => {
     expect(deleted.progressByTurn).toEqual({});
     expect(deleted.progressTurnOrder).toEqual([]);
     expect(deleted.progressReplayPending).toBe(false);
+  });
+
+  test('Should keep snapshot-sourced finished cards attached to the right turns across reconnect and messages refresh', () => {
+    const sessionGenerating = makeSession({ status: 'generating' });
+    const u1 = makeMessage(
+      'u1',
+      'user',
+      'First reload turn',
+      '2026-12-18T12:01:00Z',
+    );
+    const a1 = makeMessage(
+      'a1',
+      'assistant',
+      'First answer',
+      '2026-12-18T12:02:00Z',
+    );
+    const u2 = makeMessage(
+      'u2',
+      'user',
+      'Second turn from another client',
+      '2026-12-18T12:05:00Z',
+    );
+    const finishFirstTurn = (state: ChatState) => {
+      let next = apply(
+        state,
+        makeProgress({
+          turn_id: 't1',
+          seq: 2,
+          progress: {
+            title: 'Reloaded t1',
+            status: 'done',
+            source: 'model',
+          },
+        }),
+      );
+      next = apply(next, {
+        type: 'assistant_message',
+        turn_id: 't1',
+        message: a1,
+      });
+      next = apply(next, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        finish_reason: 'completed',
+      });
+      next = apply(next, {
+        type: 'status',
+        session_id: 's1',
+        status: 'idle',
+      });
+      return apply(next, {
+        type: 'session',
+        session: makeSession({
+          status: 'idle',
+          updated_at: '2026-12-18T12:02:00Z',
+        }),
+      });
+    };
+    const reloadMidTurn = () => {
+      let state = chatReducer(createInitialChatState(), {
+        type: 'load_started',
+      });
+      state = chatReducer(state, {
+        type: 'load_succeeded',
+        session: sessionGenerating,
+        messages: [u1],
+      });
+      state = apply(state, {
+        type: 'ready',
+        session: sessionGenerating,
+      });
+      state = apply(
+        state,
+        makeProgress({
+          turn_id: 't1',
+          seq: 1,
+          progress: { title: 'Reloaded t1', source: 'model' },
+        }),
+      );
+      expect(state.progressByTurn.t1?.userMessageId).toBe('u1');
+      return finishFirstTurn(state);
+    };
+
+    // Ordering A: reconnect snapshot for the other client's active turn
+    // arrives before the refreshed messages.
+    let state = reloadMidTurn();
+    expect(state.progressByTurn.t1?.userMessageId).toBe('u1');
+    state = chatReducer(state, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    state = apply(state, {
+      type: 'ready',
+      session: makeSession({
+        status: 'generating',
+        updated_at: '2026-12-18T12:05:00Z',
+      }),
+    });
+    state = apply(
+      state,
+      makeProgress({
+        turn_id: 't2',
+        seq: 1,
+        progress: { title: 'Other client t2', source: 'model' },
+      }),
+    );
+    state = chatReducer(state, {
+      type: 'messages_refreshed',
+      messages: [u1, a1, u2],
+    });
+    expect(state.progressByTurn.t1?.userMessageId).toBe('u1');
+    expect(state.progressByTurn.t2?.userMessageId).toBe('u2');
+    expect(
+      progressCardsForState(state).map((card) => ({
+        turnId: card.turnId,
+        userMessageId: card.userMessageId,
+      })),
+    ).toEqual([
+      { turnId: 't1', userMessageId: 'u1' },
+      { turnId: 't2', userMessageId: 'u2' },
+    ]);
+
+    // Ordering B: refreshed messages arrive before the reconnect snapshot.
+    let refreshedFirst = reloadMidTurn();
+    refreshedFirst = chatReducer(refreshedFirst, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    refreshedFirst = apply(refreshedFirst, {
+      type: 'ready',
+      session: makeSession({
+        status: 'generating',
+        updated_at: '2026-12-18T12:05:00Z',
+      }),
+    });
+    refreshedFirst = chatReducer(refreshedFirst, {
+      type: 'messages_refreshed',
+      messages: [u1, a1, u2],
+    });
+    expect(refreshedFirst.progressByTurn.t1?.userMessageId).toBe('u1');
+    refreshedFirst = apply(
+      refreshedFirst,
+      makeProgress({
+        turn_id: 't2',
+        seq: 1,
+        progress: { title: 'Other client t2', source: 'model' },
+      }),
+    );
+    expect(refreshedFirst.progressByTurn.t1?.userMessageId).toBe('u1');
+    expect(refreshedFirst.progressByTurn.t2?.userMessageId).toBe('u2');
+  });
+
+  test('Should pin an unpinned snapshot entry to the prior user message when a new user_message arrives', () => {
+    let state = readyState(makeSession({ status: 'generating' }));
+    state = apply(
+      state,
+      makeProgress({
+        turn_id: 't1',
+        seq: 1,
+        progress: { title: 'Snapshot without messages' },
+      }),
+    );
+    expect(state.progressByTurn.t1?.userMessageId).toBeNull();
+
+    state = chatReducer(state, {
+      type: 'load_succeeded',
+      session: makeSession({ status: 'generating' }),
+      messages: [makeMessage('u0', 'user', 'Earlier accepted message')],
+    });
+    state = apply(state, {
+      type: 'user_message',
+      turn_id: 't2',
+      message: makeMessage('u2', 'user', 'Next turn'),
+    });
+    expect(state.progressByTurn.t1?.userMessageId).toBe('u0');
+    expect(state.progressByTurn.t2?.userMessageId).toBe('u2');
+  });
+
+  test('Should expose a placeholder from the accepted user_message before session/status frames arrive', () => {
+    let state = readyState();
+    state = apply(state, {
+      type: 'user_message',
+      turn_id: 't1',
+      message: makeMessage(
+        'u1',
+        'user',
+        'Build a site',
+        '2026-12-18T12:01:00Z',
+      ),
+    });
+    expect(state.session?.status).toBe('idle');
+    let cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      key: 'turn:t1',
+      turnId: 't1',
+      progress: null,
+      placeholder: 'generating',
+      startedAt: Date.parse('2026-12-18T12:01:00Z'),
+      userMessageId: 'u1',
+    });
+
+    state = apply(state, {
+      type: 'status',
+      session_id: 's1',
+      status: 'queued',
+    });
+    cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      key: 'turn:t1',
+      turnId: 't1',
+      progress: null,
+      placeholder: 'queued',
+    });
+  });
+
+  test('Should synthesize a terminal fallback card when a placeholder-only turn ends without any progress frame', () => {
+    const outcomes = [
+      {
+        finishReason: 'completed' as const,
+        progressStatus: 'done' as const,
+        title: 'Completed',
+      },
+      {
+        finishReason: 'cancelled' as const,
+        progressStatus: 'cancelled' as const,
+        title: 'Cancelled',
+      },
+      {
+        finishReason: 'error' as const,
+        progressStatus: 'error' as const,
+        title: 'Stopped with an error',
+      },
+    ];
+    for (const outcome of outcomes) {
+      let state = activeTurnState();
+      expect(state.progressByTurn.t1?.progress).toBeNull();
+      state = apply(
+        state,
+        outcome.finishReason === 'error'
+          ? {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: 'error',
+              error: { code: 'model_error', message: 'Boom' },
+            }
+          : {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: outcome.finishReason,
+            },
+      );
+      expect(state.progressByTurn.t1).toMatchObject({
+        closed: true,
+        finishReason: outcome.finishReason,
+        startedAt: Date.parse('2026-12-18T12:01:00Z'),
+      });
+      expect(state.progressByTurn.t1?.progress).toMatchObject({
+        stage: 'wrapping_up',
+        title: outcome.title,
+        detail: null,
+        plan: [],
+        status: outcome.progressStatus,
+        source: 'derived',
+      });
+      expect(state.progressByTurn.t1?.progress?.updated_at).toMatch(
+        /^\d{4}-\d{2}-\d{2}T/,
+      );
+      const cards = progressCardsForState(state);
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.progress?.status).toBe(outcome.progressStatus);
+      expect(cards[0]?.progress?.plan).toEqual([]);
+    }
   });
 });

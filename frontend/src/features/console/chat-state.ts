@@ -156,6 +156,64 @@ function latestUserMessage(messages: Message[]): Message | null {
   return null;
 }
 
+function trailingUserMessage(messages: Message[]): Message | null {
+  const last = messages.at(-1);
+  return last?.role === 'user' ? last : null;
+}
+
+function assignedUserMessageIds(
+  progressByTurn: Record<string, TurnProgressState>,
+  excludeTurnId?: string,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const [turnId, entry] of Object.entries(progressByTurn)) {
+    if (turnId === excludeTurnId) continue;
+    if (entry.userMessageId !== null) ids.add(entry.userMessageId);
+  }
+  return ids;
+}
+
+function pinUnassignedProgressEntries(
+  progressByTurn: Record<string, TurnProgressState>,
+  progressTurnOrder: string[],
+  messages: Message[],
+  excludeTurnId?: string,
+): Record<string, TurnProgressState> {
+  const unpinnedTurnIds = progressTurnOrder.filter((turnId) => {
+    if (turnId === excludeTurnId) return false;
+    const entry = progressByTurn[turnId];
+    return entry !== undefined && entry.userMessageId === null;
+  });
+  if (unpinnedTurnIds.length === 0) return progressByTurn;
+  const usedIds = assignedUserMessageIds(progressByTurn, excludeTurnId);
+  const unassignedUserMessageIds: string[] = [];
+  for (const message of messages) {
+    if (message.role !== 'user' || usedIds.has(message.id)) continue;
+    unassignedUserMessageIds.push(message.id);
+    usedIds.add(message.id);
+  }
+  if (unassignedUserMessageIds.length === 0) return progressByTurn;
+  const pairCount = Math.min(
+    unpinnedTurnIds.length,
+    unassignedUserMessageIds.length,
+  );
+  const turnsToPin = unpinnedTurnIds.slice(-pairCount);
+  const userIdsToPin = unassignedUserMessageIds.slice(-pairCount);
+  const next: Record<string, TurnProgressState> = {};
+  let changed = false;
+  for (const [turnId, entry] of Object.entries(progressByTurn)) {
+    const index = turnsToPin.indexOf(turnId);
+    const userId = index === -1 ? undefined : userIdsToPin[index];
+    if (userId !== undefined) {
+      next[turnId] = { ...entry, userMessageId: userId };
+      changed = true;
+    } else {
+      next[turnId] = entry;
+    }
+  }
+  return changed ? next : progressByTurn;
+}
+
 function placeholderStatusForSession(
   status: SessionStatus | undefined,
 ): ProgressPlaceholderStatus | null {
@@ -186,7 +244,9 @@ function pruneProgressState(
 }
 
 export function progressCardsForState(state: ChatState): ProgressCardModel[] {
-  const placeholderStatus = placeholderStatusForSession(state.session?.status);
+  const placeholderStatus =
+    placeholderStatusForSession(state.session?.status) ??
+    (state.activeTurnId !== null ? 'generating' : null);
   const cards: ProgressCardModel[] = [];
   let hasOpenEntry = false;
   for (const turnId of state.progressTurnOrder) {
@@ -695,13 +755,22 @@ function applyProgressFrame(
   }
 
   const latestUser = latestUserMessage(state.messages);
+  const trailingUser = trailingUserMessage(state.messages);
+  const usedUserIds = assignedUserMessageIds(
+    state.progressByTurn,
+    frame.turn_id,
+  );
+  const inferredUserMessageId =
+    trailingUser !== null && !usedUserIds.has(trailingUser.id)
+      ? trailingUser.id
+      : null;
   const startedAt =
     existing?.startedAt ??
     (latestUser ? parseTimestampMs(latestUser.created_at) : null) ??
     Date.now();
   const entry: TurnProgressState = {
     turnId: frame.turn_id,
-    userMessageId: existing?.userMessageId ?? null,
+    userMessageId: existing?.userMessageId ?? inferredUserMessageId,
     progress: frame.progress,
     lastSeq: frame.seq,
     closed: false,
@@ -754,22 +823,13 @@ function applyUserMessageFrame(
       ? existingActivity
       : null;
 
-  let progressByTurn = state.progressByTurn;
-  const lastUserBefore = latestUserMessage(state.messages);
-  if (lastUserBefore) {
-    let pinned = false;
-    const next: Record<string, TurnProgressState> = {};
-    for (const [turnId, entry] of Object.entries(state.progressByTurn)) {
-      if (turnId !== frame.turn_id && entry.userMessageId === null) {
-        next[turnId] = { ...entry, userMessageId: lastUserBefore.id };
-        pinned = true;
-      } else {
-        next[turnId] = entry;
-      }
-    }
-    if (pinned) progressByTurn = next;
-  }
-  const existingProgress = progressByTurn[frame.turn_id];
+  const pinnedProgressByTurn = pinUnassignedProgressEntries(
+    state.progressByTurn,
+    state.progressTurnOrder,
+    state.messages,
+    frame.turn_id,
+  );
+  const existingProgress = pinnedProgressByTurn[frame.turn_id];
   const progressEntry: TurnProgressState = existingProgress
     ? {
         ...existingProgress,
@@ -784,7 +844,10 @@ function applyUserMessageFrame(
         finishReason: null,
         startedAt: messageStartedAt(frame.message),
       };
-  progressByTurn = { ...progressByTurn, [frame.turn_id]: progressEntry };
+  const progressByTurn = {
+    ...pinnedProgressByTurn,
+    [frame.turn_id]: progressEntry,
+  };
   const progressTurnOrder = state.progressTurnOrder.includes(frame.turn_id)
     ? state.progressTurnOrder
     : [...state.progressTurnOrder, frame.turn_id];
@@ -855,6 +918,25 @@ function applyAssistantMessageFrame(
   };
 }
 
+function progressStatusForFinishReason(
+  finishReason: TurnFinishReason,
+): Exclude<ProgressStatus, 'running'> {
+  return finishReason === 'completed' ? 'done' : finishReason;
+}
+
+function fallbackProgressTitle(
+  status: Exclude<ProgressStatus, 'running'>,
+): string {
+  switch (status) {
+    case 'done':
+      return 'Completed';
+    case 'error':
+      return 'Stopped with an error';
+    case 'cancelled':
+      return 'Cancelled';
+  }
+}
+
 function applyTurnFinishedFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'turn_finished' }>,
@@ -883,20 +965,21 @@ function applyTurnFinishedFrame(
   const progressEntry = state.progressByTurn[frame.turn_id];
   let progressByTurn = state.progressByTurn;
   if (progressEntry && !progressEntry.closed) {
-    const fallbackStatus: ProgressStatus | null =
-      frame.finish_reason === 'completed'
-        ? 'done'
-        : frame.finish_reason === 'cancelled'
-          ? 'cancelled'
-          : frame.finish_reason === 'error'
-            ? 'error'
-            : null;
-    const progress =
-      progressEntry.progress !== null &&
-      progressEntry.progress.status === 'running' &&
-      fallbackStatus !== null
-        ? { ...progressEntry.progress, status: fallbackStatus }
-        : progressEntry.progress;
+    const fallbackStatus = progressStatusForFinishReason(frame.finish_reason);
+    let progress: ProgressSnapshot | null = progressEntry.progress;
+    if (progressEntry.progress === null) {
+      progress = {
+        stage: 'wrapping_up',
+        title: fallbackProgressTitle(fallbackStatus),
+        detail: null,
+        plan: [],
+        status: fallbackStatus,
+        source: 'derived',
+        updated_at: new Date().toISOString(),
+      };
+    } else if (progressEntry.progress.status === 'running') {
+      progress = { ...progressEntry.progress, status: fallbackStatus };
+    }
     progressByTurn = {
       ...state.progressByTurn,
       [frame.turn_id]: {
@@ -1072,12 +1155,20 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       };
     case 'session_refreshed':
       return applySessionSnapshot(state, action.session);
-    case 'messages_refreshed':
+    case 'messages_refreshed': {
       if (state.sessionDeleted) return state;
+      const messages = mergeMessages(state.messages, action.messages);
+      const progressByTurn = pinUnassignedProgressEntries(
+        state.progressByTurn,
+        state.progressTurnOrder,
+        messages,
+      );
       return {
         ...state,
-        messages: mergeMessages(state.messages, action.messages),
+        messages,
+        progressByTurn,
       };
+    }
     case 'clear_deletion':
       return state.deletion === null ? state : { ...state, deletion: null };
     case 'server_frame':

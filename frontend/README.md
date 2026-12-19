@@ -48,7 +48,11 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   accessible `role="timer"` elapsed indicator.
 - **Technical details (secondary live activity)** — transient live-only thinking
   segments and tool calls render in arrival order above the final assistant answer
-  inside a per-turn **Technical details** panel with a compact count summary. The panel
+  inside the current/last-turn **Technical details** panel with a compact count summary.
+  Per-turn Progress cards are retained on the live page, while Technical details remains
+  a single current/last-turn raw activity slot: its rows clear on the next turn and on
+  `ready`/reconnect (preserving existing #36 behavior), so earlier turns keep their
+  Progress card but not their raw Technical details rows. The panel
   is collapsed by default in every state, updates live in the background and never
   auto-expands while generating; manual panel/item toggles are respected for that turn
   through `turn_finished` and reset collapsed on the next turn. When manually expanded,
