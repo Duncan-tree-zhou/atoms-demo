@@ -123,6 +123,7 @@ Required after any deploy whose worker image carries the #31 change, and when ch
   Expect mode `-r-xr-xr-x` (`0555`) and sha256 `a752bc72f111fcc573c3e61fb90fa544541dac0ca498d2e279e1630d7c659b31`.
 - **Isolated container smoke** (`ops/backend/smoke_worker_sandbox.py` from the release tree; needs outbound npmmirror only for the one-time starter lockfile prewarm, like `worker-egress`; uses a loopback mock Messages server and no real API key):
   Run the equivalent of the tested #31 smoke from the deployed host. It creates fresh temp `workspaces`/`staging` mounts and a temp bridge network, uses the exact worker security profile (`cap_drop ALL`, `cap_add SETUID SETGID CHOWN KILL`, `no-new-privileges:true`, default seccomp, `--user 0:0`, no `.env`/`published`/`session-storage` mounts), and removes its temp network/files afterwards:
+  The script is already copied into the image at `/app/ops/backend/smoke_worker_sandbox.py`, so the same command works both for a pre-deploy candidate image tag and after deployment without mounting a host release path.
   ```bash
   workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 420 -c \
     "set -e; TMP=\$(mktemp -d /tmp/atoms31-smoke-XXXXXX); NET=atoms31-smoke-\$(date +%s); \
@@ -132,8 +133,7 @@ Required after any deploy whose worker image carries the #31 change, and when ch
        --security-opt no-new-privileges:true --user 0:0 \
        -v \"\$TMP/workspaces:/opt/atoms-demo/data/workspaces\" \
        -v \"\$TMP/staging:/opt/atoms-demo/data/staging\" \
-       -v /opt/atoms-demo/current/ops/backend/smoke_worker_sandbox.py:/smoke/smoke_worker_sandbox.py:ro \
-       --entrypoint python3 atoms-demo-backend:$DEPLOY_SHA /smoke/smoke_worker_sandbox.py; rc=\$?; \
+       --entrypoint python3 atoms-demo-backend:$DEPLOY_SHA /app/ops/backend/smoke_worker_sandbox.py; rc=\$?; \
      docker network rm \"\$NET\" >/dev/null || true; rm -rf \"\$TMP\"; exit \$rc"
   ```
   Expect `SMOKE_ALL_PASS` with all of the following:

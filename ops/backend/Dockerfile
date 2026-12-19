@@ -80,6 +80,9 @@ RUN mkdir -p /tmp/landlock-pkg \
  && cd /tmp/landlock-pkg \
  && npm pack --silent --cache /tmp/landlock-pkg/npm-cache \
       @deepseek-ai/node-addon-system-linux-x64@0.1.2 \
+ && printf '%s  %s\n' \
+      '77fb771bee2133c3ffd1f96c7b9435ddb1ccaee72b6814f6f4391343a611cc20' \
+      'deepseek-ai-node-addon-system-linux-x64-0.1.2.tgz' | sha256sum -c - \
  && tar -xzf deepseek-ai-node-addon-system-linux-x64-0.1.2.tgz \
  && printf '%s  %s\n' \
       'a752bc72f111fcc573c3e61fb90fa544541dac0ca498d2e279e1630d7c659b31' \
