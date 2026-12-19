@@ -519,3 +519,124 @@ async def test_shutdown_during_gated_approval_commit_rolls_back_and_drains(
                     await task
         await coordinator.shutdown()
         await db_engine.dispose()
+
+
+async def test_shutdown_after_broadcast_before_start_task_compensates_approval(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown before _start_task rolls back the approved execution cleanly."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    entered_gate = asyncio.Event()
+    release_gate = asyncio.Event()
+    approval_task: asyncio.Task[dict[str, object]] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        session = (await _create_sessions(app, 1))[0]
+        session_id = session["id"]
+        plan_id = await seed_pending_plan_async(session_id, "gate-run")
+        original_start = coordinator._start_task  # noqa: SLF001
+
+        async def gated_start(turn: Any) -> bool:
+            entered_gate.set()
+            await release_gate.wait()
+            return await original_start(turn)
+
+        monkeypatch.setattr(coordinator, "_start_task", gated_start)
+        approval_task = asyncio.create_task(
+            coordinator.approve_plan(session_id, plan_id),
+        )
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert coordinator._accepting == 1  # noqa: SLF001
+
+        release_gate.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_task, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert "shutting down" in exc_info.value.message
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+        await _assert_approval_shutdown_clean(
+            app,
+            hub,
+            coordinator,
+            session_id,
+            plan_id,
+        )
+        assert fake.run_requests == []
+    finally:
+        release_gate.set()
+        for task in (approval_task, shutdown_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_shutdown_during_approval_broadcast_compensates_approval(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown during approval broadcast clears snapshots and rolls back state."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    entered_gate = asyncio.Event()
+    release_gate = asyncio.Event()
+    approval_task: asyncio.Task[dict[str, object]] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        session = (await _create_sessions(app, 1))[0]
+        session_id = session["id"]
+        plan_id = await seed_pending_plan_async(session_id, "gate-run")
+        original_broadcast = hub._broadcast_locked  # noqa: SLF001
+
+        async def gated_broadcast(target_session_id: str, text: str) -> None:
+            if not entered_gate.is_set():
+                entered_gate.set()
+                await release_gate.wait()
+            await original_broadcast(target_session_id, text)
+
+        monkeypatch.setattr(hub, "_broadcast_locked", gated_broadcast)
+        approval_task = asyncio.create_task(
+            coordinator.approve_plan(session_id, plan_id),
+        )
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert coordinator._accepting == 1  # noqa: SLF001
+
+        release_gate.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_task, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert "shutting down" in exc_info.value.message
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+        await _assert_approval_shutdown_clean(
+            app,
+            hub,
+            coordinator,
+            session_id,
+            plan_id,
+        )
+        assert fake.run_requests == []
+    finally:
+        release_gate.set()
+        for task in (approval_task, shutdown_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await coordinator.shutdown()
+        await db_engine.dispose()

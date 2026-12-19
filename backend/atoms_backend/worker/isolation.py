@@ -1,8 +1,11 @@
 """Per-session worker confinement and minimal Harness subprocess environment."""
 
+import contextlib
 import logging
 import os
+import shutil
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,6 +136,7 @@ class IsolationContext:
     uid: int | None
     gid: int | None
     mode: str
+    planning_cleanup_path: Path | None = None
 
     @property
     def is_root_uid_isolation(self) -> bool:
@@ -356,6 +360,187 @@ def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
         child.chmod(SUPERVISOR_ONLY_MODE)
     dsh_home.chmod(SUPERVISOR_ONLY_MODE)
     context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
+
+
+PLANNING_COPY_PREFIX = "atoms-planning-copy-"
+PLANNING_HOME_PREFIX = "atoms-planning-home-"
+PLANNING_TEMP_PREFIX = "atoms-planning-"
+PLANNING_COPY_IGNORED_NAMES = frozenset({".dsh-home", "node_modules"})
+
+
+def _ignore_planning_copy_entries(
+    _directory: str,
+    names: list[str],
+) -> set[str]:
+    """Exclude runtime home and dependency trees from the planning snapshot."""
+    return {name for name in names if name in PLANNING_COPY_IGNORED_NAMES}
+
+
+def _create_planning_workspace_copy(workspace: Path) -> Path:
+    """Copy the readable workspace into a disposable supervisor-owned temp dir."""
+    session_name = workspace.name
+    copy_root = Path(
+        tempfile.mkdtemp(prefix=f"{PLANNING_COPY_PREFIX}{session_name}-"),
+    )
+    try:
+        shutil.copytree(
+            workspace,
+            copy_root,
+            dirs_exist_ok=True,
+            symlinks=True,
+            ignore=_ignore_planning_copy_entries,
+        )
+        # Keep the copy root 0700 regardless of the source root mode so the
+        # child can create its temporary `.dsh-home` outside the real workspace.
+        copy_root.chmod(SESSION_WORKSPACE_MODE)
+    except (OSError, shutil.Error) as exc:
+        shutil.rmtree(copy_root, ignore_errors=True)
+        raise WorkspaceError(
+            "Could not prepare the read-only planning workspace.",
+        ) from exc
+    return copy_root
+
+
+def _create_planning_temp_home(session_id: str) -> Path:
+    """Create a disposable Harness home outside the real session workspace."""
+    home = Path(
+        tempfile.mkdtemp(prefix=f"{PLANNING_HOME_PREFIX}{session_id}-"),
+    )
+    home.chmod(SESSION_WORKSPACE_MODE)
+    return home
+
+
+def cleanup_planning_workspace_copy(path: Path) -> None:
+    """Remove a disposable planning workspace copy or temp home."""
+    if not path.name.startswith(PLANNING_TEMP_PREFIX):
+        return
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return
+    if is_privileged_supervisor():
+        try:
+            if path.lstat().st_uid != os.geteuid():
+                _reclaim_tree(path, os.geteuid(), os.getegid())
+        except OSError:
+            pass
+    # A planning copy can contain read-only app/ directories (0555) preserved
+    # from the real workspace; make directories owner-writable before unlinking
+    # their children. Symlinks are never followed.
+    for root, dir_names, file_names in os.walk(
+        path,
+        topdown=True,
+        followlinks=False,
+    ):
+        root_path = Path(root)
+        with contextlib.suppress(OSError):
+            root_path.chmod(0o700)
+        dir_names[:] = [
+            name for name in dir_names if not (root_path / name).is_symlink()
+        ]
+        for name in file_names:
+            target = root_path / name
+            if target.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                target.chmod(0o600)
+    with contextlib.suppress(OSError):
+        path.chmod(0o700)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def prepare_planning_isolation(
+    workspace_service: WorkspaceService,
+    session_id: str,
+) -> IsolationContext:
+    """Prepare a read-only planning turn without mutating the real workspace.
+
+    On the non-root dev fallback and when a root-owned workspace is already
+    confined to its session uid, the child reads the real workspace directly
+    with a disposable Harness home under the system temp directory (so no
+    ``.dsh-home`` is written into the workspace). For a fresh supervisor-owned
+    workspace on the root branch, the child runs against a disposable copy
+    owned by the session uid because the capability-restricted root supervisor
+    cannot change the real workspace ownership before guard verification. In
+    every branch the real workspace modes, ownership, tree, and staging dir are
+    never created or modified; the guard patch is prechecked by the supervisor
+    before this call.
+    """
+    parsed = parse_session_id(session_id)
+    workspace = workspace_service.workspace_path(parsed)
+    if not workspace.is_dir() or workspace.is_symlink():
+        raise WorkspaceError("The session workspace does not exist.")
+    staging_path = workspace_service.staging_path(parsed)
+
+    if not is_privileged_supervisor():
+        if not _dev_fallback_allowed():
+            raise WorkspaceError(
+                "The non-root worker fallback is disabled outside development "
+                "environments; run the worker as root for per-session isolation.",
+            )
+        logger.warning(
+            "Worker running as non-root: per-session uid isolation and staging "
+            "protection are DISABLED; using the development fallback because "
+            "ATOMS_BACKEND_ENVIRONMENT is %r.",
+            settings.environment,
+        )
+        temp_home = _create_planning_temp_home(str(parsed))
+        return IsolationContext(
+            session_id=str(parsed),
+            workspace_path=workspace,
+            staging_path=staging_path,
+            dsh_home=temp_home,
+            uid=None,
+            gid=None,
+            mode=ISOLATION_MODE_DEV_FALLBACK,
+            planning_cleanup_path=temp_home,
+        )
+
+    supervisor_uid = os.geteuid()
+    workspaces_root = workspace_service.workspaces_root()
+    uid = allocate_session_uid(str(parsed), workspace, workspaces_root)
+    owner = workspace.stat().st_uid
+    if owner == supervisor_uid:
+        copy_root = _create_planning_workspace_copy(workspace)
+        try:
+            _chown_tree(copy_root, uid, uid)
+        except OSError as exc:
+            shutil.rmtree(copy_root, ignore_errors=True)
+            raise WorkspaceError(
+                "Could not prepare the read-only planning workspace.",
+            ) from exc
+        return IsolationContext(
+            session_id=str(parsed),
+            workspace_path=copy_root,
+            staging_path=staging_path,
+            dsh_home=copy_root / ".dsh-home",
+            uid=uid,
+            gid=uid,
+            mode=ISOLATION_MODE_ROOT_UID,
+            planning_cleanup_path=copy_root,
+        )
+    if owner == uid:
+        temp_home = _create_planning_temp_home(str(parsed))
+        try:
+            os.chown(temp_home, uid, uid, follow_symlinks=False)
+        except OSError as exc:
+            shutil.rmtree(temp_home, ignore_errors=True)
+            raise WorkspaceError(
+                "Could not prepare the read-only planning Harness home.",
+            ) from exc
+        return IsolationContext(
+            session_id=str(parsed),
+            workspace_path=workspace,
+            staging_path=staging_path,
+            dsh_home=temp_home,
+            uid=uid,
+            gid=uid,
+            mode=ISOLATION_MODE_ROOT_UID,
+            planning_cleanup_path=temp_home,
+        )
+    raise WorkspaceError("The session workspace is not supervisor-managed.")
 
 
 def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915

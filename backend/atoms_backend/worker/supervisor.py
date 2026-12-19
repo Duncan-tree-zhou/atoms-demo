@@ -31,7 +31,9 @@ from atoms_backend.services.workspace import (
 from atoms_backend.settings import settings
 from atoms_backend.worker.isolation import (
     build_harness_env,
+    cleanup_planning_workspace_copy,
     gateway_base_url,
+    prepare_planning_isolation,
     prepare_session_isolation,
     subprocess_privileges,
 )
@@ -101,7 +103,9 @@ class ActiveWorkerTurn:
     progress_patch_path: Path | None = None
     plan_patch_path: Path | None = None
     planning_guard_patch_path: Path | None = None
+    planning_cleanup_path: Path | None = None
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stderr_task: asyncio.Task[None] | None = None
     cancel_task: asyncio.Task[None] | None = None
 
@@ -238,7 +242,7 @@ class TurnSupervisor:
             self._session_active[canonical_session] = canonical_turn
         return self._stream_turn(active)
 
-    async def _spawn_turn(
+    async def _spawn_turn(  # noqa: C901, PLR0912, PLR0915
         self,
         parsed_session: uuid.UUID,
         session_id: str,
@@ -249,14 +253,22 @@ class TurnSupervisor:
         planning_guard_patch_path: Path | None = None,
     ) -> ActiveWorkerTurn:
         """Prepare confinement and spawn the Harness child process."""
+        planning_cleanup_path: Path | None = None
         try:
-            context = await asyncio.to_thread(
-                prepare_session_isolation,
-                self._workspace_service,
-                session_id,
-                ensure_app_writable=True,
-                ensure_dsh_home=(turn_kind != "planning"),
-            )
+            if turn_kind == "planning":
+                context = await asyncio.to_thread(
+                    prepare_planning_isolation,
+                    self._workspace_service,
+                    session_id,
+                )
+                planning_cleanup_path = context.planning_cleanup_path
+            else:
+                context = await asyncio.to_thread(
+                    prepare_session_isolation,
+                    self._workspace_service,
+                    session_id,
+                    ensure_app_writable=True,
+                )
         except WorkspaceError as exc:
             raise WorkerTurnError(
                 500,
@@ -276,11 +288,16 @@ class TurnSupervisor:
             workspace_path=context.workspace_path,
         )
         guard_patch_path = planning_guard_patch_path
+        spawn_cwd = (
+            context.workspace_path
+            if turn_kind == "planning"
+            else self._workspace_service.workspaces_root()
+        )
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
-            "cwd": str(self._workspace_service.workspaces_root()),
+            "cwd": str(spawn_cwd),
             "env": env,
             "limit": 8 * 1024 * 1024,
             # Own process group so cancel/timeout can kill the child and any
@@ -300,6 +317,11 @@ class TurnSupervisor:
             cleanup_progress_patch(progress_patch_path)
             cleanup_plan_patch(plan_patch_path)
             cleanup_planning_guard_patch(guard_patch_path)
+            if planning_cleanup_path is not None:
+                await asyncio.to_thread(
+                    cleanup_planning_workspace_copy,
+                    planning_cleanup_path,
+                )
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
@@ -313,6 +335,7 @@ class TurnSupervisor:
             progress_patch_path=progress_patch_path,
             plan_patch_path=plan_patch_path,
             planning_guard_patch_path=guard_patch_path,
+            planning_cleanup_path=planning_cleanup_path,
         )
         active.stderr_task = asyncio.create_task(self._drain_stderr(process))
         start_message: dict[str, object] = {
@@ -334,6 +357,7 @@ class TurnSupervisor:
             start_message["planning_guard_patch_path"] = str(guard_patch_path)
         if turn_kind == "planning":
             start_message["guard_nonce"] = uuid.uuid4().hex
+            start_message["planning_home_path"] = str(context.dsh_home)
         try:
             await self._write_stdin(active, start_message)
         except OSError as exc:
@@ -344,6 +368,11 @@ class TurnSupervisor:
                 cleanup_progress_patch(progress_patch_path)
                 cleanup_plan_patch(plan_patch_path)
                 cleanup_planning_guard_patch(guard_patch_path)
+                if planning_cleanup_path is not None:
+                    await asyncio.to_thread(
+                        cleanup_planning_workspace_copy,
+                        planning_cleanup_path,
+                    )
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
@@ -808,16 +837,24 @@ class TurnSupervisor:
 
     async def _unregister_active(self, active: ActiveWorkerTurn) -> None:
         """Remove active/session tracking for a finished child."""
-        async with self._lock:
-            self._active.pop(active.turn_id, None)
-            if self._session_active.get(active.session_id) == active.turn_id:
-                self._session_active.pop(active.session_id, None)
-        cleanup_progress_patch(active.progress_patch_path)
-        active.progress_patch_path = None
-        cleanup_plan_patch(active.plan_patch_path)
-        active.plan_patch_path = None
-        cleanup_planning_guard_patch(active.planning_guard_patch_path)
-        active.planning_guard_patch_path = None
+        async with active.cleanup_lock:
+            async with self._lock:
+                self._active.pop(active.turn_id, None)
+                if self._session_active.get(active.session_id) == active.turn_id:
+                    self._session_active.pop(active.session_id, None)
+            cleanup_progress_patch(active.progress_patch_path)
+            active.progress_patch_path = None
+            cleanup_plan_patch(active.plan_patch_path)
+            active.plan_patch_path = None
+            cleanup_planning_guard_patch(active.planning_guard_patch_path)
+            active.planning_guard_patch_path = None
+            planning_cleanup_path = active.planning_cleanup_path
+            active.planning_cleanup_path = None
+            if planning_cleanup_path is not None:
+                await asyncio.to_thread(
+                    cleanup_planning_workspace_copy,
+                    planning_cleanup_path,
+                )
 
     async def _reap_retained_turn(self, active: ActiveWorkerTurn) -> None:
         """Wait for a retained child to exit, then release its tracking."""

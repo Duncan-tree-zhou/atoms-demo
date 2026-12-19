@@ -169,6 +169,8 @@ class ActiveTurn:
     suppressed_call_ids: set[str] = field(default_factory=set)
     tool_call_names: dict[str, str] = field(default_factory=dict)
     pending_plan: dict[str, object] | None = None
+    approval_message_id: uuid.UUID | None = None
+    approved_plan_id: uuid.UUID | None = None
     activity_items: list[dict[str, object]] = field(default_factory=list)
     activity_truncated: bool = False
     activity_thinking_positions: dict[int, int] = field(default_factory=dict)
@@ -314,6 +316,34 @@ class TurnCoordinator:
                 await db.commit()
         except Exception:
             logger.error("Failed to roll back a plan approval during shutdown")
+
+    async def _compensate_approval_shutdown(
+        self,
+        session_id: str,
+        turn: ActiveTurn,
+    ) -> ApiError:
+        """Undo an approved turn when shutdown prevents starting its task."""
+        async with self._hub.locked(session_id) as scope:
+            scope.clear_progress()
+            scope.clear_activity()
+            scope.clear_active_turn()
+        if turn.approved_plan_id is not None and turn.approval_message_id is not None:
+            await self._rollback_committed_approval(
+                session_id,
+                uuid.UUID(turn.turn_id),
+                turn.approved_plan_id,
+                turn.approval_message_id,
+            )
+        await self._release_accept_reservation(
+            turn,
+            reserved_generating=turn.state == "generating",
+            queued_reserved=turn.state == "queued",
+        )
+        return ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "The server is shutting down.",
+        )
 
     @contextlib.asynccontextmanager
     async def session_order_lock(
@@ -683,8 +713,20 @@ class TurnCoordinator:
                         plan_id,
                         scope,
                     )
-                if start_task is not None and start_task.state == "generating":
-                    await self._start_task(start_task)
+                if start_task is not None and await self._shutdown_requested():
+                    raise await self._compensate_approval_shutdown(
+                        session_id,
+                        start_task,
+                    )
+                if (
+                    start_task is not None
+                    and start_task.state == "generating"
+                    and not await self._start_task(start_task)
+                ):
+                    raise await self._compensate_approval_shutdown(
+                        session_id,
+                        start_task,
+                    )
         finally:
             self._evict_session_lock_if_idle(session_id)
         return session_json
@@ -828,6 +870,8 @@ class TurnCoordinator:
                 db.add(approval_message)
                 turn.prompt = prompt
                 turn.requirement_history = history
+                turn.approval_message_id = approval_message.id
+                turn.approved_plan_id = parsed_plan_id
                 session.last_error = None
                 async with self._sched_lock:
                     if self._shutting_down:

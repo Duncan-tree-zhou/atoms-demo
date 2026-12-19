@@ -643,6 +643,7 @@ def test_child_config_parses_turn_kind_and_optional_patch_paths(
     default = parse_child_config(valid)
     assert default is not None
     assert default.turn_kind == "execution"
+    assert default.planning_home_path is None
     planning = parse_child_config(
         {
             **valid,
@@ -650,6 +651,7 @@ def test_child_config_parses_turn_kind_and_optional_patch_paths(
             "progress_patch_path": str(tmp_path / "progress.yml"),
             "plan_patch_path": str(tmp_path / "plan.yml"),
             "planning_guard_patch_path": str(tmp_path / "guard.yml"),
+            "planning_home_path": str(tmp_path / "planning-home"),
             "guard_nonce": "nonce-1",
         },
     )
@@ -657,6 +659,7 @@ def test_child_config_parses_turn_kind_and_optional_patch_paths(
     assert planning.turn_kind == "planning"
     assert planning.plan_patch_path == tmp_path / "plan.yml"
     assert planning.planning_guard_patch_path == tmp_path / "guard.yml"
+    assert planning.planning_home_path == tmp_path / "planning-home"
     assert planning.guard_nonce == "nonce-1"
     assert parse_child_config({**valid, "turn_kind": "other"}) is None
 

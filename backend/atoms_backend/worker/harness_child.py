@@ -711,6 +711,7 @@ class ChildConfig:
     progress_patch_path: Path | None = None
     plan_patch_path: Path | None = None
     planning_guard_patch_path: Path | None = None
+    planning_home_path: Path | None = None
     turn_kind: str = "execution"
     guard_nonce: str | None = None
 
@@ -748,6 +749,12 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         if isinstance(raw_guard_patch, str) and raw_guard_patch
         else None
     )
+    raw_planning_home = config.get("planning_home_path")
+    planning_home_path = (
+        Path(raw_planning_home)
+        if isinstance(raw_planning_home, str) and raw_planning_home
+        else None
+    )
     raw_turn_kind = config.get("turn_kind", "execution")
     if raw_turn_kind not in {"planning", "execution"}:
         return None
@@ -763,6 +770,7 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         progress_patch_path=progress_patch_path,
         plan_patch_path=plan_patch_path,
         planning_guard_patch_path=planning_guard_patch_path,
+        planning_home_path=planning_home_path,
         turn_kind=cast(str, raw_turn_kind),
         guard_nonce=guard_nonce,
     )
@@ -859,6 +867,26 @@ def _cleanup_planning_workspace_home(
                 shutil.rmtree(target, ignore_errors=True)
         except OSError:
             continue
+
+
+def _prepare_planning_home(home: Path, workspace: Path) -> Path | None:
+    """Enter the workspace using an external disposable Harness home."""
+    try:
+        home.mkdir(mode=0o700, exist_ok=True)
+        (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+        (home / ".cache").mkdir(mode=0o700, exist_ok=True)
+        os.chdir(workspace)
+    except OSError:
+        emit_line(
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "internal_error",
+                "message": "Could not prepare the session Harness home.",
+            },
+        )
+        return None
+    return home
 
 
 def _prepare_workspace(workspace: Path) -> Path | None:
@@ -1190,7 +1218,7 @@ def _make_notification_callback(activity_mapper: HarnessActivityMapper) -> Any:
     return on_notification
 
 
-def _run_child(config: ChildConfig) -> int:
+def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
     """Run one Harness turn from the start configuration and emit results."""
     workspace = config.workspace_path
     turn_kind = config.turn_kind
@@ -1223,8 +1251,12 @@ def _run_child(config: ChildConfig) -> int:
         if resolved_progress is not None:
             progress_patch, owns_progress = resolved_progress
 
-        home_existed, existing_home_paths = _snapshot_workspace_home(workspace)
-        dsh_home = _prepare_workspace(workspace)
+        planning_home = config.planning_home_path if turn_kind == "planning" else None
+        if planning_home is not None:
+            dsh_home = _prepare_planning_home(planning_home, workspace)
+        else:
+            home_existed, existing_home_paths = _snapshot_workspace_home(workspace)
+            dsh_home = _prepare_workspace(workspace)
         if dsh_home is None:
             return 0
 
@@ -1275,6 +1307,7 @@ def _run_child(config: ChildConfig) -> int:
         )
         if (
             turn_kind == "planning"
+            and planning_home is None
             and final_line.get("code") == "planning_guard_unavailable"
         ):
             _cleanup_planning_workspace_home(

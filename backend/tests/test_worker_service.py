@@ -96,19 +96,34 @@ def _supervisor(
     )
 
 
-def _workspace_snapshot(workspace: Path) -> list[tuple[str, int, bytes]]:
-    """Return relative tree paths, modes, and bytes for mutation assertions."""
-    snapshot: list[tuple[str, int, bytes]] = []
-    for path in sorted(workspace.rglob("*")):
-        relative = str(path.relative_to(workspace))
-        mode = stat.S_IMODE(path.lstat().st_mode)
+def _workspace_snapshot(workspace: Path) -> list[tuple[str, int, int, int, bytes]]:
+    """Return relative paths, modes, owners, and bytes for mutation assertions."""
+    snapshot: list[tuple[str, int, int, int, bytes]] = []
+    entries = [workspace, *sorted(workspace.rglob("*"))]
+    for path in entries:
+        relative = str(path.relative_to(workspace)) if path != workspace else "."
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
         if path.is_symlink():
-            snapshot.append((relative, mode, b"symlink"))
+            snapshot.append((relative, mode, info.st_uid, info.st_gid, b"symlink"))
         elif path.is_dir():
-            snapshot.append((relative, mode, b""))
+            snapshot.append((relative, mode, info.st_uid, info.st_gid, b"dir"))
         else:
-            snapshot.append((relative, mode, path.read_bytes()))
+            snapshot.append(
+                (relative, mode, info.st_uid, info.st_gid, path.read_bytes()),
+            )
     return snapshot
+
+
+def _make_read_only_app(workspace: Path) -> None:
+    """Set legacy read-only directory/file modes on a workspace app/ tree."""
+    app_dir = workspace / "app"
+    files = [path for path in app_dir.rglob("*") if path.is_file()]
+    directories = [path for path in app_dir.rglob("*") if path.is_dir()]
+    for path in files:
+        path.chmod(0o444)
+    for path in [*directories, app_dir]:
+        path.chmod(0o555)
 
 
 def _read_meta(workspace: Path) -> dict[str, Any]:
@@ -290,10 +305,21 @@ async def test_supervisor_planning_guard_precheck_leaves_workspace_untouched(
     workspace = service.create_session_workspace(session_id)
     before = _workspace_snapshot(workspace)
 
+    prepare_calls: list[object] = []
+
+    def fail_prepare(*args: Any, **kwargs: Any) -> Any:
+        prepare_calls.append((args, kwargs))
+        raise AssertionError("planning isolation must not run before guard precheck")
+
     monkeypatch.setattr(
         supervisor_module,
         "create_planning_guard_patch",
         lambda **_kwargs: (None, "hash_mismatch"),
+    )
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        fail_prepare,
     )
     supervisor = TurnSupervisor(
         service,
@@ -318,19 +344,23 @@ async def test_supervisor_planning_guard_precheck_leaves_workspace_untouched(
     ]
     assert not (workspace / ".dsh-home").exists()
     assert _workspace_snapshot(workspace) == before
+    assert prepare_calls == []
     assert supervisor._active == {}  # noqa: SLF001
     assert supervisor._session_active == {}  # noqa: SLF001
     assert not service.staging_path(session_id).exists()
+    assert not service.staging_root().exists()
 
 
 async def test_supervisor_planning_guard_readiness_failure_leaves_workspace_untouched(
     tmp_path: Path,
     worker_settings: None,
+    monkeypatch: MonkeyPatch,
 ) -> None:
     """Real supervisor+child readiness failure removes the created .dsh-home."""
     service = _make_service(tmp_path)
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
+    _make_read_only_app(workspace)
     before = _workspace_snapshot(workspace)
     backend_root = str(Path(__file__).resolve().parents[1])
     marker = tmp_path / "readiness_check_called"
@@ -346,6 +376,20 @@ async def test_supervisor_planning_guard_readiness_failure_leaves_workspace_unto
         "harness_child._wait_for_guard_ready = _fail_ready\n"
         "harness_child.main()\n",
         encoding="utf-8",
+    )
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
     )
     supervisor = TurnSupervisor(
         service,
@@ -370,12 +414,91 @@ async def test_supervisor_planning_guard_readiness_failure_leaves_workspace_unto
             },
         ]
         assert marker.read_text(encoding="utf-8") == "called"
+        assert cleanup_paths and not cleanup_paths[0].exists()
         assert not (workspace / ".dsh-home").exists()
         assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+        assert not service.staging_root().exists()
         assert supervisor._active == {}  # noqa: SLF001
         assert supervisor._session_active == {}  # noqa: SLF001
     finally:
         await supervisor.shutdown()
+
+
+async def test_supervisor_successful_planning_turn_leaves_workspace_untouched(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A completed real planning turn uses a temp home, not a workspace mutation."""
+    from atoms_backend.services.task_context import build_planning_task_context
+    from tests.test_plan_sdk import (
+        _clear_proxy_env,
+        _FakeToolSSEServer,
+    )
+
+    _clear_proxy_env(monkeypatch)
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    _make_read_only_app(workspace)
+    before = _workspace_snapshot(workspace)
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
+    )
+    plan_args = {
+        "title": "Tea shop plan",
+        "summary": "Build a simple tea shop landing page.",
+        "steps": [
+            {"id": "inspect", "title": "Review starter", "detail": None},
+            {"id": "build", "title": "Build page", "detail": None},
+        ],
+    }
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("read", {"file_path": "requirements.md"}),
+        ("propose_plan", plan_args),
+    ]
+    with _FakeToolSSEServer(calls, "Planning done") as server:
+        origin = server.url.removesuffix("/internal/llm/v1")
+        monkeypatch.setattr(settings, "internal_api_base_url", origin)
+        supervisor = TurnSupervisor(service)
+        try:
+            frames = [
+                frame
+                async for frame in await supervisor.start_turn(
+                    str(session_id),
+                    str(uuid.uuid4()),
+                    build_planning_task_context(["Build a tea shop"]),
+                    turn_kind="planning",
+                )
+            ]
+        finally:
+            await supervisor.shutdown()
+    assert frames[-1] == {
+        "type": "result",
+        "outcome": "completed",
+        "final_text": "Planning done",
+    }
+    assert any(frame.get("type") == "plan" for frame in frames)
+    assert cleanup_paths
+    assert cleanup_paths[0] != workspace
+    assert workspace not in cleanup_paths[0].parents
+    assert not cleanup_paths[0].exists()
+    assert not (workspace / ".dsh-home").exists()
+    assert _workspace_snapshot(workspace) == before
+    assert not service.staging_path(session_id).exists()
+    assert not service.staging_root().exists()
 
 
 async def test_supervisor_cancels_running_child(

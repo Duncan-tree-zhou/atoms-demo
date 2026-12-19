@@ -172,7 +172,8 @@ The internal API is intentionally not part of the public frontend contract.
   - `logs/`
   - `app/` copied from `templates/site-starter/` including dotfiles such as
     `.gitignore`, excluding `node_modules/`, `dist/`, `.git/`.
-- `.dsh-home/` is created when the first turn starts.
+- `.dsh-home/` is created in the workspace when the first execution turn starts
+  (planning turns use a disposable Harness home outside the workspace).
 - Workspace/staging/published paths are derived **only** from a validated
   canonical UUID (`parse_session_id`); client-supplied paths or traversal are
   rejected and symlink escapes are refused.
@@ -690,9 +691,14 @@ per-session uid isolation is actually enforced and must be verified by Ops.
 `deepseek-harness-sdk==0.3.0rc2` is a new dependency (`uv.lock` updated). The
 adapter is implemented in `atoms_backend/worker/harness_child.py`:
 
-- **Launch**: `DeepSeekHarness(dsh_home=<workspace>/.dsh-home, cwd=<workspace>,
-  provider="deepseek-official", model=<ATOMS_BACKEND_DEEPSEEK_MODEL>,
-  base_url=<internal gateway>/internal/llm/v1, api_key=<worker gateway token>)`.
+- **Launch**: `DeepSeekHarness(dsh_home=<workspace>/.dsh-home,
+  cwd=<workspace>, provider="deepseek-official",
+  model=<ATOMS_BACKEND_DEEPSEEK_MODEL>,
+  base_url=<internal gateway>/internal/llm/v1, api_key=<worker gateway token>)`
+  for execution turns. Planning turns use the same call against the real
+  workspace with a disposable system-temp `dsh_home` (or against a disposable
+  workspace copy owned by the session uid when the root supervisor owns the
+  fresh workspace), so the real workspace is not mutated.
   The `dsh` runtime subprocess inherits only the scrubbed minimal environment
   (`PATH`, `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `LANG`, `LC_ALL`, `DSH_HOME`,
   `DEEPSEEK_BASE_URL`, `DEEPSEEK_API_KEY=<worker token>`); the real DeepSeek
@@ -700,9 +706,12 @@ adapter is implemented in `atoms_backend/worker/harness_child.py`:
 - **Session identity/resume**: the Atoms session UUID is used as the Harness
   session id. A per-session `.dsh-home/.atoms-session` marker selects
   `resume_session(session_id, {"permission_mode": "workspace-write"})` on later
-  turns (repairing interrupted turns) with a fallback to `start_session` if the
-  durable session is missing. The SDK `sdk` profile's default permission preset
-  was observed to be `workspace-write`; resume pins it explicitly.
+  execution turns (repairing interrupted turns) with a fallback to
+  `start_session` if the durable session is missing. Planning turns use a fresh
+  disposable home/copy (removed after the child exits) and rely on the
+  backend-composed task context for requirement history/plan context. The SDK
+  `sdk` profile's default permission preset was observed to be
+  `workspace-write`; resume pins it explicitly.
 - **Runtime lifecycle**: one child process (and one `dsh` runtime) per turn; it
   exits after the turn, so idle runtimes are evicted immediately (`0` idle
   processes; `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS` is reserved for a future
@@ -1106,14 +1115,21 @@ denied by the guard and excluded from frames, `Turn.activity`/Technical details,
 and derived triggers while exact allowlisted names still work normally.
 
 Fail-closed behavior: the supervisor resolves/prechecks the guard patch
-**before** `prepare_session_isolation` for planning turns and returns the
-fail-closed result without workspace/staging mutation when precheck fails;
-planning isolation skips `.dsh-home` pre-creation, and the child snapshots any
-workspace home before startup and removes artifacts it created if runtime
-startup/readiness verification fails. Thus both precheck and readiness failures
-leave a fresh workspace tree unchanged with no `.dsh-home` and no model/tool
-execution; the child emits `planning_guard_unavailable` (`"Planning mode is
-unavailable. Please try again."`) before `session.run()`.
+**before** any planning isolation/workspace preparation and returns the
+fail-closed result without workspace/staging mutation when precheck fails.
+Planning turns never normalize/chown/chmod the real workspace, never create
+`staging/<id>`, and never write `.dsh-home` into the workspace. Planning
+isolation uses a disposable system-temp Harness home outside the workspace; on
+the Linux root branch when a fresh workspace is still supervisor-owned (and the
+capability-restricted supervisor cannot traverse it as the session uid), the
+child reads a disposable supervisor-owned workspace copy (excluding
+`.dsh-home`/`node_modules`) chowned to the session uid instead. Both temp paths
+are outside the real workspace/staging and are removed after the child exits
+(including readiness failure, cancellation, and retained-child reap). Thus
+precheck failures, readiness failures, and successful planning turns all leave
+the real workspace modes, ownership, tree, and staging state unchanged; the
+child emits `planning_guard_unavailable` (`"Planning mode is unavailable.
+Please try again."`) before `session.run()` when readiness fails.
 `TurnCoordinator` then emits final progress `status:"error"` → `turn_finished`
 (`finish_reason:"error"`, `turn_kind:"planning"`, error code
 `planning_guard_unavailable`) → `session`/`status` `failed` with matching
@@ -1218,7 +1234,11 @@ superseded frame), and never changes the tool's `{ok:true}` result.
   internal_error` after compensating the committed approval (deleting the
   execution turn/approval message, restoring the plan to pending and the
   session to `awaiting_plan`, clearing hub snapshots), so no execution turn or
-  task is left queued/generating/running after shutdown. Execution turns
+  task is left queued/generating/running after shutdown. If shutdown begins
+  after the approval post-broadcast check and before `_start_task` acquires the
+  scheduler lock (or `_start_task` returns `False`), `approve_plan` performs the
+  same hub-snapshot cleanup, committed-approval rollback, and
+  active/queue/slot release, then raises `500 internal_error`. Execution turns
   complete to `idle`/`failed`/`cancelled` with `turn_kind:"execution"` and
   normal tools; `propose_plan` returns `plan_not_allowed_in_execution`.
 - Task context is composed by the backend (`services/task_context.py`) and
@@ -1297,8 +1317,8 @@ sanitization/bounds/freeze/cap rules as live frames.
 - **Linux/ECS container (root supervisor)**: compose runs the worker as root
   with `cap_drop: ALL` and `SETUID`, `SETGID`, `CHOWN`, `KILL` (plus
   `no-new-privileges`; `CAP_KILL` was approved by the PO so cancel/timeout and
-  worker shutdown can tear down the child's process group). On each turn the
-  supervisor:
+  worker shutdown can tear down the child's process group). On each execution
+  turn the supervisor:
   1. validates the session UUID and derives paths only from it;
   2. allocates a unique per-session unprivileged uid (deterministic hash in
      `200000–599999`, reusing the owner of an existing session workspace and
@@ -1318,6 +1338,16 @@ sanitization/bounds/freeze/cap rules as live frames.
      `cwd` = workspaces root; the child drops into `workspaces/<id>/` after
      privilege drop (so the root supervisor without `CAP_DAC_OVERRIDE` never
      needs to traverse session-owned directories).
+  - **Planning turns** precheck the mandatory guard patch first and bypass all
+    of the mutations above: no staging dir, no app-mode normalization, no
+    workspace chown/mode change, and no `.dsh-home` in the workspace. A
+    session-owned workspace is read directly by the session-uid child with a
+    disposable system-temp Harness home owned by that uid; a fresh
+    supervisor-owned workspace (which the capability-restricted supervisor
+    cannot hand to the child without chowning) is read from a disposable
+    temp copy owned by the session uid. Temp home/copy paths are removed after
+    the child exits (including readiness failure/cancel/reap), leaving the
+    real workspace and staging untouched.
   - Cancel first requests cooperative shutdown over the child stdin pipe. If
     the child does not exit within the cancel grace window (5 s), the
     supervisor escalates with a process-group `SIGTERM` then `SIGKILL`
@@ -1354,8 +1384,9 @@ sanitization/bounds/freeze/cap rules as live frames.
 - **Non-root dev fallback (macOS/local)**: allowed only for dev/local/test/
   pytest environments (refused otherwise, with a warning in dev); no chown/uid
   drop; current user owns workspace/staging/`0700` dirs; every agent process is
-  still a separate child with cwd workspace, per-session `.dsh-home`, and
-  scrubbed minimal env.
+  still a separate child with cwd workspace, scrubbed minimal env, and a
+  per-session `.dsh-home` for execution turns; planning turns use a disposable
+  external temp Harness home and leave the workspace/staging untouched.
 - **Worker mounts/network**: compose mounts only
   `atoms-backend-16-workspaces` (at `/data/workspaces`) and
   `atoms-backend-16-staging` (at `/data/staging`); no `.env`, repo checkout,
@@ -1510,7 +1541,17 @@ preservation (unchanged tree, no `.dsh-home`), deletion admission
 failed-rollback/landed-ambiguous pending-plan frame scoping (no stale frame on
 later approval/delete), approval shutdown admission drain with pre-commit and
 gated-commit compensation, ORM `ix_messages_turn_id`, and full-suite execution
-under scram-sha-256 password-authenticated PostgreSQL.
+under scram-sha-256 password-authenticated PostgreSQL. Second-review regressions
+cover planning workspace non-mutation on ready failure with an existing
+read-only `app/` tree (modes/uid/gid/bytes snapshot unchanged, staging root/path
+absent), a successful real supervisor+child planning turn against a fake SSE
+provider (disposable temp home/copy removed, real workspace unchanged, staging
+absent), root-branch planning isolation (copy-only chown for supervisor-owned
+workspace; external temp-home-only chown for session-owned workspace with no
+workspace chown/chmod/staging), and approval shutdown with shutdown gated
+between broadcast and `_start_task` and during approval broadcast (both return
+500 and leave `awaiting_plan`/pending plan, no execution turn/approval
+message/active/queue/hub snapshots/engine runs).
 
 ## Migrations
 
@@ -1593,7 +1634,10 @@ docker compose down
   `security_opt: [no-new-privileges:true]`. The local compose worker sets
   `ATOMS_BACKEND_ENVIRONMENT` (default `dev`); production Ops must set a
   non-development value so a non-root worker refuses the unsafe fallback.
-- **Issue #57 Ops deploy notes:** after merging backend #57 (with frontend
+- **Issue #57 Ops deploy notes:** planning turns require a writable system
+  temp directory (`/tmp` in the worker container) for the disposable Harness
+  home/workspace copy, removed per turn; the real workspace and staging are not
+  mutated for planning. After merging backend #57 (with frontend
   #58/#59 etc. as scheduled), Ops must run `alembic upgrade head` (new
   revision `d7f1a3c5e9b2` on the existing database; safe upgrade preserves
   legacy sessions/messages), rebuild/redeploy the **backend image** so the two

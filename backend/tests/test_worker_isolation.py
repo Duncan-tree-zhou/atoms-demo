@@ -2,6 +2,7 @@
 
 import logging
 import os
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,10 @@ from atoms_backend.worker.isolation import (
     allocate_session_uid,
     build_harness_env,
     build_harness_prompt,
+    cleanup_planning_workspace_copy,
     derive_session_uid,
     file_mode,
+    prepare_planning_isolation,
     prepare_session_isolation,
     subprocess_privileges,
 )
@@ -40,6 +43,23 @@ ALLOWED_HARNESS_ENV_KEYS = {
     "DEEPSEEK_BASE_URL",
     "DEEPSEEK_API_KEY",
 }
+
+
+def _workspace_tree_snapshot(root: Path) -> list[tuple[str, int, int, int, bytes]]:
+    """Capture relative paths, modes, ownership, and bytes for immutability."""
+    items: list[tuple[str, int, int, int, bytes]] = []
+    for path in [root, *sorted(root.rglob("*"))]:
+        relative = str(path.relative_to(root)) if path != root else "."
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if path.is_dir():
+            payload = b"dir"
+        elif path.is_symlink():
+            payload = b"symlink"
+        else:
+            payload = path.read_bytes()
+        items.append((relative, mode, info.st_uid, info.st_gid, payload))
+    return items
 
 
 def _make_service(tmp_path: Path) -> WorkspaceService:
@@ -481,6 +501,118 @@ def test_prepare_session_isolation_non_root_dev_fallback(tmp_path: Path) -> None
     assert service.staging_path(session_id).is_dir()
     assert context.uid is None
     assert subprocess_privileges(context).user is None
+
+
+def test_prepare_planning_isolation_root_branch_only_chowns_disposable_copy(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root planning isolation never chmods/chowns the real workspace or staging."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    app_dir = workspace / "app"
+    app_files = [path for path in app_dir.rglob("*") if path.is_file()]
+    app_dirs = [path for path in app_dir.rglob("*") if path.is_dir()]
+    for path in app_files:
+        path.chmod(0o444)
+    for path in [*app_dirs, app_dir]:
+        path.chmod(0o555)
+    before = _workspace_tree_snapshot(workspace)
+    calls: list[tuple[str, int, int, bool]] = []
+
+    def fake_chown(
+        path: object,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        calls.append((str(path), uid, gid, follow_symlinks))
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+
+    context = prepare_planning_isolation(service, str(session_id))
+    try:
+        assert context.mode == ISOLATION_MODE_ROOT_UID
+        assert context.uid is not None and context.gid == context.uid
+        assert 200_000 <= context.uid <= 599_999
+        assert context.workspace_path != workspace
+        assert workspace not in context.workspace_path.parents
+        assert context.dsh_home == context.workspace_path / ".dsh-home"
+        assert context.staging_path == service.staging_path(session_id)
+        assert not context.staging_path.exists()
+        assert not service.staging_root().exists()
+        assert calls
+        for path_text, uid, gid, follow in calls:
+            chowned_path = Path(path_text)
+            assert chowned_path != workspace
+            assert workspace not in chowned_path.parents
+            assert uid == context.uid and gid == context.gid
+            assert follow is False
+        assert _workspace_tree_snapshot(workspace) == before
+        assert file_mode(context.workspace_path / "app") == 0o555
+        first_file_relative = app_files[0].relative_to(workspace)
+        assert file_mode(context.workspace_path / first_file_relative) == 0o444
+        assert (context.workspace_path / "requirements.md").read_text(
+            encoding="utf-8",
+        ) == (workspace / "requirements.md").read_text(encoding="utf-8")
+    finally:
+        cleanup_planning_workspace_copy(context.workspace_path)
+    assert not context.workspace_path.exists()
+    assert _workspace_tree_snapshot(workspace) == before
+
+
+def test_prepare_planning_isolation_root_branch_session_owned_uses_temp_home(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Session-owned root workspace is read directly with an external temp home."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_tree_snapshot(workspace)
+    owner_uid = os.geteuid()
+    calls: list[tuple[str, int, int, bool]] = []
+
+    def fake_chown(
+        path: object,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        calls.append((str(path), uid, gid, follow_symlinks))
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(
+        isolation_module,
+        "allocate_session_uid",
+        lambda *_args, **_kwargs: owner_uid,
+    )
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+
+    context = prepare_planning_isolation(service, str(session_id))
+    try:
+        assert context.mode == ISOLATION_MODE_ROOT_UID
+        assert context.uid == owner_uid and context.gid == owner_uid
+        assert context.workspace_path == workspace
+        assert context.dsh_home != workspace / ".dsh-home"
+        assert workspace not in context.dsh_home.parents
+        assert context.planning_cleanup_path == context.dsh_home
+        assert context.staging_path == service.staging_path(session_id)
+        assert not context.staging_path.exists()
+        assert not service.staging_root().exists()
+        assert calls == [(str(context.dsh_home), owner_uid, owner_uid, False)]
+        assert _workspace_tree_snapshot(workspace) == before
+        assert not (workspace / ".dsh-home").exists()
+    finally:
+        cleanup_planning_workspace_copy(context.dsh_home)
+    assert not context.dsh_home.exists()
+    assert _workspace_tree_snapshot(workspace) == before
 
 
 def test_allocate_session_uid_is_deterministic_without_existing_owners(
