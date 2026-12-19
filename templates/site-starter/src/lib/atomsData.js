@@ -48,7 +48,7 @@ export function resolveSessionId(pathname, devSessionId = readDevSessionId()) {
     return fallback
   }
   throw createRequestError(
-    'Could not determine the Atoms session id. Open the site at /p/<session-id>/ or set VITE_SESSION_ID in development.',
+    'Could not determine the Aether session id. Open the site at /p/<session-id>/ or set VITE_SESSION_ID in development.',
     0,
     'session_id_unavailable',
   )
@@ -64,7 +64,7 @@ export function resolveSessionId(pathname, devSessionId = readDevSessionId()) {
 export function buildDataUrl(sessionId, collection) {
   if (typeof sessionId !== 'string' || !SESSION_UUID_PATTERN.test(sessionId)) {
     throw createRequestError(
-      'Could not determine the Atoms session id.',
+      'Could not determine the Aether session id.',
       0,
       'session_id_unavailable',
     )
