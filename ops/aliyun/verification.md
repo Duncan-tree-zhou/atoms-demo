@@ -108,4 +108,50 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
    - **No PII/secret logs**: scan all service logs for the submitted test values and for request-header/body dumps (none expected); re-run the secret/header scan above (zero).
 11. Post evidence on each affected issue (and in Orca): deployed SHA, URL, timestamp, commands run, observed results, and any caveats. Set the issue to `ready-for-qa` for the PO's product acceptance; Ops does not close it.
 
+## Worker workspace-write sandbox (#31)
+
+Required after any deploy whose worker image carries the #31 change, and when checking a candidate image before deployment. If any check fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md).
+
+- **Launcher present in the released image** (read-only temp container; never modifies live data):
+  ```bash
+  DEPLOY_SHA=<deployed-sha>
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "docker run --rm --network none --entrypoint sh atoms-demo-backend:$DEPLOY_SHA -c \
+      'ls -l /snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run && \
+       sha256sum /snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run'"
+  ```
+  Expect mode `-r-xr-xr-x` (`0555`) and sha256 `a752bc72f111fcc573c3e61fb90fa544541dac0ca498d2e279e1630d7c659b31`.
+- **Isolated container smoke** (`ops/backend/smoke_worker_sandbox.py` from the release tree; needs outbound npmmirror only for the one-time starter lockfile prewarm, like `worker-egress`; uses a loopback mock Messages server and no real API key):
+  Run the equivalent of the tested #31 smoke from the deployed host. It creates fresh temp `workspaces`/`staging` mounts and a temp bridge network, uses the exact worker security profile (`cap_drop ALL`, `cap_add SETUID SETGID CHOWN KILL`, `no-new-privileges:true`, default seccomp, `--user 0:0`, no `.env`/`published`/`session-storage` mounts), and removes its temp network/files afterwards:
+  ```bash
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 420 -c \
+    "set -e; TMP=\$(mktemp -d /tmp/atoms31-smoke-XXXXXX); NET=atoms31-smoke-\$(date +%s); \
+     mkdir -p \"\$TMP/workspaces\" \"\$TMP/staging\"; docker network create \"\$NET\" >/dev/null; \
+     docker run --rm --name atoms31-smoke-run --network \"\$NET\" \
+       --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
+       --security-opt no-new-privileges:true --user 0:0 \
+       -v \"\$TMP/workspaces:/opt/atoms-demo/data/workspaces\" \
+       -v \"\$TMP/staging:/opt/atoms-demo/data/staging\" \
+       -v /opt/atoms-demo/current/ops/backend/smoke_worker_sandbox.py:/smoke/smoke_worker_sandbox.py:ro \
+       --entrypoint python3 atoms-demo-backend:$DEPLOY_SHA /smoke/smoke_worker_sandbox.py; rc=\$?; \
+     docker network rm \"\$NET\" >/dev/null || true; rm -rf \"\$TMP\"; exit \$rc"
+  ```
+  Expect `SMOKE_ALL_PASS` with all of the following:
+  - `CapEff=0xe1 Seccomp=2 NoNewPrivs=1`; `userns unshare -Ur rc=1` (EPERM; bwrap cannot confine under this profile); `postgres`/`redis`/`backend`/`internal-gateway` names unresolved.
+  - Execution turn's `bash` result: session uid `262698`, real `pnpm install --frozen-lockfile --offline ...; pnpm build`, `BUILD_OK`, `landlock-run: partial enforcement (older Landlock ABI)` in stderr, and artifact verified as `262698 600 dist/index.html` containing `<div id="root">`.
+  - Isolation markers: `ENV_READ=DENIED`, `PUBLISHED_ACCESS=DENIED`, `STORAGE_ACCESS=DENIED`, `OTHER_READ=DENIED`, `OTHER_WRITE=DENIED`, `STAGING_WRITE=DENIED`, `SECRET_READ=DENIED`, `OUTSIDE_WRITE=DENIED`, `TMP_WRITE=ALLOWED`, plus `Permission denied` in the tool result. Outside workspace write is attempted in a root-owned `1777` `/var/tmp` directory (DAC would allow it; Landlock denies it).
+  - Escalation call: `sandbox escalation to "danger-full-access" requires approval, but no approval channel is available` (`is_error: true`) and no escalated file exists (fail-closed; approval remains disabled).
+  - Planning turn: `Tool "bash" is not allowed in planning mode...`, `PLANNING_WORKSPACE_UNTOUCHED`, `PLANNING_HOME_READY` (#57 guard active; no write/bash).
+- **Live worker security profile must remain exact** (no caps/mounts/networks changes from this PR):
+  ```bash
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "docker inspect atoms-demo-worker-1 --format '{{.Config.User}} | {{.Config.Image}} | {{.HostConfig.CapDrop}} | {{.HostConfig.CapAdd}} | {{.HostConfig.SecurityOpt}}'"
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "docker inspect atoms-demo-worker-1 --format '{{range .Mounts}}{{.Destination}} {{end}}'"
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    'docker inspect atoms-demo-worker-1 --format "{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}"'
+  ```
+  Expect `0:0 | atoms-demo-backend:<sha> | [ALL] | [SETUID SETGID CHOWN KILL] | [no-new-privileges:true]`; mounts only `/opt/atoms-demo/data/workspaces` and `/opt/atoms-demo/data/staging`; networks only `atoms-demo_worker-control` and `atoms-demo_worker-egress`. `ops/compose.yaml` is unchanged by #31; no `.env`, `published/`, or `session-storage/` path is mounted.
+- **Real-run check**: run one real execution turn asking for a harmless workspace command (e.g. `id -u` and a starter `pnpm build`) and one real planning turn. Confirm execution `bash` results succeed with no `no sandbox backend is usable` / `SANDBOX_UNAVAILABLE` error, planning still blocks write/bash, and the trust-boundary checks in steps 9-10 above remain green.
+
 If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md). For a rollback of the #88 legacy-host redirect, restore the previous release/Caddyfile as described in [Deployment](deployment.md#public-host-and-legacy-redirect-88); keep the `atoms.treezh.com` DNS record, and after the revert expect `https://atoms.treezh.com/api/health` to serve `200` directly again (dual-serve) while `https://aether.treezh.com` keeps working.

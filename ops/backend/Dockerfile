@@ -61,6 +61,35 @@ RUN cd /app/backend \
  && uv pip install --python /usr/local/bin/python3.12 --no-cache \
       --index-url https://pypi.tuna.tsinghua.edu.cn/simple "deepseek-harness-sdk==0.3.0rc2"
 
+# Worker workspace-write sandbox launcher fix (#31). The bundled single-file
+# Harness runtime (@yao-pkg/pkg SEA) resolves the Linux Landlock backend to
+# /snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run
+# inside its embedded VFS, and executes that absolute path via child_process.
+# pkg's asset globs only embed *.node files, so the extensionless static
+# landlock-run binary from @deepseek-ai/node-addon-system-linux-x64@0.1.2 is
+# absent from the snapshot; the Harness functional probe then fails closed and
+# every workspace-write bash command errors with "no sandbox backend is usable".
+# Materialize the exact pinned launcher on the real container filesystem at the
+# resolved path (kernel exec bypasses the JS VFS); this keeps the worker
+# capabilities, seccomp/no-new-privileges, mounts, networks, workspace-write
+# policy, disabled approvals, and the planning read-only guard unchanged.
+# bwrap is not installed: user namespaces are blocked under the worker security
+# profile (`unshare -Ur` and bwrap both fail with EPERM), so Landlock is the
+# only usable backend on this kernel (ABI 3, partial-enforcement notice).
+RUN mkdir -p /tmp/landlock-pkg \
+ && cd /tmp/landlock-pkg \
+ && npm pack --silent --cache /tmp/landlock-pkg/npm-cache \
+      @deepseek-ai/node-addon-system-linux-x64@0.1.2 \
+ && tar -xzf deepseek-ai-node-addon-system-linux-x64-0.1.2.tgz \
+ && printf '%s  %s\n' \
+      'a752bc72f111fcc573c3e61fb90fa544541dac0ca498d2e279e1630d7c659b31' \
+      'package/bin/landlock-run' | sha256sum -c - \
+ && install -d -m 0755 /snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin \
+ && install -m 0555 package/bin/landlock-run \
+      /snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run \
+ && test -x /snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run \
+ && rm -rf /tmp/landlock-pkg
+
 # Non-root runtime user for the image default (migrator). Compose overrides
 # backend/worker to root with restricted capability sets; persistent data is
 # mounted at /opt/atoms-demo/data (root:root on the host per runtime.md).
