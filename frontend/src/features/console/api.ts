@@ -1,5 +1,10 @@
 import { env } from '@/shared/config/env';
 import {
+  isDataCollectionSlug,
+  isValidDataLimit,
+  parseSiteDataResponse,
+} from './data';
+import {
   ConsoleApiError,
   errorFromEnvelope,
   isAbortError,
@@ -7,8 +12,14 @@ import {
   networkError,
 } from './errors';
 import { isMessage, isSession, isTurnRecord } from './frames';
-import type { Message, Session, TurnRecord } from './types';
+import type { Message, Session, SiteDataResponse, TurnRecord } from './types';
 import { buildApiUrl } from './urls';
+
+export interface GetSessionDataOptions {
+  collection?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
 
 export interface ConsoleApi {
   listSessions: (signal?: AbortSignal) => Promise<Session[]>;
@@ -16,6 +27,10 @@ export interface ConsoleApi {
   getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
   getTurns: (id: string, signal?: AbortSignal) => Promise<TurnRecord[]>;
+  getSessionData: (
+    id: string,
+    options?: GetSessionDataOptions,
+  ) => Promise<SiteDataResponse>;
   approvePlan: (
     sessionId: string,
     planId: string,
@@ -140,6 +155,35 @@ export function createConsoleApi(
       const turns = payload.turns;
       if (!turns.every(isTurnRecord)) throw malformedResponseError();
       return turns;
+    },
+
+    async getSessionData(id, options = {}) {
+      const { collection, limit, signal } = options;
+      if (collection !== undefined && !isDataCollectionSlug(collection)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      if (limit !== undefined && !isValidDataLimit(limit)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      const query = new URLSearchParams();
+      if (collection !== undefined) query.set('collection', collection);
+      if (limit !== undefined) query.set('limit', String(limit));
+      const queryString = query.toString();
+      const path = `/sessions/${encodeURIComponent(id)}/data${
+        queryString === '' ? '' : `?${queryString}`
+      }`;
+      const payload = await request(path, { signal });
+      const parsed = parseSiteDataResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
     },
 
     async approvePlan(sessionId, planId, signal) {

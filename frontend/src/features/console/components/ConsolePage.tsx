@@ -9,7 +9,12 @@ import {
   isAbortError,
   isSessionNotFoundError,
 } from '../errors';
-import { type DeleteProgress, isDeletionStatus, type Session } from '../types';
+import {
+  type ConsoleTab,
+  type DeleteProgress,
+  isDeletionStatus,
+  type Session,
+} from '../types';
 import { useSessions } from '../useSessions';
 import { useTargetDeletionSocket } from '../useTargetDeletionSocket';
 import { AtomsMark } from './AtomsLogo';
@@ -48,6 +53,7 @@ function ConsolePage() {
     removeSession,
   } = useSessions();
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ConsoleTab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const openButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -93,6 +99,10 @@ function ConsolePage() {
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (selectedId === null) setActiveTab('chat');
   }, [selectedId]);
 
   useEffect(() => {
@@ -150,6 +160,7 @@ function ConsolePage() {
       if (deleteTargetRef.current === sessionId) {
         closeDeleteDialog();
       }
+      const wasSelected = selectedIdRef.current === sessionId;
       removedCacheIdsRef.current.add(sessionId);
       delete sessionCacheRef.current[sessionId];
       removeSession(sessionId);
@@ -160,6 +171,7 @@ function ConsolePage() {
         );
         return remaining[0]?.id ?? null;
       });
+      if (wasSelected) setActiveTab('chat');
     },
     [closeDeleteDialog, removeSession],
   );
@@ -422,6 +434,7 @@ function ConsolePage() {
     if (session) {
       removedCacheIdsRef.current.delete(session.id);
       setSelectedId(session.id);
+      setActiveTab('chat');
       setSidebarOpen(false);
     }
   }, [createSession]);
@@ -621,6 +634,7 @@ function ConsolePage() {
           )}
           {selectedId ? (
             <ChatView
+              activeTab={activeTab}
               creating={creating}
               deletionResetToken={deleteResetKey}
               initialState={getCachedChatState(selectedId)}
@@ -635,6 +649,7 @@ function ConsolePage() {
               onSessionSnapshot={applySessionSnapshot}
               onStateChange={handleChatStateChange}
               onStatus={applyStatus}
+              onTabChange={setActiveTab}
               sessionId={selectedId}
               titleFallback={selectedSession?.title}
             />

@@ -219,6 +219,55 @@ is `${ws|wss}://<location.host>/api/sessions/<id>/ws`; an absolute `http(s)` API
 converted to `ws(s)` with `/sessions/<id>/ws` appended. No localhost URL is hardcoded in
 the client.
 
+- **Chat | Data tabs and website data viewer** — the main right pane has accessible
+  top-level **Chat** (default) and **Data** tabs (`role="tablist"`/`tab`/`tabpanel`,
+  `aria-selected`, `aria-controls`, roving tabindex, Left/Right arrows with wrap, Home/End,
+  Enter/Space activation). Tab selection lives in `ConsolePage` state for the page
+  session: it persists across session switches, is never written to `localStorage`, and
+  resets to Chat on full reload, welcome/no selected session, and when the selected
+  session is deleted (`session_deleted`, 404 or final delete). Switching to Data keeps
+  the selected session's single WebSocket/chat state alive, and chat/progress/plan/activity
+  updates continue in the background; switching back preserves messages, hydrated
+  progress/plans, Technical details state/panels and the composer draft. The header
+  (status, Technical details switch, Publish, Delete) remains available on both tabs.
+  The **Data** tab loads `GET /api/sessions/{id}/data` (optional validated `collection`
+  slug and `limit` 1–500; strict response validation; 400/404/500/network/abort mapping),
+  re-fetches on open/session switch/manual **Refresh**/visibility return, and auto-refreshes
+  about every 5 seconds only while the Data tab is mounted, the session exists and
+  `document.visibilityState === "visible"`. Requests are abortable and
+  generation-guarded so stale responses never overwrite newer data; leaving the tab,
+  switching sessions or unmounting aborts in-flight requests and stops polling. A
+  `404 session_not_found` or `session_deleted` stops polling, clears data and routes
+  through the existing deletion cleanup to Chat/welcome. The header distinguishes the
+  active filter's **matching** count (`total_records`, e.g. `12 matching records in
+  submissions`) from the **all-collections** summary (sum of collection `record_count`,
+  e.g. `34 total across all collections`), and shows a manual Refresh button with
+  loading state, last-updated time, auto-refresh hint (`Refreshes every 5s` / paused while
+  hidden / stopped), and a truncated note (`Showing latest N of M records` or
+  `... matching records`) when `truncated` is true. The collection selector defaults to
+  **All collections**, lists each collection with count and size, filters through
+  `?collection=<slug>`, resets to All on session switch, and falls back to All if the
+  selected collection disappears. Within the same session, the selected collection
+  filter and expanded record rows persist across Chat↔Data switches while the panel
+  still re-fetches data on returning to Data (as required by the contract); both reset
+  on session switch or reload. Records render in server (newest-first) order:
+  desktop shows a table with the first 8 unique data keys in deterministic first-seen
+  order, a Submitted column, a collection badge/column when multiple collections are
+  shown, and an expandable Details row for nested objects/arrays or keys beyond the 8
+  columns; narrow/mobile screens (`< 768px` via `matchMedia`) render stacked cards with
+  all fields. The desktop table lives in its own horizontal-scroll container with
+  minimum column widths, nowrap headers/collection chips, single-line ellipsized value
+  previews (full value via `title`/Show full), and sticky expanded JSON so page layout
+  never overflows. Values are plain text only (no HTML/Markdown injection), long values
+  are ellipsized with an accessible Show full/less toggle, nested/extra JSON is
+  pretty-printed plain text in an accessible disclosure, and raw filesystem paths are
+  never shown. States
+  include loading skeleton, `No data yet` empty state with a hint about published-site
+  form submissions, error with Retry (last good data preserved during refresh), and a
+  read-only view with no record edit/delete controls. Mock `GET /data` support lives in
+  `src/mocks/handlers/sessions.ts` (seeded via `seedMockSession({ data })`, defaults to
+  empty data and supports `collection`/`limit` query handling and 404 fixtures).
+
 ## Commands
 
 | Command              | Description                                                              |
@@ -277,13 +326,14 @@ src/
 ├── AppProvider.tsx          → router provider
 ├── assets/images/logo.svg   → Atoms favicon
 ├── features/console/
-│   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts
+│   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
 │   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
 │   ├── sessions-state.ts    → pure session list helpers
 │   ├── useSessions.ts       → session list/create/poll/focus hook
 │   ├── useSessionChat.ts    → session load/WebSocket/reconnect/publish hook
-│   └── components/          → ConsolePage, SessionSidebar, ChatView, Composer, PublishPanel, DeleteDialog…
+│   ├── useSessionData.ts    → Data tab fetch/auto-refresh/abort hook
+│   └── components/          → ConsolePage, SessionSidebar, ChatView, DataPanel, Composer, PublishPanel, DeleteDialog…
 ├── routes/                  → `/` console and `*` NotFound route
 ├── mocks/                   → MSW handlers, browser worker
 ├── shared/                  → config env, preload error helper

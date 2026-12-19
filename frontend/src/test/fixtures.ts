@@ -1,11 +1,15 @@
 import type {
   ActivityItem,
   DeleteProgress,
+  JsonValue,
   Message,
   Plan,
   ProgressSnapshot,
   ServerFrame,
   Session,
+  SiteDataCollection,
+  SiteDataRecord,
+  SiteDataResponse,
   TurnRecord,
 } from '@/features/console/types';
 
@@ -286,5 +290,46 @@ export function makeProgressFrame(
     seq: 1,
     ...frame,
     progress: makeProgress(progress),
+  };
+}
+
+export function makeSiteDataCollection(
+  overrides: Partial<SiteDataCollection> = {},
+): SiteDataCollection {
+  const name = overrides.name ?? 'submissions';
+  return {
+    name,
+    file: `${name}.jsonl`,
+    record_count: 1,
+    size_bytes: 128,
+    updated_at: '2026-12-19T08:00:00Z',
+    ...overrides,
+  };
+}
+
+export function makeSiteDataRecord(
+  overrides: Partial<SiteDataRecord> = {},
+): SiteDataRecord {
+  const collection = overrides.collection ?? 'submissions';
+  return {
+    collection,
+    file: `${collection}.jsonl`,
+    line: 1,
+    id: '7c1e8a52-9d3b-4f0a-8c2e-1a5b6c7d8e9f',
+    submitted_at: '2026-12-19T08:00:00Z',
+    data: { name: 'Ada', email: 'ada@example.com' } satisfies JsonValue,
+    ...overrides,
+  };
+}
+
+export function makeSiteDataResponse(
+  overrides: Partial<SiteDataResponse> = {},
+): SiteDataResponse {
+  return {
+    collections: [],
+    records: [],
+    total_records: 0,
+    truncated: false,
+    ...overrides,
   };
 }

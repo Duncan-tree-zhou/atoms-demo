@@ -480,8 +480,9 @@ describe('Reconnect and race safety', () => {
     await waitFor(() => expect(slowStarted).toBe(true));
 
     await user.click(within(nav).getByRole('button', { name: /^Fast second/ }));
+    expect(await screen.findByText('Fast second history')).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', { level: 1, name: 'Fast second' }),
+      screen.getByRole('heading', { level: 1, name: 'Fast second' }),
     ).toBeInTheDocument();
     await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
     const socket = latestSocket();
@@ -489,7 +490,7 @@ describe('Reconnect and race safety', () => {
       `ws://${location.host}/api/sessions/${OTHER_SESSION_ID}/ws`,
     );
     await connectSocket(socket, fast);
-    expect(await screen.findByText('Fast second history')).toBeInTheDocument();
+    expect(screen.getByText('Fast second history')).toBeInTheDocument();
 
     await act(async () => {
       releaseSlow?.();

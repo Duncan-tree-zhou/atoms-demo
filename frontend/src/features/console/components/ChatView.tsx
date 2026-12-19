@@ -1,6 +1,7 @@
 import { cn } from 'cn';
 import {
   Fragment,
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -34,6 +35,7 @@ import {
   writeTechnicalDetailsPreference,
 } from '../technical-details-preference';
 import {
+  type ConsoleTab,
   type DeleteProgress,
   isDeletionStatus,
   type Message,
@@ -46,8 +48,11 @@ import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
 import { ChatMessage, StreamingMessage } from './ChatMessage';
 import { Composer } from './Composer';
+import { DataPanel } from './DataPanel';
 import {
+  ChatIcon,
   CloseIcon,
+  DatabaseIcon,
   RetryIcon,
   SparkleIcon,
   TrashIcon,
@@ -80,6 +85,8 @@ type ChatViewProps = {
   onSessionDeleted?: (sessionId: string) => void;
   onDeleteSession: (session: Session) => void;
   onNewSession?: () => void;
+  activeTab: ConsoleTab;
+  onTabChange: (tab: ConsoleTab) => void;
 };
 
 const statusBannerConfig: Record<
@@ -186,6 +193,8 @@ export function ChatView({
   onSessionDeleted,
   onDeleteSession,
   onNewSession,
+  activeTab,
+  onTabChange,
 }: ChatViewProps) {
   const {
     state,
@@ -227,8 +236,38 @@ export function ChatView({
   }, []);
 
   const [modifyHint, setModifyHint] = useState(false);
+  const [dataCollection, setDataCollection] = useState<string | null>(null);
+  const [dataExpandedRecords, setDataExpandedRecords] = useState<Set<string>>(
+    () => new Set(),
+  );
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const chatTabRef = useRef<HTMLButtonElement | null>(null);
+  const dataTabRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleTabKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>, current: ConsoleTab) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        onTabChange(current);
+        return;
+      }
+      let next: ConsoleTab | null = null;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        next = current === 'chat' ? 'data' : 'chat';
+      } else if (event.key === 'Home') {
+        next = 'chat';
+      } else if (event.key === 'End') {
+        next = 'data';
+      }
+      if (next === null) return;
+      event.preventDefault();
+      onTabChange(next);
+      const target = next === 'chat' ? chatTabRef.current : dataTabRef.current;
+      target?.focus();
+    },
+    [onTabChange],
+  );
   const session = state.session;
   const status = session?.status;
   const messageCount = state.messages.length;
@@ -660,129 +699,211 @@ export function ChatView({
         </div>
       </header>
 
-      {currentStatus === 'failed' || currentStatus === 'delete_failed' ? (
-        <div className="px-4 pt-3 sm:px-6">
-          <Alert variant="destructive">
-            <AlertTitle>
-              {currentStatus === 'delete_failed'
-                ? 'Deletion failed'
-                : 'Last action failed'}
-            </AlertTitle>
-            <AlertDescription>
-              {currentStatus === 'delete_failed'
-                ? (session.last_error ??
-                  'The deletion cleanup failed. Retry cleanup from the delete dialog.')
-                : (session.last_error ??
-                  'The last turn or publish failed. You can send another message or publish again.')}
-            </AlertDescription>
-          </Alert>
-        </div>
-      ) : (
-        <div className="px-4 pt-3 sm:px-6">
-          <div
-            aria-live="polite"
-            className={cn(
-              'flex items-center gap-2 rounded-lg border px-3 py-2 text-sm',
-              statusBannerConfig[currentStatus].className,
-            )}
-            role="status"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                'size-1.5 shrink-0 rounded-full',
-                statusBannerConfig[currentStatus].dotClass,
-                (currentStatus === 'queued' ||
-                  currentStatus === 'generating' ||
-                  currentStatus === 'publishing' ||
-                  currentStatus === 'deleting') &&
-                  'motion-safe:animate-pulse',
-              )}
-            />
-            {statusBannerConfig[currentStatus].text}
-          </div>
-        </div>
-      )}
-
-      {visibleActionError && (
-        <div className="px-4 pt-3 sm:px-6">
-          <Alert variant="destructive">
-            <AlertTitle>Something went wrong</AlertTitle>
-            <AlertDescription>{visibleActionError}</AlertDescription>
-            <AlertAction>
-              <Button
-                aria-label="Dismiss error"
-                onClick={clearActionError}
-                size="icon-xs"
-                type="button"
-                variant="ghost"
-              >
-                <CloseIcon className="size-3" />
-              </Button>
-            </AlertAction>
-          </Alert>
-        </div>
-      )}
-
-      {state.publishError && (
-        <div className="px-4 pt-3 sm:px-6">
-          <Alert variant="destructive">
-            <AlertTitle>Publish failed</AlertTitle>
-            <AlertDescription>{state.publishError}</AlertDescription>
-          </Alert>
-        </div>
-      )}
-
-      {session.published_url && (
-        <PublishPanel
-          publishedAt={session.published_at}
-          url={session.published_url}
-        />
-      )}
-
       <div
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
-        ref={scrollRef}
+        aria-label="Console views"
+        className="flex min-w-0 items-center gap-1 border-b border-border px-4 sm:px-6"
+        role="tablist"
       >
-        {!hasChatContent ? (
-          <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
-            <Empty className="border-0 p-0">
-              <EmptyHeader className="gap-2">
-                <EmptyMedia className="mb-0" variant="icon">
-                  <SparkleIcon className="size-5" />
-                </EmptyMedia>
-                <EmptyTitle>Start building with Atoms</EmptyTitle>
-                <EmptyDescription>
-                  Describe the site you want to build below. Atoms writes the
-                  code in this session; publish when you are ready.
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          </div>
-        ) : (
-          <div className="mx-auto flex max-w-3xl flex-col gap-4">
-            {messages.map((message, index) => (
-              <Fragment key={message.id}>
-                {anchorGroups.get(index)?.map(renderGroup)}
-                {!consumed.has(message.id) && <ChatMessage message={message} />}
-              </Fragment>
-            ))}
-            {anchorGroups.get(messages.length)?.map(renderGroup)}
-          </div>
-        )}
+        <button
+          aria-controls="console-panel-chat"
+          aria-selected={activeTab === 'chat'}
+          className={cn(
+            'inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            activeTab === 'chat'
+              ? 'border-primary text-foreground'
+              : 'border-transparent text-muted-foreground hover:text-foreground',
+          )}
+          id="console-tab-chat"
+          onClick={() => onTabChange('chat')}
+          onKeyDown={(event) => handleTabKeyDown(event, 'chat')}
+          ref={chatTabRef}
+          role="tab"
+          tabIndex={activeTab === 'chat' ? 0 : -1}
+          type="button"
+        >
+          <ChatIcon className="size-4" />
+          Chat
+        </button>
+        <button
+          aria-controls="console-panel-data"
+          aria-selected={activeTab === 'data'}
+          className={cn(
+            'inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            activeTab === 'data'
+              ? 'border-primary text-foreground'
+              : 'border-transparent text-muted-foreground hover:text-foreground',
+          )}
+          id="console-tab-data"
+          onClick={() => onTabChange('data')}
+          onKeyDown={(event) => handleTabKeyDown(event, 'data')}
+          ref={dataTabRef}
+          role="tab"
+          tabIndex={activeTab === 'data' ? 0 : -1}
+          type="button"
+        >
+          <DatabaseIcon className="size-4" />
+          Data
+        </button>
       </div>
 
-      <Composer
-        cancelDisabled={cancelDisabled}
-        cancelRequested={state.cancelRequested}
-        disabled={composerDisabled}
-        hint={composerHint}
-        isTurnActive={isTurnActive}
-        onCancel={cancelTurn}
-        onSend={handleSend}
-        placeholder={composerPlaceholder}
-        textareaRef={composerTextareaRef}
-      />
+      <div
+        aria-labelledby="console-tab-chat"
+        className={cn(
+          'min-h-0 min-w-0 flex-1 flex-col outline-none',
+          activeTab === 'chat' ? 'flex' : 'hidden',
+        )}
+        hidden={activeTab !== 'chat'}
+        id="console-panel-chat"
+        role="tabpanel"
+      >
+        {currentStatus === 'failed' || currentStatus === 'delete_failed' ? (
+          <div className="px-4 pt-3 sm:px-6">
+            <Alert variant="destructive">
+              <AlertTitle>
+                {currentStatus === 'delete_failed'
+                  ? 'Deletion failed'
+                  : 'Last action failed'}
+              </AlertTitle>
+              <AlertDescription>
+                {currentStatus === 'delete_failed'
+                  ? (session.last_error ??
+                    'The deletion cleanup failed. Retry cleanup from the delete dialog.')
+                  : (session.last_error ??
+                    'The last turn or publish failed. You can send another message or publish again.')}
+              </AlertDescription>
+            </Alert>
+          </div>
+        ) : (
+          <div className="px-4 pt-3 sm:px-6">
+            <div
+              aria-live="polite"
+              className={cn(
+                'flex items-center gap-2 rounded-lg border px-3 py-2 text-sm',
+                statusBannerConfig[currentStatus].className,
+              )}
+              role="status"
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'size-1.5 shrink-0 rounded-full',
+                  statusBannerConfig[currentStatus].dotClass,
+                  (currentStatus === 'queued' ||
+                    currentStatus === 'generating' ||
+                    currentStatus === 'publishing' ||
+                    currentStatus === 'deleting') &&
+                    'motion-safe:animate-pulse',
+                )}
+              />
+              {statusBannerConfig[currentStatus].text}
+            </div>
+          </div>
+        )}
+
+        {visibleActionError && (
+          <div className="px-4 pt-3 sm:px-6">
+            <Alert variant="destructive">
+              <AlertTitle>Something went wrong</AlertTitle>
+              <AlertDescription>{visibleActionError}</AlertDescription>
+              <AlertAction>
+                <Button
+                  aria-label="Dismiss error"
+                  onClick={clearActionError}
+                  size="icon-xs"
+                  type="button"
+                  variant="ghost"
+                >
+                  <CloseIcon className="size-3" />
+                </Button>
+              </AlertAction>
+            </Alert>
+          </div>
+        )}
+
+        {state.publishError && (
+          <div className="px-4 pt-3 sm:px-6">
+            <Alert variant="destructive">
+              <AlertTitle>Publish failed</AlertTitle>
+              <AlertDescription>{state.publishError}</AlertDescription>
+            </Alert>
+          </div>
+        )}
+
+        {session.published_url && (
+          <PublishPanel
+            publishedAt={session.published_at}
+            url={session.published_url}
+          />
+        )}
+
+        <div
+          className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+          ref={scrollRef}
+        >
+          {!hasChatContent ? (
+            <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
+              <Empty className="border-0 p-0">
+                <EmptyHeader className="gap-2">
+                  <EmptyMedia className="mb-0" variant="icon">
+                    <SparkleIcon className="size-5" />
+                  </EmptyMedia>
+                  <EmptyTitle>Start building with Atoms</EmptyTitle>
+                  <EmptyDescription>
+                    Describe the site you want to build below. Atoms writes the
+                    code in this session; publish when you are ready.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            </div>
+          ) : (
+            <div className="mx-auto flex max-w-3xl flex-col gap-4">
+              {messages.map((message, index) => (
+                <Fragment key={message.id}>
+                  {anchorGroups.get(index)?.map(renderGroup)}
+                  {!consumed.has(message.id) && (
+                    <ChatMessage message={message} />
+                  )}
+                </Fragment>
+              ))}
+              {anchorGroups.get(messages.length)?.map(renderGroup)}
+            </div>
+          )}
+        </div>
+
+        <Composer
+          cancelDisabled={cancelDisabled}
+          cancelRequested={state.cancelRequested}
+          disabled={composerDisabled}
+          hint={composerHint}
+          isTurnActive={isTurnActive}
+          onCancel={cancelTurn}
+          onSend={handleSend}
+          placeholder={composerPlaceholder}
+          textareaRef={composerTextareaRef}
+        />
+      </div>
+
+      <div
+        aria-labelledby="console-tab-data"
+        className={cn(
+          'min-h-0 min-w-0 flex-1 flex-col outline-none',
+          activeTab === 'data' ? 'flex' : 'hidden',
+        )}
+        hidden={activeTab !== 'data'}
+        id="console-panel-data"
+        role="tabpanel"
+      >
+        {activeTab === 'data' && (
+          <DataPanel
+            initialCollection={dataCollection}
+            initialExpandedRecords={dataExpandedRecords}
+            onCollectionChange={setDataCollection}
+            onExpandedRecordsChange={setDataExpandedRecords}
+            onSessionDeleted={onSessionDeleted}
+            sessionId={sessionId}
+          />
+        )}
+      </div>
     </section>
   );
 }
