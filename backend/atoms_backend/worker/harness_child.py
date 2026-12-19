@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -873,7 +874,11 @@ class _HarnessCloser:
 def _snapshot_workspace_home(workspace: Path) -> tuple[bool, set[Path]]:
     """Record whether ``.dsh-home`` exists and its relative paths before setup."""
     dsh_home = workspace / ".dsh-home"
-    if not dsh_home.is_dir() or dsh_home.is_symlink():
+    try:
+        dsh_info = os.lstat(dsh_home)
+    except OSError:
+        return False, set()
+    if not stat.S_ISDIR(dsh_info.st_mode) or stat.S_ISLNK(dsh_info.st_mode):
         return False, set()
     existing: set[Path] = set()
     for root, dir_names, file_names in os.walk(
@@ -933,12 +938,36 @@ def _cleanup_planning_workspace_home(
             continue
 
 
+def _ensure_harness_home_dir(path: Path, *, replace_non_dir: bool) -> None:
+    """Ensure a Harness home directory is a real 0700 directory.
+
+    Symlinks are never followed: ``tmp``/``.cache`` symlinks or other
+    non-directory entries are unlinked as entries only (never their targets)
+    before creating a real directory. The Harness home root itself must already
+    be a real directory (or missing) and is never replaced when it is a symlink
+    or another non-directory entry.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            path.chmod(0o700)
+            return
+        if not replace_non_dir:
+            raise OSError("The Harness home path is not a real directory.")
+        path.unlink()
+    path.mkdir(mode=0o700, exist_ok=False)
+    path.chmod(0o700)
+
+
 def _prepare_planning_home(home: Path, workspace: Path) -> Path | None:
     """Enter the workspace using an external disposable Harness home."""
     try:
-        home.mkdir(mode=0o700, exist_ok=True)
-        (home / "tmp").mkdir(mode=0o700, exist_ok=True)
-        (home / ".cache").mkdir(mode=0o700, exist_ok=True)
+        _ensure_harness_home_dir(home, replace_non_dir=False)
+        _ensure_harness_home_dir(home / "tmp", replace_non_dir=True)
+        _ensure_harness_home_dir(home / ".cache", replace_non_dir=True)
         os.chdir(workspace)
     except OSError:
         emit_line(
@@ -958,9 +987,9 @@ def _prepare_workspace(workspace: Path) -> Path | None:
     dsh_home = workspace / ".dsh-home"
     try:
         os.chdir(workspace)
-        dsh_home.mkdir(mode=0o700, exist_ok=True)
-        (dsh_home / "tmp").mkdir(mode=0o700, exist_ok=True)
-        (dsh_home / ".cache").mkdir(mode=0o700, exist_ok=True)
+        _ensure_harness_home_dir(dsh_home, replace_non_dir=False)
+        _ensure_harness_home_dir(dsh_home / "tmp", replace_non_dir=True)
+        _ensure_harness_home_dir(dsh_home / ".cache", replace_non_dir=True)
     except OSError:
         emit_line(
             {

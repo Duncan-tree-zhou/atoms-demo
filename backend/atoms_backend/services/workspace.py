@@ -132,6 +132,16 @@ def _safe_child(base: Path, name: str) -> Path:
     return candidate
 
 
+def _lstat_dsh_home(path: Path) -> os.stat_result | None:
+    """Lstat a Harness home path without following links or leaking errors."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise WorkspaceError("The Harness home path is not accessible.") from exc
+
+
 class WorkspaceService:
     """Create and locate per-session workspace, staging, and published paths."""
 
@@ -225,16 +235,35 @@ class WorkspaceService:
         return workspace
 
     def ensure_dsh_home(self, session_id: uuid.UUID) -> Path:
-        """Ensure the per-session Harness home directory exists with mode 0700."""
+        """Ensure the per-session Harness home directory exists with mode 0700.
+
+        ``.dsh-home`` itself must be a real directory: symlinks (even to a
+        workspace-local target) and other non-directory entries are rejected
+        without following or modifying them.
+        """
         workspace = self.workspace_path(session_id)
         if not workspace.is_dir() or workspace.is_symlink():
             raise WorkspaceError("The session workspace does not exist.")
-        dsh_home = _safe_child(workspace, DSH_HOME_DIRNAME)
-        if dsh_home.is_symlink():
-            raise WorkspaceError("The Harness home path is invalid.")
-        dsh_home.mkdir(mode=0o700, exist_ok=True)
-        if not dsh_home.is_dir():
-            raise WorkspaceError("The Harness home path is not a directory.")
+        dsh_home = workspace / DSH_HOME_DIRNAME
+        info = _lstat_dsh_home(dsh_home)
+        if info is None:
+            try:
+                dsh_home.mkdir(mode=0o700, exist_ok=False)
+            except FileExistsError:
+                info = _lstat_dsh_home(dsh_home)
+                if info is None:
+                    raise WorkspaceError("The Harness home path is invalid.") from None
+            except OSError as exc:
+                raise WorkspaceError(
+                    "Could not prepare the Harness home directory.",
+                ) from exc
+            else:
+                return dsh_home
+        if info is not None:
+            if stat.S_ISLNK(info.st_mode):
+                raise WorkspaceError("The Harness home path is invalid.")
+            if not stat.S_ISDIR(info.st_mode):
+                raise WorkspaceError("The Harness home path is not a directory.")
         return dsh_home
 
     @staticmethod

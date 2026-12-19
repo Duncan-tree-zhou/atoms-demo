@@ -434,15 +434,115 @@ def _dev_fallback_allowed() -> bool:
     )
 
 
-def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
-    """Create Harness home subdirectories while the workspace is supervisor-owned."""
+def _record_created_dir(created_dirs: list[Path] | None, path: Path) -> None:
+    """Record a setup-created directory once for transactional rollback."""
+    if created_dirs is not None and path not in created_dirs:
+        created_dirs.append(path)
+
+
+def _ensure_real_directory(  # noqa: C901
+    path: Path,
+    *,
+    replace_non_dir: bool,
+    snapshot: dict[Path, tuple[int, int, int]] | None = None,
+    created_dirs: list[Path] | None = None,
+) -> None:
+    """Ensure ``path`` is a real 0700 directory without following symlinks.
+
+    Existing real directories are kept and normalized to 0700. Missing paths
+    are created. With ``replace_non_dir`` a pre-existing entry that is not a
+    real directory (symlink, dangling symlink, regular file, FIFO/special) is
+    unlinked itself, never its target, and replaced by a real 0700 directory;
+    otherwise such an entry raises ``WorkspaceError`` without modification.
+    Pre-existing identities are captured in ``snapshot`` before any change and
+    setup-created directories are recorded in ``created_dirs`` so rollback can
+    remove them without recreating replaced non-directory entries.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise WorkspaceError("The Harness home path is not accessible.") from exc
+    if snapshot is not None and info is not None:
+        snapshot.setdefault(
+            path,
+            (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+        )
+    if info is not None:
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            try:
+                path.chmod(SUPERVISOR_ONLY_MODE)
+            except OSError as exc:
+                raise WorkspaceError(
+                    "Could not prepare the Harness home directory.",
+                ) from exc
+            return
+        if not replace_non_dir:
+            raise WorkspaceError("The Harness home path is invalid.")
+        logger.warning(
+            "Replaced non-directory session Harness home entry: "
+            "event=harness_home_entry_replaced",
+        )
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise WorkspaceError(
+                "Could not replace the Harness home entry.",
+            ) from exc
+    try:
+        path.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=False)
+    except FileExistsError as exc:
+        raise WorkspaceError("The Harness home path is invalid.") from exc
+    except OSError as exc:
+        raise WorkspaceError("Could not prepare the Harness home directory.") from exc
+    _record_created_dir(created_dirs, path)
+    try:
+        path.chmod(SUPERVISOR_ONLY_MODE)
+    except OSError as exc:
+        raise WorkspaceError("Could not prepare the Harness home directory.") from exc
+
+
+def _ensure_workspace_dsh_dirs(
+    context: IsolationContext,
+    *,
+    snapshot: dict[Path, tuple[int, int, int]] | None = None,
+    created_dirs: list[Path] | None = None,
+) -> None:
+    """Create Harness home subdirectories while the workspace is supervisor-owned.
+
+    ``.dsh-home`` must be a real directory; symlinked or non-directory entries
+    are rejected without following targets. Pre-existing non-directory entries
+    at ``tmp``/``.cache`` (symlinks, dangling links, regular files, special
+    entries) are unlinked as entries only and replaced by real 0700
+    directories, consistent with the context-guard tmp replacement contract.
+    """
     dsh_home = context.dsh_home
-    dsh_home.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=True)
-    for child in (dsh_home / "tmp", dsh_home / ".cache"):
-        child.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=True)
-        child.chmod(SUPERVISOR_ONLY_MODE)
-    dsh_home.chmod(SUPERVISOR_ONLY_MODE)
-    context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
+    _ensure_real_directory(
+        dsh_home,
+        replace_non_dir=False,
+        snapshot=snapshot,
+        created_dirs=created_dirs,
+    )
+    for name in ("tmp", ".cache"):
+        _ensure_real_directory(
+            dsh_home / name,
+            replace_non_dir=True,
+            snapshot=snapshot,
+            created_dirs=created_dirs,
+        )
+    try:
+        workspace_info = os.lstat(context.workspace_path)
+    except OSError as exc:
+        raise WorkspaceError("The session workspace does not exist.") from exc
+    if stat.S_ISLNK(workspace_info.st_mode) or not stat.S_ISDIR(
+        workspace_info.st_mode,
+    ):
+        raise WorkspaceError("The session workspace is invalid.")
+    try:
+        context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
+    except OSError as exc:
+        raise WorkspaceError("Could not prepare the session workspace.") from exc
 
 
 PLANNING_COPY_PREFIX = "atoms-planning-copy-"
@@ -720,21 +820,13 @@ def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915
             _ensure_owner_traversal(dsh_home)
             if ensure_dsh_home:
                 if not dsh_home_present and _path_is_absent(dsh_home):
-                    created_dirs.extend(
-                        (dsh_home / "tmp", dsh_home / ".cache", dsh_home),
-                    )
-                elif dsh_home_present:
-                    dsh_info = dsh_home.lstat()
-                    if not stat.S_ISLNK(dsh_info.st_mode) and stat.S_ISDIR(
-                        dsh_info.st_mode,
-                    ):
-                        for child in (dsh_home / "tmp", dsh_home / ".cache"):
-                            if _path_is_absent(child):
-                                created_dirs.append(child)
-                            else:
-                                _record_tree_identity(child, snapshot)
+                    created_dirs.append(dsh_home)
                 workspace_service.ensure_dsh_home(parsed)
-                _ensure_workspace_dsh_dirs(context)
+                _ensure_workspace_dsh_dirs(
+                    context,
+                    snapshot=snapshot,
+                    created_dirs=created_dirs,
+                )
             else:
                 context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
             nested_modes: dict[Path, int] = {}
