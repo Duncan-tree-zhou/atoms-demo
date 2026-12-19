@@ -37,13 +37,56 @@ function setupFetch(
 }
 
 describe('Console REST client', () => {
-  test('Should list sessions from the contract endpoint', async () => {
+  test('Should list sessions with the contract limit from the endpoint', async () => {
     const { api, calls } = setupFetch(() =>
-      jsonResponse({ sessions: [session] }),
+      jsonResponse({ sessions: [session], limit: 10 }),
     );
-    await expect(api.listSessions()).resolves.toEqual([session]);
+    await expect(api.listSessions()).resolves.toEqual({
+      sessions: [session],
+      limit: 10,
+    });
     expect(calls[0]?.url).toBe('/api/sessions');
     expect(calls[0]?.init?.method).toBeUndefined();
+  });
+
+  test('Should accept a dynamic session limit and fall back to 10 when missing or invalid', async () => {
+    const dynamic = setupFetch(() =>
+      jsonResponse({ sessions: [session], limit: 3 }),
+    ).api;
+    await expect(dynamic.listSessions()).resolves.toEqual({
+      sessions: [session],
+      limit: 3,
+    });
+
+    for (const payload of [
+      { sessions: [session] },
+      { sessions: [session], limit: 0 },
+      { sessions: [session], limit: -2 },
+      { sessions: [session], limit: 1.5 },
+      { sessions: [session], limit: '10' },
+      { sessions: [session], limit: null },
+    ]) {
+      const fallback = setupFetch(() => jsonResponse(payload)).api;
+      await expect(fallback.listSessions()).resolves.toEqual({
+        sessions: [session],
+        limit: 10,
+      });
+    }
+  });
+
+  test('Should map create 409 session_limit_reached to a typed error', async () => {
+    const message =
+      'Session limit reached (10). Delete a session before creating a new one.';
+    const { api } = setupFetch(() =>
+      jsonResponse({ error: { code: 'session_limit_reached', message } }, 409),
+    );
+    await expect(api.createSession()).rejects.toMatchObject({
+      name: 'ConsoleApiError',
+      code: 'session_limit_reached',
+      status: 409,
+      serverMessage: message,
+      message,
+    });
   });
 
   test('Should create a session with an empty JSON object', async () => {

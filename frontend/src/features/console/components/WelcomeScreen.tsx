@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { Button } from '@/UI/Base/button';
 import { AtomsMark } from './AtomsLogo';
 import { PlusIcon, SparkleIcon } from './Icons';
@@ -11,12 +12,19 @@ const steps = [
 export function WelcomeScreen({
   hasSessions,
   creating,
+  limit,
+  limitReached,
+  limitMessage,
   onNewSession,
 }: {
   hasSessions: boolean;
   creating: boolean;
+  limit: number;
+  limitReached: boolean;
+  limitMessage: string | null;
   onNewSession: () => void;
 }) {
+  const limitHintId = useId();
   return (
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10">
       <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
@@ -36,15 +44,38 @@ export function WelcomeScreen({
             it to a public URL. No account needed.
           </p>
         </div>
-        <Button
-          disabled={creating}
-          onClick={onNewSession}
-          size="lg"
-          type="button"
-        >
-          <PlusIcon className="size-4" />
-          {creating ? 'Creating…' : 'Start a new session'}
-        </Button>
+        <div className="flex w-full flex-col items-center gap-3">
+          <Button
+            aria-describedby={limitReached ? limitHintId : undefined}
+            aria-disabled={limitReached ? 'true' : 'false'}
+            disabled={creating}
+            onClick={onNewSession}
+            size="lg"
+            type="button"
+          >
+            <PlusIcon className="size-4" />
+            {creating ? 'Creating…' : 'Start a new session'}
+          </Button>
+          {limitReached && (
+            <p
+              className="max-w-sm text-xs leading-relaxed wrap-break-word text-muted-foreground"
+              id={limitHintId}
+            >
+              {`Up to ${limit} sessions can be retained. Delete an existing session first.`}
+            </p>
+          )}
+          {limitMessage && (
+            <div
+              aria-atomic="true"
+              aria-live="polite"
+              className="max-w-md rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-sm leading-relaxed wrap-break-word text-foreground"
+              data-session-limit-message="true"
+              role="status"
+            >
+              {limitMessage}
+            </div>
+          )}
+        </div>
         {hasSessions && (
           <p className="text-sm text-muted-foreground">
             Or pick an existing session from the sessions list.

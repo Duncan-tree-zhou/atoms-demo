@@ -1,4 +1,5 @@
 import { cn } from 'cn';
+import { useId } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import {
@@ -25,6 +26,9 @@ import { SessionStatusBadge } from './StatusBadge';
 
 type SessionSidebarProps = {
   sessions: Session[];
+  limit: number;
+  limitReached: boolean;
+  limitMessage: string | null;
   listState: SessionListState;
   listError: string | null;
   selectedId: string | null;
@@ -123,6 +127,9 @@ function SessionRow({
 
 export function SessionSidebar({
   sessions,
+  limit,
+  limitReached,
+  limitMessage,
   listState,
   listError,
   selectedId,
@@ -134,6 +141,7 @@ export function SessionSidebar({
   onRetry,
   onClose,
 }: SessionSidebarProps) {
+  const limitHintId = useId();
   return (
     <div className="flex h-full min-h-0 flex-col bg-sidebar text-sidebar-foreground">
       <div className="flex items-center justify-between gap-2 px-4 pt-4">
@@ -156,6 +164,8 @@ export function SessionSidebar({
 
       <div className="px-4 pt-4">
         <Button
+          aria-describedby={limitReached ? limitHintId : undefined}
+          aria-disabled={limitReached ? 'true' : 'false'}
           className="w-full"
           disabled={creating}
           onClick={onNewSession}
@@ -164,7 +174,29 @@ export function SessionSidebar({
           <PlusIcon className="size-4" />
           {creating ? 'Creating…' : 'New session'}
         </Button>
+        {limitReached && (
+          <p
+            className="mt-1.5 text-xs leading-relaxed text-muted-foreground"
+            id={limitHintId}
+          >
+            {`Maximum ${limit} sessions. Delete a session before creating a new one.`}
+          </p>
+        )}
       </div>
+
+      {limitMessage && (
+        <div className="px-4 pt-3">
+          <div
+            aria-atomic="true"
+            aria-live="polite"
+            className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-sm leading-relaxed wrap-break-word text-foreground"
+            data-session-limit-message="true"
+            role="status"
+          >
+            {limitMessage}
+          </div>
+        </div>
+      )}
 
       {createError && (
         <div className="px-4 pt-3">
@@ -176,6 +208,12 @@ export function SessionSidebar({
       )}
 
       <div className="mt-4 flex min-h-0 flex-1 flex-col border-t border-sidebar-border">
+        <p
+          className="px-4 pt-3 pb-1 text-xs font-medium text-muted-foreground tabular-nums"
+          data-session-count="true"
+        >
+          {`Sessions ${sessions.length}/${limit}`}
+        </p>
         {listState === 'loading' && <SessionSkeleton />}
 
         {listState === 'error' && (

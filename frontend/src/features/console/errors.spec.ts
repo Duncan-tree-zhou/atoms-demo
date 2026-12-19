@@ -4,10 +4,13 @@ import {
   errorFromEnvelope,
   extractErrorEnvelope,
   isAbortError,
+  isSessionLimitReachedError,
   isSessionNotFoundError,
   messageForErrorCode,
   messageForWsError,
   networkError,
+  sessionLimitReachedMessage,
+  sessionLimitReachedMessageForError,
 } from './errors';
 
 describe('Console error messages', () => {
@@ -50,6 +53,57 @@ describe('Console error messages', () => {
     expect(messageForErrorCode('plan_not_found')).toMatch(
       /could not be found/i,
     );
+    expect(messageForErrorCode('session_limit_reached')).toBe(
+      'Session limit reached (10). Delete a session before creating a new one.',
+    );
+  });
+
+  test('Should build session limit guidance from the server message or current limit', () => {
+    const serverMessage =
+      'Session limit reached (10). Delete a session before creating a new one.';
+    const limitError = errorFromEnvelope(
+      {
+        error: { code: 'session_limit_reached', message: serverMessage },
+      },
+      409,
+    );
+    expect(sessionLimitReachedMessage(3)).toBe(
+      'Session limit reached (3). Delete a session before creating a new one.',
+    );
+    expect(
+      sessionLimitReachedMessageForError(
+        new ConsoleApiError(
+          'session_limit_reached',
+          serverMessage,
+          409,
+          'Session limit reached (3). Delete a session before creating a new one.',
+        ),
+        10,
+      ),
+    ).toBe(
+      'Session limit reached (3). Delete a session before creating a new one.',
+    );
+    expect(sessionLimitReachedMessageForError(limitError, 3)).toBe(
+      serverMessage,
+    );
+    expect(
+      sessionLimitReachedMessageForError(
+        new ConsoleApiError('session_limit_reached', 'detail', 409, 'Nope'),
+        3,
+      ),
+    ).toBe(
+      'Session limit reached (3). Delete a session before creating a new one.',
+    );
+    expect(
+      sessionLimitReachedMessageForError(
+        new ConsoleApiError('session_limit_reached', 'detail', 409, null),
+        7,
+      ),
+    ).toBe(
+      'Session limit reached (7). Delete a session before creating a new one.',
+    );
+    expect(isSessionLimitReachedError(limitError)).toBe(true);
+    expect(isSessionLimitReachedError(new Error('limit'))).toBe(false);
   });
 
   test('Should fall back to the server message for unknown codes', () => {

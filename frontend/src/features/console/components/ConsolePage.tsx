@@ -39,6 +39,9 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 function ConsolePage() {
   const {
     sessions,
+    limit,
+    limitReached,
+    limitMessage,
     deleteSnapshots,
     listState,
     listError,
@@ -55,6 +58,9 @@ function ConsolePage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ConsoleTab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [limitMessageTarget, setLimitMessageTarget] = useState<
+    'sidebar' | 'welcome'
+  >('sidebar');
   const openButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
 
@@ -429,15 +435,19 @@ function ConsolePage() {
     setSidebarOpen(false);
   }, []);
 
-  const handleNewSession = useCallback(async () => {
-    const session = await createSession();
-    if (session) {
-      removedCacheIdsRef.current.delete(session.id);
-      setSelectedId(session.id);
-      setActiveTab('chat');
-      setSidebarOpen(false);
-    }
-  }, [createSession]);
+  const handleNewSession = useCallback(
+    async (source: 'sidebar' | 'welcome' = 'sidebar') => {
+      setLimitMessageTarget(source);
+      const session = await createSession();
+      if (session) {
+        removedCacheIdsRef.current.delete(session.id);
+        setSelectedId(session.id);
+        setActiveTab('chat');
+        setSidebarOpen(false);
+      }
+    },
+    [createSession],
+  );
 
   const handleRetry = useCallback(() => {
     void refresh();
@@ -511,29 +521,42 @@ function ConsolePage() {
   }, [sidebarOpen]);
 
   const hasMobileErrors = createError !== null || listError !== null;
+  const sidebarLimitMessage =
+    limitMessage && (limitMessageTarget === 'sidebar' || selectedId !== null)
+      ? limitMessage
+      : null;
+  const welcomeLimitMessage =
+    limitMessage && limitMessageTarget === 'welcome' && selectedId === null
+      ? limitMessage
+      : null;
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       <title>Atoms console</title>
-      <aside
-        aria-label="Session sidebar"
-        className="hidden w-80 shrink-0 border-r border-border md:flex md:flex-col"
-      >
-        <SessionSidebar
-          createError={createError}
-          creating={creating}
-          listError={listError}
-          listState={listState}
-          onDeleteSession={handleDeleteAction}
-          onNewSession={() => {
-            void handleNewSession();
-          }}
-          onRetry={handleRetry}
-          onSelect={handleSelect}
-          selectedId={selectedId}
-          sessions={sessions}
-        />
-      </aside>
+      {!sidebarOpen && (
+        <aside
+          aria-label="Session sidebar"
+          className="hidden w-80 shrink-0 border-r border-border md:flex md:flex-col"
+        >
+          <SessionSidebar
+            createError={createError}
+            creating={creating}
+            limit={limit}
+            limitMessage={sidebarLimitMessage}
+            limitReached={limitReached}
+            listError={listError}
+            listState={listState}
+            onDeleteSession={handleDeleteAction}
+            onNewSession={() => {
+              void handleNewSession('sidebar');
+            }}
+            onRetry={handleRetry}
+            onSelect={handleSelect}
+            selectedId={selectedId}
+            sessions={sessions}
+          />
+        </aside>
+      )}
 
       {sidebarOpen && (
         <div className="fixed inset-0 z-50 md:hidden">
@@ -555,12 +578,15 @@ function ConsolePage() {
             <SessionSidebar
               createError={createError}
               creating={creating}
+              limit={limit}
+              limitMessage={sidebarLimitMessage}
+              limitReached={limitReached}
               listError={listError}
               listState={listState}
               onClose={() => setSidebarOpen(false)}
               onDeleteSession={handleDeleteAction}
               onNewSession={() => {
-                void handleNewSession();
+                void handleNewSession('sidebar');
               }}
               onRetry={handleRetry}
               onSelect={handleSelect}
@@ -642,7 +668,7 @@ function ConsolePage() {
               onDeleteProgress={handleDeleteProgress}
               onDeleteSession={handleDeleteAction}
               onNewSession={() => {
-                void handleNewSession();
+                void handleNewSession('sidebar');
               }}
               onPublished={applyPublished}
               onSessionDeleted={handleSessionDeleted}
@@ -657,8 +683,11 @@ function ConsolePage() {
             <WelcomeScreen
               creating={creating}
               hasSessions={sessions.length > 0}
+              limit={limit}
+              limitMessage={welcomeLimitMessage}
+              limitReached={limitReached}
               onNewSession={() => {
-                void handleNewSession();
+                void handleNewSession('welcome');
               }}
             />
           )}

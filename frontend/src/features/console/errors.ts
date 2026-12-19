@@ -1,4 +1,10 @@
+import { SESSION_LIMIT_DEFAULT } from './types';
+
 const UNKNOWN_ERROR_MESSAGE = 'Something went wrong. Please try again.';
+
+export function sessionLimitReachedMessage(limit: number): string {
+  return `Session limit reached (${limit}). Delete a session before creating a new one.`;
+}
 
 const errorMessages: Record<string, string> = {
   turn_in_progress:
@@ -23,6 +29,7 @@ const errorMessages: Record<string, string> = {
     'This plan could not be found. Refresh the session to see the latest plan.',
   session_not_found:
     'This session no longer exists. Start a new session to continue.',
+  session_limit_reached: sessionLimitReachedMessage(SESSION_LIMIT_DEFAULT),
   invalid_request: 'The request was not valid. Check your input and try again.',
   internal_error: 'The Atoms server hit an unexpected error. Please try again.',
   not_found: 'The requested resource was not found.',
@@ -118,6 +125,35 @@ export function isAbortError(error: unknown): boolean {
 
 export function isSessionNotFoundError(error: unknown): boolean {
   return error instanceof ConsoleApiError && error.code === 'session_not_found';
+}
+
+export function isSessionLimitReachedError(error: unknown): boolean {
+  return (
+    error instanceof ConsoleApiError && error.code === 'session_limit_reached'
+  );
+}
+
+/**
+ * Resolve the guidance shown when creation is refused at the retained-session
+ * limit: prefer a server message that clearly states the limit and deletion
+ * requirement, otherwise construct the contract message from the current limit.
+ */
+export function sessionLimitReachedMessageForError(
+  error: unknown,
+  limit: number,
+): string {
+  if (isSessionLimitReachedError(error)) {
+    const serverMessage =
+      error instanceof ConsoleApiError ? error.serverMessage?.trim() : '';
+    if (
+      serverMessage &&
+      /limit/i.test(serverMessage) &&
+      /delet/i.test(serverMessage)
+    ) {
+      return serverMessage;
+    }
+  }
+  return sessionLimitReachedMessage(limit);
 }
 
 export function describeConsoleError(error: unknown): string {

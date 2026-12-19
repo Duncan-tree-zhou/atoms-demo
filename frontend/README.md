@@ -19,6 +19,13 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   empty state, and an error state with Retry are included. The list refreshes on window
   focus/visibility and polls while any session is active
   (`queued`/`generating`/`publishing`/`deleting`; `awaiting_plan` is non-active).
+  The sidebar shows the retained count against the session limit (e.g. `Sessions 3/10`,
+  from `GET /api/sessions` `{sessions, limit}`, falling back to `10` for older responses).
+  At the limit, **New session** stays focusable with `aria-disabled`/description state and
+  shows `Session limit reached (10). Delete a session before creating a new one.` without
+  calling `POST /api/sessions` or navigating away; `409 session_limit_reached` shows the
+  same guidance and refreshes the list. Every retained status (`deleting`,
+  `delete_ready`, `delete_failed`) counts until the final `DELETE` succeeds.
 - **Live chat** — loads session state, message history and persisted turn history
   (`GET /api/sessions/{id}/turns`), then connects to WebSocket
   `/api/sessions/{id}/ws` (derived from the page origin and API base). It handles

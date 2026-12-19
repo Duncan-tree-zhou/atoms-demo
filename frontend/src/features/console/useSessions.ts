@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type ConsoleApi, consoleApi } from './api';
-import { describeConsoleError, isAbortError } from './errors';
+import {
+  describeConsoleError,
+  isAbortError,
+  isSessionLimitReachedError,
+  sessionLimitReachedMessage,
+  sessionLimitReachedMessageForError,
+} from './errors';
 import {
   applyDeleteProgressToSessions,
   mergeSessionLists,
@@ -14,6 +20,7 @@ import { timing } from './timing';
 import {
   type DeleteProgress,
   isActiveStatus,
+  SESSION_LIMIT_DEFAULT,
   type Session,
   type SessionStatus,
 } from './types';
@@ -22,6 +29,9 @@ export type SessionListState = 'loading' | 'ready' | 'error';
 
 export interface UseSessionsResult {
   sessions: Session[];
+  limit: number;
+  limitReached: boolean;
+  limitMessage: string | null;
   deleteSnapshots: Record<string, DeleteProgress>;
   listState: SessionListState;
   listError: string | null;
@@ -46,6 +56,12 @@ export interface UseSessionsResult {
 
 export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [limit, setLimit] = useState(SESSION_LIMIT_DEFAULT);
+  const [limitMessage, setLimitMessage] = useState<string | null>(null);
+  // After a 409 session_limit_reached the server knows the slot is taken even
+  // if the local list is stale; keep creation blocked until a successful list
+  // refresh makes the count authoritative again.
+  const [limitReachedOverride, setLimitReachedOverride] = useState(false);
   const [deleteSnapshots, setDeleteSnapshots] = useState<
     Record<string, DeleteProgress>
   >({});
@@ -82,9 +98,9 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
       }
 
       try {
-        const fetchedSessions = await api.listSessions(controller.signal);
+        const fetched = await api.listSessions(controller.signal);
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
-        const nextSessions = fetchedSessions.filter(
+        const nextSessions = fetched.sessions.filter(
           (session) => !removedIdsRef.current.has(session.id),
         );
         if (startedPatchEpoch === patchEpochRef.current) {
@@ -92,6 +108,8 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
         } else {
           setSessions((current) => mergeSessionLists(current, nextSessions));
         }
+        setLimit(fetched.limit);
+        setLimitReachedOverride(false);
         setListState('ready');
         setListError(null);
       } catch (error) {
@@ -144,6 +162,19 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
     };
   }, [refresh]);
 
+  const limitReached = sessions.length >= limit || limitReachedOverride;
+
+  // Clear stale limit guidance once a deletion or refreshed list frees a slot
+  // (or the limit increases). A 409 at a stale local count keeps the message
+  // visible until the refreshed list is authoritative again.
+  const wasLimitReachedRef = useRef(limitReached);
+  useEffect(() => {
+    if (limitMessage !== null && wasLimitReachedRef.current && !limitReached) {
+      setLimitMessage(null);
+    }
+    wasLimitReachedRef.current = limitReached;
+  }, [limitMessage, limitReached]);
+
   const hasActiveSession = sessions.some((session) =>
     isActiveStatus(session.status),
   );
@@ -158,10 +189,17 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
 
   const createSession = useCallback(async (): Promise<Session | null> => {
     if (creatingRef.current) return null;
+    if (limitReached) {
+      setCreateError(null);
+      setLimitMessage(sessionLimitReachedMessage(limit));
+      return null;
+    }
     creatingRef.current = true;
     setCreating(true);
     setCreateError(null);
+    setLimitMessage(null);
     let created: Session | null = null;
+    let limitError = false;
     try {
       const session = await api.createSession();
       created = session;
@@ -169,19 +207,33 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
         // Ignore a list refresh that started before the new session existed
         requestIdRef.current += 1;
         listAbortRef.current?.abort();
+        setLimitReachedOverride(false);
+        setLimitMessage(null);
         setSessions((current) => upsertSession(current, session));
         setListState('ready');
         setListError(null);
       }
     } catch (error) {
       if (mountedRef.current && !isAbortError(error)) {
-        setCreateError(describeConsoleError(error));
+        if (isSessionLimitReachedError(error)) {
+          limitError = true;
+          setCreateError(null);
+          setLimitReachedOverride(true);
+          setLimitMessage(sessionLimitReachedMessageForError(error, limit));
+        } else {
+          setCreateError(describeConsoleError(error));
+        }
       }
+    }
+    if (limitError) {
+      // Refresh sessions (and limit) so the server count drives availability;
+      // failures are handled inside refresh and keep the guidance visible.
+      await refresh({ silent: true });
     }
     creatingRef.current = false;
     if (mountedRef.current) setCreating(false);
     return mountedRef.current ? created : null;
-  }, [api]);
+  }, [api, limit, limitReached, refresh]);
 
   const applySessionSnapshot = useCallback((session: Session) => {
     if (removedIdsRef.current.has(session.id)) return;
@@ -236,6 +288,8 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
   const removeSession = useCallback((sessionId: string) => {
     removedIdsRef.current.add(sessionId);
     patchEpochRef.current += 1;
+    // A final DELETE / session_deleted frees a retained slot server-side.
+    setLimitReachedOverride(false);
     setDeleteSnapshots((current) => {
       if (!(sessionId in current)) return current;
       const next = { ...current };
@@ -249,6 +303,9 @@ export function useSessions(api: ConsoleApi = consoleApi): UseSessionsResult {
 
   return {
     sessions,
+    limit,
+    limitReached,
+    limitMessage,
     deleteSnapshots,
     listState,
     listError,
