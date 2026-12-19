@@ -927,15 +927,26 @@ progress and never fails a turn.
   arguments return normal non-error JSON `{"ok":false,"error":"<short reason>"}`
   with `isError:false`; valid input returns `{"ok":true}` with `isError:false`).
   Its projected parameter schema carries the stage/status enums, plan limits,
-  id pattern, and descriptions. The tool description and an always-on
-  `guidance` system-prompt section (`TOOL_REPORT`) tell the model to call at
-  turn start with a short 3–5 step plan and initial title, again at meaningful
-  milestones/stage changes, and once before the final answer (typically 3–6
-  calls), in the user's language, concise plain text without commands, paths,
-  raw chain-of-thought, internal errors, or secrets; never claim a build or
-  publish is done/published before actual completion and server verification.
-  Guidance and the plugin are worker-shipped and not session-modifiable; no
-  skill is required.
+  id pattern, and descriptions. The tool description and the always-on
+  `guidance` system-prompt section (`TOOL_REPORT`) are strongly imperative:
+  before using any other tool or writing any answer on every user request the
+  model MUST call `report_progress` once with a short user-facing title and a
+  3–5 step plan tailored to the request (with a concise concrete example
+  call), then at meaningful milestones/stage changes and immediately before
+  the final answer (typically 3–6 calls; never skip the initial call or report
+  every tool call). The static worker-shipped user-prompt prefix
+  (`AGENT_INSTRUCTION_PREFIX` in `worker/isolation.py`) repeats the same
+  non-negotiable first rule and example ahead of the site-building rules so an
+  ordinary prompt that never mentions progress still prioritizes it. Guidance
+  is in the user's language, concise plain text without commands, paths, raw
+  chain-of-thought, internal errors, or secrets; never claim a build or publish
+  is done/published before actual completion and server verification
+  (publishing is user-triggered). Guidance, prefix, and plugin are
+  worker-shipped and not session-modifiable; no skill is required. A real-SDK
+  fake-SSE prompt-capture test on the ordinary tea-shop build prompt asserts
+  the guidance and example are present in the captured model system prompt,
+  user message, and `report_progress` tool description/schema without
+  truncation/omission.
 - **Phase 1 (tool-side)**: raw strings are trimmed and whitespace runs
   (including newlines/tabs) collapsed using ECMAScript whitespace semantics
   matching the plugin and console frontend (including U+FEFF; U+0085/U+001C–1F

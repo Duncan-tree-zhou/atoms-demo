@@ -14,19 +14,31 @@ const MAX_DETAIL = 240;
 const MAX_LABEL = 60;
 const MAX_PLAN_ITEMS = 6;
 
+const PROGRESS_EXAMPLE =
+  'report_progress({"stage":"planning","title":"Planning the tea shop site",' +
+  '"plan":[{"id":"understand","label":"Understand the request","status":"in_progress"},' +
+  '{"id":"build","label":"Build the site","status":"pending"},' +
+  '{"id":"check","label":"Check the result","status":"pending"}]})';
+
 const GUIDANCE_TEXT =
-  '### Reporting user-friendly progress\n' +
-  'Use the `report_progress` tool at the start of a turn with a short 3-5 step plan tailored to the request and an initial title, ' +
-  'again at each meaningful milestone or stage change, and once before the final answer (typically 3-6 calls; do not report every tool call). ' +
-  "Write titles, details, and plan labels in the user's language, concise and non-technical. " +
+  '### Reporting user-friendly progress (mandatory)\n' +
+  'Before using any other tool or writing any answer on every user request, you MUST call `report_progress` once ' +
+  'with a short user-facing title and a 3-5 step plan tailored to this request. ' +
+  'Then call it again at each meaningful milestone or stage change and immediately before your final answer. ' +
+  'Typical turn: 3-6 calls; never skip the initial call and do not report every tool call.\n' +
+  'Example first call: ' + PROGRESS_EXAMPLE + '\n' +
+  "Write titles, details, and plan labels in the user's language, concise and non-technical plain text. " +
   'Never include commands, file paths, internal errors, raw chain-of-thought, or secrets. ' +
   'Describe what is happening or next honestly; never claim a build or publish is done or published before the work is actually complete ' +
   'and server-verified (publishing is user-triggered).';
 
 const TOOL_DESCRIPTION =
   'Report a short user-facing progress update for the current turn. ' +
-  'Call it at the start of the turn with an initial title and a short 3-5 step plan tailored to the request, ' +
-  'again at each meaningful milestone or stage change, and once before the final answer (typically 3-6 calls; do not spam every tool call). ' +
+  'MANDATORY first action on every user request: before using any other tool or writing any answer, ' +
+  'call `report_progress` once with a short user-facing title and a 3-5 step plan tailored to the request. ' +
+  'Then call it again at each meaningful milestone or stage change and immediately before the final answer ' +
+  '(typically 3-6 calls; never skip the initial call and do not spam every tool call). ' +
+  'Example first call: ' + PROGRESS_EXAMPLE + ' ' +
   "Use the user's language and concise, non-technical plain text; do not include commands, file paths, internal errors, raw chain-of-thought, or secrets. " +
   'Never claim a build or publish is done or published before the task is complete and server-verified; publishing is user-triggered.';
 
