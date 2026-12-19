@@ -3,6 +3,7 @@
 Part of the [Aliyun operations index](../../ALIYUN.md). Deployment context: [Deployment](deployment.md). Verification: [Verification](verification.md). Stack details: [Runtime stack](runtime.md).
 
 - Failure signals: unhealthy containers (proxy/frontend/internal-gateway/backend/worker/postgres/redis), failed health check, 5xx errors, failed core browser flow, a migration error, data corruption, a broken domain/TLS path, a public `/internal/*` leak, or a worker isolation regression.
+- Worker sandbox (#31) failure: if Bash turns report `sandbox mode "workspace-write" is requested but no sandbox backend is usable on this host` or the worker image lacks `/snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run` (mode `0555`, sha256 `a752bc72f111fcc573c3e61fb90fa544541dac0ca498d2e279e1630d7c659b31`), treat the deploy as failed and roll back to the previous release/image tag with the command below; the fix is image-only (no schema/data/volume/compose changes). Re-run the sandbox smoke in [Verification](verification.md#worker-workspace-write-sandbox-31) after rolling back or redeploying.
 - Do not delete data. Stop the rollout, keep logs and command output, and roll back to the last known-good release. Images are tagged with each release's SHA, so the previous release still runs its own images:
 
   ```bash
