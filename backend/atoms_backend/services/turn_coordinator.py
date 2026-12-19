@@ -696,6 +696,7 @@ class TurnCoordinator:
         then internal_error. Per-session serialization makes the approval atomic.
         """
         start_task: ActiveTurn | None = None
+        reserved_generating = False
         try:
             async with (
                 self._session_lock_guard(session_id),
@@ -734,6 +735,13 @@ class TurnCoordinator:
                     )
         finally:
             self._evict_session_lock_if_idle(session_id)
+        if start_task is not None and not reserved_generating:
+            # The approval cleared pending while holding the session lock; if a
+            # slot freed during its pending/broadcast window the earlier
+            # scheduler pass skipped it. Run a pass now that the session/hub/
+            # admission locks are released (starting inside the session lock
+            # would deadlock against _start_queued_turn).
+            await self._schedule_queued()
         return session_json
 
     async def _approve_plan_locked(  # noqa: C901, PLR0912, PLR0915

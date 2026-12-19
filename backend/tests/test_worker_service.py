@@ -8,7 +8,7 @@ import shutil
 import stat
 import sys
 import tempfile
-import time
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -102,6 +102,11 @@ def _supervisor(
         child_command=[sys.executable, str(FAKE_CHILD)],
         **kwargs,
     )
+
+
+def _planning_guard_dirs() -> set[Path]:
+    """Return temporary guard patch directories currently under TMPDIR."""
+    return set(Path(tempfile.gettempdir()).glob("atoms-planning-guard-*"))
 
 
 def _workspace_snapshot(workspace: Path) -> list[tuple[str, int, int, int, bytes]]:
@@ -709,16 +714,20 @@ async def test_planning_cancel_during_prepare_cleans_temp_home(
     worker_settings: None,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Cancelling while isolation runs in a thread removes the materialized home."""
+    """Event-gated cancellation during prepare cleans temp and guard dirs."""
     service = _make_service(tmp_path)
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
     before = _workspace_snapshot(workspace)
+    guard_before = _planning_guard_dirs()
+    entered = threading.Event()
+    release = threading.Event()
     created_paths: list[Path] = []
     original_prepare = supervisor_module.prepare_planning_isolation
 
-    def slow_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
-        time.sleep(0.4)
+    def gated_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        entered.set()
+        assert release.wait(timeout=5.0)
         context = original_prepare(workspace_service, sid)
         assert context.planning_cleanup_path is not None
         created_paths.append(context.planning_cleanup_path)
@@ -727,7 +736,7 @@ async def test_planning_cancel_during_prepare_cleans_temp_home(
     monkeypatch.setattr(
         supervisor_module,
         "prepare_planning_isolation",
-        slow_prepare,
+        gated_prepare,
     )
     supervisor = TurnSupervisor(
         service,
@@ -742,13 +751,15 @@ async def test_planning_cancel_during_prepare_cleans_temp_home(
         ),
     )
     try:
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(entered.wait, 5.0)
         task.cancel()
+        release.set()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        await asyncio.sleep(0.05)
+        assert task.cancelled()
         assert created_paths
         assert not created_paths[0].exists()
+        assert _planning_guard_dirs() == guard_before
         assert not list(
             Path(tempfile.gettempdir()).glob(
                 f"atoms-planning-home-{session_id}-*",
@@ -757,11 +768,158 @@ async def test_planning_cancel_during_prepare_cleans_temp_home(
         assert _workspace_snapshot(workspace) == before
         assert not service.staging_path(session_id).exists()
     finally:
+        release.set()
         if not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await supervisor.shutdown()
+
+
+async def test_planning_prepare_inner_task_cancel_releases_and_cleans(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancelling all peer tasks while preparing cannot spin or leak temp/guard."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    guard_before = _planning_guard_dirs()
+    materialized = threading.Event()
+    release = threading.Event()
+    created_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def gated_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        created_paths.append(context.planning_cleanup_path)
+        materialized.set()
+        assert release.wait(timeout=5.0)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        gated_prepare,
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, "-c", "print('never')"],
+    )
+    outer = asyncio.create_task(
+        supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        ),
+    )
+    try:
+        assert await asyncio.to_thread(materialized.wait, 5.0)
+        assert created_paths and created_paths[0].exists()
+        outer.cancel()
+        await asyncio.sleep(0)
+        current = asyncio.current_task()
+        peers = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not current
+            and task is not outer
+            and getattr(task.get_coro(), "__qualname__", "") == "to_thread"
+        ]
+        # Preparation uses an executor future, not a cancellable asyncio Task.
+        assert peers == []
+        for peer in peers:
+            peer.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(outer, timeout=5.0)
+        assert outer.cancelled()
+        assert not created_paths[0].exists()
+        assert _planning_guard_dirs() == guard_before
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        release.set()
+        if not outer.done():
+            outer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await outer
+        await supervisor.shutdown()
+
+
+def test_planning_prepare_asyncio_run_teardown_cleans_temp_and_guard(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Real event-loop teardown during prepare returns promptly and cleans up."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    guard_before = _planning_guard_dirs()
+    entered = threading.Event()
+    release = threading.Event()
+    created_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def gated_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        created_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        gated_prepare,
+    )
+
+    async def scenario() -> TurnSupervisor:
+        supervisor = TurnSupervisor(
+            service,
+            child_command=[sys.executable, "-c", "print('never')"],
+        )
+        outer = asyncio.create_task(
+            supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "plan it",
+                turn_kind="planning",
+            ),
+        )
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        outer.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        return supervisor
+
+    try:
+        supervisor = asyncio.run(scenario())
+        asyncio.run(supervisor.shutdown())
+        assert created_paths
+        assert not created_paths[0].exists()
+        assert _planning_guard_dirs() == guard_before
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        release.set()
 
 
 async def test_planning_cancel_during_stdin_start_cleans_temp_home(

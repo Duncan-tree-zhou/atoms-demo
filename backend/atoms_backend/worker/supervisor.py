@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -242,35 +243,79 @@ class TurnSupervisor:
             self._session_active[canonical_session] = canonical_turn
         return self._stream_turn(active)
 
-    async def _prepare_planning_isolation_safely(self, session_id: str) -> Any:
-        """Prepare planning isolation in a thread and clean it if cancelled."""
-        prepare_task = asyncio.create_task(
-            asyncio.to_thread(
-                prepare_planning_isolation,
+    @staticmethod
+    async def _cleanup_cancelled_preparation(path: Path) -> None:
+        """Remove one materialized planning temp path even during teardown."""
+        loop = asyncio.get_running_loop()
+        cleanup_future = loop.run_in_executor(
+            None,
+            cleanup_planning_workspace_copy,
+            path,
+        )
+        while True:
+            try:
+                await asyncio.shield(cleanup_future)
+                return
+            except asyncio.CancelledError:
+                if cleanup_future.cancelled():
+                    return
+                continue
+            except BaseException:
+                return
+
+    async def _prepare_planning_isolation_safely(  # noqa: C901
+        self,
+        session_id: str,
+    ) -> Any:
+        """Prepare planning isolation in an executor future and clean on cancel."""
+        loop = asyncio.get_running_loop()
+        cancelled = threading.Event()
+        state_lock = threading.Lock()
+        materialized: dict[str, Any] = {"context": None}
+
+        def prepare_worker() -> Any:
+            context = prepare_planning_isolation(
                 self._workspace_service,
                 session_id,
-            ),
-        )
+            )
+            cleanup_path = context.planning_cleanup_path
+            with state_lock:
+                if cancelled.is_set():
+                    result_context = None
+                else:
+                    materialized["context"] = context
+                    result_context = context
+            if result_context is None and cleanup_path is not None:
+                cleanup_planning_workspace_copy(cleanup_path)
+            return result_context
+
+        future = loop.run_in_executor(None, prepare_worker)
         try:
-            return await asyncio.shield(prepare_task)
+            return await asyncio.shield(future)
         except asyncio.CancelledError:
-            # A worker thread cannot be interrupted; wait for its materialized
-            # context and remove the disposable home/copy before re-raising.
-            context: Any = None
-            while context is None:
+            with state_lock:
+                cancelled.set()
+                owned_context = materialized["context"]
+                materialized["context"] = None
+            if owned_context is not None:
+                cleanup_path = owned_context.planning_cleanup_path
+                if cleanup_path is not None:
+                    await self._cleanup_cancelled_preparation(cleanup_path)
+            result_context: Any = None
+            while True:
                 try:
-                    context = await asyncio.shield(prepare_task)
+                    result_context = await asyncio.shield(future)
+                    break
                 except asyncio.CancelledError:
+                    if future.cancelled():
+                        break
                     continue
                 except BaseException:
                     break
-            if context is not None:
-                cleanup_path = context.planning_cleanup_path
+            if result_context is not None:
+                cleanup_path = result_context.planning_cleanup_path
                 if cleanup_path is not None:
-                    await asyncio.to_thread(
-                        cleanup_planning_workspace_copy,
-                        cleanup_path,
-                    )
+                    await self._cleanup_cancelled_preparation(cleanup_path)
             raise
 
     @staticmethod
