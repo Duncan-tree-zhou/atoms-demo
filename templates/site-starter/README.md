@@ -54,7 +54,7 @@ Do not commit `dist/` or `node_modules/`.
 
 ## Build and subpath contract
 
-- The site is published under a subpath, `https://atoms.treezh.com/p/<session-id>/`.
+- The site is published under a subpath, `https://aether.treezh.com/p/<session-id>/`.
 - Keep `base: './'` in `vite.config.js` so Vite rewrites the built
   `dist/index.html` to relative asset URLs (`./assets/...`); do not remove or
   override the relative `base`.

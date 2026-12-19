@@ -340,8 +340,11 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
         for block in user_blocks
         if isinstance(block, dict) and isinstance(block.get("text"), str)
     )
-    assert "You are in read-only planning mode" in rendered
+    assert (
+        "You are in read-only planning mode for an Aether website session" in rendered
+    )
     assert "MUST call `propose_plan`" in rendered
+    assert "Atoms" not in rendered
     assert "<<<ATOMS_TASK_DATA_JSON>>>" in rendered
     assert "Build a tea shop landing page" in rendered
     tools = first["tools"]
@@ -457,7 +460,7 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             if isinstance(block, dict) and isinstance(block.get("text"), str)
         )
         for expected in (
-            "You are in read-only planning mode",
+            "You are in read-only planning mode for an Aether website session",
             "Build a tea shop",
             "make the hero bright blue",
             "Tea shop plan",
@@ -474,6 +477,7 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "console Data tab",
         ):
             assert expected in revision_user
+        assert "Atoms" not in revision_user
         revision_tools = [
             tool
             for tool in revision_body["tools"]
@@ -541,7 +545,7 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             if isinstance(block, dict) and isinstance(block.get("text"), str)
         )
         for expected in (
-            "You are building a website for this Atoms session",
+            "You are building a website for this Aether session",
             "Work only inside the `app/` directory",
             "Build a tea shop",
             "make the hero bright blue",
@@ -559,6 +563,7 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "console Data tab",
         ):
             assert expected in exec_user
+        assert "Atoms" not in exec_user
         assert "read-only planning mode" not in exec_user
         assert "before attempting any implementation" not in exec_user
         assert "propose_plan" not in exec_user

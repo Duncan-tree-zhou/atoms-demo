@@ -355,6 +355,8 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
     ):
         assert expected in rendered_prompt
     assert rendered_prompt.endswith(f"User request:\n{prompt}")
+    assert "You are building a website for this Aether session" in rendered_prompt
+    assert "Atoms" not in rendered_prompt
 
     tools = body.get("tools")
     assert isinstance(tools, list)

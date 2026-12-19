@@ -87,7 +87,7 @@ DATA_STORAGE_GUIDANCE = (
     "submissions are viewable in the console Data tab.\n"
 )
 AGENT_INSTRUCTION_PREFIX = (
-    "You are building a website for this Atoms session inside the current "
+    "You are building a website for this Aether session inside the current "
     "workspace directory.\n"
     "Non-negotiable rules:\n"
     + PROGRESS_REPORT_RULE
@@ -113,7 +113,7 @@ AGENT_INSTRUCTION_PREFIX = (
     "User request:\n"
 )
 PLANNING_INSTRUCTION_PREFIX = (
-    "You are in read-only planning mode for an Atoms website session.\n"
+    "You are in read-only planning mode for an Aether website session.\n"
     "Non-negotiable rules:\n"
     + PROGRESS_REPORT_RULE
     + PROGRESS_REPORT_EXAMPLE

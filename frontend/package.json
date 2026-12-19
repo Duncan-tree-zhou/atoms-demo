@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "packageManager": "pnpm@12.29.0",
   "author": "atoms-demo contributors",
-  "description": "Frontend console for atoms-demo, an Atoms-style AI app builder",
+  "description": "Frontend console for atoms-demo, the Aether AI app builder",
   "license": "MIT",
   "type": "module",
   "scripts": {
