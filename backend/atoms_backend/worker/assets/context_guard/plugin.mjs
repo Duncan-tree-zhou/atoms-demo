@@ -1,12 +1,15 @@
 // Trusted, always-available Aether context guard (worker/harness level).
 // Loaded for planning and execution turns via a read-only Cordis patch. It
-// refuses direct access to internal/cache/state paths, rejects giant inline
-// write/apply_patch/edit payloads, and transforms model-visible tool results:
-// glob/grep listings exclude internal/cache paths and are capped with a
-// concise summary, read and other tool results are byte/line capped, and no
-// oversized listing spill file is produced. Guard/handler errors never crash
-// a turn: path checks fail open to the tool sandbox and result transforms fall
-// back to the original output.
+// refuses direct access to internal/cache/state paths (including symlink and
+// traversal escapes), rejects giant inline write/apply_patch/edit payloads,
+// and transforms model-visible tool results: glob/grep listings exclude
+// internal/cache paths and are capped with a concise summary, read and other
+// tool results are byte/line capped, and no oversized listing spill file is
+// produced. Guard/handler errors never crash a turn: path checks fail open to
+// the tool sandbox and result transforms fall back to the original output.
+
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path';
 
 export const name = 'atoms-context-guard';
 export const inject = ['tools'];
@@ -23,6 +26,7 @@ const MAX_WRITE_BYTES = 65_536;
 const MAX_PATCH_BYTES = 65_536;
 const MAX_EDIT_BYTES = 32_768;
 const SUMMARY_RESERVE_BYTES = 512;
+const MAX_SYMLINK_HOPS = 128;
 
 const EXCLUDED_DIRS = new Set([
   '.dsh-home',
@@ -55,6 +59,15 @@ const EXCLUDED_DIRS = new Set([
   '.ruff_cache',
 ]);
 const ROOT_EXCLUDED_DIRS = new Set(['logs']);
+const SPILL_DIR_RE = /^dsh-spill-[A-Za-z0-9_-]+$/u;
+
+const WORKSPACE_ROOT = (() => {
+  try {
+    return realpathSync(process.cwd());
+  } catch {
+    return resolvePath(process.cwd());
+  }
+})();
 
 function byteLength(value) {
   try {
@@ -72,31 +85,102 @@ function pathParts(raw) {
     .filter((part) => part.length > 0 && part !== '.');
 }
 
-function isExcludedPath(raw) {
-  const parts = pathParts(raw);
+function hasParentTraversal(raw) {
+  if (typeof raw !== 'string') return false;
+  return raw
+    .replace(/\\/gu, '/')
+    .split('/')
+    .some((part) => part === '..');
+}
+
+function relativeToWorkspace(absPath) {
+  const rel = relative(WORKSPACE_ROOT, absPath);
+  if (rel === '') return '';
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel.replace(/\\/gu, '/');
+}
+
+function isExcludedRelative(relPath) {
+  if (relPath === null) return true;
+  const parts = relPath.split('/').filter((part) => part.length > 0);
   if (parts.length === 0) return false;
   if (ROOT_EXCLUDED_DIRS.has(parts[0])) return true;
   return parts.some((part) => EXCLUDED_DIRS.has(part));
 }
 
-function isSpillPath(raw) {
-  const parts = pathParts(raw);
-  for (let index = 0; index + 2 < parts.length; index += 1) {
-    if (
-      parts[index] === '.dsh-home' &&
-      parts[index + 1] === 'tmp' &&
-      parts[index + 2].startsWith('dsh-spill-')
-    ) {
-      return true;
-    }
-  }
-  return false;
+function isExcludedPath(raw) {
+  return isExcludedRelative(pathParts(raw).join('/'));
 }
 
-function isExcludedToolPath(raw) {
-  if (typeof raw !== 'string' || raw.length === 0) return false;
-  if (isSpillPath(raw)) return false;
-  return isExcludedPath(raw);
+function canonicalPath(absPath) {
+  let current = resolvePath(absPath);
+  const tail = [];
+  for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops += 1) {
+    let info = null;
+    try {
+      info = lstatSync(current);
+    } catch {
+      info = null;
+    }
+    if (info === null) {
+      const parent = dirname(current);
+      if (parent === current) return resolvePath(absPath);
+      tail.unshift(basename(current));
+      current = parent;
+      continue;
+    }
+    if (info.isSymbolicLink()) {
+      let target;
+      try {
+        const link = readlinkSync(current);
+        target = isAbsolute(link) ? link : resolvePath(dirname(current), link);
+      } catch {
+        return resolvePath(absPath);
+      }
+      current = tail.length > 0 ? resolvePath(target, ...tail) : target;
+      if (tail.length > 0) tail.length = 0;
+      continue;
+    }
+    try {
+      const real = realpathSync(current);
+      return tail.length > 0 ? resolvePath(real, ...tail) : real;
+    } catch {
+      return tail.length > 0 ? resolvePath(current, ...tail) : current;
+    }
+  }
+  return resolvePath(absPath);
+}
+
+function isSpillCanonical(canonical) {
+  const rel = relativeToWorkspace(canonical);
+  if (rel === null) return false;
+  const parts = rel.split('/').filter((part) => part.length > 0);
+  return (
+    parts.length >= 3 &&
+    parts[0] === '.dsh-home' &&
+    parts[1] === 'tmp' &&
+    SPILL_DIR_RE.test(parts[2]) &&
+    parts.slice(3).every((part) => part.length > 0 && part !== '.' && part !== '..')
+  );
+}
+
+function assessToolPath(raw, { allowSpill = false } = {}) {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return { ok: true, canonical: null, rel: null, spill: false };
+  }
+  const absolute = isAbsolute(raw) ? resolvePath(raw) : resolvePath(WORKSPACE_ROOT, raw);
+  const canonical = canonicalPath(absolute);
+  const rel = relativeToWorkspace(canonical);
+  if (rel === null) {
+    return { ok: false, reason: 'outside', canonical, rel };
+  }
+  if (allowSpill && isSpillCanonical(canonical) && !hasParentTraversal(raw)) {
+    return { ok: true, canonical, rel, spill: true };
+  }
+  if (isExcludedRelative(rel)) {
+    return { ok: false, reason: 'excluded', canonical, rel };
+  }
+  return { ok: true, canonical, rel, spill: false };
 }
 
 function patternTouchesExcluded(raw) {
@@ -115,74 +199,139 @@ function refusal(message) {
   return { reason: message, info: { code: 'CONTEXT_GUARD_BLOCKED' } };
 }
 
+function assessFailure(raw, assessment, label) {
+  if (assessment.reason === 'outside') {
+    return refusal(
+      `Refused: ${label} "${shortPath(raw)}" resolves outside the session workspace. Keep tool paths under app/ and requirements.md.`,
+    );
+  }
+  return refusal(
+    `Refused: ${label} "${shortPath(raw)}" is inside an excluded internal or cache path. Use app/ source paths, requirements.md, or the session's own .dsh-home/tmp/dsh-spill-* recovery files (without "..") instead.`,
+  );
+}
+
+function extractPatchTargets(input) {
+  const targets = [];
+  const lines = input.split(/\r?\n/u);
+  if (lines.length === 0) return targets;
+  let currentKind = '';
+  const lastIndex = lines.length - 1;
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index];
+    if (index === 0) continue;
+    const trimmedEnd = rawLine.replace(/\r$/u, '').trimEnd();
+    const header = currentKind === 'update' && index !== lastIndex ? trimmedEnd : trimmedEnd.trim();
+    if (header === '*** End Patch') break;
+    if (header.startsWith('*** Add File: ')) {
+      const target = header.slice('*** Add File: '.length).trim();
+      if (target) targets.push(target);
+      currentKind = 'add';
+      continue;
+    }
+    if (header.startsWith('*** Delete File: ')) {
+      const target = header.slice('*** Delete File: '.length).trim();
+      if (target) targets.push(target);
+      currentKind = 'delete';
+      continue;
+    }
+    if (header.startsWith('*** Update File: ')) {
+      const target = header.slice('*** Update File: '.length).trim();
+      if (target) targets.push(target);
+      currentKind = 'update';
+      continue;
+    }
+    if (currentKind === 'update') {
+      const moveText = rawLine.replace(/\r$/u, '').trimEnd();
+      if (moveText.startsWith('*** Move to: ')) {
+        const target = moveText.slice('*** Move to: '.length).trim();
+        if (target) targets.push(target);
+      }
+    }
+  }
+  return targets;
+}
+
 function checkGuard(exec) {
   try {
     if (!exec || typeof exec.name !== 'string') return undefined;
+    const toolName = exec.name;
     const args =
       exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
-    if (exec.name === 'read' || exec.name === 'read_image') {
+    if (toolName === 'read' || toolName === 'read_image') {
       const target = args.file_path ?? args.path;
-      if (isExcludedToolPath(target)) {
+      const assessment = assessToolPath(target, { allowSpill: toolName === 'read' });
+      if (!assessment.ok) {
+        return assessFailure(target, assessment, 'reading');
+      }
+    }
+    if (toolName === 'glob' || toolName === 'grep') {
+      if (args.path !== undefined) {
+        const assessment = assessToolPath(args.path);
+        if (!assessment.ok) {
+          return assessFailure(args.path, assessment, `${toolName} path`);
+        }
+      }
+      if (toolName === 'glob') {
+        if (patternTouchesExcluded(args.pattern) || hasParentTraversal(args.pattern)) {
+          return refusal(
+            'Refused: this glob pattern targets an excluded internal/cache directory or contains "..". Scope glob to app/ or a specific source path.',
+          );
+        }
+      } else if (
+        patternTouchesExcluded(args.include) ||
+        hasParentTraversal(args.include)
+      ) {
         return refusal(
-          `Refused: "${shortPath(target)}" is inside an excluded internal or cache path. Read files under app/ or requirements.md instead.`,
+          'Refused: this grep include filter targets an excluded internal/cache directory or contains "..". Scope grep to app/ or a specific source path.',
         );
       }
     }
-    if (exec.name === 'glob') {
-      if (args.path !== undefined && isExcludedToolPath(args.path)) {
-        return refusal(
-          `Refused: glob path "${shortPath(args.path)}" is inside an excluded internal or cache path. Scope glob to app/ or a specific source directory.`,
-        );
+    if (toolName === 'write' || toolName === 'edit' || toolName === 'apply_patch') {
+      if (toolName !== 'apply_patch') {
+        const assessment = assessToolPath(args.file_path);
+        if (!assessment.ok) {
+          return assessFailure(args.file_path, assessment, 'editing');
+        }
       }
-      if (patternTouchesExcluded(args.pattern)) {
-        return refusal(
-          'Refused: this glob pattern targets an excluded internal or cache directory (.dsh-home, node_modules, .git, build/dist/cache). Scope glob to app/ or a specific source path.',
-        );
-      }
-    }
-    if (exec.name === 'grep') {
-      if (args.path !== undefined && isExcludedToolPath(args.path)) {
-        return refusal(
-          `Refused: grep path "${shortPath(args.path)}" is inside an excluded internal or cache path. Scope grep to app/ or a specific source file.`,
-        );
-      }
-      if (patternTouchesExcluded(args.include)) {
-        return refusal(
-          'Refused: this grep include filter targets an excluded internal or cache directory. Scope grep to app/ or a specific source path.',
-        );
-      }
-    }
-    if (exec.name === 'write' || exec.name === 'edit' || exec.name === 'apply_patch') {
-      if (exec.name !== 'apply_patch' && isExcludedPath(args.file_path)) {
-        return refusal(
-          `Refused: editing "${shortPath(args.file_path)}" is not allowed inside an internal or cache path. Keep changes under app/ and requirements.md.`,
-        );
-      }
-      if (exec.name === 'apply_patch' && typeof args.input === 'string') {
-        for (const line of args.input.split('\n')) {
-          const match = /^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/u.exec(line);
-          const target = match ? (match[1] ?? match[2]) : undefined;
-          if (isExcludedPath(target)) {
+      if (toolName === 'apply_patch' && typeof args.input === 'string') {
+        for (const target of extractPatchTargets(args.input)) {
+          const assessment = assessToolPath(target);
+          if (!assessment.ok) {
             return refusal(
-              `Refused: patch targets "${shortPath(target)}", which is inside an excluded internal or cache path. Keep changes under app/ and requirements.md.`,
+              `Refused: patch target "${shortPath(target)}" resolves inside an excluded internal/cache path or outside the workspace. Keep changes under app/ and requirements.md.`,
             );
           }
         }
       }
-      if (exec.name === 'write' && typeof args.content === 'string' && byteLength(args.content) > MAX_WRITE_BYTES) {
+      if (
+        toolName === 'write' &&
+        typeof args.content === 'string' &&
+        byteLength(args.content) > MAX_WRITE_BYTES
+      ) {
         return refusal(
           `Refused: write payload is ${byteLength(args.content)} bytes (limit ${MAX_WRITE_BYTES}). Write the file in smaller modular files or use shell heredoc/pnpm tooling when available; if shell is unavailable, split the file into smaller incremental writes.`,
         );
       }
-      if (exec.name === 'apply_patch' && typeof args.input === 'string' && byteLength(args.input) > MAX_PATCH_BYTES) {
+      if (
+        toolName === 'apply_patch' &&
+        typeof args.input === 'string' &&
+        byteLength(args.input) > MAX_PATCH_BYTES
+      ) {
         return refusal(
           `Refused: apply_patch payload is ${byteLength(args.input)} bytes (limit ${MAX_PATCH_BYTES}). Split the patch into smaller focused patches or write smaller modular files incrementally.`,
         );
       }
-      if (exec.name === 'edit' && typeof args.new_string === 'string' && byteLength(args.new_string) > MAX_EDIT_BYTES) {
-        return refusal(
-          `Refused: edit replacement is ${byteLength(args.new_string)} bytes (limit ${MAX_EDIT_BYTES}). Make smaller targeted edits or rewrite the file through modular files.`,
-        );
+      if (toolName === 'edit') {
+        const oldText = typeof args.old_string === 'string' ? args.old_string : '';
+        const newText = typeof args.new_string === 'string' ? args.new_string : '';
+        const oldBytes = byteLength(oldText);
+        const newBytes = byteLength(newText);
+        const totalBytes = oldBytes + newBytes;
+        if (totalBytes > MAX_EDIT_BYTES) {
+          return refusal(
+            `Refused: edit payload is ${totalBytes} bytes (old_string ${oldBytes} + new_string ${newBytes}; limit ${MAX_EDIT_BYTES}). Make smaller targeted edits or rewrite the file through modular files.`,
+          );
+        }
       }
     }
     return undefined;
@@ -310,20 +459,16 @@ function handleGrepResult(result) {
     if (isExcludedPath(match.path)) excluded += 1;
     else kept.push(match);
   }
-  const renderFull = () => {
-    const groups = new Map();
-    for (const match of kept) {
-      const group = groups.get(match.path);
-      const entry = {
-        lineNumber: typeof match.lineNumber === 'number' ? match.lineNumber : 0,
-        line: typeof match.line === 'string' ? match.line : '',
-      };
-      if (group) group.push(entry);
-      else groups.set(match.path, [entry]);
-    }
-    return groups;
-  };
-  const groups = renderFull();
+  const groups = new Map();
+  for (const match of kept) {
+    const group = groups.get(match.path);
+    const entry = {
+      lineNumber: typeof match.lineNumber === 'number' ? match.lineNumber : 0,
+      line: typeof match.line === 'string' ? match.line : '',
+    };
+    if (group) group.push(entry);
+    else groups.set(match.path, [entry]);
+  }
   let fullText = '';
   for (const [path, entries] of groups) {
     const rows = entries.map((entry) => {

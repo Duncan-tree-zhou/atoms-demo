@@ -37,6 +37,7 @@ from atoms_backend.services.workspace import (
 )
 from atoms_backend.settings import settings
 from atoms_backend.worker.isolation import (
+    DshHomeOwnership,
     handoff_dsh_home_to_session,
     reclaim_dsh_home_for_supervisor,
 )
@@ -265,11 +266,33 @@ def cleanup_harness_tmp(  # noqa: C901
     )
 
 
-def _durable_state_roots(dsh_home: Path) -> tuple[Path, Path]:
-    """Return the durable transcript and projection-cache roots."""
-    sessions = dsh_home / _SESSIONS_DIRNAME
-    projections = dsh_home / _STORAGE_DIRNAME / _PROJECTION_CACHE_DIRNAME
-    return sessions, projections
+def _real_child_dir(parent: Path, name: str) -> Path | None:
+    """Return an existing real child directory, never a symlink."""
+    if not _is_real_dir(parent):
+        return None
+    candidate = parent / name
+    return candidate if _is_real_dir(candidate) else None
+
+
+def _durable_state_roots(dsh_home: Path) -> tuple[Path, ...]:
+    """Return durable transcript/projection roots that are all real directories.
+
+    Every intermediate component is lstat-checked so a symlinked ``storages``
+    or ``sessions`` (or ``session_projcache``) is never traversed and never
+    contributes to the measured or deleted durable state.
+    """
+    if not _is_real_dir(dsh_home):
+        return ()
+    roots: list[Path] = []
+    sessions = _real_child_dir(dsh_home, _SESSIONS_DIRNAME)
+    if sessions is not None:
+        roots.append(sessions)
+    storages = _real_child_dir(dsh_home, _STORAGE_DIRNAME)
+    if storages is not None:
+        projections = _real_child_dir(storages, _PROJECTION_CACHE_DIRNAME)
+        if projections is not None:
+            roots.append(projections)
+    return tuple(roots)
 
 
 def scan_durable_harness_state(dsh_home: Path) -> DurableStateReport:
@@ -401,7 +424,7 @@ def maintain_dsh_home(
 ) -> Any:
     """Run a maintenance action on ``.dsh-home`` with safe ownership handoff."""
     dsh_home = workspace / DSH_HOME_DIRNAME
-    owner: tuple[int, int] | None = None
+    owner: DshHomeOwnership | None = None
     active_logger = log if log is not None else logger
     try:
         owner = reclaim_dsh_home_for_supervisor(workspace)

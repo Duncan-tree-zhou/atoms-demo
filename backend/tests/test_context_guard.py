@@ -19,6 +19,7 @@ from atoms_backend.worker import (
     harness_child,
 )
 from atoms_backend.worker.isolation import (
+    DshHomeOwnership,
     build_harness_prompt,
     handoff_dsh_home_to_session,
     reclaim_dsh_home_for_supervisor,
@@ -402,7 +403,10 @@ def test_dsh_home_ownership_helpers_noop_for_unmanaged_paths(tmp_path: Path) -> 
     external.mkdir()
     (workspace / ".dsh-home").symlink_to(external)
     assert reclaim_dsh_home_for_supervisor(workspace) is None
-    handoff_dsh_home_to_session(workspace, (1, 1))
+    handoff_dsh_home_to_session(
+        workspace,
+        DshHomeOwnership(workspace_uid=1, workspace_gid=1, workspace_mode=0o700),
+    )
 
 
 def test_child_config_parses_context_guard_and_bounds() -> None:
@@ -652,3 +656,277 @@ async def test_soft_reset_preserves_database_session_message_turn_history(
         .all()
     )
     assert rows == [message_id]
+
+
+def test_durable_state_ignores_symlinked_components_and_preserves_outside(  # noqa: PLR0915
+    tmp_path: Path,
+) -> None:
+    """Symlinked sessions/storages/session_projcache never count or delete outside."""
+    log = logging.getLogger("test.context.guard.symlink")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(parents=True, exist_ok=True)
+    session_file = (
+        dsh_home / "sessions" / "project" / "session-1" / "session.v4.jsonl.zstd"
+    )
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("S" * 2000, encoding="utf-8")
+    (workspace / "app").mkdir()
+    (workspace / "app" / "keep.txt").write_text("keep", encoding="utf-8")
+
+    external = tmp_path / "external"
+    external_cache = external / "session_projcache"
+    external_cache.mkdir(parents=True)
+    victim = external_cache / "victim.json"
+    victim.write_text("V" * 2014, encoding="utf-8")
+    (dsh_home / "storages").symlink_to(external)
+
+    scan = context_guard.scan_durable_harness_state(dsh_home)
+    assert scan.total_bytes == 2000
+    assert scan.file_count == 1
+    reset = context_guard.maybe_soft_reset_harness_state(
+        dsh_home,
+        max_bytes=100,
+        session_id="11111111-1111-4111-8111-111111111111",
+        turn_id="22222222-2222-4222-8222-222222222222",
+        log=log,
+    )
+    assert reset.reset is True
+    assert reset.durable_bytes == 2000
+    assert not session_file.exists()
+    assert victim.read_text(encoding="utf-8") == "V" * 2014
+    assert (dsh_home / "storages").is_symlink()
+    assert (workspace / "app" / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    # A symlinked sessions root is ignored (never counted/deleted through).
+    workspace_two = tmp_path / "workspace-two"
+    workspace_two.mkdir()
+    dsh_two = workspace_two / ".dsh-home"
+    for path in (dsh_two, dsh_two / "tmp", dsh_two / ".cache"):
+        path.mkdir(parents=True, exist_ok=True)
+    external_sessions = tmp_path / "external-sessions"
+    external_sessions.mkdir()
+    victim_session = external_sessions / "victim.jsonl.zstd"
+    victim_session.write_text("W" * 1500, encoding="utf-8")
+    (dsh_two / "sessions").symlink_to(external_sessions)
+    scan_two = context_guard.scan_durable_harness_state(dsh_two)
+    assert scan_two.total_bytes == 0
+    reset_two = context_guard.maybe_soft_reset_harness_state(
+        dsh_two,
+        max_bytes=1,
+        log=log,
+    )
+    assert reset_two.reset is False
+    assert victim_session.read_text(encoding="utf-8") == "W" * 1500
+    assert (dsh_two / "sessions").is_symlink()
+
+    # A symlinked session_projcache inside a real storages tree is ignored.
+    workspace_three = tmp_path / "workspace-three"
+    workspace_three.mkdir()
+    dsh_three = workspace_three / ".dsh-home"
+    for path in (dsh_three, dsh_three / "tmp", dsh_three / ".cache"):
+        path.mkdir(parents=True, exist_ok=True)
+    sess_three = dsh_three / "sessions" / "p" / "s"
+    sess_three.mkdir(parents=True)
+    (sess_three / "session.v4.jsonl.zstd").write_text("X" * 1800, encoding="utf-8")
+    storages_three = dsh_three / "storages"
+    storages_three.mkdir()
+    external_proj = tmp_path / "external-proj"
+    external_proj.mkdir()
+    victim_proj = external_proj / "victim.json"
+    victim_proj.write_text("Y" * 1200, encoding="utf-8")
+    (storages_three / "session_projcache").symlink_to(external_proj)
+    scan_three = context_guard.scan_durable_harness_state(dsh_three)
+    assert scan_three.total_bytes == 1800
+    reset_three = context_guard.maybe_soft_reset_harness_state(
+        dsh_three,
+        max_bytes=100,
+        log=log,
+    )
+    assert reset_three.reset is True
+    assert not sess_three.exists()
+    assert victim_proj.read_text(encoding="utf-8") == "Y" * 1200
+    assert (storages_three / "session_projcache").is_symlink()
+
+
+def test_no_traversal_workspace_000_cleanup_reset_and_sweeps_restore_mode(  # noqa: PLR0915
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+) -> None:
+    """Mode-000 workspace: pre-turn reset, session cleanup, and sweep still work."""
+    service = WorkspaceService(
+        data_dir=tmp_path / "data",
+        template_dir=DEFAULT_TEMPLATE_DIR,
+    )
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(parents=True, exist_ok=True)
+    spill = dsh_home / "tmp" / "dsh-spill-stale"
+    spill.mkdir()
+    (spill / "out.txt").write_text("spill", encoding="utf-8")
+    session = dsh_home / "sessions" / "project" / "session-1"
+    session.mkdir(parents=True)
+    (session / "session.v4.jsonl.zstd").write_text("D" * 3000, encoding="utf-8")
+    app_file = workspace / "app" / "src" / "App.jsx"
+    app_original = app_file.read_text(encoding="utf-8")
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.context_guard")
+    workspace.chmod(0o000)
+    try:
+        report = context_guard.prepare_execution_turn_state(
+            workspace,
+            session_id=str(session_id),
+            turn_id="22222222-2222-4222-8222-222222222222",
+            max_durable_state_bytes=1000,
+            max_tmp_bytes=1024,
+        )
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o000
+    finally:
+        workspace.chmod(0o700)
+    assert report.tmp.spill_entries_removed == 1
+    assert report.reset.reset is True
+    assert not spill.exists()
+    assert not session.exists()
+    assert app_file.read_text(encoding="utf-8") == app_original
+    assert "event=harness_state_soft_reset" in caplog.text
+
+    spill_two = dsh_home / "tmp" / "dsh-spill-cleanup"
+    spill_two.mkdir()
+    (spill_two / "out.txt").write_text("spill", encoding="utf-8")
+    workspace.chmod(0o000)
+    try:
+        cleanup_report = context_guard.cleanup_session_harness_tmp(
+            service,
+            str(session_id),
+            max_bytes=1024,
+        )
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o000
+    finally:
+        workspace.chmod(0o700)
+    assert cleanup_report.spill_entries_removed == 1
+    assert not spill_two.exists()
+
+    second = uuid.uuid4()
+    second_ws = service.create_session_workspace(second)
+    second_spill = second_ws / ".dsh-home" / "tmp" / "dsh-spill-sweep"
+    second_spill.mkdir(parents=True)
+    (second_spill / "out.txt").write_text("spill", encoding="utf-8")
+    second_durable = second_ws / ".dsh-home" / "sessions" / "p" / "s"
+    second_durable.mkdir(parents=True)
+    (second_durable / "session.v4.jsonl.zstd").write_text("durable", encoding="utf-8")
+    workspace.chmod(0o000)
+    second_ws.chmod(0o000)
+    try:
+        removed = context_guard.sweep_stale_harness_tmp(service)
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o000
+        assert stat.S_IMODE(second_ws.stat().st_mode) == 0o000
+    finally:
+        workspace.chmod(0o700)
+        second_ws.chmod(0o700)
+    assert removed == 1
+    assert not second_spill.exists()
+    assert (second_durable / "session.v4.jsonl.zstd").read_text(
+        encoding="utf-8",
+    ) == "durable"
+    assert second_ws.joinpath("app").is_dir()
+
+
+def test_privileged_root_branch_reclaims_workspace_before_dsh_home_maintenance(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    """Root branch (no CAP_DAC_OVERRIDE) reclaims workspace then .dsh-home."""
+    from atoms_backend.worker import isolation as isolation_module
+
+    service = WorkspaceService(
+        data_dir=tmp_path / "data",
+        template_dir=DEFAULT_TEMPLATE_DIR,
+    )
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(parents=True, exist_ok=True)
+    spill = dsh_home / "tmp" / "dsh-spill-root"
+    spill.mkdir()
+    (spill / "out.txt").write_text("spill", encoding="utf-8")
+    session = dsh_home / "sessions" / "project" / "session-1"
+    session.mkdir(parents=True)
+    (session / "session.v4.jsonl.zstd").write_text("R" * 3000, encoding="utf-8")
+    app_file = workspace / "app" / "src" / "App.jsx"
+    app_original = app_file.read_text(encoding="utf-8")
+    original_uid = os.geteuid()
+    original_gid = os.getegid()
+    chown_calls: list[tuple[str, int, int, bool]] = []
+
+    def fake_chown(
+        path: object,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        chown_calls.append((str(path), uid, gid, follow_symlinks))
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_START", 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_END", 1_000_000)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.context_guard")
+    workspace.chmod(0o000)
+    try:
+        report = context_guard.prepare_execution_turn_state(
+            workspace,
+            session_id=str(session_id),
+            turn_id="22222222-2222-4222-8222-222222222222",
+            max_durable_state_bytes=1000,
+            max_tmp_bytes=1024,
+        )
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o000
+    finally:
+        workspace.chmod(0o700)
+    assert report.tmp.spill_entries_removed == 1
+    assert report.reset.reset is True
+    assert not spill.exists()
+    assert not session.exists()
+    assert app_file.read_text(encoding="utf-8") == app_original
+    assert "event=harness_state_soft_reset" in caplog.text
+    assert chown_calls
+    # Workspace root is reclaimed first so .dsh-home can be reached without DAC.
+    assert chown_calls[0] == (str(workspace), 0, 0, False)
+    dsh_chown_index = next(
+        index for index, call in enumerate(chown_calls) if call[0] == str(dsh_home)
+    )
+    assert 0 < dsh_chown_index < len(chown_calls) - 1
+    # Workspace root ownership is restored last.
+    assert chown_calls[-1] == (str(workspace), original_uid, original_gid, False)
+
+    # Sweeps also reclaim a mode-000 session workspace and clean its spills.
+    second = uuid.uuid4()
+    second_ws = service.create_session_workspace(second)
+    second_spill = second_ws / ".dsh-home" / "tmp" / "dsh-spill-sweep-root"
+    second_spill.mkdir(parents=True)
+    (second_spill / "out.txt").write_text("spill", encoding="utf-8")
+    second_durable = second_ws / ".dsh-home" / "sessions" / "p" / "s"
+    second_durable.mkdir(parents=True)
+    (second_durable / "session.v4.jsonl.zstd").write_text("durable", encoding="utf-8")
+    chown_calls.clear()
+    second_ws.chmod(0o000)
+    try:
+        removed = context_guard.sweep_stale_harness_tmp(service)
+        assert stat.S_IMODE(second_ws.stat().st_mode) == 0o000
+    finally:
+        second_ws.chmod(0o700)
+    assert removed >= 1
+    assert not second_spill.exists()
+    assert (second_durable / "session.v4.jsonl.zstd").read_text(
+        encoding="utf-8",
+    ) == "durable"
+    assert second_ws.joinpath("app").is_dir()
+    assert chown_calls

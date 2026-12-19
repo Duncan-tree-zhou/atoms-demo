@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -68,6 +69,42 @@ from atoms_backend.worker.progress_plugin import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CHILD_SOFT_RESET_PREFIX = (
+    "Harness durable state soft reset: event=harness_state_soft_reset "
+)
+_CHILD_SOFT_RESET_RE = re.compile(
+    r"Harness durable state soft reset: event=harness_state_soft_reset "
+    r"session_id=(\S+) turn_id=(\S+) durable_bytes=(\d+) "
+    r"threshold_bytes=(\d+) removed_files=(\d+)",
+)
+
+
+def _forward_child_stderr_line(line: str) -> None:
+    """Log only the child's known-safe structured soft-reset event line.
+
+    Arbitrary child stderr is intentionally dropped by the supervisor so raw
+    runtime diagnostics/prompts/secrets can never enter worker logs. The
+    context-guard soft-reset warning is the single allowlisted structured event
+    forwarded for root-branch visibility.
+    """
+    index = line.find(_CHILD_SOFT_RESET_PREFIX)
+    if index < 0:
+        return
+    match = _CHILD_SOFT_RESET_RE.fullmatch(line[index:].strip())
+    if match is None:
+        return
+    session_id, turn_id, durable_bytes, threshold_bytes, removed_files = match.groups()
+    logger.warning(
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        "session_id=%s turn_id=%s durable_bytes=%s threshold_bytes=%s "
+        "removed_files=%s",
+        session_id,
+        turn_id,
+        durable_bytes,
+        threshold_bytes,
+        removed_files,
+    )
 
 
 def _signal_process_group(
@@ -539,8 +576,15 @@ class TurnSupervisor:
         if process.stderr is None:
             return
         try:
-            while await process.stderr.readline():
-                pass
+            while True:
+                raw_line = await process.stderr.readline()
+                if not raw_line:
+                    break
+                if isinstance(raw_line, bytes):
+                    text = raw_line.decode("utf-8", errors="replace")
+                else:
+                    text = str(raw_line)
+                _forward_child_stderr_line(text)
         except (asyncio.CancelledError, ValueError):
             pass
 

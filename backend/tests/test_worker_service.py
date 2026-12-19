@@ -1770,3 +1770,52 @@ async def test_supervisor_soft_resets_oversized_state_before_turn(
     assert meta["start"]["harness_tmp_max_bytes"] == 8_388_608
     assert isinstance(meta["start"].get("context_guard_patch_path"), str)
     assert not Path(meta["start"]["context_guard_patch_path"]).exists()
+
+
+async def test_supervisor_forwards_only_safe_child_soft_reset_stderr_events(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Child soft-reset warning is surfaced safely; arbitrary stderr is dropped."""
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.supervisor")
+    safe_event = (
+        b"WARNING:atoms_backend.worker.context_guard:"
+        b"Harness durable state soft reset: event=harness_state_soft_reset "
+        b"session_id=11111111-1111-4111-8111-111111111111 "
+        b"turn_id=22222222-2222-4222-8222-222222222222 "
+        b"durable_bytes=3000 threshold_bytes=1048576 removed_files=2\n"
+    )
+
+    class FakeStderr:
+        def __init__(self) -> None:
+            self._lines = [
+                safe_event,
+                b"WARNING: raw secret prompt SECRET_PROMPT_DO_NOT_LOG\n",
+                (
+                    b"Harness durable state soft reset: "
+                    b"event=harness_state_soft_reset session_id=bad "
+                    b"turn_id=bad durable_bytes=3000 threshold_bytes=1 "
+                    b"removed_files=2 EXTRA_SECRET\n"
+                ),
+            ]
+
+        async def readline(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+    class FakeProcess:
+        stderr = FakeStderr()
+
+    fake_process: Any = FakeProcess()
+    await TurnSupervisor._drain_stderr(fake_process)  # noqa: SLF001
+    messages = [record.getMessage() for record in caplog.records]
+    reset_messages = [
+        message for message in messages if "event=harness_state_soft_reset" in message
+    ]
+    assert len(reset_messages) == 1
+    reset_message = reset_messages[0]
+    assert "session_id=11111111-1111-4111-8111-111111111111" in reset_message
+    assert "turn_id=22222222-2222-4222-8222-222222222222" in reset_message
+    assert "durable_bytes=3000" in reset_message
+    assert "threshold_bytes=1048576" in reset_message
+    assert "removed_files=2" in reset_message
+    assert "SECRET_PROMPT_DO_NOT_LOG" not in caplog.text
+    assert "EXTRA_SECRET" not in caplog.text

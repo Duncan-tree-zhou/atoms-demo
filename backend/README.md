@@ -2210,7 +2210,7 @@ durable Harness state stay bounded.
 
 The guard is a static trusted asset at
 `atoms_backend/worker/assets/context_guard/plugin.mjs` (pin
-`acd2c7f2a0f276fae3ffcbc60e73f947ed6a3d4fa48acebdc75495d5bae57a50`, SDK
+`75d83270ea0fc9b559ac0bb02101ac79f8618404192aa0e39d67cf911f355c52`, SDK
 `deepseek-harness-sdk==0.3.0rc2`, root-owned `0444` in the image), with the same
 precheck/patch/hash/read-only lifecycle as the other assets
 (`worker/context_guard_plugin.py`, patch `id: atoms-context-guard`). The
@@ -2225,8 +2225,18 @@ exclusions then depend on the plugin being available). The plugin:
   `read`/`read_image`/`write`/`edit`/`apply_patch` access to internal/cache
   paths (`.dsh-home`, `node_modules`, `.git`, build/dist/cache, package
   caches/stores, root `logs/`) and explicit `glob`/`grep` paths/patterns/
-  include filters targeting them; reads of the session's own
-  `.dsh-home/tmp/dsh-spill-*` recovery files remain allowed and are capped;
+  include filters targeting them. Paths are lexically normalized and resolved
+  through symlink components (`realpath` + nearest-existing-ancestor for new
+  files/dangling links): canonical targets containing excluded components or
+  escaping the workspace are refused for read/read_image/write/edit/apply_patch
+  and explicit glob/grep paths; reads of the session's own
+  `.dsh-home/tmp/dsh-spill-*` recovery files remain allowed only when the
+  raw path has no `..` traversal and the canonical target stays inside the
+  exact `.dsh-home/tmp/dsh-spill-*` tree (and are capped). `apply_patch` target
+  extraction mirrors the SDK parser: every `Add`/`Update`/`Delete File` and
+  `Move to` header is normalized across LF/CRLF/mixed line endings and
+  leading/trailing whitespace, all files in a multi-file patch are checked,
+  and any excluded/outside target refuses the whole patch before execution;
 - registers a prepended `tools/post-execute` handler that reads canonical
   `result.value` and transforms model-visible content with concise summaries:
   `glob` keeps at most 100 paths / 12,000 bytes, `grep` at most 80 matches /
@@ -2237,8 +2247,13 @@ exclusions then depend on the plugin being available). The plugin:
   `glob`/`grep` before downstream spill policies also prevents oversized
   listing spill files from being created;
 - rejects giant inline `write` (>65,536 bytes), `apply_patch` (>65,536 bytes),
-  and `edit` (>32,768 bytes) payloads with incremental-write guidance so a
-  huge whole-file dump cannot balloon the transcript/model request;
+  and `edit` (total `old_string` + `new_string` >32,768 UTF-8 bytes) payloads
+  with incremental-write guidance. Refusal prevents tool dispatch and result
+  echo, **but the model-generated `tool_use` arguments already exist in the
+  in-flight request and durable transcript**; repeated giant refused calls can
+  still grow same-turn model requests until the next pre-turn soft reset, which
+  is why the durable transcript bound below protects subsequent turns (corrected
+  wording for issue #94 review P2-1);
 - catches all guard/handler errors: path checks fail open to the filesystem
   sandbox, result transforms fall back to the original output, and the plugin
   can never crash a turn. It adds no dependency, network, or secret access.
@@ -2281,11 +2296,25 @@ touches:
   `ATOMS_BACKEND_HARNESS_TMP_MAX_BYTES` (default `8 MiB`), and no durable
   session state or workspace files are touched. Planning turns keep using
   their disposable temp home/copy and never mutate the real workspace.
+  On the Linux root branch the capability-restricted worker has `CAP_CHOWN`
+  but no `CAP_DAC_OVERRIDE`/`CAP_FOWNER`: pre-turn/post-exit/sweep maintenance
+  therefore temporarily reclaims the workspace root ownership first (granting
+  owner rwx only if a damaged mode hides traversal), then reclaims the
+  `.dsh-home` subtree top-down, and restores the original modes and
+  ownership last (`.dsh-home` tree before the workspace root). The non-root
+  dev fallback temporarily grants/restores owner rwx for an owner mode-000
+  workspace. Active-turn workspaces are excluded from sweeps. The child's
+  soft-reset warning is also parsed/forwarded as a safe structured event by
+  `TurnSupervisor._drain_stderr` so root-branch worker logs surface it while
+  arbitrary child stderr is still dropped.
 - **Durable transcript/subagent bound**: before an execution turn
-  (supervisor pre-turn maintenance over `.dsh-home` under a scoped ownership
-  handoff on the root branch, plus the child's own pre-attempt check for direct
-  worker runs), `sessions/` (parent and subagent session logs) and
-  `storages/session_projcache` are measured. When their total exceeds
+  (supervisor pre-turn maintenance over `.dsh-home` under the scoped ownership
+  handoff above, plus the child's own pre-attempt check for direct worker runs),
+  `sessions/` (parent and subagent session logs) and
+  `storages/session_projcache` are measured only when every intermediate
+  component (`sessions`, `storages`, `session_projcache`) is a real directory
+  via `lstat`; symlinked components are never traversed, counted, or deleted
+  through. When their total exceeds
   `ATOMS_BACKEND_HARNESS_DURABLE_STATE_MAX_BYTES` (default `1 MiB`), the old
   durable Harness state and `.atoms-session` marker are removed so the turn
   starts a fresh Harness session; the prompt's backend task context (requirement
@@ -2307,18 +2336,26 @@ touches:
 Deterministic coverage: `tests/test_context_guard.py` (asset precheck/patch/hash
 and Dockerfile `0444`, prompt guidance, settings/env bounds, spill cleanup with
 symlink/bounds/durable preservation, transcript+subagent soft reset and
-under-bound resume, ownership handoffs, child config, optional-patch fallback
-keeping the planning guard), `tests/test_context_guard_sdk.py` (real-SDK
-fake-SSE model-visible exclusions/caps/truncation summaries for glob/grep/read,
-scoped source semantics, refused internal paths, giant inline payload
-rejection, guard-unavailable fallback still bounded and spill-cleaned,
-oversized transcript/subagent soft reset preserving workspace and next-turn
-success, under-bound resume and configured threshold override), and
-`tests/test_worker_service.py` (completed/error/cancel spill cleanup, active-turn
-spill retention, pre-turn/sweep cleanup, supervisor oversized-state soft reset
-with safe log). Existing #57/#53/#62/#91/#93/harness-plugin/guard tests are
-updated with new prompt-guidance captures and stay green. No new dependency or
-migration is added; diff stays within `backend/**`.
+under-bound resume, ownership handoffs, no-traversal mode-000 cleanup/reset/
+sweeps and simulated privileged root-branch reclaim ordering, durable state
+skipping symlinked `sessions`/`storages`/`session_projcache` without outside
+deletion, child config, optional-patch fallback keeping the planning guard),
+`tests/test_context_guard_sdk.py` (real-SDK fake-SSE model-visible
+exclusions/caps/truncation summaries for glob/grep/read, scoped source
+semantics, refused internal paths, CRLF/leading-whitespace/multi-file/delete/
+move apply_patch bypass refusals, spill `..` traversal and symlink
+read/write/edit/apply_patch escape refusals, edit old_string+new_string UTF-8
+byte limits, giant inline payload rejection, guard-unavailable fallback still
+bounded and spill-cleaned, oversized transcript/subagent soft reset preserving
+workspace and next-turn success, under-bound resume, configured threshold
+override, and a real-SDK planning turn with both planning guard and context
+guard loaded), and `tests/test_worker_service.py` (completed/error/cancel spill
+cleanup, active-turn spill retention, pre-turn/sweep cleanup, supervisor
+oversized-state soft reset with safe log, and safe child stderr soft-reset
+event forwarding that drops arbitrary stderr). Existing
+#57/#53/#62/#91/#93/harness-plugin/guard tests are updated with new
+prompt-guidance captures and stay green. No new dependency or migration is
+added; diff stays within `backend/**`.
 
 ## Quality checks
 

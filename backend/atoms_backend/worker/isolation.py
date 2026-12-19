@@ -783,56 +783,191 @@ def handoff_workspace_to_session(
         raise WorkspaceError("Could not hand off the session workspace.") from exc
 
 
-def reclaim_dsh_home_for_supervisor(workspace: Path) -> tuple[int, int] | None:
-    """Temporarily take ownership of ``.dsh-home`` for trusted maintenance.
+@dataclass(frozen=True, slots=True)
+class DshHomeOwnership:
+    """Ownership/mode state needed to restore a maintained ``.dsh-home``."""
 
-    Cleanup and durable-state inspection must not follow symlinks or touch
-    workspace source files. On the root branch a session-owned ``.dsh-home`` is
-    reclaimed top-down and returned to its previous owner with
-    :func:`handoff_dsh_home_to_session`; the dev fallback and a
-    supervisor-owned home need no ownership change (``None`` is returned).
+    workspace_uid: int
+    workspace_gid: int
+    workspace_mode: int
+    reclaimed_workspace: bool = False
+    workspace_mode_changed: bool = False
+    dsh_home_uid: int | None = None
+    dsh_home_gid: int | None = None
+    dsh_home_mode: int = 0
+    reclaimed_dsh_home: bool = False
+    dsh_home_mode_changed: bool = False
+
+
+def reclaim_dsh_home_for_supervisor(  # noqa: C901, PLR0912, PLR0915
+    workspace: Path,
+) -> DshHomeOwnership | None:
+    """Make ``workspace/.dsh-home`` traversable for trusted maintenance.
+
+    A capability-restricted root worker has ``CAP_CHOWN`` but no
+    ``CAP_DAC_OVERRIDE``/``CAP_FOWNER``, so it cannot enter a session-owned
+    ``0700`` workspace directory. The supervisor first temporarily takes
+    ownership of the workspace root (and grants owner rwx if a damaged mode
+    hides it), then reclaims the ``.dsh-home`` subtree top-down. The returned
+    state is restored by :func:`handoff_dsh_home_to_session`. On the non-root
+    dev fallback the current user must own the workspace; an initially
+    non-traversable owner mode is temporarily granted owner rwx and restored.
+    Symlinked ``.dsh-home`` paths are never followed; cleanup treats them as
+    empty/skipped while the workspace root ownership/mode is still restored.
     """
     dsh_home = workspace / DSH_HOME_DIRNAME
     try:
-        info = os.lstat(dsh_home)
+        ws_info = os.lstat(workspace)
     except OSError:
         return None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat.S_ISLNK(ws_info.st_mode) or not stat.S_ISDIR(ws_info.st_mode):
         return None
-    if not is_privileged_supervisor():
-        return None
-    supervisor_uid = os.geteuid()
-    supervisor_gid = os.getegid()
-    owner_uid = info.st_uid
-    if owner_uid == supervisor_uid:
-        return None
-    if not (UID_RANGE_START <= owner_uid <= UID_RANGE_END):
-        raise WorkspaceError("The session Harness home is not session-managed.")
+    privileged = is_privileged_supervisor()
+    current_uid = os.geteuid()
+    current_gid = os.getegid()
+    ws_uid = ws_info.st_uid
+    ws_gid = ws_info.st_gid
+    ws_mode = stat.S_IMODE(ws_info.st_mode)
+    reclaimed_workspace = False
+    workspace_mode_changed = False
+    dsh_uid: int | None = None
+    dsh_gid: int | None = None
+    dsh_mode = 0
+    reclaimed_dsh_home = False
+    dsh_mode_changed = False
     try:
-        _reclaim_tree(dsh_home, supervisor_uid, supervisor_gid)
-    except OSError as exc:
-        raise WorkspaceError(
-            "Could not reclaim the session Harness home.",
-        ) from exc
-    return owner_uid, info.st_gid
+        if privileged:
+            if ws_uid != current_uid:
+                if not (UID_RANGE_START <= ws_uid <= UID_RANGE_END):
+                    raise WorkspaceError(
+                        "The session workspace is not session-managed.",
+                    )
+                os.chown(workspace, current_uid, current_gid, follow_symlinks=False)
+                reclaimed_workspace = True
+            if (ws_mode & 0o700) != 0o700:
+                workspace.chmod(ws_mode | 0o700)
+                workspace_mode_changed = True
+        else:
+            if ws_uid != current_uid:
+                return None
+            if (ws_mode & 0o700) != 0o700:
+                try:
+                    workspace.chmod(ws_mode | 0o700)
+                except OSError:
+                    return None
+                workspace_mode_changed = True
+        try:
+            dsh_info = os.lstat(dsh_home)
+        except OSError:
+            dsh_info = None
+        if (
+            dsh_info is not None
+            and stat.S_ISDIR(dsh_info.st_mode)
+            and not stat.S_ISLNK(dsh_info.st_mode)
+        ):
+            dsh_uid = dsh_info.st_uid
+            dsh_gid = dsh_info.st_gid
+            dsh_mode = stat.S_IMODE(dsh_info.st_mode)
+            if privileged:
+                if dsh_uid != current_uid:
+                    if not (UID_RANGE_START <= dsh_uid <= UID_RANGE_END):
+                        raise WorkspaceError(
+                            "The session Harness home is not session-managed.",
+                        )
+                    # Take ownership of the root first (CAP_CHOWN) so a damaged
+                    # owner mode can be made traversable before recursion.
+                    os.chown(dsh_home, current_uid, current_gid, follow_symlinks=False)
+                    if (dsh_mode & 0o700) != 0o700:
+                        dsh_home.chmod(dsh_mode | 0o700)
+                        dsh_mode_changed = True
+                    _reclaim_tree(dsh_home, current_uid, current_gid)
+                    reclaimed_dsh_home = True
+                if (dsh_mode & 0o700) != 0o700 and not dsh_mode_changed:
+                    dsh_home.chmod(dsh_mode | 0o700)
+                    dsh_mode_changed = True
+            elif dsh_uid == current_uid and (dsh_mode & 0o700) != 0o700:
+                try:
+                    dsh_home.chmod(dsh_mode | 0o700)
+                    dsh_mode_changed = True
+                except OSError:
+                    pass
+        changed = (
+            reclaimed_workspace
+            or workspace_mode_changed
+            or reclaimed_dsh_home
+            or dsh_mode_changed
+        )
+        if not changed:
+            return None
+        return DshHomeOwnership(
+            workspace_uid=ws_uid,
+            workspace_gid=ws_gid,
+            workspace_mode=ws_mode,
+            reclaimed_workspace=reclaimed_workspace,
+            workspace_mode_changed=workspace_mode_changed,
+            dsh_home_uid=dsh_uid,
+            dsh_home_gid=dsh_gid,
+            dsh_home_mode=dsh_mode,
+            reclaimed_dsh_home=reclaimed_dsh_home,
+            dsh_home_mode_changed=dsh_mode_changed,
+        )
+    except BaseException:
+        try:
+            if reclaimed_dsh_home and dsh_uid is not None and dsh_gid is not None:
+                _chown_tree(dsh_home, dsh_uid, dsh_gid)
+            if dsh_mode_changed:
+                dsh_home.chmod(dsh_mode)
+            if workspace_mode_changed:
+                workspace.chmod(ws_mode)
+            if reclaimed_workspace:
+                os.chown(workspace, ws_uid, ws_gid, follow_symlinks=False)
+        except OSError:
+            pass
+        raise
 
 
 def handoff_dsh_home_to_session(
     workspace: Path,
-    owner: tuple[int, int] | None,
+    ownership: DshHomeOwnership | None,
 ) -> None:
-    """Restore a reclaimed ``.dsh-home`` tree to its session uid/gid."""
-    if owner is None:
+    """Restore ownership and modes captured while maintaining ``.dsh-home``."""
+    if ownership is None:
         return
     dsh_home = workspace / DSH_HOME_DIRNAME
     try:
-        info = os.lstat(dsh_home)
-    except OSError:
-        return
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        return
-    try:
-        _chown_tree(dsh_home, owner[0], owner[1])
+        if ownership.dsh_home_uid is not None:
+            try:
+                info = os.lstat(dsh_home)
+            except OSError:
+                info = None
+            if (
+                info is not None
+                and stat.S_ISDIR(info.st_mode)
+                and not stat.S_ISLNK(info.st_mode)
+            ):
+                # Modes must be restored while the supervisor still owns the
+                # tree (it has CAP_CHOWN but not CAP_FOWNER).
+                if ownership.dsh_home_mode_changed:
+                    dsh_home.chmod(ownership.dsh_home_mode)
+                if (
+                    ownership.reclaimed_dsh_home
+                    and ownership.dsh_home_uid is not None
+                    and ownership.dsh_home_gid is not None
+                ):
+                    _chown_tree(
+                        dsh_home,
+                        ownership.dsh_home_uid,
+                        ownership.dsh_home_gid,
+                    )
+        if ownership.workspace_mode_changed:
+            workspace.chmod(ownership.workspace_mode)
+        if ownership.reclaimed_workspace:
+            os.chown(
+                workspace,
+                ownership.workspace_uid,
+                ownership.workspace_gid,
+                follow_symlinks=False,
+            )
     except OSError as exc:
         raise WorkspaceError(
             "Could not hand off the session Harness home.",

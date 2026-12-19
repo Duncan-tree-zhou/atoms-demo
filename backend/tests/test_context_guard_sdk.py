@@ -8,9 +8,17 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from pytest import MonkeyPatch
+
+from atoms_backend.worker import context_guard_plugin
 from atoms_backend.worker.isolation import build_harness_env
 from tests.test_plan_sdk import _FakeToolSSEServer
-from tests.test_report_progress_sdk import FAKE_MODEL, FAKE_TOKEN, _tool_result_text
+from tests.test_report_progress_sdk import (
+    FAKE_MODEL,
+    FAKE_TOKEN,
+    _clear_proxy_env,
+    _tool_result_text,
+)
 
 BACKEND_ROOT = str(Path(__file__).resolve().parents[1])
 SESSION_ID = "11111111-1111-4111-8111-111111111111"
@@ -393,7 +401,7 @@ def test_real_sdk_context_guard_blocks_giant_inline_payloads(
     for refused, expected in (
         (results[1], "write payload is 70000 bytes (limit 65536)"),
         (results[2], "apply_patch payload"),
-        (results[3], "inside an excluded internal or cache path"),
+        (results[3], "excluded internal/cache path"),
     ):
         assert refused.get("is_error") is True
         text = _tool_result_text(refused)
@@ -569,3 +577,527 @@ def test_real_sdk_soft_reset_oversized_transcript_preserves_workspace_and_resume
     assert "event=harness_state_soft_reset" in stderr5
     assert "threshold_bytes=1" in stderr5
     assert _workspace_files_snapshot(workspace) == snapshot_before
+
+
+def test_real_sdk_context_guard_blocks_apply_patch_crlf_whitespace_and_multifile(
+    tmp_path: Path,
+) -> None:
+    """CRLF, leading whitespace, delete, move, and multi-file patch bypasses fail."""
+    workspace, dsh_home = _seed_workspace(tmp_path)
+    seed_file = dsh_home / "seed-delete.txt"
+    seed_file.write_text("seed delete content\n", encoding="utf-8")
+    hooks_dir = workspace / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    app_file = workspace / "app" / "src" / "App.jsx"
+    app_original = app_file.read_text(encoding="utf-8")
+    build_log = workspace / "logs" / "build.log"
+    log_original = build_log.read_text(encoding="utf-8")
+    crlf = "\r\n"
+    calls: list[tuple[str, dict[str, Any]]] = [
+        (
+            "apply_patch",
+            {
+                "input": (
+                    f"*** Begin Patch{crlf}*** Add File: .dsh-home/crlf-added.txt"
+                    f"{crlf}+owned{crlf}*** End Patch{crlf}"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    f"*** Begin Patch{crlf}*** Update File: .dsh-home/seed-delete.txt"
+                    f"{crlf}@@{crlf}-seed delete content{crlf}+changed"
+                    f"{crlf}*** End Patch{crlf}"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    f"*** Begin Patch{crlf}*** Delete File: .dsh-home/seed-delete.txt"
+                    f"{crlf}*** End Patch{crlf}"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    f"*** Begin Patch{crlf}*** Add File: .git/hooks/pre-commit"
+                    f"{crlf}+owned{crlf}*** End Patch{crlf}"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    f"*** Begin Patch{crlf}*** Add File: logs/evil.log"
+                    f"{crlf}+owned{crlf}*** End Patch{crlf}"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Update File: app/src/App.jsx\n"
+                    "*** Move to: .dsh-home/moved.txt\r\n@@\n"
+                    "-export default function App() { return <div>needle</div> }\n"
+                    "+export default function App() { return null }\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n  *** Add File: .dsh-home/indented.txt\n"
+                    "+x\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Add File: app/src/ok-multi.txt\n+ok\n"
+                    "*** Add File: .dsh-home/multi-bad.txt\n+bad\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Add File: app/src/good.txt\n+ok\n"
+                    "*** End Patch\n"
+                ),
+            },
+        ),
+    ]
+    with _FakeToolSSEServer(calls, "Patch guards captured") as server:
+        result, _lines, _stderr = _run_child_turn(
+            workspace,
+            dsh_home,
+            server.url,
+            "Build a tea shop",
+        )
+        requests = server.requests
+    assert result["final_text"] == "Patch guards captured"
+    results = _all_tool_results(requests[-1])
+    assert len(results) == len(calls)
+    for index, refused in enumerate(results[:-1]):
+        assert refused.get("is_error") is True, index
+        text = _tool_result_text(refused)
+        assert "Refused:" in text, (index, text)
+        assert "patch target" in text, (index, text)
+    assert results[-1].get("is_error") is False, _tool_result_text(results[-1])
+
+    assert not (dsh_home / "crlf-added.txt").exists()
+    assert seed_file.read_text(encoding="utf-8") == "seed delete content\n"
+    assert not (hooks_dir / "pre-commit").exists()
+    assert build_log.read_text(encoding="utf-8") == log_original
+    assert not (dsh_home / "moved.txt").exists()
+    assert not (workspace / "app" / "src" / "moved.txt").exists()
+    assert app_file.read_text(encoding="utf-8") == app_original
+    assert not (dsh_home / "indented.txt").exists()
+    assert not (workspace / "app" / "src" / "ok-multi.txt").exists()
+    assert not (dsh_home / "multi-bad.txt").exists()
+    assert (workspace / "app" / "src" / "good.txt").read_text(
+        encoding="utf-8",
+    ) == "ok\n"
+
+
+def test_real_sdk_context_guard_blocks_traversal_and_symlink_escapes(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Spill `..` traversal and symlink read/write/edit/apply_patch escapes fail."""
+    workspace, dsh_home = _seed_workspace(tmp_path)
+    spill_file = (
+        dsh_home / "tmp" / "dsh-spill-known" / "session-aaaaaaaaaaaa" / "out.txt"
+    )
+    spill_file.parent.mkdir(parents=True)
+    spill_file.write_text("SPILL_RECOVERABLE_MARKER\n", encoding="utf-8")
+    cache_file = dsh_home / "storages" / "session_projcache" / "sessions" / "cache.json"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text(
+        f"SECRET_PROJECTION_CACHE {SECRET_TRANSCRIPT_MARKER}\n",
+        encoding="utf-8",
+    )
+    transcript = (
+        dsh_home / "sessions" / "project" / "session-1" / "session.v4.jsonl.zstd"
+    )
+    transcript_original = transcript.read_text(encoding="utf-8")
+    outside_file = tmp_path / "outside-secret.txt"
+    outside_file.write_text("OUTSIDE_SECRET_MARKER\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "nested.txt").write_text(
+        "OUTSIDE_SECRET_MARKER\n",
+        encoding="utf-8",
+    )
+    link_session = workspace / "app" / "src" / "link_session.zst"
+    link_session.symlink_to(
+        "../../.dsh-home/sessions/project/session-1/session.v4.jsonl.zstd"
+    )
+    link_outside = workspace / "app" / "src" / "link_outside.txt"
+    link_outside.symlink_to(outside_file)
+    link_dir = workspace / "app" / "src" / "link_dir"
+    link_dir.symlink_to(outside_dir)
+    dangling_target = tmp_path / "dangling-created.txt"
+    link_dangling = workspace / "app" / "src" / "dangling-outside.txt"
+    link_dangling.symlink_to(dangling_target)
+    app_original = (workspace / "app" / "src" / "App.jsx").read_text(
+        encoding="utf-8",
+    )
+    calls: list[tuple[str, dict[str, Any]]] = [
+        (
+            "read",
+            {"file_path": ".dsh-home/tmp/dsh-spill-known/session-aaaaaaaaaaaa/out.txt"},
+        ),
+        (
+            "read",
+            {
+                "file_path": (
+                    ".dsh-home/tmp/dsh-spill-known/../../sessions/project/"
+                    "session-1/session.v4.jsonl.zstd"
+                ),
+            },
+        ),
+        (
+            "read",
+            {
+                "file_path": (
+                    ".dsh-home/tmp/dsh-spill-known/../../storages/"
+                    "session_projcache/sessions/cache.json"
+                ),
+            },
+        ),
+        (
+            "read",
+            {
+                "file_path": str(
+                    workspace
+                    / ".dsh-home"
+                    / "tmp"
+                    / "dsh-spill-known"
+                    / ".."
+                    / ".."
+                    / "sessions"
+                    / "project"
+                    / "session-1"
+                    / "session.v4.jsonl.zstd",
+                ),
+            },
+        ),
+        ("read", {"file_path": "app/src/link_session.zst"}),
+        ("read", {"file_path": "app/src/link_outside.txt"}),
+        ("read", {"file_path": "app/src/link_dir/nested.txt"}),
+        ("glob", {"pattern": "*", "path": "app/src/link_dir"}),
+        (
+            "edit",
+            {
+                "file_path": "app/src/link_session.zst",
+                "old_string": SECRET_TRANSCRIPT_MARKER,
+                "new_string": "PWNED_BY_EDIT",
+            },
+        ),
+        (
+            "write",
+            {
+                "file_path": "app/src/link_session.zst",
+                "content": "PWNED_BY_WRITE\n",
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Update File: app/src/link_session.zst\n"
+                    "@@\n-SYMLINK_PATCH_OLD\n+SYMLINK_PATCH_NEW\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "write",
+            {"file_path": "app/src/dangling-outside.txt", "content": "DANGLING\n"},
+        ),
+        (
+            "write",
+            {"file_path": "app/src/link_dir/newfile.txt", "content": "OUTSIDE\n"},
+        ),
+        (
+            "edit",
+            {
+                "file_path": "app/src/link_dir/nested.txt",
+                "old_string": "OUTSIDE_SECRET_MARKER",
+                "new_string": "OUTSIDE_EDIT",
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Add File: app/src/link_dir/patch-new.txt\n"
+                    "+OUTSIDE_PATCH\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Update File: app/src/App.jsx\n"
+                    "*** Move to: app/src/link_dir/moved.txt\n@@\n"
+                    "-export default function App() { return <div>needle</div> }\n"
+                    "+export default function App() { return <div>needle2</div> }\n"
+                    "*** End Patch\n"
+                ),
+            },
+        ),
+        ("grep", {"pattern": "OUTSIDE", "path": "app/src/link_dir"}),
+    ]
+    from deepseek_harness import DeepSeekHarness
+
+    _clear_proxy_env(monkeypatch)
+    patch, reason = context_guard_plugin.create_context_guard_patch(
+        workspace_path=workspace,
+    )
+    assert reason is None and patch is not None
+    for path in (dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env = {
+        "DSH_HOME": str(dsh_home),
+        "HOME": str(dsh_home),
+        "TMPDIR": str(dsh_home / "tmp"),
+        "XDG_CACHE_HOME": str(dsh_home / ".cache"),
+        "DSH_TELEMETRY_DISABLED": "1",
+        "DSH_PERMISSION_MODE": "danger-full-access",
+        "DEEPSEEK_BASE_URL": "",
+        "DEEPSEEK_API_KEY": FAKE_TOKEN,
+        "ATOMS_TURN_MODE": "execution",
+    }
+    try:
+        with _FakeToolSSEServer(calls, "Traversal captured") as server:
+            env["DEEPSEEK_BASE_URL"] = server.url
+            with DeepSeekHarness(
+                provider="deepseek-official",
+                model=FAKE_MODEL,
+                cwd=str(workspace),
+                dsh_home=str(dsh_home),
+                patches=(str(patch),),
+                env=env,
+                api_key=FAKE_TOKEN,
+                base_url=server.url,
+                request_timeout_seconds=60,
+            ) as harness:
+                result = harness.run("Build a tea shop", session_id="traversal-session")
+            requests = server.requests
+    finally:
+        context_guard_plugin.cleanup_context_guard_patch(patch)
+    assert result.finish_reason == "completed"
+    assert result.final_response == "Traversal captured"
+    final_body = requests[-1]
+    results = _all_tool_results(final_body)
+    assert len(results) == len(calls)
+    assert results[0].get("is_error") is False
+    assert "SPILL_RECOVERABLE_MARKER" in _tool_result_text(results[0])
+    for index, refused in enumerate(results[1:], start=1):
+        assert refused.get("is_error") is True, index
+        text = _tool_result_text(refused)
+        assert "Refused:" in text, (index, text)
+        assert "PWNED" not in text
+    result_texts = "\n".join(_tool_result_text(block) for block in results)
+    assert SECRET_TRANSCRIPT_MARKER not in result_texts
+    assert "SPILL_RECOVERABLE_MARKER" in result_texts
+    assert "OUTSIDE_SECRET_MARKER" not in result_texts
+    assert transcript.read_text(encoding="utf-8") == transcript_original
+    assert "PWNED" not in transcript.read_text(encoding="utf-8")
+    assert outside_file.read_text(encoding="utf-8") == "OUTSIDE_SECRET_MARKER\n"
+    assert (outside_dir / "nested.txt").read_text(
+        encoding="utf-8",
+    ) == "OUTSIDE_SECRET_MARKER\n"
+    assert sorted(path.name for path in outside_dir.iterdir()) == ["nested.txt"]
+    assert not dangling_target.exists()
+    assert link_dangling.is_symlink()
+    assert (workspace / "app" / "src" / "App.jsx").read_text(
+        encoding="utf-8",
+    ) == app_original
+    assert link_session.is_symlink()
+    assert link_outside.is_symlink()
+
+
+def test_real_sdk_context_guard_counts_all_edit_payload_fields(tmp_path: Path) -> None:
+    """Edit limits count old_string + new_string total UTF-8 bytes."""
+    workspace, dsh_home = _seed_workspace(tmp_path)
+    target = workspace / "app" / "src" / "edit-target.txt"
+    giant_old = "OLD_START " + ("Z" * 45_000) + " OLD_END"
+    target.write_text(giant_old + "\n", encoding="utf-8")
+    small_edit = workspace / "app" / "src" / "edit-small.txt"
+    small_edit.write_text("hello old world\n", encoding="utf-8")
+    calls: list[tuple[str, dict[str, Any]]] = [
+        (
+            "edit",
+            {
+                "file_path": "app/src/edit-target.txt",
+                "old_string": giant_old,
+                "new_string": "SMALL",
+            },
+        ),
+        (
+            "edit",
+            {
+                "file_path": "app/src/edit-target.txt",
+                "old_string": "OLD_START",
+                "new_string": "N" * 40_000,
+            },
+        ),
+        (
+            "edit",
+            {
+                "file_path": "app/src/edit-target.txt",
+                "old_string": "O" * 20_000,
+                "new_string": "N" * 20_000,
+            },
+        ),
+        (
+            "edit",
+            {
+                "file_path": "app/src/edit-target.txt",
+                "old_string": "é" * 17_000,
+                "new_string": "x",
+            },
+        ),
+        (
+            "edit",
+            {
+                "file_path": "app/src/edit-small.txt",
+                "old_string": "hello old world",
+                "new_string": "hello new world",
+            },
+        ),
+    ]
+    with _FakeToolSSEServer(calls, "Edit limits captured") as server:
+        result, _lines, _stderr = _run_child_turn(
+            workspace,
+            dsh_home,
+            server.url,
+            "Build a tea shop",
+        )
+        requests = server.requests
+    assert result["final_text"] == "Edit limits captured"
+    results = _all_tool_results(requests[-1])
+    assert len(results) == len(calls)
+    for index, refused in enumerate(results[:-1]):
+        assert refused.get("is_error") is True, index
+        text = _tool_result_text(refused)
+        assert "edit payload" in text and "limit 32768" in text, (index, text)
+    assert results[-1].get("is_error") is False, _tool_result_text(results[-1])
+    assert target.read_text(encoding="utf-8") == giant_old + "\n"
+    assert small_edit.read_text(encoding="utf-8") == "hello new world\n"
+
+
+def test_real_sdk_planning_turn_with_context_guard_keeps_guard_semantics(
+    tmp_path: Path,
+) -> None:
+    """Planning guard allowlist/control tools stay intact with context guard loaded."""
+    workspace, dsh_home = _seed_workspace(tmp_path)
+    plan_args = {
+        "title": "Tea shop plan",
+        "summary": "Build a simple tea shop page.",
+        "steps": [{"id": "build", "title": "Build page", "detail": None}],
+    }
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("write", {"file_path": "app/src/blocked.txt", "content": "blocked"}),
+        ("glob", {"pattern": "*"}),
+        ("read", {"file_path": "requirements.md"}),
+        (
+            "read",
+            {"file_path": ".dsh-home/sessions/project/session-1/session.v4.jsonl.zstd"},
+        ),
+        ("grep", {"pattern": "tea shop"}),
+        (
+            "report_progress",
+            {
+                "stage": "planning",
+                "title": "Planning the tea shop",
+                "plan": [{"id": "a", "label": "Inspect", "status": "in_progress"}],
+            },
+        ),
+        ("propose_plan", plan_args),
+    ]
+    with _FakeToolSSEServer(calls, "Planning guard captured") as server:
+        result, lines, _stderr = _run_child_turn(
+            workspace,
+            dsh_home,
+            server.url,
+            "Build a tea shop",
+            turn_kind="planning",
+        )
+        requests = server.requests
+    assert result == {
+        "type": "result",
+        "outcome": "completed",
+        "final_text": "Planning guard captured",
+    }
+    parsed_lines = [json.loads(line) for line in lines if line.strip()]
+    plans = [line for line in parsed_lines if line.get("type") == "plan"]
+    assert plans == [
+        {
+            "type": "plan",
+            "title": "Tea shop plan",
+            "summary": "Build a simple tea shop page.",
+            "steps": [{"id": "build", "title": "Build page", "detail": None}],
+        },
+    ]
+    public_calls = [
+        line["name"] for line in parsed_lines if line.get("type") == "tool_call"
+    ]
+    public_results = [
+        line["name"] for line in parsed_lines if line.get("type") == "tool_result"
+    ]
+    assert "write" not in public_calls
+    assert "write" not in public_results
+    assert "propose_plan" not in public_calls
+    assert "report_progress" not in public_calls
+    assert "glob" in public_calls and "grep" in public_calls
+    assert "glob" in public_results and "grep" in public_results
+    results = _all_tool_results(requests[-1])
+    assert len(results) == len(calls)
+    blocked_write = results[0]
+    assert blocked_write.get("is_error") is True
+    assert "not allowed in planning mode" in _tool_result_text(blocked_write)
+    assert not (workspace / "app" / "src" / "blocked.txt").exists()
+    glob_text = _tool_result_text(results[1])
+    assert results[1].get("is_error") is False
+    assert "internal/cache paths excluded" in glob_text
+    assert "app/src/" in glob_text
+    assert ".dsh-home" not in glob_text
+    assert "node_modules" not in glob_text
+    assert len(glob_text.encode("utf-8")) <= 13_000
+    read_text = _tool_result_text(results[2])
+    assert results[2].get("is_error") is False
+    assert "Build a tea shop" in read_text
+    internal_read = results[3]
+    assert internal_read.get("is_error") is True
+    assert "excluded internal or cache path" in _tool_result_text(internal_read)
+    assert SECRET_TRANSCRIPT_MARKER not in _tool_result_text(internal_read)
+    grep_text = _tool_result_text(results[4])
+    assert results[4].get("is_error") is False
+    assert "requirements.md" in grep_text
+    assert _tool_result_text(results[5]) == '{"ok":true}'
+    assert results[5].get("is_error") is False
+    assert _tool_result_text(results[6]) == '{"ok":true}'
+    assert results[6].get("is_error") is False
+    first_body = json.dumps(requests[0])
+    assert (
+        "Scope `glob`, `grep`, and `read` to `app/` or specific source paths"
+        in first_body
+    )
+    assert "MUST call `propose_plan`" in first_body
+    assert not list((dsh_home / "tmp").glob("dsh-spill-*"))

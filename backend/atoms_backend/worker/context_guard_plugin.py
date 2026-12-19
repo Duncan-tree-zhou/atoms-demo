@@ -22,7 +22,7 @@ PLUGIN_ASSET_PATH = (
     Path(__file__).resolve().parent / "assets" / "context_guard" / "plugin.mjs"
 )
 PINNED_PLUGIN_SHA256 = (
-    "acd2c7f2a0f276fae3ffcbc60e73f947ed6a3d4fa48acebdc75495d5bae57a50"
+    "75d83270ea0fc9b559ac0bb02101ac79f8618404192aa0e39d67cf911f355c52"
 )
 SUPPORTED_SDK_VERSIONS = frozenset({"0.3.0rc2"})
 _MAX_PLUGIN_BYTES = 1_048_576
