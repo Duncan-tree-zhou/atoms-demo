@@ -1,5 +1,8 @@
 # atoms-demo public edge (Caddy 2).
+# Canonical host is aether.treezh.com; legacy atoms.treezh.com permanently
+# redirects to it (308, path + query preserved) before any other routing.
 # Routes:
+#   legacy host -> 308 https://aether.treezh.com{uri} (all paths, host match)
 #   /internal/* -> 404 (internal backend-worker API/model gateway is never public)
 #   /api/*      -> backend:8000 (REST + WebSocket upgrade, long turn timeouts)
 #   /p/*        -> /srv/published/<session-id>/ (plain static files, no listing,
@@ -8,7 +11,6 @@
 #
 # HTTPS is terminated on 443 with automatic ACME certificates; HTTP 80 redirects
 # to HTTPS. Only 80/443 are published by compose.
-
 {
 	admin localhost:2019
 	# Defense in depth (#32): never dump request headers (Authorization, Cookie,
@@ -28,6 +30,12 @@
 
 {$ATOMS_DOMAIN} {
 	encode zstd gzip
+
+	# Legacy brand host (#88): permanently redirect every request on
+	# atoms.treezh.com to the canonical aether host, preserving path + query.
+	# 308 keeps the HTTP method (important for POST /api/* calls).
+	@legacy_host host atoms.treezh.com
+	redir @legacy_host https://aether.treezh.com{uri} 308
 
 	# Internal backend <-> worker API and model gateway must never be public.
 	@internal path /internal /internal/*
