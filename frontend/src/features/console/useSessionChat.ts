@@ -38,12 +38,14 @@ export interface SessionChatCallbacks {
     progress: DeleteProgress | null,
   ) => void;
   onSessionDeleted?: (sessionId: string) => void;
+  onStateChange?: (sessionId: string, state: ChatState) => void;
 }
 
 export interface UseSessionChatParams extends SessionChatCallbacks {
   sessionId: string;
   api?: ConsoleApi;
   deletionResetToken?: number;
+  initialState?: ChatState | null;
 }
 
 export interface UseSessionChatResult {
@@ -54,13 +56,14 @@ export interface UseSessionChatResult {
   isTurnActive: boolean;
   showPublish: boolean;
   publishDisabled: boolean;
+  approvePlan: (planId: string) => Promise<void>;
   sendMessage: (text: string) => boolean;
   cancelTurn: () => void;
   publish: () => Promise<void>;
   retry: () => void;
   clearActionError: () => void;
-  toggleActivityPanel: () => void;
-  toggleActivityItem: (itemId: string) => void;
+  toggleActivityPanel: (turnId?: string) => void;
+  toggleActivityItem: (itemId: string, turnId?: string) => void;
 }
 
 export function useSessionChat({
@@ -70,20 +73,26 @@ export function useSessionChat({
   onPublished,
   onDeleteProgress,
   onSessionDeleted,
+  onStateChange,
   deletionResetToken = 0,
+  initialState = null,
   api = consoleApi,
 }: UseSessionChatParams): UseSessionChatResult {
   const [state, dispatch] = useReducer(
     chatReducer,
-    undefined,
-    createInitialChatState,
+    initialState,
+    (cached) => cached ?? createInitialChatState(),
   );
   const [retryToken, setRetryToken] = useState(0);
   const socketRef = useRef<WebSocket | null>(null);
   const mountedRef = useRef(true);
   const publishAbortRef = useRef<AbortController | null>(null);
+  const approveAbortRef = useRef<AbortController | null>(null);
   const deleteSnapshotRef = useRef<DeleteProgress | null>(null);
   const lastDeletionResetTokenRef = useRef(deletionResetToken);
+  const stateRef = useRef(state);
+  const refreshRef = useRef<(() => Promise<void>) | null>(null);
+  const onStateChangeRef = useRef(onStateChange);
   // Bumped for every WS frame that can change Session state. Async REST
   // snapshots (reconnect refetch, publish 202) only apply when no newer WS
   // state arrived after the request started.
@@ -94,7 +103,21 @@ export function useSessionChat({
     onPublished,
     onDeleteProgress,
     onSessionDeleted,
+    onStateChange,
   });
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
+    onStateChangeRef.current = onStateChange;
+  }, [onStateChange]);
+
+  useEffect(() => {
+    if (state.sessionDeleted) return;
+    onStateChangeRef.current?.(sessionId, state);
+  }, [sessionId, state]);
 
   useEffect(() => {
     callbacksRef.current = {
@@ -103,6 +126,7 @@ export function useSessionChat({
       onPublished,
       onDeleteProgress,
       onSessionDeleted,
+      onStateChange,
     };
   }, [
     onSessionSnapshot,
@@ -110,6 +134,7 @@ export function useSessionChat({
     onPublished,
     onDeleteProgress,
     onSessionDeleted,
+    onStateChange,
   ]);
 
   // Clearing/retrying staged cleanup starts a new attempt: drop the previous
@@ -127,6 +152,34 @@ export function useSessionChat({
     return () => {
       mountedRef.current = false;
       publishAbortRef.current?.abort();
+      approveAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Refresh selected-session state/history on window focus or tab visibility
+  // return without needing a second background WebSocket.
+  useEffect(() => {
+    const refreshIfActiveSelection = () => {
+      const current = stateRef.current;
+      if (
+        current.loading ||
+        current.session === null ||
+        current.fatalError !== null ||
+        current.sessionDeleted
+      ) {
+        return;
+      }
+      void refreshRef.current?.();
+    };
+    const handleFocus = () => refreshIfActiveSelection();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') refreshIfActiveSelection();
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 
@@ -175,18 +228,26 @@ export function useSessionChat({
     }
 
     async function refreshData() {
+      if (disposed || sessionGone) return;
       const controller = new AbortController();
       activeController = controller;
       const startedEpoch = wsEpochRef.current;
+      const startedFrameEpoch = stateRef.current.frameEpoch;
       try {
-        const [session, messages] = await Promise.all([
+        const [session, messages, turns] = await Promise.all([
           api.getSession(sessionId, controller.signal),
           api.getMessages(sessionId, controller.signal),
+          api.getTurns(sessionId, controller.signal),
         ]);
         if (disposed) return;
         dispatch({ type: 'messages_refreshed', messages });
+        dispatch({
+          type: 'turns_refreshed',
+          turns,
+          startedEpoch: startedFrameEpoch,
+        });
         // A turn/publish may have advanced over WS while this request was in
-        // flight: keep the newer WS state and only merge recovered messages.
+        // flight: keep the newer WS state and only merge recovered history.
         if (wsEpochRef.current === startedEpoch) {
           dispatch({ type: 'session_refreshed', session });
           callbacksRef.current.onSessionSnapshot?.(session);
@@ -209,6 +270,7 @@ export function useSessionChat({
         });
       }
     }
+    refreshRef.current = refreshData;
 
     async function attemptReconnect() {
       if (disposed || sessionGone) return;
@@ -283,6 +345,8 @@ export function useSessionChat({
             frame.type === 'published' ||
             frame.type === 'delete_progress' ||
             frame.type === 'progress' ||
+            frame.type === 'plan' ||
+            frame.type === 'activity_snapshot' ||
             frame.type === 'session_deleted') &&
           frame.session_id !== sessionId
         ) {
@@ -390,12 +454,13 @@ export function useSessionChat({
       const controller = new AbortController();
       activeController = controller;
       try {
-        const [session, messages] = await Promise.all([
+        const [session, messages, turns] = await Promise.all([
           api.getSession(sessionId, controller.signal),
           api.getMessages(sessionId, controller.signal),
+          api.getTurns(sessionId, controller.signal),
         ]);
         if (disposed) return;
-        dispatch({ type: 'load_succeeded', session, messages });
+        dispatch({ type: 'load_succeeded', session, messages, turns });
         callbacksRef.current.onSessionSnapshot?.(session);
         connectSocket();
       } catch (error) {
@@ -424,6 +489,9 @@ export function useSessionChat({
       activeController?.abort();
       closeSocket();
       clearDeletionSnapshot(true);
+      if (refreshRef.current === refreshData) {
+        refreshRef.current = null;
+      }
     };
   }, [api, retryToken, sessionId]);
 
@@ -438,6 +506,7 @@ export function useSessionChat({
         state.loading ||
         state.fatalError !== null ||
         state.pendingSend ||
+        state.planApprovePending !== null ||
         state.activeTurnId !== null ||
         isTurnStatus(status) ||
         status === 'publishing' ||
@@ -476,10 +545,66 @@ export function useSessionChat({
     dispatch({ type: 'cancel_requested' });
   }, []);
 
+  const approvePlan = useCallback(
+    async (planId: string): Promise<void> => {
+      const current = stateRef.current;
+      const session = current.session;
+      if (!session || current.fatalError !== null || current.sessionDeleted) {
+        return;
+      }
+      if (current.planApprovePending !== null) return;
+      if (session.status !== 'awaiting_plan') return;
+      const targetPlan = Object.values(current.turnMeta).find(
+        (meta) => meta.plan?.plan_id === planId,
+      )?.plan;
+      if (targetPlan?.status !== 'pending') return;
+
+      dispatch({ type: 'approve_started', planId });
+      const startedEpoch = wsEpochRef.current;
+      const controller = new AbortController();
+      approveAbortRef.current = controller;
+      try {
+        const updated = await api.approvePlan(
+          session.id,
+          planId,
+          controller.signal,
+        );
+        if (!mountedRef.current) return;
+        if (wsEpochRef.current === startedEpoch) {
+          dispatch({ type: 'approve_succeeded', session: updated });
+          callbacksRef.current.onSessionSnapshot?.(updated);
+        } else {
+          dispatch({ type: 'approve_settled' });
+        }
+        void refreshRef.current?.();
+      } catch (error) {
+        if (!mountedRef.current || isAbortError(error)) return;
+        const message = describeConsoleError(error);
+        dispatch({ type: 'approve_failed', message });
+        await refreshRef.current?.();
+        if (mountedRef.current) {
+          dispatch({ type: 'action_error', message });
+        }
+      } finally {
+        if (approveAbortRef.current === controller) {
+          approveAbortRef.current = null;
+        }
+      }
+    },
+    [api],
+  );
+
   const publish = useCallback(async () => {
     const session = state.session;
     if (!session || state.publishPending || state.fatalError !== null) return;
-    if (session.status !== 'idle' && session.status !== 'failed') return;
+    if (
+      session.status !== 'idle' &&
+      session.status !== 'failed' &&
+      session.status !== 'awaiting_plan'
+    ) {
+      return;
+    }
+    if (session.status === 'awaiting_plan') return;
 
     dispatch({ type: 'publish_started' });
     const startedEpoch = wsEpochRef.current;
@@ -516,11 +641,12 @@ export function useSessionChat({
     [],
   );
   const toggleActivityPanel = useCallback(
-    () => dispatch({ type: 'toggle_activity_panel' }),
+    (turnId?: string) => dispatch({ type: 'toggle_activity_panel', turnId }),
     [],
   );
   const toggleActivityItem = useCallback(
-    (itemId: string) => dispatch({ type: 'toggle_activity_item', itemId }),
+    (itemId: string, turnId?: string) =>
+      dispatch({ type: 'toggle_activity_item', itemId, turnId }),
     [],
   );
 
@@ -535,9 +661,14 @@ export function useSessionChat({
     isTurnActive ||
     status === 'publishing' ||
     isDeletionStatus(status) ||
-    state.pendingSend;
-  const showPublish = status === 'idle' || status === 'failed';
-  const publishDisabled = state.publishPending || state.fatalError !== null;
+    state.pendingSend ||
+    state.planApprovePending !== null;
+  const showPublish =
+    status === 'idle' || status === 'failed' || status === 'awaiting_plan';
+  const publishDisabled =
+    state.publishPending ||
+    state.fatalError !== null ||
+    status === 'awaiting_plan';
   const cancelDisabled =
     state.connection !== 'connected' || state.cancelRequested;
 
@@ -549,6 +680,7 @@ export function useSessionChat({
     isTurnActive,
     showPublish,
     publishDisabled,
+    approvePlan,
     sendMessage,
     cancelTurn,
     publish,

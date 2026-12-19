@@ -24,6 +24,12 @@ const statusConfig: Record<
     dotClass: 'bg-info',
     pulse: true,
   },
+  awaiting_plan: {
+    label: 'Plan ready',
+    badgeClass: 'bg-primary/10 text-foreground',
+    dotClass: 'bg-primary',
+    pulse: false,
+  },
   publishing: {
     label: 'Publishing',
     badgeClass: 'bg-primary/10 text-foreground',

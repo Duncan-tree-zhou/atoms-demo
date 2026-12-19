@@ -1,5 +1,11 @@
 import { cn } from 'cn';
-import { type FormEvent, type KeyboardEvent, useId, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  type RefObject,
+  useId,
+  useState,
+} from 'react';
 import { Button } from '@/UI/Base/button';
 import { Label } from '@/UI/Base/label';
 import { SendIcon, StopIcon } from './Icons';
@@ -10,6 +16,8 @@ type ComposerProps = {
   cancelDisabled: boolean;
   cancelRequested: boolean;
   hint: string;
+  placeholder?: string;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
   onSend: (text: string) => boolean;
   onCancel: () => void;
 };
@@ -20,6 +28,8 @@ export function Composer({
   cancelDisabled,
   cancelRequested,
   hint,
+  placeholder = 'Describe the site you want to build…',
+  textareaRef,
   onSend,
   onCancel,
 }: ComposerProps) {
@@ -68,7 +78,8 @@ export function Composer({
             id={id}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Describe the site you want to build…"
+            placeholder={placeholder}
+            ref={textareaRef}
             rows={2}
             value={draft}
           />

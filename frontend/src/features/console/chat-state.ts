@@ -9,12 +9,19 @@ import {
   type DeleteProgress,
   isTurnStatus,
   type Message,
+  messageTurnId,
+  type ActivityItem as PersistedActivityItem,
+  type Plan,
   type ProgressSnapshot,
   type ProgressStatus,
   type ServerFrame,
   type Session,
   type SessionStatus,
+  ThinkingMaxCodePoints,
   type TurnFinishReason,
+  type TurnKind,
+  type TurnRecord,
+  type TurnStatus,
 } from './types';
 
 export type ConnectionState =
@@ -29,9 +36,11 @@ export interface ThinkingActivityItem {
   text: string;
   status: ThinkingActivityStatus;
   manualExpanded: boolean | null;
+  frozen: boolean;
 }
 
-export type ToolActivityStatus = 'running' | 'completed' | 'error';
+export type ToolActivityStatus =
+  'running' | 'completed' | 'error' | 'truncated';
 
 export interface ToolActivityItem {
   kind: 'tool';
@@ -50,12 +59,16 @@ export type ActivityItem = ThinkingActivityItem | ToolActivityItem;
 
 export type ActivityPanelOverride = 'expanded' | 'collapsed' | null;
 
+export type TurnActivitySource = 'live' | 'history' | 'snapshot';
+
 export interface TurnActivity {
   turnId: string;
   items: ActivityItem[];
   panelOverride: ActivityPanelOverride;
   finished: boolean;
   finishReason: TurnFinishReason | null;
+  truncated: boolean;
+  source: TurnActivitySource;
 }
 
 export function isActivityPanelExpanded(activity: TurnActivity): boolean {
@@ -90,12 +103,41 @@ export interface ProgressCardModel {
   userMessageId: string | null;
 }
 
+export interface TurnMeta {
+  kind: TurnKind | null;
+  status: TurnStatus | null;
+  plan: Plan | null;
+  planEpoch: number;
+  progressEpoch: number;
+  activityEpoch: number;
+  snapshotEpoch: number;
+  metaEpoch: number;
+}
+
+function createTurnMeta(): TurnMeta {
+  return {
+    kind: null,
+    status: null,
+    plan: null,
+    planEpoch: 0,
+    progressEpoch: 0,
+    activityEpoch: 0,
+    snapshotEpoch: 0,
+    metaEpoch: 0,
+  };
+}
+
 export interface ChatState {
   session: Session | null;
   messages: Message[];
   activeTurnId: string | null;
   streamingByTurn: Record<string, string>;
   activity: TurnActivity | null;
+  activitiesByTurn: Record<string, TurnActivity>;
+  turnMeta: Record<string, TurnMeta>;
+  turnOrder: string[];
+  messageTurnByMessageId: Record<string, string>;
+  frameEpoch: number;
   progressByTurn: Record<string, TurnProgressState>;
   progressTurnOrder: string[];
   progressReplayPending: boolean;
@@ -110,16 +152,23 @@ export interface ChatState {
   actionError: string | null;
   publishError: string | null;
   publishPending: boolean;
+  planApprovePending: string | null;
   pendingSend: boolean;
   cancelRequested: boolean;
 }
 
 export type ChatAction =
   | { type: 'load_started' }
-  | { type: 'load_succeeded'; session: Session; messages: Message[] }
+  | {
+      type: 'load_succeeded';
+      session: Session;
+      messages: Message[];
+      turns?: TurnRecord[];
+    }
   | { type: 'load_failed'; message: string; fatal?: boolean }
   | { type: 'session_refreshed'; session: Session }
   | { type: 'messages_refreshed'; messages: Message[] }
+  | { type: 'turns_refreshed'; turns: TurnRecord[]; startedEpoch?: number }
   | { type: 'server_frame'; frame: ServerFrame }
   | { type: 'connection_changed'; connection: ConnectionState }
   | { type: 'message_sent' }
@@ -127,16 +176,40 @@ export type ChatAction =
   | { type: 'cancel_requested' }
   | { type: 'action_error'; message: string }
   | { type: 'clear_action_error' }
+  | { type: 'approve_started'; planId: string }
+  | { type: 'approve_succeeded'; session: Session }
+  | { type: 'approve_settled' }
+  | { type: 'approve_failed'; message: string }
   | { type: 'publish_started' }
   | { type: 'publish_succeeded'; session: Session }
   | { type: 'publish_settled' }
   | { type: 'publish_failed'; message: string }
   | { type: 'fatal_error'; message: string }
   | { type: 'clear_deletion' }
-  | { type: 'toggle_activity_panel' }
-  | { type: 'toggle_activity_item'; itemId: string };
+  | { type: 'toggle_activity_panel'; turnId?: string }
+  | { type: 'toggle_activity_item'; itemId: string; turnId?: string };
 
 const MAX_FINISHED_TURNS = 20;
+const TRUNCATION_MARKER = '…[truncated]';
+
+function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
+function truncateThinkingText(value: string): string {
+  const characters = Array.from(value);
+  if (characters.length <= ThinkingMaxCodePoints) return value;
+  const marker = Array.from(TRUNCATION_MARKER);
+  return (
+    characters
+      .slice(0, Math.max(0, ThinkingMaxCodePoints - marker.length))
+      .join('') + TRUNCATION_MARKER
+  );
+}
+
+function isThinkingFrozenText(text: string): boolean {
+  return codePointLength(text) >= ThinkingMaxCodePoints;
+}
 
 function parseTimestampMs(value: string | null | undefined): number | null {
   if (!value) return null;
@@ -177,15 +250,13 @@ function pinUnassignedProgressEntries(
   progressByTurn: Record<string, TurnProgressState>,
   progressTurnOrder: string[],
   messages: Message[],
-  excludeTurnId?: string,
 ): Record<string, TurnProgressState> {
   const unpinnedTurnIds = progressTurnOrder.filter((turnId) => {
-    if (turnId === excludeTurnId) return false;
     const entry = progressByTurn[turnId];
     return entry !== undefined && entry.userMessageId === null;
   });
   if (unpinnedTurnIds.length === 0) return progressByTurn;
-  const usedIds = assignedUserMessageIds(progressByTurn, excludeTurnId);
+  const usedIds = assignedUserMessageIds(progressByTurn);
   const unassignedUserMessageIds: string[] = [];
   for (const message of messages) {
     if (message.role !== 'user' || usedIds.has(message.id)) continue;
@@ -243,6 +314,15 @@ function pruneProgressState(
   return { progressByTurn, progressTurnOrder };
 }
 
+function effectiveMessageTurnId(
+  state: Pick<ChatState, 'messageTurnByMessageId'>,
+  message: Message,
+): string | null {
+  return (
+    messageTurnId(message) ?? state.messageTurnByMessageId[message.id] ?? null
+  );
+}
+
 export function progressCardsForState(state: ChatState): ProgressCardModel[] {
   const placeholderStatus =
     placeholderStatusForSession(state.session?.status) ??
@@ -279,9 +359,12 @@ export function progressCardsForState(state: ChatState): ProgressCardModel[] {
     !hasOpenEntry
   ) {
     const latestUser = latestUserMessage(state.messages);
+    const latestTurnId = latestUser
+      ? effectiveMessageTurnId(state, latestUser)
+      : null;
     cards.push({
       key: 'placeholder:active',
-      turnId: state.activeTurnId,
+      turnId: state.activeTurnId ?? latestTurnId,
       progress: null,
       placeholder: placeholderStatus,
       startedAt: latestUser ? parseTimestampMs(latestUser.created_at) : null,
@@ -291,6 +374,30 @@ export function progressCardsForState(state: ChatState): ProgressCardModel[] {
   return cards;
 }
 
+export function planForTurn(state: ChatState, turnId: string): Plan | null {
+  return state.turnMeta[turnId]?.plan ?? null;
+}
+
+export function activityForTurn(
+  state: ChatState,
+  turnId: string,
+): TurnActivity | null {
+  return state.activitiesByTurn[turnId] ?? null;
+}
+
+export function pendingPlan(state: ChatState): Plan | null {
+  for (let index = state.turnOrder.length - 1; index >= 0; index -= 1) {
+    const turnId = state.turnOrder[index];
+    if (!turnId) continue;
+    const plan = state.turnMeta[turnId]?.plan;
+    if (plan?.status === 'pending') return plan;
+  }
+  for (const meta of Object.values(state.turnMeta)) {
+    if (meta.plan?.status === 'pending') return meta.plan;
+  }
+  return null;
+}
+
 export function createInitialChatState(): ChatState {
   return {
     session: null,
@@ -298,6 +405,11 @@ export function createInitialChatState(): ChatState {
     activeTurnId: null,
     streamingByTurn: {},
     activity: null,
+    activitiesByTurn: {},
+    turnMeta: {},
+    turnOrder: [],
+    messageTurnByMessageId: {},
+    frameEpoch: 0,
     progressByTurn: {},
     progressTurnOrder: [],
     progressReplayPending: false,
@@ -311,6 +423,7 @@ export function createInitialChatState(): ChatState {
     actionError: null,
     publishError: null,
     publishPending: false,
+    planApprovePending: null,
     pendingSend: false,
     cancelRequested: false,
   };
@@ -327,7 +440,8 @@ export function upsertMessage(
     current &&
     current.role === message.role &&
     current.content === message.content &&
-    current.created_at === message.created_at
+    current.created_at === message.created_at &&
+    current.turn_id === message.turn_id
   ) {
     return messages;
   }
@@ -390,6 +504,7 @@ function isPublishSettled(status: SessionStatus): boolean {
 function isTerminalForTurn(status: SessionStatus): boolean {
   return (
     status === 'idle' ||
+    status === 'awaiting_plan' ||
     status === 'failed' ||
     status === 'publishing' ||
     status === 'deleting' ||
@@ -492,6 +607,10 @@ function applySessionDeletedFrame(
     activeTurnId: null,
     streamingByTurn: {},
     activity: null,
+    activitiesByTurn: {},
+    turnMeta: {},
+    turnOrder: [],
+    messageTurnByMessageId: {},
     progressByTurn: {},
     progressTurnOrder: [],
     progressReplayPending: false,
@@ -505,18 +624,24 @@ function applySessionDeletedFrame(
     actionError: null,
     publishError: null,
     publishPending: false,
+    planApprovePending: null,
     pendingSend: false,
     cancelRequested: false,
   };
 }
 
-function createActivity(turnId: string): TurnActivity {
+function createActivity(
+  turnId: string,
+  source: TurnActivitySource,
+): TurnActivity {
   return {
     turnId,
     items: [],
     panelOverride: null,
     finished: false,
     finishReason: null,
+    truncated: false,
+    source,
   };
 }
 
@@ -529,7 +654,8 @@ function toolItemId(callId: string): string {
 }
 
 // Control meta-tools are never rendered as Technical details rows, even if a
-// stray tool_call/tool_result frame reaches the client.
+// stray tool_call/tool_result frame or persisted history item reaches the
+// client.
 function isHiddenControlTool(name: string): boolean {
   const normalized = name.trim();
   return normalized === 'report_progress' || normalized === 'propose_plan';
@@ -550,12 +676,49 @@ function endStreamingThinking(activity: TurnActivity): TurnActivity {
   };
 }
 
+function addTurnOrder(turnOrder: string[], turnId: string): string[] {
+  return turnOrder.includes(turnId) ? turnOrder : [...turnOrder, turnId];
+}
+
+function commitTurnActivity(
+  state: ChatState,
+  turnId: string,
+  activity: TurnActivity,
+  epoch: number,
+): ChatState {
+  const meta = state.turnMeta[turnId] ?? createTurnMeta();
+  return {
+    ...state,
+    activitiesByTurn: { ...state.activitiesByTurn, [turnId]: activity },
+    activity,
+    turnMeta: {
+      ...state.turnMeta,
+      [turnId]: {
+        ...meta,
+        status: meta.status ?? 'running',
+        metaEpoch: epoch,
+        activityEpoch: epoch,
+      },
+    },
+    turnOrder: addTurnOrder(state.turnOrder, turnId),
+  };
+}
+
 function ensureActivityTurn(
   state: ChatState,
   turnId: string,
 ): { state: ChatState; activity: TurnActivity } | null {
   if (state.finishedTurnIds.includes(turnId)) return null;
-  if (state.activity?.turnId === turnId && state.activity.finished) return null;
+  const meta = state.turnMeta[turnId];
+  if (
+    meta?.status !== null &&
+    meta?.status !== undefined &&
+    meta.status !== 'running'
+  ) {
+    return null;
+  }
+  const existingTurn = state.activitiesByTurn[turnId];
+  if (existingTurn?.finished) return null;
 
   let activeTurnId = state.activeTurnId;
   if (activeTurnId !== null) {
@@ -566,18 +729,153 @@ function ensureActivityTurn(
     activeTurnId = turnId;
   }
 
-  const existing = state.activity;
-  const activity =
-    existing !== null && existing.turnId === turnId
-      ? existing
-      : createActivity(turnId);
+  const activity = existingTurn ?? createActivity(turnId, 'live');
   return {
-    state: {
-      ...state,
-      activeTurnId,
-      activity,
-    },
+    state:
+      state.activeTurnId === activeTurnId ? state : { ...state, activeTurnId },
     activity,
+  };
+}
+
+interface PersistedActivityConversion {
+  items: ActivityItem[];
+}
+
+function convertPersistedActivityItems(
+  rawItems: PersistedActivityItem[],
+): PersistedActivityConversion {
+  const items: ActivityItem[] = [];
+  for (const item of rawItems) {
+    if (item.kind === 'thinking') {
+      const index = items.findIndex(
+        (existing) =>
+          existing.kind === 'thinking' && existing.step === item.step,
+      );
+      if (index === -1) {
+        const text = truncateThinkingText(item.text);
+        items.push({
+          kind: 'thinking',
+          id: thinkingItemId(item.step),
+          step: item.step,
+          text,
+          status: 'ended',
+          manualExpanded: null,
+          frozen: isThinkingFrozenText(text),
+        });
+      } else {
+        const current = items[index];
+        if (current?.kind === 'thinking') {
+          const combined = truncateThinkingText(current.text + item.text);
+          items[index] = {
+            ...current,
+            text: combined,
+            frozen: current.frozen || isThinkingFrozenText(combined),
+          };
+        }
+      }
+      continue;
+    }
+    if (isHiddenControlTool(item.name)) continue;
+    const index = items.findIndex(
+      (existing) =>
+        existing.kind === 'tool' && existing.callId === item.call_id,
+    );
+    if (item.kind === 'tool_call') {
+      if (index === -1) {
+        items.push({
+          kind: 'tool',
+          id: toolItemId(item.call_id),
+          callId: item.call_id,
+          step: item.step,
+          name: item.name,
+          arguments: item.arguments,
+          status: 'truncated',
+          isError: false,
+          summary: '',
+          manualExpanded: null,
+        });
+      } else {
+        const current = items[index];
+        if (current?.kind === 'tool') {
+          items[index] = {
+            ...current,
+            step: item.step,
+            name: item.name.trim() === '' ? current.name : item.name,
+            arguments: item.arguments,
+          };
+        }
+      }
+      continue;
+    }
+    // tool_result
+    const status: ToolActivityStatus = item.is_error ? 'error' : 'completed';
+    const displayName = item.name.trim() === '' ? 'unknown' : item.name;
+    if (index === -1) {
+      items.push({
+        kind: 'tool',
+        id: toolItemId(item.call_id),
+        callId: item.call_id,
+        step: item.step,
+        name: displayName,
+        arguments: '',
+        status,
+        isError: item.is_error,
+        summary: item.summary,
+        manualExpanded: null,
+      });
+    } else {
+      const current = items[index];
+      if (current?.kind === 'tool') {
+        items[index] = {
+          ...current,
+          step: item.step,
+          name: current.name === 'unknown' ? displayName : current.name,
+          status,
+          isError: item.is_error,
+          summary: item.summary,
+        };
+      }
+    }
+  }
+  return { items };
+}
+
+function activityFromPersisted(
+  turnId: string,
+  rawItems: PersistedActivityItem[],
+  options: {
+    truncated: boolean;
+    finished: boolean;
+    finishReason: TurnFinishReason | null;
+    source: TurnActivitySource;
+    existing?: TurnActivity | null;
+    preserveOverrides: boolean;
+  },
+): TurnActivity {
+  const { items } = convertPersistedActivityItems(rawItems);
+  const existing = options.existing ?? null;
+  const existingItems = existing?.items ?? [];
+  const withOverrides = options.preserveOverrides
+    ? items.map((item) => {
+        const previous = existingItems.find(
+          (candidate) =>
+            candidate.id === item.id && candidate.kind === item.kind,
+        );
+        return previous
+          ? { ...item, manualExpanded: previous.manualExpanded }
+          : item;
+      })
+    : items;
+  return {
+    turnId,
+    items: withOverrides,
+    panelOverride: options.preserveOverrides
+      ? (existing?.panelOverride ?? null)
+      : null,
+    finished: options.finished,
+    finishReason: options.finishReason,
+    truncated: options.truncated,
+    source: options.source,
   };
 }
 
@@ -587,12 +885,25 @@ function applyThinkingDeltaFrame(
 ): ChatState {
   const ensured = ensureActivityTurn(state, frame.turn_id);
   if (!ensured) return state;
+  const epoch = state.frameEpoch + 1;
   const activity = ensured.activity;
   const index = activity.items.findIndex(
     (item) => item.kind === 'thinking' && item.step === frame.step,
   );
+  const current = index === -1 ? undefined : activity.items[index];
+  if (current?.kind === 'thinking' && current.frozen) {
+    return ensured.state;
+  }
   let items: ActivityItem[];
+  let truncated = activity.truncated;
   if (index === -1) {
+    let text = frame.text;
+    let frozen = false;
+    if (codePointLength(text) > ThinkingMaxCodePoints) {
+      text = truncateThinkingText(text);
+      frozen = true;
+      truncated = true;
+    }
     items = [
       ...activity.items.map((item) =>
         item.kind === 'thinking' && item.status === 'streaming'
@@ -603,18 +914,28 @@ function applyThinkingDeltaFrame(
         kind: 'thinking',
         id: thinkingItemId(frame.step),
         step: frame.step,
-        text: frame.text,
+        text,
         status: 'streaming',
         manualExpanded: null,
+        frozen,
       },
     ];
   } else {
     items = activity.items.map((item, itemIndex) => {
-      if (itemIndex === index && item.kind === 'thinking') {
+      if (itemIndex === index && item?.kind === 'thinking') {
+        const combined = item.text + frame.text;
+        let text = combined;
+        let frozen = item.frozen;
+        if (codePointLength(combined) > ThinkingMaxCodePoints) {
+          text = truncateThinkingText(combined);
+          frozen = true;
+          truncated = true;
+        }
         return {
           ...item,
-          text: item.text + frame.text,
+          text,
           status: 'streaming' as const,
+          frozen,
         };
       }
       if (item.kind === 'thinking' && item.status === 'streaming') {
@@ -623,10 +944,12 @@ function applyThinkingDeltaFrame(
       return item;
     });
   }
-  return {
-    ...ensured.state,
-    activity: { ...activity, items },
-  };
+  return commitTurnActivity(
+    ensured.state,
+    frame.turn_id,
+    { ...activity, items, truncated },
+    epoch,
+  );
 }
 
 function applyThinkingEndFrame(
@@ -635,6 +958,7 @@ function applyThinkingEndFrame(
 ): ChatState {
   const ensured = ensureActivityTurn(state, frame.turn_id);
   if (!ensured) return state;
+  const epoch = state.frameEpoch + 1;
   const activity = ensured.activity;
   const index = activity.items.findIndex(
     (item) => item.kind === 'thinking' && item.step === frame.step,
@@ -646,10 +970,12 @@ function applyThinkingEndFrame(
   const items = activity.items.map((item, itemIndex) =>
     itemIndex === index ? { ...current, status: 'ended' as const } : item,
   );
-  return {
-    ...ensured.state,
-    activity: { ...activity, items },
-  };
+  return commitTurnActivity(
+    ensured.state,
+    frame.turn_id,
+    { ...activity, items },
+    epoch,
+  );
 }
 
 function applyToolCallFrame(
@@ -659,6 +985,7 @@ function applyToolCallFrame(
   if (isHiddenControlTool(frame.name)) return state;
   const ensured = ensureActivityTurn(state, frame.turn_id);
   if (!ensured) return state;
+  const epoch = state.frameEpoch + 1;
   const activity = endStreamingThinking(ensured.activity);
   const index = activity.items.findIndex(
     (item) => item.kind === 'tool' && item.callId === frame.call_id,
@@ -692,10 +1019,12 @@ function applyToolCallFrame(
         : item,
     );
   }
-  return {
-    ...ensured.state,
-    activity: { ...activity, items },
-  };
+  return commitTurnActivity(
+    ensured.state,
+    frame.turn_id,
+    { ...activity, items },
+    epoch,
+  );
 }
 
 function applyToolResultFrame(
@@ -705,6 +1034,7 @@ function applyToolResultFrame(
   if (isHiddenControlTool(frame.name)) return state;
   const ensured = ensureActivityTurn(state, frame.turn_id);
   if (!ensured) return state;
+  const epoch = state.frameEpoch + 1;
   const activity = endStreamingThinking(ensured.activity);
   const index = activity.items.findIndex(
     (item) => item.kind === 'tool' && item.callId === frame.call_id,
@@ -741,10 +1071,12 @@ function applyToolResultFrame(
         : item,
     );
   }
-  return {
-    ...ensured.state,
-    activity: { ...activity, items },
-  };
+  return commitTurnActivity(
+    ensured.state,
+    frame.turn_id,
+    { ...activity, items },
+    epoch,
+  );
 }
 
 function applyProgressFrame(
@@ -760,6 +1092,7 @@ function applyProgressFrame(
     if (state.activeTurnId !== frame.turn_id) return state;
     if (existing && frame.seq <= existing.lastSeq) return state;
   }
+  const epoch = state.frameEpoch + 1;
 
   const latestUser = latestUserMessage(state.messages);
   const trailingUser = trailingUserMessage(state.messages);
@@ -784,6 +1117,15 @@ function applyProgressFrame(
     finishReason: null,
     startedAt,
   };
+  const existingMeta = state.turnMeta[frame.turn_id] ?? createTurnMeta();
+  const meta: TurnMeta = {
+    ...existingMeta,
+    status: existingMeta.status ?? 'running',
+    metaEpoch: epoch,
+    progressEpoch: epoch,
+  };
+  const turnMeta = { ...state.turnMeta, [frame.turn_id]: meta };
+  const turnOrder = addTurnOrder(state.turnOrder, frame.turn_id);
 
   if (authoritative) {
     const progressByTurn: Record<string, TurnProgressState> = {};
@@ -807,6 +1149,8 @@ function applyProgressFrame(
       progressByTurn,
       progressTurnOrder,
       progressReplayPending: false,
+      turnMeta,
+      turnOrder,
     };
   }
 
@@ -817,6 +1161,90 @@ function applyProgressFrame(
     ...state,
     progressByTurn: { ...state.progressByTurn, [frame.turn_id]: entry },
     progressTurnOrder,
+    turnMeta,
+    turnOrder,
+  };
+}
+
+function applyPlanFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'plan' }>,
+): ChatState {
+  if (state.sessionDeleted) return state;
+  if (!state.session || state.session.id !== frame.session_id) return state;
+  const turnId = frame.turn_id;
+  const epoch = state.frameEpoch + 1;
+  const meta = state.turnMeta[turnId] ?? null;
+  if (meta?.plan && meta.plan.plan_id === frame.plan.plan_id) {
+    // A plan is immutable after approval/supersession; ignore stale pending
+    // replays of an already-decided plan.
+    if (meta.plan.status !== 'pending' && frame.plan.status === 'pending') {
+      return state;
+    }
+    if (
+      meta.plan.status !== 'pending' &&
+      frame.plan.status !== meta.plan.status
+    ) {
+      return state;
+    }
+  }
+  const currentMeta = meta ?? createTurnMeta();
+  const nextMeta: TurnMeta = {
+    ...currentMeta,
+    kind: currentMeta.kind ?? 'planning',
+    plan: frame.plan,
+    planEpoch: epoch,
+    metaEpoch: epoch,
+  };
+  return {
+    ...state,
+    turnMeta: { ...state.turnMeta, [turnId]: nextMeta },
+    turnOrder: addTurnOrder(state.turnOrder, turnId),
+  };
+}
+
+function applyActivitySnapshotFrame(
+  state: ChatState,
+  frame: Extract<ServerFrame, { type: 'activity_snapshot' }>,
+): ChatState {
+  if (state.sessionDeleted) return state;
+  if (!state.session || state.session.id !== frame.session_id) return state;
+  if (state.finishedTurnIds.includes(frame.turn_id)) return state;
+  const meta = state.turnMeta[frame.turn_id];
+  if (meta?.status && meta.status !== 'running') return state;
+  if (state.activeTurnId !== null && state.activeTurnId !== frame.turn_id) {
+    return state;
+  }
+  const sessionActive = isTurnStatus(state.session.status);
+  if (
+    !sessionActive &&
+    !state.progressReplayPending &&
+    state.activeTurnId !== frame.turn_id
+  ) {
+    return state;
+  }
+  const epoch = state.frameEpoch + 1;
+  const activity = activityFromPersisted(frame.turn_id, frame.activity, {
+    truncated: frame.truncated,
+    finished: false,
+    finishReason: null,
+    source: 'snapshot',
+    preserveOverrides: false,
+  });
+  const currentMeta = meta ?? createTurnMeta();
+  const nextMeta: TurnMeta = {
+    ...currentMeta,
+    status: currentMeta.status ?? 'running',
+    activityEpoch: epoch,
+    snapshotEpoch: epoch,
+  };
+  return {
+    ...state,
+    activeTurnId: frame.turn_id,
+    activitiesByTurn: { ...state.activitiesByTurn, [frame.turn_id]: activity },
+    activity,
+    turnMeta: { ...state.turnMeta, [frame.turn_id]: nextMeta },
+    turnOrder: addTurnOrder(state.turnOrder, frame.turn_id),
   };
 }
 
@@ -824,17 +1252,25 @@ function applyUserMessageFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'user_message' }>,
 ): ChatState {
-  const existingActivity = state.activity;
-  const activity =
-    existingActivity !== null && existingActivity.turnId === frame.turn_id
-      ? existingActivity
-      : null;
+  if (state.sessionDeleted) return state;
+  const epoch = state.frameEpoch + 1;
+  // Only one turn can be active per session. Drop transient live rows from a
+  // previous unfinished turn (history/persisted rows stay).
+  const activitiesByTurn: Record<string, TurnActivity> = {};
+  for (const [turnId, activity] of Object.entries(state.activitiesByTurn)) {
+    if (turnId === frame.turn_id) {
+      activitiesByTurn[turnId] = activity;
+      continue;
+    }
+    if (activity.source === 'live' && !activity.finished) continue;
+    activitiesByTurn[turnId] = activity;
+  }
+  const existingActivity = activitiesByTurn[frame.turn_id] ?? null;
 
   const pinnedProgressByTurn = pinUnassignedProgressEntries(
     state.progressByTurn,
     state.progressTurnOrder,
     state.messages,
-    frame.turn_id,
   );
   const existingProgress = pinnedProgressByTurn[frame.turn_id];
   const progressEntry: TurnProgressState = existingProgress
@@ -858,13 +1294,33 @@ function applyUserMessageFrame(
   const progressTurnOrder = state.progressTurnOrder.includes(frame.turn_id)
     ? state.progressTurnOrder
     : [...state.progressTurnOrder, frame.turn_id];
+  const existingMeta = state.turnMeta[frame.turn_id] ?? createTurnMeta();
+  const inferredKind: TurnKind = frame.message.content.startsWith(
+    'Approve plan: ',
+  )
+    ? 'execution'
+    : 'planning';
+  const kind: TurnKind = frame.turn_kind ?? existingMeta.kind ?? inferredKind;
+  const meta: TurnMeta = {
+    ...existingMeta,
+    kind,
+    status: 'running',
+    metaEpoch: epoch,
+  };
 
   return {
     ...state,
     messages: upsertMessage(state.messages, frame.message),
+    messageTurnByMessageId: {
+      ...state.messageTurnByMessageId,
+      [frame.message.id]: frame.turn_id,
+    },
     activeTurnId: frame.turn_id,
     streamingByTurn: {},
-    activity,
+    activity: existingActivity,
+    activitiesByTurn,
+    turnMeta: { ...state.turnMeta, [frame.turn_id]: meta },
+    turnOrder: addTurnOrder(state.turnOrder, frame.turn_id),
     progressByTurn,
     progressTurnOrder,
     progressReplayPending: false,
@@ -893,11 +1349,22 @@ function applyDeltaFrame(
   }
 
   const previous = state.streamingByTurn[turnId] ?? '';
-  const currentActivity = state.activity;
-  const activity =
-    currentActivity !== null && currentActivity.turnId === turnId
-      ? endStreamingThinking(currentActivity)
-      : null;
+  const currentTurnActivity = state.activitiesByTurn[turnId] ?? null;
+  let activitiesByTurn = state.activitiesByTurn;
+  let activity = state.activity;
+  if (currentTurnActivity !== null) {
+    const ended = endStreamingThinking(currentTurnActivity);
+    if (ended !== currentTurnActivity) {
+      activitiesByTurn = { ...activitiesByTurn, [turnId]: ended };
+      activity = ended;
+    }
+  } else if (state.activity !== null && state.activity.turnId === turnId) {
+    const ended = endStreamingThinking(state.activity);
+    if (ended !== state.activity) {
+      activitiesByTurn = { ...activitiesByTurn, [turnId]: ended };
+      activity = ended;
+    }
+  }
   return {
     ...state,
     activeTurnId,
@@ -905,6 +1372,7 @@ function applyDeltaFrame(
       ...state.streamingByTurn,
       [turnId]: previous + text,
     },
+    activitiesByTurn,
     activity,
   };
 }
@@ -913,15 +1381,32 @@ function applyAssistantMessageFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'assistant_message' }>,
 ): ChatState {
-  const currentActivity = state.activity;
+  const currentTurnActivity = state.activitiesByTurn[frame.turn_id] ?? null;
+  let activitiesByTurn = state.activitiesByTurn;
+  let activity = state.activity;
+  if (currentTurnActivity !== null) {
+    const ended = endStreamingThinking(currentTurnActivity);
+    if (ended !== currentTurnActivity) {
+      activitiesByTurn = { ...activitiesByTurn, [frame.turn_id]: ended };
+      if (state.activity?.turnId === frame.turn_id) activity = ended;
+    }
+  } else if (state.activity?.turnId === frame.turn_id) {
+    const ended = endStreamingThinking(state.activity);
+    if (ended !== state.activity) {
+      activitiesByTurn = { ...activitiesByTurn, [frame.turn_id]: ended };
+      activity = ended;
+    }
+  }
   return {
     ...state,
     messages: upsertMessage(state.messages, frame.message),
+    messageTurnByMessageId: {
+      ...state.messageTurnByMessageId,
+      [frame.message.id]: frame.turn_id,
+    },
     streamingByTurn: removeStreaming(state.streamingByTurn, frame.turn_id),
-    activity:
-      currentActivity !== null && currentActivity.turnId === frame.turn_id
-        ? endStreamingThinking(currentActivity)
-        : currentActivity,
+    activitiesByTurn,
+    activity,
   };
 }
 
@@ -944,6 +1429,32 @@ function fallbackProgressTitle(
   }
 }
 
+function turnStatusForFinishReason(finishReason: TurnFinishReason): TurnStatus {
+  switch (finishReason) {
+    case 'completed':
+      return 'completed';
+    case 'cancelled':
+      return 'cancelled';
+    case 'error':
+      return 'error';
+  }
+}
+
+function finishReasonForTurnStatus(
+  status: TurnStatus,
+): TurnFinishReason | null {
+  if (status === 'completed') return 'completed';
+  if (status === 'cancelled') return 'cancelled';
+  if (status === 'error') return 'error';
+  return null;
+}
+
+function finishReasonForProgressStatus(
+  status: Exclude<ProgressStatus, 'running'>,
+): TurnFinishReason {
+  return status === 'done' ? 'completed' : status;
+}
+
 function applyTurnFinishedFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'turn_finished' }>,
@@ -951,23 +1462,44 @@ function applyTurnFinishedFrame(
   if (state.activeTurnId !== null && state.activeTurnId !== frame.turn_id) {
     return state;
   }
+  const epoch = state.frameEpoch + 1;
+  const turnStatus = turnStatusForFinishReason(frame.finish_reason);
 
   const finishedTurnIds = [
     ...state.finishedTurnIds.filter((id) => id !== frame.turn_id),
     frame.turn_id,
   ].slice(-MAX_FINISHED_TURNS);
 
-  const currentActivity = state.activity;
-  const activity =
-    currentActivity !== null &&
-    currentActivity.turnId === frame.turn_id &&
-    !currentActivity.finished
-      ? {
-          ...endStreamingThinking(currentActivity),
-          finished: true,
-          finishReason: frame.finish_reason,
-        }
-      : currentActivity;
+  let activitiesByTurn = state.activitiesByTurn;
+  let activity = state.activity;
+  const currentTurnActivity = state.activitiesByTurn[frame.turn_id] ?? null;
+  if (currentTurnActivity !== null && !currentTurnActivity.finished) {
+    const finished: TurnActivity = {
+      ...endStreamingThinking(currentTurnActivity),
+      finished: true,
+      finishReason: frame.finish_reason,
+      source:
+        currentTurnActivity.source === 'live'
+          ? 'live'
+          : currentTurnActivity.source,
+    };
+    activitiesByTurn = { ...activitiesByTurn, [frame.turn_id]: finished };
+    if (state.activity?.turnId === frame.turn_id || state.activity === null) {
+      activity = finished;
+    }
+  } else if (
+    state.activity !== null &&
+    state.activity.turnId === frame.turn_id &&
+    !state.activity.finished
+  ) {
+    const finished: TurnActivity = {
+      ...endStreamingThinking(state.activity),
+      finished: true,
+      finishReason: frame.finish_reason,
+    };
+    activitiesByTurn = { ...activitiesByTurn, [frame.turn_id]: finished };
+    activity = finished;
+  }
 
   const progressEntry = state.progressByTurn[frame.turn_id];
   let progressByTurn = state.progressByTurn;
@@ -998,12 +1530,25 @@ function applyTurnFinishedFrame(
     };
   }
 
+  const existingMeta = state.turnMeta[frame.turn_id] ?? createTurnMeta();
+  const meta: TurnMeta = {
+    ...existingMeta,
+    kind: frame.turn_kind ?? existingMeta.kind,
+    status: turnStatus,
+    metaEpoch: epoch,
+    progressEpoch: epoch,
+    activityEpoch: epoch,
+  };
+
   const base: ChatState = {
     ...state,
     finishedTurnIds,
     activeTurnId: null,
     streamingByTurn: removeStreaming(state.streamingByTurn, frame.turn_id),
+    activitiesByTurn,
     activity,
+    turnMeta: { ...state.turnMeta, [frame.turn_id]: meta },
+    turnOrder: addTurnOrder(state.turnOrder, frame.turn_id),
     progressByTurn,
     progressReplayPending: false,
     pendingSend: false,
@@ -1056,6 +1601,21 @@ function applyErrorFrame(
   };
 }
 
+function removeTransientLiveActivities(
+  activitiesByTurn: Record<string, TurnActivity>,
+): Record<string, TurnActivity> {
+  let changed = false;
+  const next: Record<string, TurnActivity> = {};
+  for (const [turnId, activity] of Object.entries(activitiesByTurn)) {
+    if (activity.source === 'live' && !activity.finished) {
+      changed = true;
+      continue;
+    }
+    next[turnId] = activity;
+  }
+  return changed ? next : activitiesByTurn;
+}
+
 function applyReadyFrame(
   state: ChatState,
   frame: Extract<ServerFrame, { type: 'ready' }>,
@@ -1064,6 +1624,15 @@ function applyReadyFrame(
   if (state.session && state.session.id !== frame.session.id) return state;
   const active = isTurnStatus(frame.session.status);
   const pruned = active ? null : pruneProgressState(state);
+  const activitiesByTurn = removeTransientLiveActivities(
+    state.activitiesByTurn,
+  );
+  const activity =
+    state.activity !== null &&
+    state.activity.source === 'live' &&
+    !state.activity.finished
+      ? null
+      : state.activity;
   return {
     ...state,
     session: frame.session,
@@ -1074,7 +1643,8 @@ function applyReadyFrame(
     actionError: null,
     activeTurnId: null,
     streamingByTurn: {},
-    activity: null,
+    activity,
+    activitiesByTurn,
     progressByTurn: pruned ? pruned.progressByTurn : state.progressByTurn,
     progressTurnOrder: pruned
       ? pruned.progressTurnOrder
@@ -1085,11 +1655,254 @@ function applyReadyFrame(
   };
 }
 
+function normalizePersistedProgress(
+  progress: ProgressSnapshot,
+  turnStatus: TurnStatus,
+): ProgressSnapshot {
+  if (turnStatus === 'running') return progress;
+  if (progress.status !== 'running') return progress;
+  const terminal = progressStatusForFinishReason(
+    finishReasonForTurnStatus(turnStatus) ?? 'completed',
+  );
+  return { ...progress, status: terminal };
+}
+
+function findTurnUserMessage(
+  messages: Message[],
+  turnId: string,
+  messageTurnByMessageId: Record<string, string>,
+): Message | null {
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    if (
+      effectiveMessageTurnId({ messageTurnByMessageId }, message) === turnId
+    ) {
+      return message;
+    }
+  }
+  return null;
+}
+
+function syncMessageTurnMappings(state: ChatState): ChatState {
+  let messageTurnByMessageId = state.messageTurnByMessageId;
+  let mappingChanged = false;
+  for (const message of state.messages) {
+    const turnId = messageTurnId(message);
+    if (turnId && messageTurnByMessageId[message.id] !== turnId) {
+      if (!mappingChanged) {
+        messageTurnByMessageId = { ...messageTurnByMessageId };
+        mappingChanged = true;
+      }
+      messageTurnByMessageId[message.id] = turnId;
+    }
+  }
+  let progressByTurn = state.progressByTurn;
+  for (const [turnId, entry] of Object.entries(progressByTurn)) {
+    if (entry.userMessageId !== null) continue;
+    const userMessage = findTurnUserMessage(
+      state.messages,
+      turnId,
+      messageTurnByMessageId,
+    );
+    if (!userMessage) continue;
+    if (progressByTurn === state.progressByTurn) {
+      progressByTurn = { ...progressByTurn };
+    }
+    progressByTurn[turnId] = { ...entry, userMessageId: userMessage.id };
+  }
+  const pinned = pinUnassignedProgressEntries(
+    progressByTurn,
+    state.progressTurnOrder,
+    state.messages,
+  );
+  if (
+    !mappingChanged &&
+    progressByTurn === state.progressByTurn &&
+    pinned === progressByTurn
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    messageTurnByMessageId,
+    progressByTurn: pinned,
+  };
+}
+
+function hydrateTurns(
+  state: ChatState,
+  turns: TurnRecord[],
+  startedEpoch: number,
+): ChatState {
+  if (state.sessionDeleted || turns.length === 0) return state;
+  let turnMeta = state.turnMeta;
+  let activitiesByTurn = state.activitiesByTurn;
+  let progressByTurn = state.progressByTurn;
+  let progressTurnOrder = state.progressTurnOrder;
+  let messageTurnByMessageId = state.messageTurnByMessageId;
+  let changed = false;
+
+  for (const turn of turns) {
+    const turnId = turn.turn_id;
+    const existingMeta = turnMeta[turnId] ?? createTurnMeta();
+    const existingProgress = progressByTurn[turnId];
+    const existingActivity = activitiesByTurn[turnId] ?? null;
+
+    const metaEpochOk = existingMeta.metaEpoch <= startedEpoch;
+    const planEpochOk = existingMeta.planEpoch <= startedEpoch;
+    const progressEpochOk = existingMeta.progressEpoch <= startedEpoch;
+    const activityEpochOk =
+      existingMeta.activityEpoch <= startedEpoch &&
+      existingMeta.snapshotEpoch <= startedEpoch;
+
+    const kind = metaEpochOk ? turn.kind : existingMeta.kind;
+    const status = metaEpochOk ? turn.status : existingMeta.status;
+    const plan = planEpochOk ? turn.plan : existingMeta.plan;
+
+    const nextMeta: TurnMeta = {
+      ...existingMeta,
+      kind: kind ?? existingMeta.kind,
+      status: status ?? existingMeta.status,
+      plan,
+    };
+    if (
+      nextMeta.kind !== existingMeta.kind ||
+      nextMeta.status !== existingMeta.status ||
+      nextMeta.plan !== existingMeta.plan
+    ) {
+      if (turnMeta === state.turnMeta) turnMeta = { ...turnMeta };
+      turnMeta[turnId] = nextMeta;
+      changed = true;
+    }
+
+    if (progressEpochOk && turn.progress !== null) {
+      const normalizedProgress = normalizePersistedProgress(
+        turn.progress,
+        turn.status,
+      );
+      const turnFinished = turn.status !== 'running';
+      const progressStopped = normalizedProgress.status !== 'running';
+      const closed = turnFinished || progressStopped;
+      const finishReason = turnFinished
+        ? finishReasonForTurnStatus(turn.status)
+        : progressStopped
+          ? finishReasonForProgressStatus(
+              normalizedProgress.status as Exclude<ProgressStatus, 'running'>,
+            )
+          : null;
+      const userMessage = findTurnUserMessage(
+        state.messages,
+        turnId,
+        messageTurnByMessageId,
+      );
+      if (
+        userMessage &&
+        messageTurnByMessageId[userMessage.id] === undefined &&
+        messageTurnId(userMessage) === turnId
+      ) {
+        // The message may carry the turn id directly; keep a mapping too.
+        messageTurnByMessageId = {
+          ...messageTurnByMessageId,
+          [userMessage.id]: turnId,
+        };
+      }
+      const startedAt =
+        existingProgress?.startedAt ??
+        (userMessage ? parseTimestampMs(userMessage.created_at) : null) ??
+        parseTimestampMs(turn.created_at) ??
+        parseTimestampMs(normalizedProgress.updated_at) ??
+        Date.now();
+      const entry: TurnProgressState = {
+        turnId,
+        userMessageId:
+          existingProgress?.userMessageId ?? userMessage?.id ?? null,
+        progress: normalizedProgress,
+        lastSeq: existingProgress?.lastSeq ?? 0,
+        closed,
+        finishReason,
+        startedAt,
+      };
+      if (progressByTurn === state.progressByTurn) {
+        progressByTurn = { ...progressByTurn };
+      }
+      progressByTurn[turnId] = entry;
+      if (!progressTurnOrder.includes(turnId)) {
+        progressTurnOrder = [...progressTurnOrder, turnId];
+      }
+      changed = true;
+    }
+
+    if (activityEpochOk) {
+      const turnFinished = turn.status !== 'running';
+      const finishReason = turnFinished
+        ? finishReasonForTurnStatus(turn.status)
+        : null;
+      const shouldRemoveEmpty =
+        turnFinished && turn.activity.length === 0 && existingActivity !== null;
+      if (shouldRemoveEmpty) {
+        if (activitiesByTurn === state.activitiesByTurn) {
+          activitiesByTurn = { ...activitiesByTurn };
+        }
+        delete activitiesByTurn[turnId];
+        changed = true;
+      } else if (turn.activity.length > 0 || existingActivity === null) {
+        if (turn.activity.length === 0 && existingActivity === null) {
+          // Legacy/empty history fabricates nothing.
+        } else {
+          const activity = activityFromPersisted(turnId, turn.activity, {
+            truncated: turn.truncated,
+            finished: turnFinished,
+            finishReason,
+            source: 'history',
+            existing: existingActivity,
+            preserveOverrides: true,
+          });
+          if (activitiesByTurn === state.activitiesByTurn) {
+            activitiesByTurn = { ...activitiesByTurn };
+          }
+          activitiesByTurn[turnId] = activity;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (!changed) return state;
+
+  const incomingIds = turns.map((turn) => turn.turn_id);
+  const incomingSet = new Set(incomingIds);
+  const turnOrder = [
+    ...incomingIds,
+    ...state.turnOrder.filter((turnId) => !incomingSet.has(turnId)),
+  ];
+
+  let nextState: ChatState = {
+    ...state,
+    turnMeta,
+    turnOrder,
+    activitiesByTurn,
+    progressByTurn,
+    progressTurnOrder,
+    messageTurnByMessageId,
+  };
+  nextState = syncMessageTurnMappings(nextState);
+  return nextState;
+}
+
 export function applyServerFrame(
   state: ChatState,
   frame: ServerFrame,
 ): ChatState {
   if (state.sessionDeleted) return state;
+  const next = applyServerFrameInner(state, frame);
+  if (next === state) return state;
+  return { ...next, frameEpoch: state.frameEpoch + 1 };
+}
+
+function applyServerFrameInner(
+  state: ChatState,
+  frame: ServerFrame,
+): ChatState {
   switch (frame.type) {
     case 'ready':
       return applyReadyFrame(state, frame);
@@ -1111,6 +1924,10 @@ export function applyServerFrame(
       return applyToolResultFrame(state, frame);
     case 'progress':
       return applyProgressFrame(state, frame);
+    case 'plan':
+      return applyPlanFrame(state, frame);
+    case 'activity_snapshot':
+      return applyActivitySnapshotFrame(state, frame);
     case 'assistant_message':
       return applyAssistantMessageFrame(state, frame);
     case 'turn_finished':
@@ -1126,9 +1943,41 @@ export function applyServerFrame(
   }
 }
 
+function clearTurnStateOnReset(): Pick<
+  ChatState,
+  | 'activeTurnId'
+  | 'streamingByTurn'
+  | 'activity'
+  | 'activitiesByTurn'
+  | 'turnMeta'
+  | 'turnOrder'
+  | 'messageTurnByMessageId'
+  | 'progressByTurn'
+  | 'progressTurnOrder'
+  | 'progressReplayPending'
+  | 'planApprovePending'
+> {
+  return {
+    activeTurnId: null,
+    streamingByTurn: {},
+    activity: null,
+    activitiesByTurn: {},
+    turnMeta: {},
+    turnOrder: [],
+    messageTurnByMessageId: {},
+    progressByTurn: {},
+    progressTurnOrder: [],
+    progressReplayPending: false,
+    planApprovePending: null,
+  };
+}
+
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
   switch (action.type) {
-    case 'load_started':
+    case 'load_started': {
+      const activitiesByTurn = removeTransientLiveActivities(
+        state.activitiesByTurn,
+      );
       return {
         ...state,
         loading: true,
@@ -1140,9 +1989,18 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         actionError: null,
         publishError: null,
         publishPending: false,
+        activeTurnId: null,
+        streamingByTurn: {},
+        activity: null,
+        activitiesByTurn,
+        progressReplayPending: false,
+        planApprovePending: null,
+        pendingSend: false,
+        cancelRequested: false,
       };
-    case 'load_succeeded':
-      return {
+    }
+    case 'load_succeeded': {
+      const loaded: ChatState = {
         ...state,
         session: action.session,
         messages: action.messages,
@@ -1151,7 +2009,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         loading: false,
         loadError: null,
         fatalError: null,
+        progressReplayPending: false,
       };
+      const synced = syncMessageTurnMappings(loaded);
+      return hydrateTurns(synced, action.turns ?? [], state.frameEpoch);
+    }
     case 'load_failed':
       return {
         ...state,
@@ -1165,31 +2027,40 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'messages_refreshed': {
       if (state.sessionDeleted) return state;
       const messages = mergeMessages(state.messages, action.messages);
-      const progressByTurn = pinUnassignedProgressEntries(
-        state.progressByTurn,
-        state.progressTurnOrder,
-        messages,
-      );
-      return {
-        ...state,
-        messages,
-        progressByTurn,
-      };
+      return syncMessageTurnMappings({ ...state, messages });
     }
+    case 'turns_refreshed':
+      return hydrateTurns(
+        state,
+        action.turns,
+        action.startedEpoch ?? state.frameEpoch,
+      );
     case 'clear_deletion':
       return state.deletion === null ? state : { ...state, deletion: null };
     case 'server_frame':
       return applyServerFrame(state, action.frame);
     case 'connection_changed':
-      return action.connection === 'reconnecting' ||
+      if (
+        action.connection === 'reconnecting' ||
         action.connection === 'disconnected'
-        ? {
-            ...state,
-            connection: action.connection,
-            activity: null,
-            deletion: null,
-          }
-        : { ...state, connection: action.connection };
+      ) {
+        const activitiesByTurn = removeTransientLiveActivities(
+          state.activitiesByTurn,
+        );
+        return {
+          ...state,
+          connection: action.connection,
+          activity:
+            state.activity !== null &&
+            state.activity.source === 'live' &&
+            !state.activity.finished
+              ? null
+              : state.activity,
+          activitiesByTurn,
+          deletion: null,
+        };
+      }
+      return { ...state, connection: action.connection };
     case 'message_sent':
       return {
         ...state,
@@ -1208,6 +2079,28 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...state, actionError: action.message };
     case 'clear_action_error':
       return { ...state, actionError: null };
+    case 'approve_started':
+      return {
+        ...state,
+        planApprovePending: action.planId,
+        actionError: null,
+      };
+    case 'approve_succeeded': {
+      const base = applySessionSnapshot(state, action.session);
+      return {
+        ...base,
+        planApprovePending: null,
+        actionError: null,
+      };
+    }
+    case 'approve_settled':
+      return { ...state, planApprovePending: null };
+    case 'approve_failed':
+      return {
+        ...state,
+        planApprovePending: null,
+        actionError: action.message,
+      };
     case 'publish_started':
       return {
         ...state,
@@ -1246,32 +2139,43 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'fatal_error':
       return {
         ...state,
+        ...clearTurnStateOnReset(),
         fatalError: action.message,
         connection: 'disconnected',
-        activeTurnId: null,
-        streamingByTurn: {},
-        activity: null,
-        progressByTurn: {},
-        progressTurnOrder: [],
-        progressReplayPending: false,
         deletion: null,
         pendingSend: false,
         cancelRequested: false,
       };
     case 'toggle_activity_panel': {
-      const activity = state.activity;
+      const targetTurnId =
+        action.turnId ?? state.activity?.turnId ?? state.activeTurnId;
+      if (!targetTurnId) return state;
+      const activity =
+        state.activitiesByTurn[targetTurnId] ??
+        (state.activity?.turnId === targetTurnId ? state.activity : null);
       if (!activity) return state;
       const expanded = isActivityPanelExpanded(activity);
+      const updated: TurnActivity = {
+        ...activity,
+        panelOverride: expanded ? 'collapsed' : 'expanded',
+      };
       return {
         ...state,
-        activity: {
-          ...activity,
-          panelOverride: expanded ? 'collapsed' : 'expanded',
+        activitiesByTurn: {
+          ...state.activitiesByTurn,
+          [targetTurnId]: updated,
         },
+        activity:
+          state.activity?.turnId === targetTurnId ? updated : state.activity,
       };
     }
     case 'toggle_activity_item': {
-      const activity = state.activity;
+      const targetTurnId =
+        action.turnId ?? state.activity?.turnId ?? state.activeTurnId;
+      if (!targetTurnId) return state;
+      const activity =
+        state.activitiesByTurn[targetTurnId] ??
+        (state.activity?.turnId === targetTurnId ? state.activity : null);
       if (!activity) return state;
       const index = activity.items.findIndex(
         (item) => item.id === action.itemId,
@@ -1279,15 +2183,21 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const current = index === -1 ? undefined : activity.items[index];
       if (!current) return state;
       const expanded = isActivityItemExpanded(current);
-      const updated = { ...current, manualExpanded: !expanded };
+      const updatedItem = { ...current, manualExpanded: !expanded };
+      const updated: TurnActivity = {
+        ...activity,
+        items: activity.items.map((item, itemIndex) =>
+          itemIndex === index ? updatedItem : item,
+        ),
+      };
       return {
         ...state,
-        activity: {
-          ...activity,
-          items: activity.items.map((item, itemIndex) =>
-            itemIndex === index ? updated : item,
-          ),
+        activitiesByTurn: {
+          ...state.activitiesByTurn,
+          [targetTurnId]: updated,
         },
+        activity:
+          state.activity?.turnId === targetTurnId ? updated : state.activity,
       };
     }
   }

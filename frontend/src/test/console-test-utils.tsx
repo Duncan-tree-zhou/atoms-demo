@@ -3,9 +3,15 @@ import type { Session } from '@/features/console/types';
 import { worker } from '@/mocks/browser';
 import { env } from '@/shared/config/env';
 import {
+  makeActivitySnapshotFrame,
   makeDeleteProgress,
   makeDeleteProgressFrame,
   makeMessage,
+  makePersistedThinking,
+  makePersistedToolCall,
+  makePersistedToolResult,
+  makePlan,
+  makePlanFrame,
   makeProgress,
   makeProgressFrame,
   makeSession,
@@ -14,16 +20,24 @@ import {
   makeThinkingEnd,
   makeToolCall,
   makeToolResult,
+  makeTurnRecord,
   OTHER_SESSION_ID,
+  PLAN_ID,
   publishedUrl,
   SESSION_ID,
 } from './fixtures';
 import { MockWebSocket } from './mock-websocket';
 
 export {
+  makeActivitySnapshotFrame,
   makeDeleteProgress,
   makeDeleteProgressFrame,
   makeMessage,
+  makePersistedThinking,
+  makePersistedToolCall,
+  makePersistedToolResult,
+  makePlan,
+  makePlanFrame,
   makeProgress,
   makeProgressFrame,
   makeSession,
@@ -32,7 +46,9 @@ export {
   makeThinkingEnd,
   makeToolCall,
   makeToolResult,
+  makeTurnRecord,
   OTHER_SESSION_ID,
+  PLAN_ID,
   publishedUrl,
   SESSION_ID,
   worker,
@@ -42,6 +58,10 @@ export const sessionsUrl = `${env.API_URL}/sessions`;
 export const sessionUrl = (id = SESSION_ID) => `${env.API_URL}/sessions/${id}`;
 export const messagesUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/messages`;
+export const turnsUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/turns`;
+export const approvePlanUrl = (planId: string, id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/plans/${planId}/approve`;
 export const publishUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/publish`;
 export const deleteCleanupUrl = (id = SESSION_ID) =>

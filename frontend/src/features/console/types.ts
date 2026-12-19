@@ -2,6 +2,7 @@ export const SessionStatuses = [
   'idle',
   'queued',
   'generating',
+  'awaiting_plan',
   'publishing',
   'failed',
   'deleting',
@@ -76,7 +77,76 @@ export interface Message {
   id: string;
   role: MessageRole;
   content: string;
+  /** Owning turn id, or null/missing for legacy rows created before turn history. */
+  turn_id?: string | null;
   created_at: string;
+}
+
+export const TurnKinds = ['planning', 'execution'] as const;
+
+export type TurnKind = (typeof TurnKinds)[number];
+
+export const TurnStatuses = [
+  'running',
+  'completed',
+  'cancelled',
+  'error',
+] as const;
+
+export type TurnStatus = (typeof TurnStatuses)[number];
+
+export const PlanStatuses = ['pending', 'approved', 'superseded'] as const;
+
+export type PlanStatus = (typeof PlanStatuses)[number];
+
+export interface PlanStep {
+  id: string;
+  title: string;
+  detail: string | null;
+}
+
+export interface Plan {
+  plan_id: string;
+  turn_id: string;
+  title: string;
+  summary: string;
+  steps: PlanStep[];
+  status: PlanStatus;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export type ActivityItem =
+  | { kind: 'thinking'; step: number; text: string }
+  | {
+      kind: 'tool_call';
+      step: number;
+      call_id: string;
+      name: string;
+      arguments: string;
+    }
+  | {
+      kind: 'tool_result';
+      step: number;
+      call_id: string;
+      name: string;
+      is_error: boolean;
+      summary: string;
+    };
+
+export const TurnActivityMaxItems = 200;
+export const ThinkingMaxCodePoints = 8000;
+
+export interface TurnRecord {
+  turn_id: string;
+  kind: TurnKind;
+  status: TurnStatus;
+  plan: Plan | null;
+  progress: ProgressSnapshot | null;
+  activity: ActivityItem[];
+  truncated: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface TurnError {
@@ -141,6 +211,7 @@ export type ServerFrame =
       type: 'user_message';
       turn_id: string;
       message: Message;
+      turn_kind?: TurnKind;
       client_message_id?: string;
     }
   | { type: 'session'; session: Session }
@@ -166,11 +237,20 @@ export type ServerFrame =
       summary: string;
     }
   | ProgressFrame
+  | { type: 'plan'; session_id: string; turn_id: string; plan: Plan }
+  | {
+      type: 'activity_snapshot';
+      session_id: string;
+      turn_id: string;
+      activity: ActivityItem[];
+      truncated: boolean;
+    }
   | { type: 'assistant_message'; turn_id: string; message: Message }
   | {
       type: 'turn_finished';
       turn_id: string;
       finish_reason: TurnFinishReason;
+      turn_kind?: TurnKind;
       error?: TurnError;
     }
   | {
@@ -198,6 +278,38 @@ export function isTurnFinishReason(value: unknown): value is TurnFinishReason {
     typeof value === 'string' &&
     (TurnFinishReasons as readonly string[]).includes(value)
   );
+}
+
+export function isTurnKind(value: unknown): value is TurnKind {
+  return (
+    typeof value === 'string' &&
+    (TurnKinds as readonly string[]).includes(value)
+  );
+}
+
+export function isTurnRecordStatus(value: unknown): value is TurnStatus {
+  return (
+    typeof value === 'string' &&
+    (TurnStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isPlanStatus(value: unknown): value is PlanStatus {
+  return (
+    typeof value === 'string' &&
+    (PlanStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isAwaitingPlanStatus(
+  status: SessionStatus | undefined,
+): boolean {
+  return status === 'awaiting_plan';
+}
+
+export function messageTurnId(message: Message): string | null {
+  const turnId = message.turn_id;
+  return typeof turnId === 'string' && turnId.trim() !== '' ? turnId : null;
 }
 
 export function isDeleteStepId(value: unknown): value is DeleteStepId {

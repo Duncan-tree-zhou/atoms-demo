@@ -6,8 +6,8 @@ import {
   messageForErrorCode,
   networkError,
 } from './errors';
-import { isMessage, isSession } from './frames';
-import type { Message, Session } from './types';
+import { isMessage, isSession, isTurnRecord } from './frames';
+import type { Message, Session, TurnRecord } from './types';
 import { buildApiUrl } from './urls';
 
 export interface ConsoleApi {
@@ -15,6 +15,12 @@ export interface ConsoleApi {
   createSession: (signal?: AbortSignal) => Promise<Session>;
   getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
+  getTurns: (id: string, signal?: AbortSignal) => Promise<TurnRecord[]>;
+  approvePlan: (
+    sessionId: string,
+    planId: string,
+    signal?: AbortSignal,
+  ) => Promise<Session>;
   publishSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   startSessionDeletion: (id: string, signal?: AbortSignal) => Promise<Session>;
   deleteSession: (id: string, signal?: AbortSignal) => Promise<void>;
@@ -121,6 +127,28 @@ export function createConsoleApi(
       const messages = payload.messages;
       if (!messages.every(isMessage)) throw malformedResponseError();
       return messages;
+    },
+
+    async getTurns(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/turns`,
+        { signal },
+      );
+      if (!isRecord(payload) || !Array.isArray(payload.turns)) {
+        throw malformedResponseError();
+      }
+      const turns = payload.turns;
+      if (!turns.every(isTurnRecord)) throw malformedResponseError();
+      return turns;
+    },
+
+    async approvePlan(sessionId, planId, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(sessionId)}/plans/${encodeURIComponent(planId)}/approve`,
+        { method: 'POST', signal },
+      );
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
     },
 
     async publishSession(id, signal) {

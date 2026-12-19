@@ -182,4 +182,139 @@ describe('Console REST client', () => {
     });
     await expect(aborted.api.listSessions()).rejects.toBe(abortError);
   });
+
+  test('Should fetch and parse turn history with an encoded session id', async () => {
+    const turn = {
+      turn_id: 't1',
+      kind: 'planning',
+      status: 'completed',
+      plan: {
+        plan_id: 'plan-1',
+        turn_id: 't1',
+        title: 'Plan title',
+        summary: 'Plan summary',
+        steps: [{ id: 'step-1', title: 'Step one', detail: null }],
+        status: 'pending',
+        created_at: '2026-12-19T04:00:00Z',
+        decided_at: null,
+      },
+      progress: {
+        stage: 'planning',
+        title: 'Planning',
+        detail: null,
+        plan: [],
+        status: 'done',
+        source: 'derived',
+        updated_at: '2026-12-19T04:00:08Z',
+      },
+      activity: [{ kind: 'thinking', step: 1, text: 'Thought' }],
+      truncated: false,
+      created_at: '2026-12-19T04:00:00Z',
+      updated_at: '2026-12-19T04:00:08Z',
+    };
+    const { api, calls } = setupFetch(() => jsonResponse({ turns: [turn] }));
+    await expect(api.getTurns('s/1')).resolves.toEqual([turn]);
+    expect(calls[0]?.url).toBe('/api/sessions/s%2F1/turns');
+    expect(calls[0]?.init?.method).toBeUndefined();
+
+    const empty = setupFetch(() => jsonResponse({ turns: [] })).api;
+    await expect(empty.getTurns('s1')).resolves.toEqual([]);
+
+    const malformedShapes = [
+      {},
+      { turns: 'nope' },
+      { turns: [{ id: 'missing' }] },
+      { turns: [{ ...turn, plan: { ...turn.plan, steps: [] } }] },
+      {
+        turns: [
+          {
+            ...turn,
+            activity: [{ kind: 'tool_call', step: 1 }],
+          },
+        ],
+      },
+    ];
+    for (const payload of malformedShapes) {
+      const malformed = setupFetch(() => jsonResponse(payload)).api;
+      await expect(malformed.getTurns('s1')).rejects.toMatchObject({
+        code: 'internal_error',
+      });
+    }
+  });
+
+  test('Should map GET turns 404, 500 and network errors', async () => {
+    for (const [status, code] of [
+      [404, 'session_not_found'],
+      [500, 'internal_error'],
+    ] as const) {
+      const { api } = setupFetch(() =>
+        jsonResponse({ error: { code, message: 'detail' } }, status),
+      );
+      await expect(api.getTurns('s1')).rejects.toMatchObject({
+        code,
+        status,
+      });
+    }
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(network.api.getTurns('s1')).rejects.toMatchObject({
+      code: 'network_error',
+      status: 0,
+    });
+  });
+
+  test('Should approve a plan with a body-less POST and return the 202 session', async () => {
+    const generating = {
+      ...session,
+      status: 'generating' as const,
+      updated_at: '2026-12-19T04:05:00Z',
+    };
+    const { api, calls } = setupFetch(() => jsonResponse(generating, 202));
+    await expect(api.approvePlan('s/1', 'plan/2')).resolves.toEqual(generating);
+    expect(calls[0]?.url).toBe('/api/sessions/s%2F1/plans/plan%2F2/approve');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(calls[0]?.init?.body).toBeUndefined();
+    expect(calls[0]?.init?.headers).not.toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('Should map approve endpoint error envelopes and malformed payloads', async () => {
+    const cases = [
+      ['session_not_found', 404],
+      ['plan_not_found', 404],
+      ['plan_not_pending', 409],
+      ['turn_in_progress', 409],
+      ['publish_in_progress', 409],
+      ['session_deleting', 409],
+      ['internal_error', 500],
+    ] as const;
+    for (const [code, status] of cases) {
+      const { api } = setupFetch(() =>
+        jsonResponse({ error: { code, message: 'server detail' } }, status),
+      );
+      await expect(api.approvePlan('s1', 'p1')).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        code,
+        status,
+        serverMessage: 'server detail',
+      });
+    }
+
+    const malformed = setupFetch(() =>
+      jsonResponse({ id: 'missing' }, 202),
+    ).api;
+    await expect(malformed.approvePlan('s1', 'p1')).rejects.toMatchObject({
+      code: 'internal_error',
+    });
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(network.api.approvePlan('s1', 'p1')).rejects.toMatchObject({
+      code: 'network_error',
+      status: 0,
+    });
+  });
 });
