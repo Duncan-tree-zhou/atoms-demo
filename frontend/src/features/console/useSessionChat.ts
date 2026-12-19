@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { authApi, isUnauthenticatedAuthError } from '@/features/auth/auth-api';
+import {
+  currentAuthEpoch,
+  notifyUnauthorized,
+} from '@/features/auth/auth-session';
 import { env } from '@/shared/config/env';
 import { type ConsoleApi, consoleApi } from './api';
 import {
@@ -12,6 +17,7 @@ import {
   describeConsoleError,
   isAbortError,
   isSessionNotFoundError,
+  isUnauthorizedError,
 } from './errors';
 import { parseServerFrame } from './frames';
 import { reconnectDelay } from './timing';
@@ -193,6 +199,8 @@ export function useSessionChat({
     let sessionGone = false;
     let activeController: AbortController | null = null;
     let refreshGeneration = 0;
+    let authCheckController: AbortController | null = null;
+    let authExpired = false;
     wsEpochRef.current = 0;
     deleteSnapshotRef.current = null;
 
@@ -226,6 +234,52 @@ export function useSessionChat({
       } catch {
         // The socket is already closed
       }
+    }
+
+    function stopReconnectForAuthExpiry() {
+      authExpired = true;
+      clearReconnectTimer();
+      authCheckController?.abort();
+      authCheckController = null;
+      closeSocket();
+      dispatch({ type: 'connection_changed', connection: 'disconnected' });
+    }
+
+    async function checkAuthBeforeReconnect() {
+      if (disposed || sessionGone || authExpired) return;
+      authCheckController?.abort();
+      const controller = new AbortController();
+      authCheckController = controller;
+      const checkEpoch = currentAuthEpoch();
+      try {
+        await authApi.me(controller.signal);
+      } catch (error) {
+        if (
+          disposed ||
+          sessionGone ||
+          authExpired ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (isAbortError(error)) return;
+        if (isUnauthenticatedAuthError(error)) {
+          if (authCheckController === controller) {
+            authCheckController = null;
+          }
+          stopReconnectForAuthExpiry();
+          notifyUnauthorized(checkEpoch);
+          return;
+        }
+        // A non-401 /me failure leaves the existing bounded-backoff reconnect
+        // in charge; a later reconnect fetch still reports 401 if the session
+        // really expired.
+      }
+      if (authCheckController === controller) authCheckController = null;
+      if (disposed || sessionGone || authExpired || controller.signal.aborted) {
+        return;
+      }
+      scheduleReconnect();
     }
 
     // A 404 on load/reconnect/refresh means the session was removed (final
@@ -278,7 +332,9 @@ export function useSessionChat({
           callbacksRef.current.onSessionSnapshot?.(session);
         }
       } catch (error) {
-        if (disposed || isAbortError(error)) return;
+        if (disposed || isAbortError(error) || isUnauthorizedError(error)) {
+          return;
+        }
         if (generation !== refreshGeneration) return;
         if (isSessionNotFoundError(error)) {
           handleSessionGone();
@@ -306,6 +362,7 @@ export function useSessionChat({
         }
       } catch (error) {
         if (disposed || isAbortError(error)) return;
+        if (isUnauthorizedError(error)) return;
         if (isSessionNotFoundError(error)) {
           handleSessionGone();
           return;
@@ -454,11 +511,11 @@ export function useSessionChat({
       nextSocket.onclose = () => {
         if (disposed || socketRef.current !== nextSocket) return;
         socketRef.current = null;
-        if (sessionGone) return;
+        if (sessionGone || authExpired) return;
         needsRefreshOnReady = true;
         clearDeletionSnapshot(true);
         dispatch({ type: 'connection_changed', connection: 'reconnecting' });
-        scheduleReconnect();
+        void checkAuthBeforeReconnect();
       };
 
       nextSocket.onerror = () => {
@@ -480,7 +537,9 @@ export function useSessionChat({
         callbacksRef.current.onSessionSnapshot?.(session);
         connectSocket();
       } catch (error) {
-        if (disposed || isAbortError(error)) return;
+        if (disposed || isAbortError(error) || isUnauthorizedError(error)) {
+          return;
+        }
         if (isSessionNotFoundError(error)) {
           handleSessionGone();
           return;
@@ -498,6 +557,8 @@ export function useSessionChat({
       disposed = true;
       clearReconnectTimer();
       activeController?.abort();
+      authCheckController?.abort();
+      authCheckController = null;
       closeSocket();
       clearDeletionSnapshot(true);
       if (refreshRef.current === refreshData) {
@@ -589,7 +650,13 @@ export function useSessionChat({
         }
         void refreshRef.current?.();
       } catch (error) {
-        if (!mountedRef.current || isAbortError(error)) return;
+        if (
+          !mountedRef.current ||
+          isAbortError(error) ||
+          isUnauthorizedError(error)
+        ) {
+          return;
+        }
         const message = describeConsoleError(error);
         // Keep the approve buttons pending/disabled while the post-error
         // refresh is in flight so stale actions cannot be clicked.
@@ -639,7 +706,11 @@ export function useSessionChat({
         }
       }
     } catch (error) {
-      if (mountedRef.current && !isAbortError(error)) {
+      if (
+        mountedRef.current &&
+        !isAbortError(error) &&
+        !isUnauthorizedError(error)
+      ) {
         dispatch({
           type: 'publish_failed',
           message: describeConsoleError(error),

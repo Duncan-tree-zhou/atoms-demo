@@ -127,6 +127,13 @@ export function isSessionNotFoundError(error: unknown): boolean {
   return error instanceof ConsoleApiError && error.code === 'session_not_found';
 }
 
+export function isUnauthorizedError(error: unknown): boolean {
+  return (
+    error instanceof ConsoleApiError &&
+    (error.status === 401 || error.code === 'not_authenticated')
+  );
+}
+
 export function isSessionLimitReachedError(error: unknown): boolean {
   return (
     error instanceof ConsoleApiError && error.code === 'session_limit_reached'

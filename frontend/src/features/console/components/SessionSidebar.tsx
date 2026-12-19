@@ -12,6 +12,7 @@ import {
 import { Skeleton } from '@/UI/Base/skeleton';
 import type { Session } from '../types';
 import type { SessionListState } from '../useSessions';
+import { AccountControls } from './AccountControls';
 import { AtomsWordmark } from './AtomsLogo';
 import {
   ChatIcon,
@@ -39,6 +40,10 @@ type SessionSidebarProps = {
   onNewSession: () => void;
   onRetry: () => void;
   onClose?: () => void;
+  username?: string;
+  signOutPending?: boolean;
+  signOutError?: string | null;
+  onSignOut?: () => void;
 };
 
 function SessionSkeleton() {
@@ -140,6 +145,10 @@ export function SessionSidebar({
   onNewSession,
   onRetry,
   onClose,
+  username,
+  signOutPending = false,
+  signOutError = null,
+  onSignOut,
 }: SessionSidebarProps) {
   const limitHintId = useId();
   return (
@@ -266,6 +275,16 @@ export function SessionSidebar({
           </nav>
         )}
       </div>
+
+      {username !== undefined && onSignOut !== undefined && (
+        <AccountControls
+          error={signOutError}
+          onSignOut={onSignOut}
+          pending={signOutPending}
+          username={username}
+          variant="sidebar"
+        />
+      )}
     </div>
   );
 }

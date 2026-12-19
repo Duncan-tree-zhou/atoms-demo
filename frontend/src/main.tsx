@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { createAppRouter } from '@/routes';
 import { reloadOnPreloadError } from '@/shared/helpers/preload-error';
 import { AppProvider } from './AppProvider';
+import { AuthProvider } from './features/auth/AuthProvider';
 import '@/UI/Layout/global.css';
 
 window.addEventListener('vite:preloadError', reloadOnPreloadError);
@@ -14,6 +15,8 @@ if (!root) throw new Error('Root element not found');
 
 createRoot(root).render(
   <StrictMode>
-    <AppProvider router={router} />
+    <AuthProvider>
+      <AppProvider router={router} />
+    </AuthProvider>
   </StrictMode>,
 );

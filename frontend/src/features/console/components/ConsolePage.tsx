@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useAuth } from '@/features/auth/AuthProvider';
+import {
+  authApi,
+  isAuthApiError,
+  LOGOUT_ERROR_MESSAGE,
+} from '@/features/auth/auth-api';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { consoleApi } from '../api';
@@ -8,6 +14,7 @@ import {
   describeConsoleError,
   isAbortError,
   isSessionNotFoundError,
+  isUnauthorizedError,
 } from '../errors';
 import {
   type ConsoleTab,
@@ -17,6 +24,7 @@ import {
 } from '../types';
 import { useSessions } from '../useSessions';
 import { useTargetDeletionSocket } from '../useTargetDeletionSocket';
+import { AccountControls } from './AccountControls';
 import { AtomsMark } from './AtomsLogo';
 import { ChatView } from './ChatView';
 import { type DeleteActionError, DeleteDialog } from './DeleteDialog';
@@ -76,6 +84,13 @@ function useIsDesktop() {
 }
 
 function ConsolePage() {
+  const auth = useAuth();
+  const { signOutSucceeded } = auth;
+  const username = auth.user?.username ?? '';
+  const [signOutPending, setSignOutPending] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const signOutPendingRef = useRef(false);
+  const mountedRef = useRef(true);
   const {
     sessions,
     limit,
@@ -129,6 +144,38 @@ function ConsolePage() {
   // so switching sessions keeps each session's history. Removed on deletion.
   const sessionCacheRef = useRef<Record<string, ChatState>>({});
   const removedCacheIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    if (signOutPendingRef.current) return;
+    signOutPendingRef.current = true;
+    setSignOutPending(true);
+    setSignOutError(null);
+    try {
+      await authApi.logout();
+      if (!mountedRef.current) return;
+      signOutPendingRef.current = false;
+      setSignOutPending(false);
+      signOutSucceeded();
+    } catch (error) {
+      if (!mountedRef.current) return;
+      signOutPendingRef.current = false;
+      setSignOutPending(false);
+      setSignOutError(
+        isAuthApiError(error) ? error.message : LOGOUT_ERROR_MESSAGE,
+      );
+    }
+  }, [signOutSucceeded]);
+
+  const handleSignOutClick = useCallback(() => {
+    void handleSignOut();
+  }, [handleSignOut]);
 
   const getCachedChatState = useCallback(
     (sessionId: string): ChatState | null =>
@@ -232,6 +279,9 @@ function ConsolePage() {
         applySessionSnapshot(session);
         return { session, error: null };
       } catch (error) {
+        if (isUnauthorizedError(error)) {
+          return { session: null, error: null };
+        }
         if (isSessionNotFoundError(error)) {
           handleSessionRemoved(sessionId);
           return { session: null, error: null };
@@ -323,6 +373,7 @@ function ConsolePage() {
           }
           return;
         }
+        if (isUnauthorizedError(error)) return;
         if (isSessionNotFoundError(error)) {
           handleSessionRemoved(sessionId);
           return;
@@ -388,6 +439,7 @@ function ConsolePage() {
           }
           return;
         }
+        if (isUnauthorizedError(error)) return;
         if (isSessionNotFoundError(error)) {
           handleSessionRemoved(sessionId);
           return;
@@ -610,8 +662,12 @@ function ConsolePage() {
           }}
           onRetry={handleRetry}
           onSelect={handleSelect}
+          onSignOut={isDesktop ? handleSignOutClick : undefined}
           selectedId={selectedId}
           sessions={sessions}
+          signOutError={isDesktop ? signOutError : null}
+          signOutPending={isDesktop ? signOutPending : false}
+          username={isDesktop ? username : undefined}
         />
       </aside>
 
@@ -655,7 +711,7 @@ function ConsolePage() {
       )}
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex items-center justify-between gap-2 border-b border-border bg-background px-4 py-2 md:hidden">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-3 py-2 md:hidden">
           <div className="flex min-w-0 items-center gap-2">
             <Button
               aria-controls={drawerOpen ? 'sessions-drawer' : undefined}
@@ -681,9 +737,20 @@ function ConsolePage() {
               </span>
             </span>
           </div>
-          {selectedSession && (
-            <SessionStatusBadge status={selectedSession.status} />
-          )}
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+            {selectedSession && (
+              <SessionStatusBadge status={selectedSession.status} />
+            )}
+            {!isDesktop && (
+              <AccountControls
+                error={signOutError}
+                onSignOut={handleSignOutClick}
+                pending={signOutPending}
+                username={username}
+                variant="header"
+              />
+            )}
+          </div>
         </header>
 
         <main

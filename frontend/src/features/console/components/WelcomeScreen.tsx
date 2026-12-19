@@ -41,7 +41,8 @@ export function WelcomeScreen({
           </h1>
           <p className="text-base leading-relaxed text-pretty text-muted-foreground">
             Chat with the Atoms agent to build a Vite + React site, then publish
-            it to a public URL. No account needed.
+            it to a public URL. Signing in with an Atoms account is required to
+            use the console.
           </p>
         </div>
         <div className="flex w-full flex-col items-center gap-3">
