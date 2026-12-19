@@ -28,6 +28,8 @@ import { WelcomeScreen } from './WelcomeScreen';
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+const DESKTOP_MEDIA_QUERY = '(min-width: 768px)';
+
 const TARGET_SOCKET_READY_TIMEOUT_MS = 1500;
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
@@ -36,9 +38,49 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   ).filter((element) => element.getAttribute('aria-hidden') !== 'true');
 }
 
+function viewportMatchesDesktop(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia(DESKTOP_MEDIA_QUERY).matches
+  );
+}
+
+function useIsDesktop() {
+  const [isDesktop, setIsDesktop] = useState(viewportMatchesDesktop);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    const update = () =>
+      setIsDesktop((current) =>
+        current === media.matches ? current : media.matches,
+      );
+    update();
+    window.addEventListener('resize', update);
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', update);
+      return () => {
+        media.removeEventListener('change', update);
+        window.removeEventListener('resize', update);
+      };
+    }
+    media.addListener(update);
+    return () => {
+      media.removeListener(update);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  return [isDesktop, setIsDesktop] as const;
+}
+
 function ConsolePage() {
   const {
     sessions,
+    limit,
+    limitReached,
+    limitMessage,
     deleteSnapshots,
     listState,
     listError,
@@ -55,6 +97,11 @@ function ConsolePage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ConsoleTab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [limitMessageTarget, setLimitMessageTarget] = useState<
+    'sidebar' | 'welcome'
+  >('sidebar');
+  const [isDesktop, setIsDesktop] = useIsDesktop();
+  const drawerOpen = sidebarOpen && !isDesktop;
   const openButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
 
@@ -429,15 +476,19 @@ function ConsolePage() {
     setSidebarOpen(false);
   }, []);
 
-  const handleNewSession = useCallback(async () => {
-    const session = await createSession();
-    if (session) {
-      removedCacheIdsRef.current.delete(session.id);
-      setSelectedId(session.id);
-      setActiveTab('chat');
-      setSidebarOpen(false);
-    }
-  }, [createSession]);
+  const handleNewSession = useCallback(
+    async (source: 'sidebar' | 'welcome' = 'sidebar') => {
+      setLimitMessageTarget(source);
+      const session = await createSession();
+      if (session) {
+        removedCacheIdsRef.current.delete(session.id);
+        setSelectedId(session.id);
+        setActiveTab('chat');
+        setSidebarOpen(false);
+      }
+    },
+    [createSession],
+  );
 
   const handleRetry = useCallback(() => {
     void refresh();
@@ -458,8 +509,15 @@ function ConsolePage() {
     [openDeleteDialog, refreshDeleteTarget, requestStartCleanup],
   );
 
+  // Crossing into the desktop breakpoint closes the mobile drawer so its focus
+  // trap cannot remain active over hidden elements and the desktop sidebar is
+  // the single accessible session sidebar.
   useEffect(() => {
-    if (!sidebarOpen) return;
+    if (isDesktop && sidebarOpen) setSidebarOpen(false);
+  }, [isDesktop, sidebarOpen]);
+
+  useEffect(() => {
+    if (!sidebarOpen || isDesktop) return;
     const dialog = drawerRef.current;
     if (!dialog) return;
 
@@ -471,6 +529,10 @@ function ConsolePage() {
     (initialFocusable[0] ?? dialog).focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!dialog.isConnected || viewportMatchesDesktop()) {
+        setSidebarOpen(false);
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         setSidebarOpen(false);
@@ -508,25 +570,43 @@ function ConsolePage() {
         : openButtonRef.current;
       if (target?.isConnected) target.focus();
     };
-  }, [sidebarOpen]);
+  }, [isDesktop, sidebarOpen]);
 
   const hasMobileErrors = createError !== null || listError !== null;
+  const desktopLimitMessage =
+    isDesktop &&
+    limitMessage &&
+    (limitMessageTarget === 'sidebar' || selectedId !== null)
+      ? limitMessage
+      : null;
+  const drawerLimitMessage = drawerOpen ? limitMessage : null;
+  const welcomeLimitMessage =
+    limitMessage &&
+    selectedId === null &&
+    !drawerOpen &&
+    (!isDesktop || limitMessageTarget === 'welcome')
+      ? limitMessage
+      : null;
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       <title>Atoms console</title>
       <aside
+        aria-hidden={drawerOpen ? true : undefined}
         aria-label="Session sidebar"
         className="hidden w-80 shrink-0 border-r border-border md:flex md:flex-col"
       >
         <SessionSidebar
           createError={createError}
           creating={creating}
+          limit={limit}
+          limitMessage={desktopLimitMessage}
+          limitReached={limitReached}
           listError={listError}
           listState={listState}
           onDeleteSession={handleDeleteAction}
           onNewSession={() => {
-            void handleNewSession();
+            void handleNewSession('sidebar');
           }}
           onRetry={handleRetry}
           onSelect={handleSelect}
@@ -535,7 +615,7 @@ function ConsolePage() {
         />
       </aside>
 
-      {sidebarOpen && (
+      {drawerOpen && (
         <div className="fixed inset-0 z-50 md:hidden">
           <button
             aria-label="Close sessions overlay"
@@ -555,12 +635,15 @@ function ConsolePage() {
             <SessionSidebar
               createError={createError}
               creating={creating}
+              limit={limit}
+              limitMessage={drawerLimitMessage}
+              limitReached={limitReached}
               listError={listError}
               listState={listState}
               onClose={() => setSidebarOpen(false)}
               onDeleteSession={handleDeleteAction}
               onNewSession={() => {
-                void handleNewSession();
+                void handleNewSession('sidebar');
               }}
               onRetry={handleRetry}
               onSelect={handleSelect}
@@ -575,11 +658,15 @@ function ConsolePage() {
         <header className="flex items-center justify-between gap-2 border-b border-border bg-background px-4 py-2 md:hidden">
           <div className="flex min-w-0 items-center gap-2">
             <Button
-              aria-controls={sidebarOpen ? 'sessions-drawer' : undefined}
-              aria-expanded={sidebarOpen}
+              aria-controls={drawerOpen ? 'sessions-drawer' : undefined}
+              aria-expanded={drawerOpen}
               aria-haspopup="dialog"
               aria-label="Open sessions"
-              onClick={() => setSidebarOpen(true)}
+              onClick={() => {
+                const desktop = viewportMatchesDesktop();
+                setIsDesktop(desktop);
+                if (!desktop) setSidebarOpen(true);
+              }}
               ref={openButtonRef}
               size="icon-sm"
               type="button"
@@ -642,7 +729,7 @@ function ConsolePage() {
               onDeleteProgress={handleDeleteProgress}
               onDeleteSession={handleDeleteAction}
               onNewSession={() => {
-                void handleNewSession();
+                void handleNewSession('sidebar');
               }}
               onPublished={applyPublished}
               onSessionDeleted={handleSessionDeleted}
@@ -657,8 +744,11 @@ function ConsolePage() {
             <WelcomeScreen
               creating={creating}
               hasSessions={sessions.length > 0}
+              limit={limit}
+              limitMessage={welcomeLimitMessage}
+              limitReached={limitReached}
               onNewSession={() => {
-                void handleNewSession();
+                void handleNewSession('welcome');
               }}
             />
           )}

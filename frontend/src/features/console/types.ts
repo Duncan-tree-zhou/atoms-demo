@@ -71,6 +71,17 @@ export interface Session {
   updated_at: string;
 }
 
+/**
+ * Contract fallback if `GET /api/sessions` omits an invalid `limit`, e.g. a
+ * cached response from an older server.
+ */
+export const SESSION_LIMIT_DEFAULT = 10;
+
+export interface SessionListResponse {
+  sessions: Session[];
+  limit: number;
+}
+
 export type ConsoleTab = 'chat' | 'data';
 
 export type JsonValue =

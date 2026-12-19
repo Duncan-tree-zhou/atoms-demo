@@ -4,13 +4,15 @@ import {
   isDataCollectionSlug,
   isValidDataLimit,
 } from '@/features/console/data';
-import type {
-  Message,
-  Plan,
-  Session,
-  SiteDataCollection,
-  SiteDataRecord,
-  TurnRecord,
+import { sessionLimitReachedMessage } from '@/features/console/errors';
+import {
+  type Message,
+  type Plan,
+  SESSION_LIMIT_DEFAULT,
+  type Session,
+  type SiteDataCollection,
+  type SiteDataRecord,
+  type TurnRecord,
 } from '@/features/console/types';
 import { env } from '@/shared/config/env';
 
@@ -38,12 +40,46 @@ export interface MockSessionSeed {
   data?: MockSessionDataSeed;
 }
 
+export interface MockSessionsConfig {
+  /** Enforced retained-session limit for GET and POST. */
+  limit?: number;
+  /** Override only the `limit` field returned by GET (e.g. a stale value). */
+  responseLimit?: number | null;
+  /** Return `{sessions}` without `limit` to simulate an older cached response. */
+  includeLimit?: boolean;
+  /** Force POST /api/sessions to return 409 session_limit_reached. */
+  forceLimitReached?: boolean;
+}
+
 const store = new Map<string, MockSessionRecord>();
 let idCounter = 0;
+let sessionLimit = SESSION_LIMIT_DEFAULT;
+let sessionResponseLimit: number | undefined;
+let includeSessionLimit = true;
+let forceSessionLimitReached = false;
+
+export function configureMockSessions(config: MockSessionsConfig = {}) {
+  if (config.limit !== undefined) {
+    sessionLimit = config.limit;
+  }
+  if (config.responseLimit !== undefined) {
+    sessionResponseLimit = config.responseLimit ?? undefined;
+  }
+  if (config.includeLimit !== undefined) {
+    includeSessionLimit = config.includeLimit;
+  }
+  if (config.forceLimitReached !== undefined) {
+    forceSessionLimitReached = config.forceLimitReached;
+  }
+}
 
 export function resetMockStore() {
   store.clear();
   idCounter = 0;
+  sessionLimit = SESSION_LIMIT_DEFAULT;
+  sessionResponseLimit = undefined;
+  includeSessionLimit = true;
+  forceSessionLimitReached = false;
 }
 
 function cloneSiteDataCollection(
@@ -170,7 +206,13 @@ export const sessionsHandlers = [
     const sessions = [...store.values()]
       .map((record) => ({ ...record.session }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    return HttpResponse.json({ sessions });
+    if (!includeSessionLimit) {
+      return HttpResponse.json({ sessions });
+    }
+    return HttpResponse.json({
+      sessions,
+      limit: sessionResponseLimit ?? sessionLimit,
+    });
   }),
 
   http.post(sessionsUrl, async ({ request }) => {
@@ -201,6 +243,14 @@ export const sessionsHandlers = [
         );
       }
       if (trimmed !== '') title = trimmed;
+    }
+
+    if (forceSessionLimitReached || store.size >= sessionLimit) {
+      return errorResponse(
+        409,
+        'session_limit_reached',
+        sessionLimitReachedMessage(sessionLimit),
+      );
     }
 
     const timestamp = new Date().toISOString();

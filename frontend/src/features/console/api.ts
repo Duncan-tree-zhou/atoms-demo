@@ -12,7 +12,14 @@ import {
   networkError,
 } from './errors';
 import { isMessage, isSession, isTurnRecord } from './frames';
-import type { Message, Session, SiteDataResponse, TurnRecord } from './types';
+import {
+  type Message,
+  SESSION_LIMIT_DEFAULT,
+  type Session,
+  type SessionListResponse,
+  type SiteDataResponse,
+  type TurnRecord,
+} from './types';
 import { buildApiUrl } from './urls';
 
 export interface GetSessionDataOptions {
@@ -22,7 +29,7 @@ export interface GetSessionDataOptions {
 }
 
 export interface ConsoleApi {
-  listSessions: (signal?: AbortSignal) => Promise<Session[]>;
+  listSessions: (signal?: AbortSignal) => Promise<SessionListResponse>;
   createSession: (signal?: AbortSignal) => Promise<Session>;
   getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
@@ -54,6 +61,12 @@ function malformedResponseError(): ConsoleApiError {
     messageForErrorCode('internal_error'),
     200,
   );
+}
+
+export function parseSessionLimit(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1
+    ? value
+    : SESSION_LIMIT_DEFAULT;
 }
 
 export function createConsoleApi(
@@ -110,7 +123,7 @@ export function createConsoleApi(
       }
       const sessions = payload.sessions;
       if (!sessions.every(isSession)) throw malformedResponseError();
-      return sessions;
+      return { sessions, limit: parseSessionLimit(payload.limit) };
     },
 
     async createSession(signal) {
