@@ -331,7 +331,7 @@ describe('Chat | Data top-level tabs', () => {
     );
 
     expect(
-      await screen.findByRole('heading', { name: 'Build a site with Atoms' }),
+      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('tablist', { name: 'Console views' }),
@@ -594,7 +594,7 @@ describe('Chat | Data top-level tabs', () => {
       screen.getByRole('region', { name: 'Plan: Background plan' }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('article', { name: 'Atoms is responding' }),
+      screen.getByRole('article', { name: 'Aether is responding' }),
     ).toMatchTextContent('Live update while on Data');
     const activity = screen.getByRole('region', { name: 'Technical details' });
     await user.click(
@@ -676,7 +676,7 @@ describe('Chat | Data top-level tabs', () => {
       screen.getByRole('article', { name: 'Your message' }),
     ).toMatchTextContent('Build the saved site');
     expect(
-      screen.getByRole('article', { name: 'Atoms message' }),
+      screen.getByRole('article', { name: 'Aether message' }),
     ).toMatchTextContent('Saved final answer');
     expect(
       screen.getByRole('region', { name: 'Technical details' }),
@@ -962,7 +962,7 @@ describe('Chat | Data top-level tabs', () => {
       secondSocket.emitAndServerClose(makeSessionDeletedFrame(second.id));
     });
     expect(
-      await screen.findByRole('heading', { name: 'Build a site with Atoms' }),
+      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('tablist', { name: 'Console views' }),

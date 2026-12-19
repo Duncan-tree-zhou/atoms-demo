@@ -17,7 +17,7 @@ export const LOGIN_INVALID_REQUEST_MESSAGE =
 export const RATE_LIMIT_MESSAGE =
   'Too many sign-in attempts. Please wait a moment and try again.';
 export const AUTH_CHECK_UNAVAILABLE_MESSAGE =
-  'The Atoms service is temporarily unavailable. Please try again.';
+  'The Aether service is temporarily unavailable. Please try again.';
 export const AUTH_CHECK_ERROR_MESSAGE =
   'Could not check your session. Please try again.';
 export const NETWORK_MESSAGE =

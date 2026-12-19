@@ -10,7 +10,7 @@ export function AtomsMark({ className }: { className?: string }) {
       viewBox="0 0 32 32"
       xmlns="http://www.w3.org/2000/svg"
     >
-      <title>Atoms</title>
+      <title>Aether</title>
       <circle cx="16" cy="16" r="2.4" fill="currentColor" />
       <ellipse
         cx="16"
@@ -46,7 +46,7 @@ export function AtomsWordmark({
   return (
     <span className={cn('inline-flex items-center gap-2', className)}>
       <AtomsMark className={cn('size-6 text-primary', markClassName)} />
-      <span className="text-base font-semibold tracking-tight">Atoms</span>
+      <span className="text-base font-semibold tracking-tight">Aether</span>
     </span>
   );
 }

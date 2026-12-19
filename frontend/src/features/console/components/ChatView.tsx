@@ -104,7 +104,7 @@ const statusBannerConfig: Record<
     dotClass: 'bg-warning',
   },
   generating: {
-    text: 'Generating — Atoms is building your site.',
+    text: 'Generating — Aether is building your site.',
     className: 'border-info/30 bg-info/10 text-foreground',
     dotClass: 'bg-info',
   },
@@ -847,9 +847,9 @@ export function ChatView({
                   <EmptyMedia className="mb-0" variant="icon">
                     <SparkleIcon className="size-5" />
                   </EmptyMedia>
-                  <EmptyTitle>Start building with Atoms</EmptyTitle>
+                  <EmptyTitle>Start building with Aether</EmptyTitle>
                   <EmptyDescription>
-                    Describe the site you want to build below. Atoms writes the
+                    Describe the site you want to build below. Aether writes the
                     code in this session; publish when you are ready.
                   </EmptyDescription>
                 </EmptyHeader>

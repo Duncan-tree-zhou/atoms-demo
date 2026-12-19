@@ -159,7 +159,7 @@ describe('Console progress card', () => {
     let card = screen.getByRole('region', {
       name: 'Progress: Working on your request…',
     });
-    expect(card).toMatchTextContent(/Atoms is reading your request/);
+    expect(card).toMatchTextContent(/Aether is reading your request/);
     expect(within(card).queryByRole('list')).not.toBeInTheDocument();
     let timer = within(card).getByRole('timer');
     expect(timer).toHaveTextContent('Elapsed 0:00');
@@ -416,7 +416,7 @@ describe('Console progress card', () => {
       name: 'Your message',
     });
     const assistantMessage = within(chat).getByRole('article', {
-      name: 'Atoms message',
+      name: 'Aether message',
     });
     const finalCard = within(chat).getByRole('region', {
       name: 'Progress: Building your site',
@@ -516,9 +516,9 @@ describe('Console progress card', () => {
       const socket = await openSession(user, session);
       await startAcceptedTurn(socket);
       expect(
-        screen.queryByLabelText('Atoms is working'),
+        screen.queryByLabelText('Aether is working'),
       ).not.toBeInTheDocument();
-      expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+      expect(screen.queryByText('Aether is working…')).not.toBeInTheDocument();
       expect(document.querySelector('.animate-bounce')).toBeNull();
       expect(
         screen.getAllByRole('region', { name: /^Progress:/ }),
@@ -614,9 +614,9 @@ describe('Console progress card', () => {
       });
       expect(within(persisted).getByText(outcome.badge)).toBeInTheDocument();
       expect(
-        screen.queryByLabelText('Atoms is working'),
+        screen.queryByLabelText('Aether is working'),
       ).not.toBeInTheDocument();
-      expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+      expect(screen.queryByText('Aether is working…')).not.toBeInTheDocument();
       expect(document.querySelector('.animate-bounce')).toBeNull();
       expect(screen.queryByRole('timer')).not.toBeInTheDocument();
       if (outcome.finishReason === 'error') {
@@ -1164,16 +1164,16 @@ describe('Console progress card', () => {
     const chat = screen.getByRole('region', { name: 'Session chat' });
     const expectNoTypingBubble = () => {
       expect(
-        screen.queryByLabelText('Atoms is working'),
+        screen.queryByLabelText('Aether is working'),
       ).not.toBeInTheDocument();
-      expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+      expect(screen.queryByText('Aether is working…')).not.toBeInTheDocument();
       expect(chat.querySelector('.animate-bounce')).toBeNull();
       expect(
         screen
           .queryAllByRole('status')
           .filter(
             (element) =>
-              element.getAttribute('aria-label') === 'Atoms is working',
+              element.getAttribute('aria-label') === 'Aether is working',
           ),
       ).toHaveLength(0);
     };
@@ -1256,7 +1256,7 @@ describe('Console progress card', () => {
       text: 'Here is ',
     });
     expect(
-      await screen.findByRole('article', { name: 'Atoms is responding' }),
+      await screen.findByRole('article', { name: 'Aether is responding' }),
     ).toMatchTextContent(/Here is/);
     expectNoTypingBubble();
 

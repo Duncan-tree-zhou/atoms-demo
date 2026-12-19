@@ -98,7 +98,7 @@ describe('Auth gate', () => {
     expect(router.state.location.search).toBe('?next=%2F');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('complementary', { name: 'Session sidebar' }),
@@ -150,13 +150,13 @@ describe('Auth gate', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toMatch(/Could not check your session/i);
     expect(alert.textContent).toMatch(
-      /The Atoms service is temporarily unavailable\. Please try again\./,
+      /The Aether service is temporarily unavailable\. Please try again\./,
     );
     expect(
       screen.queryByRole('complementary', { name: 'Session sidebar' }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole('heading', { name: 'Sign in to Atoms' }),
+      screen.queryByRole('heading', { name: 'Sign in to Aether' }),
     ).not.toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/');
     expect(router.state.location.search).toBe('');
@@ -183,7 +183,7 @@ describe('Auth gate', () => {
         name: '503',
         failure: 'unavailable' as const,
         expected:
-          /The Atoms service is temporarily unavailable\. Please try again\./,
+          /The Aether service is temporarily unavailable\. Please try again\./,
       },
       {
         name: 'network',
@@ -209,7 +209,7 @@ describe('Auth gate', () => {
         scenario.name,
       ).not.toBeInTheDocument();
       expect(
-        screen.queryByRole('heading', { name: 'Sign in to Atoms' }),
+        screen.queryByRole('heading', { name: 'Sign in to Aether' }),
         scenario.name,
       ).not.toBeInTheDocument();
 
@@ -301,7 +301,7 @@ describe('Auth gate', () => {
     expect(router.state.location.search).toBe('?next=%2Fmissing');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('heading', { name: /page not found/i }),
@@ -321,7 +321,7 @@ describe('Auth gate', () => {
     );
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
   });
 
@@ -356,11 +356,11 @@ describe('Auth gate', () => {
   test('Should show the updated welcome copy that reflects the login requirement', async () => {
     renderRoutes(createRoutes, { route: '/', auth: 'authenticated' });
     expect(
-      await screen.findByRole('heading', { name: 'Build a site with Atoms' }),
+      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        /Signing in with an Atoms account is required to use the console\./,
+        /Signing in with an Aether account is required to use the console\./,
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/No account needed/i)).not.toBeInTheDocument();

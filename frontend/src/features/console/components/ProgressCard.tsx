@@ -29,7 +29,7 @@ const PLACEHOLDER_COPY: Record<
   },
   generating: {
     badge: 'In progress',
-    detail: 'Atoms is reading your request and planning the work.',
+    detail: 'Aether is reading your request and planning the work.',
     title: 'Working on your request…',
   },
 };

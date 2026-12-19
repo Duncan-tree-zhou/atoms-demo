@@ -281,7 +281,7 @@ describe('Plan-first console flow', () => {
       name: 'Plan: Cozy tea shop layout',
     });
     const answer = within(chat).getByRole('article', {
-      name: 'Atoms message',
+      name: 'Aether message',
     });
     expectFollowing(progressCard, userMessage);
     expectFollowing(planCard, progressCard);
@@ -318,7 +318,9 @@ describe('Plan-first console flow', () => {
     expect(deleteButton).toBeEnabled();
 
     // No standalone ellipsis/typing bubble exists anywhere.
-    expect(screen.queryByLabelText('Atoms is working')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('Aether is working'),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText('…')).not.toBeInTheDocument();
   });
 
@@ -991,7 +993,7 @@ describe('Plan-first console flow', () => {
       // session leaves the sidebar and the console returns to welcome.
       expect(
         await screen.findByRole('heading', {
-          name: 'Build a site with Atoms',
+          name: 'Build a site with Aether',
         }),
       ).toBeInTheDocument();
       expect(
@@ -1113,7 +1115,7 @@ describe('Plan-first console flow', () => {
         within(planCard).getByRole('button', { name: 'Start implementation' }),
       );
       expect(
-        await screen.findByText(/could not reach the atoms server/i),
+        await screen.findByText(/could not reach the aether server/i),
       ).toBeInTheDocument();
       await waitFor(() => expect(turnsFetches).toBeGreaterThan(beforeTurns));
       expect(
@@ -1533,7 +1535,7 @@ describe('Plan-first console flow', () => {
     expect(socketA.closedByClient).toBe(true);
     await connectSocket(socketB, sessionB);
     expect(
-      await within(getChat()).findByText(/Start building with Atoms/),
+      await within(getChat()).findByText(/Start building with Aether/),
     ).toBeInTheDocument();
     expect(screen.queryByText('Cached plan progress')).not.toBeInTheDocument();
 
@@ -2094,7 +2096,7 @@ describe('Plan-first console flow', () => {
       within(freshChat).queryByText('Build a tea shop'),
     ).not.toBeInTheDocument();
     expect(
-      within(freshChat).getByText(/Start building with Atoms/),
+      within(freshChat).getByText(/Start building with Aether/),
     ).toBeInTheDocument();
   });
   test('Should refresh turns on window focus, apply latest persisted history and preserve manual Technical details state', async () => {

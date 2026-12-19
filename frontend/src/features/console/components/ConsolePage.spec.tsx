@@ -55,12 +55,12 @@ describe('Console page', () => {
 
     expect(await screen.findByText('No sessions yet')).toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { name: 'Build a site with Atoms' }),
+      screen.getByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Start a new session' }),
     ).toBeInTheDocument();
-    expect(document.title).toBe('Atoms console');
+    expect(document.title).toBe('Aether console');
     expect(screen.queryByText(/Hello Marco/i)).not.toBeInTheDocument();
     expect(screen.queryByText('Subscriptions')).not.toBeInTheDocument();
   });
@@ -369,7 +369,7 @@ describe('Console page', () => {
     const articles = await within(chat).findAllByRole('article');
     expect(
       articles.map((article) => article.getAttribute('aria-label')),
-    ).toEqual(['Your message', 'Atoms message']);
+    ).toEqual(['Your message', 'Aether message']);
     expect(articles[0]).toMatchTextContent(/Build a coffee shop landing page/);
     expect(articles[1]).toMatchTextContent(/I built a coffee shop page\./);
   });
@@ -445,7 +445,7 @@ describe('Console page', () => {
       await screen.findByRole('heading', { level: 1, name: 'Build a café' }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText('Generating — Atoms is building your site.'),
+      screen.getByText('Generating — Aether is building your site.'),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
@@ -456,8 +456,10 @@ describe('Console page', () => {
         name: 'Progress: Working on your request…',
       }),
     ).toBeInTheDocument();
-    expect(screen.queryByLabelText('Atoms is working')).not.toBeInTheDocument();
-    expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('Aether is working'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Aether is working…')).not.toBeInTheDocument();
     expect(chat.querySelector('.animate-bounce')).toBeNull();
 
     await emitFrame(socket, {
@@ -475,7 +477,7 @@ describe('Console page', () => {
       status: 'generating',
     });
     expect(
-      await screen.findByText('Generating — Atoms is building your site.'),
+      await screen.findByText('Generating — Aether is building your site.'),
     ).toBeInTheDocument();
 
     await emitFrame(socket, {
@@ -489,7 +491,7 @@ describe('Console page', () => {
       text: 'your site.',
     });
     const streaming = await screen.findByRole('article', {
-      name: 'Atoms is responding',
+      name: 'Aether is responding',
     });
     expect(streaming).toMatchTextContent(/Here is your site\./);
 
@@ -507,7 +509,7 @@ describe('Console page', () => {
       await screen.findByText('Here is your final site.'),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole('article', { name: 'Atoms is responding' }),
+      screen.queryByRole('article', { name: 'Aether is responding' }),
     ).not.toBeInTheDocument();
 
     await emitFrame(socket, {
@@ -537,8 +539,10 @@ describe('Console page', () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled();
-    expect(screen.queryByLabelText('Atoms is working')).not.toBeInTheDocument();
-    expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('Aether is working'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Aether is working…')).not.toBeInTheDocument();
     expect(chat.querySelector('.animate-bounce')).toBeNull();
 
     const messages = within(chat).getAllByRole('article');

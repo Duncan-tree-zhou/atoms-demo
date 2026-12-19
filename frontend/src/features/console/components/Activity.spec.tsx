@@ -252,7 +252,7 @@ describe('Console technical details (secondary activity)', () => {
       text: 'Final answer',
     });
     expect(
-      await screen.findByRole('article', { name: 'Atoms is responding' }),
+      await screen.findByRole('article', { name: 'Aether is responding' }),
     ).toMatchTextContent(/Final answer/);
     await emitFrame(socket, {
       type: 'assistant_message',
@@ -261,7 +261,7 @@ describe('Console technical details (secondary activity)', () => {
     });
     const chat = screen.getByRole('region', { name: 'Session chat' });
     const finalAnswer = within(chat).getByRole('article', {
-      name: 'Atoms message',
+      name: 'Aether message',
     });
     const activityElement = within(chat).getByRole('region', {
       name: 'Technical details',

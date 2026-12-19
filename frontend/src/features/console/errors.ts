@@ -31,14 +31,15 @@ const errorMessages: Record<string, string> = {
     'This session no longer exists. Start a new session to continue.',
   session_limit_reached: sessionLimitReachedMessage(SESSION_LIMIT_DEFAULT),
   invalid_request: 'The request was not valid. Check your input and try again.',
-  internal_error: 'The Atoms server hit an unexpected error. Please try again.',
+  internal_error:
+    'The Aether server hit an unexpected error. Please try again.',
   not_found: 'The requested resource was not found.',
   method_not_allowed: 'That action is not allowed.',
   payload_too_large: 'The request was too large. Shorten it and try again.',
   service_unavailable:
-    'The Atoms service is temporarily unavailable. Please try again.',
+    'The Aether service is temporarily unavailable. Please try again.',
   network_error:
-    'Could not reach the Atoms server. Check your connection and try again.',
+    'Could not reach the Aether server. Check your connection and try again.',
   unknown_error: UNKNOWN_ERROR_MESSAGE,
 };
 

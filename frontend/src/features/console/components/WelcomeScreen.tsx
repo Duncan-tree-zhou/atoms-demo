@@ -5,7 +5,7 @@ import { PlusIcon, SparkleIcon } from './Icons';
 
 const steps = [
   'Describe the site you want to build in chat.',
-  'Watch Atoms write and update the project live.',
+  'Watch Aether write and update the project live.',
   'Publish when you are ready to get a public URL.',
 ];
 
@@ -37,12 +37,12 @@ export function WelcomeScreen({
             data-welcome-heading="true"
             tabIndex={-1}
           >
-            Build a site with Atoms
+            Build a site with Aether
           </h1>
           <p className="text-base leading-relaxed text-pretty text-muted-foreground">
-            Chat with the Atoms agent to build a Vite + React site, then publish
-            it to a public URL. Signing in with an Atoms account is required to
-            use the console.
+            Chat with the Aether agent to build a Vite + React site, then
+            publish it to a public URL. Signing in with an Aether account is
+            required to use the console.
           </p>
         </div>
         <div className="flex w-full flex-col items-center gap-3">

@@ -642,7 +642,7 @@ function ConsolePage() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
-      <title>Atoms console</title>
+      <title>Aether console</title>
       <aside
         aria-hidden={drawerOpen ? true : undefined}
         aria-label="Session sidebar"
@@ -733,7 +733,7 @@ function ConsolePage() {
             <span className="inline-flex items-center gap-2">
               <AtomsMark className="size-5 text-primary" />
               <span className="text-sm font-semibold tracking-tight">
-                Atoms
+                Aether
               </span>
             </span>
           </div>

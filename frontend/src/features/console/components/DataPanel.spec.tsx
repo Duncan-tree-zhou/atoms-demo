@@ -790,7 +790,7 @@ describe('Data panel', () => {
         if (calls === 1) {
           throw new ConsoleApiError(
             'internal_error',
-            'The Atoms server hit an unexpected error. Please try again.',
+            'The Aether server hit an unexpected error. Please try again.',
             500,
           );
         }
@@ -803,7 +803,7 @@ describe('Data panel', () => {
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        'The Atoms server hit an unexpected error. Please try again.',
+        'The Aether server hit an unexpected error. Please try again.',
       ),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();

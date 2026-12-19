@@ -63,7 +63,7 @@ describe('Sign out', () => {
     await user.click(screen.getByRole('button', { name: 'Sign out' }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('');
@@ -92,7 +92,7 @@ describe('Sign out', () => {
     await user.click(screen.getByRole('button', { name: 'Sign out' }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('');
@@ -109,7 +109,7 @@ describe('Sign out', () => {
     expect(signOut).toBeVisible();
     await user.click(signOut);
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
@@ -145,7 +145,7 @@ describe('Sign out', () => {
       releaseLogout?.();
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
   });
@@ -200,7 +200,7 @@ describe('Sign out', () => {
       configureMockAuth({ logoutFailure: 'none' });
       await user.click(retryButton);
       expect(
-        await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+        await screen.findByRole('heading', { name: 'Sign in to Aether' }),
         scenario.name,
       ).toBeInTheDocument();
       expect(view.router.state.location.pathname, scenario.name).toBe('/login');
@@ -243,7 +243,7 @@ describe('Sign out', () => {
 
     await user.click(screen.getByRole('button', { name: 'Sign out' }));
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(socket.closedByClient).toBe(true);

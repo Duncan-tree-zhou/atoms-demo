@@ -74,7 +74,7 @@ describe('Runtime 401 handling', () => {
     });
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F%3Ffrom%3Dsession');
@@ -108,7 +108,7 @@ describe('Runtime 401 handling', () => {
     );
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -141,7 +141,7 @@ describe('Runtime 401 handling', () => {
     await user.click(screen.getByRole('tab', { name: 'Data' }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -174,7 +174,7 @@ describe('Runtime 401 handling', () => {
     const socket = await openSession(user, session);
     await user.click(screen.getByRole('button', { name: 'Publish' }));
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(publishView.router.state.location.pathname).toBe('/login');
     expect(publishView.router.state.location.search).toBe('?next=%2F');
@@ -198,7 +198,7 @@ describe('Runtime 401 handling', () => {
       await screen.findByRole('button', { name: 'Start a new session' }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(createView.router.state.location.pathname).toBe('/login');
     expect(createView.router.state.location.search).toBe('?next=%2F');
@@ -232,7 +232,7 @@ describe('Runtime 401 handling', () => {
       }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(cleanupView.router.state.location.pathname).toBe('/login');
     expect(cleanupView.router.state.location.search).toBe('?next=%2F');
@@ -271,7 +271,7 @@ describe('Runtime 401 handling', () => {
       }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(finalView.router.state.location.pathname).toBe('/login');
     expect(finalView.router.state.location.search).toBe('?next=%2F');
@@ -306,7 +306,7 @@ describe('WebSocket auth expiry handling', () => {
       socket.serverClose();
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -465,7 +465,7 @@ describe('WebSocket auth expiry handling', () => {
       targetSocket.serverClose();
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -593,7 +593,7 @@ describe('Auth gate 401 duplicate suppression', () => {
       await screen.findByRole('button', { name: /^Concurrent/ }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Atoms' }),
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
     ).toBeInTheDocument();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 40));
@@ -602,7 +602,7 @@ describe('Auth gate 401 duplicate suppression', () => {
     expect(router.state.location.search).toBe('?next=%2F');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      screen.getAllByRole('heading', { name: 'Sign in to Atoms' }),
+      screen.getAllByRole('heading', { name: 'Sign in to Aether' }),
     ).toHaveLength(1);
     expect(
       screen.queryByText(/Authentication required/i),

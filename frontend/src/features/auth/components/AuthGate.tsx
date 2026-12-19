@@ -10,7 +10,7 @@ import { AuthSpinner } from './AuthSpinner';
 export function AuthCheckingScreen() {
   return (
     <main className="flex min-h-dvh w-full items-center justify-center bg-background px-4 py-8">
-      <title>Atoms</title>
+      <title>Aether</title>
       <div
         aria-atomic="true"
         aria-live="polite"
@@ -33,7 +33,7 @@ export function AuthCheckErrorScreen({
 }) {
   return (
     <main className="flex min-h-dvh w-full items-center justify-center bg-background px-4 py-8">
-      <title>Atoms</title>
+      <title>Aether</title>
       <div className="flex w-full max-w-sm flex-col items-stretch gap-4">
         <div className="flex justify-center">
           <AtomsMark className="size-9 text-primary" />

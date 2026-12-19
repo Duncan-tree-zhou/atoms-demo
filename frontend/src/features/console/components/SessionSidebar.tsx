@@ -249,7 +249,7 @@ export function SessionSidebar({
                 </EmptyMedia>
                 <EmptyTitle className="text-base">No sessions yet</EmptyTitle>
                 <EmptyDescription>
-                  Create a session to start building a site with Atoms.
+                  Create a session to start building a site with Aether.
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
