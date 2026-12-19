@@ -280,41 +280,66 @@ def cleanup_harness_tmp(  # noqa: C901
     )
 
 
-def _real_child_dir(parent: Path, name: str) -> Path | None:
-    """Return an existing real child directory, never a symlink."""
-    if not _is_real_dir(parent):
-        return None
-    candidate = parent / name
-    return candidate if _is_real_dir(candidate) else None
+def _classify_real_dir(path: Path) -> tuple[bool, bool]:
+    """Return ``(is_real_directory, unreadable)`` for a path.
+
+    Missing paths and symlinks are ``(False, False)``; any other lstat error
+    (for example EACCES/EPERM when a parent directory is unreadable) is
+    reported as unreadable so durable inspection cannot silently treat it as
+    absent.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False, False
+    except OSError:
+        return False, True
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False, False
+    return True, False
 
 
-def _durable_state_roots(dsh_home: Path) -> tuple[Path, ...]:
-    """Return durable transcript/projection roots that are all real directories.
+def _durable_state_roots(dsh_home: Path) -> tuple[tuple[Path, ...], int]:
+    """Return durable roots that are all real directories, plus unreadable count.
 
     Every intermediate component is lstat-checked so a symlinked ``storages``
     or ``sessions`` (or ``session_projcache``) is never traversed and never
-    contributes to the measured or deleted durable state.
+    contributes to the measured or deleted durable state. An unreadable
+    intermediate component is counted instead of silently treated as absent.
     """
-    if not _is_real_dir(dsh_home):
-        return ()
+    dsh_ok, dsh_unreadable = _classify_real_dir(dsh_home)
+    if dsh_unreadable:
+        return (), 1
+    if not dsh_ok:
+        return (), 0
     roots: list[Path] = []
-    sessions = _real_child_dir(dsh_home, _SESSIONS_DIRNAME)
-    if sessions is not None:
+    unreadable = 0
+    sessions = dsh_home / _SESSIONS_DIRNAME
+    sessions_ok, sessions_unreadable = _classify_real_dir(sessions)
+    if sessions_unreadable:
+        unreadable += 1
+    elif sessions_ok:
         roots.append(sessions)
-    storages = _real_child_dir(dsh_home, _STORAGE_DIRNAME)
-    if storages is not None:
-        projections = _real_child_dir(storages, _PROJECTION_CACHE_DIRNAME)
-        if projections is not None:
+    storages = dsh_home / _STORAGE_DIRNAME
+    storages_ok, storages_unreadable = _classify_real_dir(storages)
+    if storages_unreadable:
+        unreadable += 1
+    elif storages_ok:
+        projections = storages / _PROJECTION_CACHE_DIRNAME
+        proj_ok, proj_unreadable = _classify_real_dir(projections)
+        if proj_unreadable:
+            unreadable += 1
+        elif proj_ok:
             roots.append(projections)
-    return tuple(roots)
+    return tuple(roots), unreadable
 
 
 def scan_durable_harness_state(dsh_home: Path) -> DurableStateReport:
     """Measure durable Harness transcript/subagent state without following links."""
     total_files = 0
     total_bytes = 0
-    unreadable = 0
-    for root in _durable_state_roots(dsh_home):
+    roots, unreadable = _durable_state_roots(dsh_home)
+    for root in roots:
         files, size, missing = _tree_stats(root)
         total_files += files
         total_bytes += size
@@ -354,7 +379,8 @@ def _clear_durable_state(dsh_home: Path) -> tuple[int, int]:
     """Remove durable Harness transcript/subagent state and session marker."""
     files_removed = 0
     bytes_removed = 0
-    for root in _durable_state_roots(dsh_home):
+    roots, _unreadable = _durable_state_roots(dsh_home)
+    for root in roots:
         files, size = _clear_children(root)
         files_removed += files
         bytes_removed += size

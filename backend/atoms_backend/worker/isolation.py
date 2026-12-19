@@ -346,15 +346,26 @@ def _collect_tree_paths(path: Path) -> tuple[list[Path], list[Path]]:
     return leaves, directories
 
 
-def _chown_tree(path: Path, uid: int, gid: int) -> None:
+def _chown_tree(
+    path: Path,
+    uid: int,
+    gid: int,
+    *,
+    restore_modes: dict[Path, int] | None = None,
+) -> None:
     """Chown a tree safely for a capability-restricted root supervisor.
 
     Order matters: chown leaves/symlinks first, then directories deepest-first,
     and the tree root last. All path collection happens before the first chown
     so a ``0700`` root becoming owned by the session uid cannot hide its
-    descendants from ``os.walk``.
+    descendants from ``os.walk``. When ``restore_modes`` is supplied for
+    temporarily-granted nested directories, each directory's original mode is
+    restored while the supervisor still owns it, immediately before that
+    directory is chowned deepest-first (parents remain traversable for later
+    sibling/ancestor path lookups).
     """
     leaves, directories = _collect_tree_paths(path)
+    modes = restore_modes or {}
     for leaf in leaves:
         os.chown(leaf, uid, gid, follow_symlinks=False)
     nested_dirs = sorted(
@@ -363,6 +374,9 @@ def _chown_tree(path: Path, uid: int, gid: int) -> None:
         reverse=True,
     )
     for directory in nested_dirs:
+        original_mode = modes.get(directory)
+        if original_mode is not None:
+            directory.chmod(original_mode)
         os.chown(directory, uid, gid, follow_symlinks=False)
     os.chown(path, uid, gid, follow_symlinks=False)
 
@@ -684,6 +698,8 @@ def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915
             _ensure_workspace_dsh_dirs(context)
         else:
             context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
+        nested_modes: dict[Path, int] = {}
+        _grant_workspace_traversal_modes(workspace, nested_modes)
         try:
             ensure_app_tree_writable(workspace / APP_DIRNAME)
         except OSError as exc:
@@ -691,7 +707,7 @@ def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915
                 "Could not normalize the session workspace.",
             ) from exc
         # Leaves first, directories deepest-first, workspace root last.
-        _chown_tree(workspace, uid, uid)
+        _chown_tree(workspace, uid, uid, restore_modes=nested_modes)
     elif owner == uid:
         # Already confined to its session uid; the supervisor normally must
         # not enter it. For turns, briefly reclaim to normalize a legacy
@@ -724,6 +740,53 @@ def _ensure_owner_traversal(path: Path) -> None:
     if (mode & 0o700) != 0o700:
         with contextlib.suppress(OSError):
             path.chmod(mode | 0o700)
+
+
+def _grant_workspace_traversal_modes(
+    workspace: Path,
+    changed_modes: dict[Path, int],
+) -> None:
+    """Grant owner rwx recursively so supervisor-owned workspace can be walked.
+
+    Nested mode-000 directories anywhere in a supervisor-owned workspace would
+    otherwise make `_collect_tree_paths` raise. The workspace root, `.dsh-home`
+    root/tmp/cache and the `app/` subtree are normalized by setup (workspace/
+    `.dsh-home` to 0700, `app/` to 0755), so their original modes are not
+    restored; every other nested directory's original mode is recorded and
+    restored before ownership handoff by `_chown_tree`.
+    """
+    app_root = workspace / APP_DIRNAME
+    dsh_home = workspace / DSH_HOME_DIRNAME
+    normalized_by_setup = {
+        workspace,
+        dsh_home,
+        dsh_home / "tmp",
+        dsh_home / ".cache",
+    }
+
+    def _visit(path: Path) -> None:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return
+        under_app = path == app_root or app_root in path.parents
+        if path not in normalized_by_setup and not under_app:
+            mode = stat.S_IMODE(info.st_mode)
+            if (mode & 0o700) != 0o700 and info.st_uid == os.geteuid():
+                with contextlib.suppress(OSError):
+                    path.chmod(mode | 0o700)
+                    changed_modes.setdefault(path, mode)
+        try:
+            with os.scandir(path) as entries:
+                children = [Path(entry.path) for entry in entries]
+        except OSError:
+            return
+        for child in children:
+            _visit(child)
+
+    _visit(workspace)
 
 
 def _reclaim_tree(
@@ -947,6 +1010,44 @@ def _restore_dsh_tree(
         os.chown(path, target_uid, target_gid, follow_symlinks=False)
 
 
+def _restore_dsh_modes_tree(
+    path: Path,
+    changed_modes: dict[Path, int],
+    errors: list[OSError],
+) -> None:
+    """Restore recorded directory modes deepest-first with safe traversal."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        errors.append(exc)
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return
+    mode = stat.S_IMODE(info.st_mode)
+    if (mode & 0o700) != 0o700:
+        try:
+            path.chmod(mode | 0o700)
+            changed_modes.setdefault(path, mode)
+        except OSError as exc:
+            errors.append(exc)
+    try:
+        with os.scandir(path) as entries:
+            children = [Path(entry.path) for entry in entries]
+    except OSError as exc:
+        errors.append(exc)
+        children = []
+    for child in children:
+        _restore_dsh_modes_tree(child, changed_modes, errors)
+    original_mode = changed_modes.get(path)
+    if original_mode is not None:
+        try:
+            path.chmod(original_mode)
+        except OSError as exc:
+            errors.append(exc)
+
+
 def reclaim_dsh_home_for_supervisor(  # noqa: C901, PLR0912, PLR0915
     workspace: Path,
 ) -> DshHomeOwnership | None:
@@ -1064,9 +1165,13 @@ def reclaim_dsh_home_for_supervisor(  # noqa: C901, PLR0912, PLR0915
                     dict(changed_modes),
                 )
         elif changed_modes:
-            for path, mode in changed_modes.items():
-                with contextlib.suppress(OSError):
-                    path.chmod(mode)
+            restore_errors: list[OSError] = []
+            _restore_dsh_modes_tree(dsh_home, changed_modes, restore_errors)
+            if restore_errors:
+                logger.warning(
+                    "Harness home rollback restore incomplete: "
+                    "event=harness_home_rollback_failed",
+                )
         if workspace_mode_changed:
             with contextlib.suppress(OSError):
                 workspace.chmod(ws_mode)
@@ -1076,7 +1181,7 @@ def reclaim_dsh_home_for_supervisor(  # noqa: C901, PLR0912, PLR0915
         raise
 
 
-def handoff_dsh_home_to_session(  # noqa: C901, PLR0912
+def handoff_dsh_home_to_session(
     workspace: Path,
     ownership: DshHomeOwnership | None,
 ) -> None:
@@ -1098,12 +1203,7 @@ def handoff_dsh_home_to_session(  # noqa: C901, PLR0912
             except OSError as exc:
                 errors.append(exc)
         else:
-            for path, mode in changed_modes.items():
-                try:
-                    if os.path.lexists(path) and not path.is_symlink():
-                        path.chmod(mode)
-                except OSError as exc:
-                    errors.append(exc)
+            _restore_dsh_modes_tree(dsh_home, changed_modes, errors)
     try:
         if ownership.workspace_mode_changed:
             workspace.chmod(ownership.workspace_mode)
@@ -1120,6 +1220,10 @@ def handoff_dsh_home_to_session(  # noqa: C901, PLR0912
     except OSError as exc:
         errors.append(exc)
     if errors:
+        logger.warning(
+            "Harness home handoff restore incomplete: "
+            "event=harness_home_handoff_failed",
+        )
         raise WorkspaceError(
             "Could not hand off the session Harness home.",
         ) from errors[0]

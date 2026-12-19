@@ -1117,3 +1117,63 @@ def test_prepare_session_isolation_root_owner_uid_handles_mode_000_workspace(
         assert calls and calls[-1][0] == str(workspace)
     finally:
         workspace.chmod(0o700)
+
+
+def test_prepare_session_isolation_root_supervisor_nested_mode_000_dsh_home(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root owner==supervisor branch normalizes nested .dsh-home mode-000 dirs."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    sessions = dsh_home / "sessions"
+    session_file = sessions / "p" / "s" / "session.v4.jsonl.zstd"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("durable", encoding="utf-8")
+    blocked = dsh_home / "blocked"
+    inner = blocked / "inner"
+    inner.mkdir(parents=True)
+    (inner / "keep.txt").write_text("keep", encoding="utf-8")
+    (dsh_home / "tmp").mkdir()
+    (dsh_home / ".cache").mkdir()
+    (dsh_home / "tmp").chmod(0o700)
+    (dsh_home / ".cache").chmod(0o700)
+    inner.chmod(0o000)
+    blocked.chmod(0o000)
+    sessions.chmod(0o000)
+    dsh_home.chmod(0o000)
+    supervisor_uid = os.geteuid()
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=supervisor_uid),
+    )
+    context = prepare_session_isolation(
+        service,
+        str(session_id),
+        ensure_app_writable=True,
+    )
+    assert context.mode == ISOLATION_MODE_ROOT_UID
+    assert file_mode(workspace) == 0o700
+    assert file_mode(dsh_home) == 0o700
+    assert file_mode(dsh_home / "tmp") == 0o700
+    assert file_mode(dsh_home / ".cache") == 0o700
+    assert file_mode(sessions) == 0o000
+    assert file_mode(blocked) == 0o000
+    blocked.chmod(0o700)
+    try:
+        assert file_mode(inner) == 0o000
+        inner.chmod(0o700)
+        assert (inner / "keep.txt").read_text(encoding="utf-8") == "keep"
+    finally:
+        blocked.chmod(0o700)
+        sessions.chmod(0o700)
+    assert session_file.exists()
+    assert (workspace / "requirements.md").is_file()
+    assert calls and calls[-1][0] == str(workspace)
+    assert calls[-1][1] == context.uid
+    assert calls[-1][2] == context.gid

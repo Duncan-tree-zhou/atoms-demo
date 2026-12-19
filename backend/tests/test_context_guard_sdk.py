@@ -1371,3 +1371,191 @@ def test_real_sdk_context_guard_blocks_symlink_plus_dotdot_all_tools(  # noqa: P
         "OUTSIDE_SUB_SECRET\n"
     )
     assert not (dsh_home / "evil-written.txt").exists()
+
+
+def test_context_guard_result_path_filter_canonical_synthetic(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Directly exercise the guard's canonical result-path exclusion filter."""
+    from deepseek_harness import DeepSeekHarness
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    app_src = workspace / "app" / "src"
+    app_src.mkdir(parents=True)
+    (app_src / "App.jsx").write_text("ok\n", encoding="utf-8")
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    transcript = (
+        dsh_home / "sessions" / "project" / "session-1" / "session.v4.jsonl.zstd"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("SECRET_TRANSCRIPT\n", encoding="utf-8")
+    node_modules = workspace / "app" / "node_modules" / "pkg"
+    node_modules.mkdir(parents=True)
+    (node_modules / "dep.js").write_text("dep\n", encoding="utf-8")
+    git_dir = workspace / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("git\n", encoding="utf-8")
+    logs = workspace / "logs"
+    logs.mkdir()
+    (logs / "build.log").write_text("log\n", encoding="utf-8")
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("OUTSIDE_SECRET\n", encoding="utf-8")
+    (app_src / "session-link.zst").symlink_to(
+        "../../.dsh-home/sessions/project/session-1/session.v4.jsonl.zstd",
+    )
+    (app_src / "outlink.txt").symlink_to(outside)
+    (app_src / "tolink").symlink_to("../../.dsh-home/tmp")
+    (app_src / "chained").symlink_to("./tolink/../sessions/project/session-1")
+
+    report_path = tmp_path / "probe-report.json"
+    plugin_uri = context_guard_plugin.PLUGIN_ASSET_PATH.resolve().as_uri()
+    probe_source = f"""import fs from 'node:fs';
+import {{ apply as applyGuard }} from {json.dumps(plugin_uri)};
+const guards = [];
+let post = null;
+const fakeCtx = {{
+  tools: {{ guard(fn) {{ guards.push(fn); }} }},
+  on(event, handler) {{ if (event === 'tools/post-execute') post = handler; }},
+}};
+applyGuard(fakeCtx);
+const paths = [
+  'app/src/App.jsx',
+  '.dsh-home/sessions/project/session-1/session.v4.jsonl.zstd',
+  'app/node_modules/pkg/dep.js',
+  '.git/config',
+  'logs/build.log',
+  'app/src/session-link.zst',
+  'app/src/outlink.txt',
+  'app/src/tolink/../sessions/project/session-1/session.v4.jsonl.zstd',
+  'app/src/chained/session.v4.jsonl.zstd',
+  {json.dumps(str(outside))},
+];
+const originalText = [{{ type: 'text', text: 'ORIGINAL' }}];
+const original = async () => ({{ kind: 'accept', content: originalText }});
+const globResult = {{
+  isError: false,
+  content: originalText,
+  value: {{ root: '.', paths }},
+}};
+const globDecision = await post(
+  {{ name: 'glob', arguments: {{ pattern: '*' }} }},
+  globResult,
+  original,
+);
+const transcriptPath = '.dsh-home/sessions/project/session-1/session.v4.jsonl.zstd';
+const traversalPath =
+  'app/src/tolink/../sessions/project/session-1/session.v4.jsonl.zstd';
+const matches = [
+  {{ path: 'app/src/App.jsx', lineNumber: 1, line: 'ok' }},
+  {{ path: transcriptPath, lineNumber: 1, line: 'SECRET_TRANSCRIPT' }},
+  {{ path: 'app/src/session-link.zst', lineNumber: 1, line: 'SECRET_TRANSCRIPT' }},
+  {{ path: 'app/src/outlink.txt', lineNumber: 1, line: 'OUTSIDE_SECRET' }},
+  {{ path: traversalPath, lineNumber: 1, line: 'SECRET_TRANSCRIPT' }},
+];
+const grepResult = {{
+  isError: false,
+  content: originalText,
+  value: {{ matches }},
+}};
+const grepDecision = await post(
+  {{ name: 'grep', arguments: {{ pattern: 'SECRET' }} }},
+  grepResult,
+  original,
+);
+const guardTraversal = guards[0]({{
+  name: 'read',
+  arguments: {{ file_path: traversalPath }},
+}}) ?? null;
+fs.writeFileSync(
+  {json.dumps(str(report_path))},
+  JSON.stringify({{
+    guardCount: guards.length,
+    globDecision,
+    grepDecision,
+    guardTraversal,
+  }}),
+  'utf8',
+);
+export const name = 'atoms-context-guard-result-probe';
+export const inject = [];
+export function apply() {{}}
+"""
+    probe_file = tmp_path / "probe_plugin.mjs"
+    probe_file.write_text(probe_source, encoding="utf-8")
+    probe_patch = tmp_path / "probe.patch.yml"
+    probe_patch.write_text(
+        "- insert:\n"
+        "    - id: atoms-context-guard-result-probe\n"
+        f"      name: {json.dumps(probe_file.as_uri())}\n",
+        encoding="utf-8",
+    )
+    _clear_proxy_env(monkeypatch)
+    env = {
+        "DSH_HOME": str(dsh_home),
+        "HOME": str(dsh_home),
+        "TMPDIR": str(dsh_home / "tmp"),
+        "XDG_CACHE_HOME": str(dsh_home / ".cache"),
+        "DSH_TELEMETRY_DISABLED": "1",
+        "DSH_PERMISSION_MODE": "danger-full-access",
+        "DEEPSEEK_BASE_URL": "",
+        "DEEPSEEK_API_KEY": FAKE_TOKEN,
+    }
+    with _FakeToolSSEServer([], "Probe done") as server:
+        env["DEEPSEEK_BASE_URL"] = server.url
+        with DeepSeekHarness(
+            provider="deepseek-official",
+            model=FAKE_MODEL,
+            cwd=str(workspace),
+            dsh_home=str(dsh_home),
+            patches=(str(probe_patch),),
+            env=env,
+            api_key=FAKE_TOKEN,
+            base_url=server.url,
+            request_timeout_seconds=60,
+        ) as harness:
+            result = harness.run("Probe", session_id="result-filter-probe")
+    assert result.finish_reason == "completed"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["guardCount"] == 1
+    assert report["guardTraversal"] is not None
+    assert "path traversal" in report["guardTraversal"]["reason"]
+
+    glob_decision = report["globDecision"]
+    assert glob_decision["kind"] == "accept"
+    glob_text = glob_decision["content"][0]["text"]
+    assert "app/src/App.jsx" in glob_text
+    assert "9 internal/cache paths excluded" in glob_text
+    for forbidden in (
+        ".dsh-home",
+        "node_modules",
+        ".git",
+        "logs/build.log",
+        "session-link.zst",
+        "outlink.txt",
+        "tolink",
+        "chained",
+        str(outside),
+        "SECRET_TRANSCRIPT",
+        "OUTSIDE_SECRET",
+    ):
+        assert forbidden not in glob_text, forbidden
+
+    grep_decision = report["grepDecision"]
+    assert grep_decision["kind"] == "accept"
+    grep_text = grep_decision["content"][0]["text"]
+    assert "Found 1 match" in grep_text
+    assert "app/src/App.jsx" in grep_text and "Line 1: ok" in grep_text
+    assert "4 internal/cache matches excluded" in grep_text
+    for forbidden in (
+        ".dsh-home",
+        "session-link.zst",
+        "outlink.txt",
+        "tolink",
+        "SECRET_TRANSCRIPT",
+        "OUTSIDE_SECRET",
+    ):
+        assert forbidden not in grep_text, forbidden

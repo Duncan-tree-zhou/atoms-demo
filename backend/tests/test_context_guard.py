@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from pytest import LogCaptureFixture, MonkeyPatch
 
-from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.services.workspace import WorkspaceError, WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, Settings, settings
 from atoms_backend.worker import (
     context_guard,
@@ -1222,3 +1222,194 @@ def test_privileged_nested_mode_000_reclaim_restores_modes_and_resets(  # noqa: 
     assert chown_calls[0][0] == workspace
     assert chown_calls[-1][0] == workspace
     assert chown_calls[-1][1] == original_uid
+
+
+def test_non_reclaimed_two_level_nested_mode_000_handoff_restores_bottom_up(  # noqa: PLR0915
+    tmp_path: Path,
+) -> None:
+    """Dev/non-reclaimed handoff restores multi-level nested mode-000 dirs last."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (dsh_home / "tmp").chmod(0o700)
+    (dsh_home / ".cache").chmod(0o700)
+    blocked = dsh_home / "blocked"
+    inner = blocked / "inner"
+    inner.mkdir(parents=True)
+    (inner / "keep.txt").write_text("keep", encoding="utf-8")
+    inner.chmod(0o000)
+    blocked.chmod(0o000)
+
+    context_guard.prepare_execution_turn_state(
+        workspace,
+        session_id="11111111-1111-4111-8111-111111111111",
+        turn_id="22222222-2222-4222-8222-222222222222",
+        max_durable_state_bytes=100,
+        max_tmp_bytes=1024,
+    )
+    assert stat.S_IMODE(dsh_home.stat().st_mode) == 0o700
+    assert stat.S_IMODE(blocked.stat().st_mode) == 0o000
+    blocked.chmod(0o700)
+    try:
+        assert stat.S_IMODE(inner.stat().st_mode) == 0o000
+        inner.chmod(0o700)
+        assert (inner / "keep.txt").read_text(encoding="utf-8") == "keep"
+    finally:
+        blocked.chmod(0o700)
+
+    # Also restore nested modes when the .dsh-home root itself started at 000.
+    workspace_two = tmp_path / "workspace-two"
+    workspace_two.mkdir(mode=0o700)
+    dsh_two = workspace_two / ".dsh-home"
+    for path in (dsh_two, dsh_two / "tmp", dsh_two / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (dsh_two / "tmp").chmod(0o700)
+    (dsh_two / ".cache").chmod(0o700)
+    sessions = dsh_two / "sessions"
+    session_file = sessions / "p" / "s" / "session.v4.jsonl.zstd"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("small", encoding="utf-8")
+    blocked_two = dsh_two / "blocked"
+    inner_two = blocked_two / "inner"
+    inner_two.mkdir(parents=True)
+    (inner_two / "keep.txt").write_text("keep2", encoding="utf-8")
+    inner_two.chmod(0o000)
+    blocked_two.chmod(0o000)
+    sessions.chmod(0o000)
+    dsh_two.chmod(0o000)
+    try:
+        context_guard.prepare_execution_turn_state(
+            workspace_two,
+            session_id="11111111-1111-4111-8111-111111111111",
+            turn_id="22222222-2222-4222-8222-222222222222",
+            max_durable_state_bytes=100_000,
+            max_tmp_bytes=1024,
+        )
+        assert stat.S_IMODE(dsh_two.stat().st_mode) == 0o000
+    finally:
+        dsh_two.chmod(0o700)
+    assert stat.S_IMODE(sessions.stat().st_mode) == 0o000
+    assert stat.S_IMODE(blocked_two.stat().st_mode) == 0o000
+    blocked_two.chmod(0o700)
+    try:
+        assert stat.S_IMODE(inner_two.stat().st_mode) == 0o000
+        inner_two.chmod(0o700)
+        assert (inner_two / "keep.txt").read_text(encoding="utf-8") == "keep2"
+    finally:
+        blocked_two.chmod(0o700)
+        sessions.chmod(0o700)
+
+
+def test_non_reclaimed_handoff_restore_failure_logs_and_raises(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    """A non-reclaimed mode-restore failure warns safely and raises."""
+    from atoms_backend.worker import isolation as isolation_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    dsh_home.mkdir(mode=0o700)
+    owner_uid = os.geteuid()
+    owner_gid = os.getegid()
+    ownership = DshHomeOwnership(
+        workspace_uid=owner_uid,
+        workspace_gid=owner_gid,
+        workspace_mode=0o700,
+        dsh_home_uid=owner_uid,
+        dsh_home_gid=owner_gid,
+        reclaimed_dsh_home=False,
+        changed_modes=((dsh_home, 0o700),),
+    )
+
+    def failing_restore(
+        path: Path,
+        changed_modes: dict[Path, int],
+        errors: list[OSError],
+    ) -> None:
+        del path, changed_modes
+        errors.append(OSError("simulated mode restore failure"))
+
+    monkeypatch.setattr(
+        isolation_module,
+        "_restore_dsh_modes_tree",
+        failing_restore,
+    )
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+    with pytest.raises(WorkspaceError):
+        handoff_dsh_home_to_session(workspace, ownership)
+    assert "event=harness_home_handoff_failed" in caplog.text
+    assert "simulated mode restore failure" not in caplog.text
+
+
+def test_direct_durable_scan_reset_unreadable_dsh_root_and_storages(
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+) -> None:
+    """Direct scan/reset fail safe for unreadable .dsh-home root and storages."""
+    log = logging.getLogger("test.context.guard.unreadable")
+    caplog.set_level(logging.WARNING, logger="test.context.guard.unreadable")
+
+    # (a) unreadable intermediate storages directory with projection cache.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (dsh_home / "tmp").chmod(0o700)
+    (dsh_home / ".cache").chmod(0o700)
+    storages = dsh_home / "storages"
+    cache_file = storages / "session_projcache" / "sessions" / "cache.json"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("C" * 3000, encoding="utf-8")
+    storages.chmod(0o000)
+    try:
+        scan = context_guard.scan_durable_harness_state(dsh_home)
+        assert scan.total_bytes == 0
+        assert scan.unreadable_directories >= 1
+        reset = context_guard.maybe_soft_reset_harness_state(
+            dsh_home,
+            max_bytes=100,
+            session_id="11111111-1111-4111-8111-111111111111",
+            turn_id="22222222-2222-4222-8222-222222222222",
+            log=log,
+        )
+        assert reset.reset is True
+        assert "event=harness_state_unreadable" in caplog.text
+        assert "event=harness_state_soft_reset" in caplog.text
+    finally:
+        storages.chmod(0o700)
+    assert cache_file.read_text(encoding="utf-8") == "C" * 3000
+
+    # (b) unreadable .dsh-home root with sessions transcript inside.
+    workspace_two = tmp_path / "workspace-two"
+    workspace_two.mkdir(mode=0o700)
+    dsh_two = workspace_two / ".dsh-home"
+    sessions = dsh_two / "sessions"
+    session_file = sessions / "p" / "s" / "session.v4.jsonl.zstd"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("T" * 3000, encoding="utf-8")
+    (dsh_two / "tmp").mkdir()
+    (dsh_two / ".cache").mkdir()
+    dsh_two.chmod(0o000)
+    caplog.clear()
+    try:
+        scan_two = context_guard.scan_durable_harness_state(dsh_two)
+        assert scan_two.total_bytes == 0
+        assert scan_two.unreadable_directories >= 1
+        reset_two = context_guard.maybe_soft_reset_harness_state(
+            dsh_two,
+            max_bytes=100,
+            session_id="11111111-1111-4111-8111-111111111111",
+            turn_id="22222222-2222-4222-8222-222222222222",
+            log=log,
+        )
+        assert reset_two.reset is True
+        assert "event=harness_state_unreadable" in caplog.text
+        assert "event=harness_state_soft_reset" in caplog.text
+    finally:
+        dsh_two.chmod(0o700)
