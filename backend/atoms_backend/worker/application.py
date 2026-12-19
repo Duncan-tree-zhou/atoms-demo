@@ -1,6 +1,7 @@
 """Internal HTTP API for the generation worker service."""
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -241,15 +242,21 @@ async def cancel_worker_publish(
 
 @asynccontextmanager
 async def worker_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Shut down and reap all active child process groups on worker exit."""
-    yield
+    """Sweep stale spills and shut down active children on worker exit."""
     supervisor: TurnSupervisor = app.state.supervisor
     publish_supervisor: PublishSupervisor = app.state.publish_supervisor
-    await asyncio.gather(
-        supervisor.shutdown(),
-        publish_supervisor.shutdown(),
-        return_exceptions=True,
-    )
+    with contextlib.suppress(Exception):
+        await supervisor.sweep_stale_harness_tmp()
+    try:
+        yield
+    finally:
+        await asyncio.gather(
+            supervisor.shutdown(),
+            publish_supervisor.shutdown(),
+            return_exceptions=True,
+        )
+        with contextlib.suppress(Exception):
+            await supervisor.sweep_stale_harness_tmp()
 
 
 def get_app() -> FastAPI:

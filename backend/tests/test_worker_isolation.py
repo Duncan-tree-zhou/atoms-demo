@@ -220,6 +220,24 @@ def test_build_harness_prompt_includes_data_storage_guidance_for_both_modes() ->
             assert required in prompt
     assert planning.endswith("Task context:\nBuild a tea shop contact form")
     assert execution.endswith("User request:\nBuild a tea shop contact form")
+    for prompt in (planning, execution):
+        for required in (
+            "Scope `glob`, `grep`, and `read` to `app/` or specific source paths",
+            "avoid `glob *` or `**/*` from the workspace root",
+            "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
+            "Tool results exclude internal/cache paths",
+            "concise truncation summary",
+        ):
+            assert required in prompt
+    for required in (
+        "Prefer the shell (`bash`) and `pnpm build`/test commands when available",
+        "Write files incrementally and modularly",
+        "avoid giant whole-file payloads in one `write`, `edit`, or `apply_patch`",
+        "If the shell is unavailable or fails, avoid massive inline edits",
+        "make smaller incremental changes and report what still needs to be done",
+    ):
+        assert required in execution
+    assert "Write files incrementally and modularly" not in planning
 
     # Existing #57 planning/read-only and progress guidance stays intact.
     assert "You are in read-only planning mode" in planning

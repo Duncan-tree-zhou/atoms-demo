@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from atoms_backend.constants import APP_DIRNAME
+from atoms_backend.constants import APP_DIRNAME, DSH_HOME_DIRNAME
 from atoms_backend.services.workspace import (
     WorkspaceError,
     WorkspaceService,
@@ -63,6 +63,24 @@ PROGRESS_REPORT_EXAMPLE = (
     '"in_progress"},{"id":"build","label":"Build the site","status":"pending"},'
     '{"id":"check","label":"Check the result","status":"pending"}]})\n'
 )
+LISTING_SCOPE_GUIDANCE = (
+    "- Scope `glob`, `grep`, and `read` to `app/` or specific source paths; "
+    "avoid `glob *` or `**/*` from the workspace root, and never list, search, "
+    "or read `.dsh-home`, `node_modules`, `.git`, `logs`, build/dist/cache "
+    "directories, or package caches/store directories (`.pnpm-store`, `.npm`, "
+    "`.yarn`, `.vite`, `.cache`). Tool results exclude internal/cache paths "
+    "and cap large listings with a concise truncation summary; narrow the "
+    "pattern/path or use `read` with offset/limit instead of dumping a whole "
+    "tree or huge file.\n"
+)
+EXECUTION_WRITE_GUIDANCE = (
+    "- Prefer the shell (`bash`) and `pnpm build`/test commands when available "
+    "rather than dumping large inline output. Write files incrementally and "
+    "modularly; avoid giant whole-file payloads in one `write`, `edit`, or "
+    "`apply_patch` call (the context guard rejects oversized inline payloads). "
+    "If the shell is unavailable or fails, avoid massive inline edits: make "
+    "smaller incremental changes and report what still needs to be done.\n"
+)
 DATA_STORAGE_GUIDANCE = (
     "- When the user's requirements involve collecting or storing data (form "
     "submissions, contact, signup, newsletter, order, feedback, etc.), build "
@@ -108,6 +126,8 @@ AGENT_INSTRUCTION_PREFIX = (
     "submission helper/endpoint below.\n"
     "- Do not use network services other than the npm registry needed to "
     "build and the documented platform data submission endpoint.\n"
+    + LISTING_SCOPE_GUIDANCE
+    + EXECUTION_WRITE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
     + "\n"
     "User request:\n"
@@ -145,6 +165,7 @@ PLANNING_INSTRUCTION_PREFIX = (
     'starter and requirements","detail":null},{"id":"design","title":"Design '
     'the page structure and visual direction","detail":"Warm palette, hero, '
     'menu, hours."},{"id":"build","title":"Build the page","detail":null}]})\n'
+    + LISTING_SCOPE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
     + "- Include the data-storage approach in the plan when the requirements "
     "need it, and name the console Data tab as where submissions can be "
@@ -760,6 +781,62 @@ def handoff_workspace_to_session(
         _chown_tree(workspace, context.uid, context.gid)
     except OSError as exc:
         raise WorkspaceError("Could not hand off the session workspace.") from exc
+
+
+def reclaim_dsh_home_for_supervisor(workspace: Path) -> tuple[int, int] | None:
+    """Temporarily take ownership of ``.dsh-home`` for trusted maintenance.
+
+    Cleanup and durable-state inspection must not follow symlinks or touch
+    workspace source files. On the root branch a session-owned ``.dsh-home`` is
+    reclaimed top-down and returned to its previous owner with
+    :func:`handoff_dsh_home_to_session`; the dev fallback and a
+    supervisor-owned home need no ownership change (``None`` is returned).
+    """
+    dsh_home = workspace / DSH_HOME_DIRNAME
+    try:
+        info = os.lstat(dsh_home)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None
+    if not is_privileged_supervisor():
+        return None
+    supervisor_uid = os.geteuid()
+    supervisor_gid = os.getegid()
+    owner_uid = info.st_uid
+    if owner_uid == supervisor_uid:
+        return None
+    if not (UID_RANGE_START <= owner_uid <= UID_RANGE_END):
+        raise WorkspaceError("The session Harness home is not session-managed.")
+    try:
+        _reclaim_tree(dsh_home, supervisor_uid, supervisor_gid)
+    except OSError as exc:
+        raise WorkspaceError(
+            "Could not reclaim the session Harness home.",
+        ) from exc
+    return owner_uid, info.st_gid
+
+
+def handoff_dsh_home_to_session(
+    workspace: Path,
+    owner: tuple[int, int] | None,
+) -> None:
+    """Restore a reclaimed ``.dsh-home`` tree to its session uid/gid."""
+    if owner is None:
+        return
+    dsh_home = workspace / DSH_HOME_DIRNAME
+    try:
+        info = os.lstat(dsh_home)
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return
+    try:
+        _chown_tree(dsh_home, owner[0], owner[1])
+    except OSError as exc:
+        raise WorkspaceError(
+            "Could not hand off the session Harness home.",
+        ) from exc
 
 
 def gateway_base_url() -> str:

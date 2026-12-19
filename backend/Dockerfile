@@ -50,7 +50,8 @@ COPY . .
 RUN chmod 0444 \
   /app/src/atoms_backend/worker/assets/report_progress/plugin.mjs \
   /app/src/atoms_backend/worker/assets/propose_plan/plugin.mjs \
-  /app/src/atoms_backend/worker/assets/planning_guard/plugin.mjs
+  /app/src/atoms_backend/worker/assets/planning_guard/plugin.mjs \
+  /app/src/atoms_backend/worker/assets/context_guard/plugin.mjs
 
 RUN --mount=from=uv,source=/usr/local/bin/uv,target=/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \

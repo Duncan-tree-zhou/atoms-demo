@@ -37,6 +37,15 @@ from atoms_backend.services.plan import (
     PLANNING_GUARD_UNAVAILABLE_MESSAGE,
     PLANNING_TOOL_ALLOWLIST,
 )
+from atoms_backend.settings import settings
+from atoms_backend.worker.context_guard import (
+    clean_dsh_home_for_turn,
+    cleanup_harness_tmp,
+)
+from atoms_backend.worker.context_guard_plugin import (
+    cleanup_context_guard_patch,
+    resolve_context_guard_patch,
+)
 from atoms_backend.worker.isolation import (
     build_harness_env,
     build_harness_prompt,
@@ -738,10 +747,14 @@ class ChildConfig:
     gateway_token: str
     progress_patch_path: Path | None = None
     plan_patch_path: Path | None = None
+    context_guard_patch_path: Path | None = None
     planning_guard_patch_path: Path | None = None
     planning_home_path: Path | None = None
     turn_kind: str = "execution"
     guard_nonce: str | None = None
+    turn_id: str | None = None
+    harness_durable_state_max_bytes: int | None = None
+    harness_tmp_max_bytes: int | None = None
 
 
 def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
@@ -771,6 +784,12 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         if isinstance(raw_plan_patch, str) and raw_plan_patch
         else None
     )
+    raw_context_patch = config.get("context_guard_patch_path")
+    context_guard_patch_path = (
+        Path(raw_context_patch)
+        if isinstance(raw_context_patch, str) and raw_context_patch
+        else None
+    )
     raw_guard_patch = config.get("planning_guard_patch_path")
     planning_guard_patch_path = (
         Path(raw_guard_patch)
@@ -788,6 +807,12 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         return None
     raw_nonce = config.get("guard_nonce")
     guard_nonce = raw_nonce if isinstance(raw_nonce, str) and raw_nonce else None
+    raw_turn_id = config.get("turn_id")
+    turn_id = raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else None
+    max_durable = _positive_int_config(
+        config.get("harness_durable_state_max_bytes"),
+    )
+    max_tmp = _positive_int_config(config.get("harness_tmp_max_bytes"))
     return ChildConfig(
         session_id=typed[0],
         prompt=typed[1],
@@ -797,11 +822,22 @@ def parse_child_config(config: dict[str, Any]) -> ChildConfig | None:
         gateway_token=typed[5],
         progress_patch_path=progress_patch_path,
         plan_patch_path=plan_patch_path,
+        context_guard_patch_path=context_guard_patch_path,
         planning_guard_patch_path=planning_guard_patch_path,
         planning_home_path=planning_home_path,
         turn_kind=cast(str, raw_turn_kind),
         guard_nonce=guard_nonce,
+        turn_id=turn_id,
+        harness_durable_state_max_bytes=max_durable,
+        harness_tmp_max_bytes=max_tmp,
     )
+
+
+def _positive_int_config(raw: object) -> int | None:
+    """Validate an optional positive integer start-config bound."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None
+    return raw
 
 
 class _HarnessCloser:
@@ -1086,8 +1122,15 @@ def _planning_guard_failure_line() -> dict[str, object]:
 def _optional_patch_combos(
     plan_patch_path: Path | None,
     progress_patch_path: Path | None,
+    context_guard_patch_path: Path | None = None,
 ) -> list[tuple[Path, ...]]:
-    """Return optional plugin patch combinations from fullest to none."""
+    """Return optional plugin patch combinations from fullest to none.
+
+    The context guard is attempted first with the fullest combination and is
+    the first optional patch dropped on startup failure, so a guard runtime
+    incompatibility falls back to the remaining control-tool plugins (or none)
+    without ever dropping the mandatory planning guard.
+    """
     combos: list[tuple[Path, ...]] = []
     if plan_patch_path is not None and progress_patch_path is not None:
         combos.append((plan_patch_path, progress_patch_path))
@@ -1096,7 +1139,11 @@ def _optional_patch_combos(
     if progress_patch_path is not None:
         combos.append((progress_patch_path,))
     combos.append(())
-    return combos
+    if context_guard_patch_path is None:
+        return combos
+    full = combos[0]
+    with_guard = (context_guard_patch_path, *full)
+    return [with_guard, *combos]
 
 
 def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
@@ -1113,6 +1160,8 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
     owns_patch: bool,
     plan_patch_path: Path | None = None,
     owns_plan_patch: bool = False,
+    context_guard_patch_path: Path | None = None,
+    owns_context_guard_patch: bool = False,
     guard_patch_path: Path | None = None,
     owns_guard_patch: bool = False,
     guard_nonce: str | None = None,
@@ -1122,8 +1171,8 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
     Planning turns always keep the mandatory planning guard patch in every
     attempt. If the guard cannot be resolved, installed, or verified, the turn
     fails closed with ``planning_guard_unavailable`` before any model/tool run.
-    Optional report_progress/propose_plan patches are retried without them and
-    never disable the guard.
+    Optional report_progress/propose_plan/context_guard patches are retried
+    without them and never disable the guard.
     """
     planning = config.turn_kind == "planning"
     final_line: dict[str, object] = {
@@ -1137,7 +1186,11 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
             done_event.set()
             return _planning_guard_failure_line()
         planning_nonce = guard_nonce or uuid.uuid4().hex
-        optional_combos = _optional_patch_combos(plan_patch_path, patch_path)
+        optional_combos = _optional_patch_combos(
+            plan_patch_path,
+            patch_path,
+            context_guard_patch_path,
+        )
         for optional_paths in optional_combos:
             if cancel_event.is_set():
                 done_event.set()
@@ -1225,6 +1278,8 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
             cleanup_progress_patch(patch_path)
         if owns_plan_patch:
             cleanup_plan_patch(plan_patch_path)
+        if owns_context_guard_patch:
+            cleanup_context_guard_patch(context_guard_patch_path)
         if owns_guard_patch:
             cleanup_planning_guard_patch(guard_patch_path)
     return final_line
@@ -1246,7 +1301,7 @@ def _make_notification_callback(activity_mapper: HarnessActivityMapper) -> Any:
     return on_notification
 
 
-def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
+def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0912, PLR0915
     """Run one Harness turn from the start configuration and emit results."""
     workspace = config.workspace_path
     turn_kind = config.turn_kind
@@ -1256,6 +1311,14 @@ def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
     owns_plan = False
     progress_patch: Path | None = None
     owns_progress = False
+    context_guard_patch: Path | None = None
+    owns_context_guard = False
+    dsh_home: Path | None = None
+    effective_tmp_max = config.harness_tmp_max_bytes or settings.harness_tmp_max_bytes
+    effective_durable_max = (
+        config.harness_durable_state_max_bytes
+        or settings.harness_durable_state_max_bytes
+    )
     try:
         if turn_kind == "planning":
             resolved_guard = resolve_planning_guard_patch(
@@ -1278,6 +1341,12 @@ def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
         )
         if resolved_progress is not None:
             progress_patch, owns_progress = resolved_progress
+        resolved_context_guard = resolve_context_guard_patch(
+            config.context_guard_patch_path,
+            workspace_path=workspace,
+        )
+        if resolved_context_guard is not None:
+            context_guard_patch, owns_context_guard = resolved_context_guard
 
         planning_home = config.planning_home_path if turn_kind == "planning" else None
         if planning_home is not None:
@@ -1287,6 +1356,17 @@ def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
             dsh_home = _prepare_workspace(workspace)
         if dsh_home is None:
             return 0
+        with contextlib.suppress(Exception):
+            if turn_kind == "planning":
+                cleanup_harness_tmp(dsh_home, max_bytes=effective_tmp_max)
+            else:
+                clean_dsh_home_for_turn(
+                    dsh_home,
+                    session_id=config.session_id,
+                    turn_id=config.turn_id,
+                    max_tmp_bytes=effective_tmp_max,
+                    max_durable_state_bytes=effective_durable_max,
+                )
 
         clean_env = build_harness_env(
             dsh_home,
@@ -1329,6 +1409,8 @@ def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
             owns_patch=owns_progress,
             plan_patch_path=plan_patch,
             owns_plan_patch=owns_plan,
+            context_guard_patch_path=context_guard_patch,
+            owns_context_guard_patch=owns_context_guard,
             guard_patch_path=guard_patch,
             owns_guard_patch=owns_guard,
             guard_nonce=config.guard_nonce,
@@ -1343,16 +1425,24 @@ def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0915
                 home_existed,
                 existing_home_paths,
             )
+        if dsh_home is not None:
+            with contextlib.suppress(Exception):
+                cleanup_harness_tmp(dsh_home, max_bytes=effective_tmp_max)
         # Close the Harness runtime before emitting the terminal line so the
         # child exits immediately after result handoff and the supervisor never
         # has to retain active tracking on normal completion.
         emit_line(final_line)
         return 0
     finally:
+        if dsh_home is not None:
+            with contextlib.suppress(Exception):
+                cleanup_harness_tmp(dsh_home, max_bytes=effective_tmp_max)
         if owns_guard:
             cleanup_planning_guard_patch(guard_patch)
         if owns_plan:
             cleanup_plan_patch(plan_patch)
+        if owns_context_guard:
+            cleanup_context_guard_patch(context_guard_patch)
         if owns_progress:
             cleanup_progress_patch(progress_patch)
 

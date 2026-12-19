@@ -89,6 +89,18 @@ class Settings(BaseSettings):
     )
     harness_idle_ttl_seconds: int = Field(default=300, ge=0)
     turn_timeout_seconds: float = Field(default=900.0, gt=0)
+    # Context/tool-output hygiene guards (issue #94). Defaults work with no
+    # env/Ops change: durable Harness transcript/subagent state is soft-reset
+    # once it exceeds 1 MiB, and workspace .dsh-home/tmp spill artifacts are
+    # cleaned after each turn and bounded to 8 MiB between turns.
+    harness_durable_state_max_bytes: int = Field(
+        default=1_048_576,
+        ge=1,
+    )
+    harness_tmp_max_bytes: int = Field(
+        default=8_388_608,
+        ge=1,
+    )
 
     # Internal backend <-> worker trust boundary
     internal_token: str = Field(default="", repr=False)

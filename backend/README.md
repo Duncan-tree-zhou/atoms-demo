@@ -1059,6 +1059,8 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES` | `16777216` (16 MiB) | API | Dedicated trusted internal model gateway body limit (`413 payload_too_large`) for `/internal/llm` and `/internal/llm/*` only; bounded `1..67108864` (64 MiB); default works with no env change; public API 1 MiB / public data POST 16 KiB / storage 5 MiB caps unchanged |
 | `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS` | `300` | API/worker | Reserved idle-runtime TTL setting; current per-turn lifecycle exits the runtime immediately, so no idle runtimes accumulate |
 | `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS` | `900` | API/worker | Per-turn timeout (`timeout` error outcome) |
+| `ATOMS_BACKEND_HARNESS_DURABLE_STATE_MAX_BYTES` | `1048576` (1 MiB) | Worker | Durable Harness transcript/subagent state bound (#94); before an execution turn, state above this bound is soft-reset to a fresh Harness session while DB history/plan/task context and workspace files are preserved; default works with no env change |
+| `ATOMS_BACKEND_HARNESS_TMP_MAX_BYTES` | `8388608` (8 MiB) | Worker | `workspace/.dsh-home/tmp` spill bound (#94); `dsh-spill-*` artifacts are removed before/after turns and by startup/shutdown sweeps, and oldest non-spill tmp entries are pruned to this bound |
 | `ATOMS_BACKEND_INTERNAL_TOKEN` | unset/empty (local placeholder in compose) | API/worker | Shared backend↔worker internal API token; internal endpoints fail closed when empty |
 | `ATOMS_BACKEND_WORKER_TOKEN` | unset/empty (local placeholder in compose) | API/worker | Worker-scoped model gateway token; API injects the real DeepSeek key only after validating it |
 | `ATOMS_BACKEND_WORKER_API_BASE_URL` | `http://127.0.0.1:8001` | API | Backend API → worker internal API base URL |
@@ -2141,6 +2143,20 @@ docker compose down
   `GET /api/sessions/{id}/turns` + reconnect snapshots work in the deployed
   stack. Docker image build with the new assets/0444 permissions was not run
   locally and is a Linux Ops verification residual.
+- **Issue #94 Ops deploy notes:** after merging backend #94, Ops must
+  rebuild/redeploy the **backend image** so the new static asset
+  (`worker/assets/context_guard/plugin.mjs`) is baked in root-owned `0444`
+  outside workspaces and the new `worker/context_guard.py` / supervisor cleanup
+  paths are deployed. No Alembic migration, Caddy change, or required env
+  change is added: `ATOMS_BACKEND_HARNESS_DURABLE_STATE_MAX_BYTES` (default
+  1 MiB) and `ATOMS_BACKEND_HARNESS_TMP_MAX_BYTES` (default 8 MiB) work with
+  defaults, and #93's 16 MiB internal gateway limit remains in place. Verify on
+  Linux that the context guard patch loads alongside the planning guard, glob/
+  grep/read outputs stay bounded with exclusions, `.dsh-home/tmp/dsh-spill-*`
+  files are absent after turns, and oversized transcript/subagent state triggers
+  a safe soft reset log (`event=harness_state_soft_reset`) without losing DB
+  history or workspace files. Coordinate the deploy after #93/#31; #94 does not
+  block that deploy.
 - The API and worker both receive `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS`
   (default `300`); the worker enforces the timeout and kills the build process
   group. The API defaults `ATOMS_BACKEND_PUBLIC_ORIGIN` to
@@ -2168,13 +2184,141 @@ for the worker's Harness/build toolchain, and installs Python dependencies from
 `manylinux_2_28_x86_64` runtime-bin wheel). The build context is `backend/`;
 the site starter template is mounted by compose (or handled by the Ops #19
 container layout) rather than baked into the image. The Dockerfile sets the
-three trusted worker static assets (`report_progress`, `propose_plan`,
-`planning_guard`) to root-owned `0444` outside session workspaces; missing
-group/world-writable or altered assets are rejected by the worker prechecks.
+four trusted worker static assets (`report_progress`, `propose_plan`,
+`planning_guard`, `context_guard`) to root-owned `0444` outside session
+workspaces; missing group/world-writable or altered assets are rejected by the
+worker prechecks. The context guard asset is optional (startup failure/missing
+asset retries without it, never dropping the mandatory planning guard) and
+degrades to prompt guidance plus SDK built-in caps/spill-policy.
 The image build has not been run locally (no Docker); Ops #19 (and the #57
 deploy above) must verify the Linux x64 build, asset permissions, planning
 guard/real-provider planning+approval, runtime user/capabilities, template
 path, and worker confinement.
+
+## Context/tool-output guards (issue #94)
+
+Investigation of failed session `16912c04` showed `glob {"pattern":"*"}` spilled
+798,982 bytes / 5,564 lines (walking `.dsh-home`/cache/node_modules), while a
+resumed durable transcript (~976 KB compressed) plus a subagent transcript
+(~610 KB) and huge inline write/apply_patch payloads pushed the next model
+request over 1 MiB. Issue #93 raised the internal LLM gateway limit to 16 MiB
+and maps 413 errors; issue #31 fixed the production workspace-write shell
+sandbox. Issue #94 adds source-level guards so tool output, spill files, and
+durable Harness state stay bounded.
+
+### Model-visible tool-output guard (trusted Cordis plugin)
+
+The guard is a static trusted asset at
+`atoms_backend/worker/assets/context_guard/plugin.mjs` (pin
+`acd2c7f2a0f276fae3ffcbc60e73f947ed6a3d4fa48acebdc75495d5bae57a50`, SDK
+`deepseek-harness-sdk==0.3.0rc2`, root-owned `0444` in the image), with the same
+precheck/patch/hash/read-only lifecycle as the other assets
+(`worker/context_guard_plugin.py`, patch `id: atoms-context-guard`). The
+supervisor/child resolves it for planning and execution turns; on startup
+failure the optional-patch retry drops the context guard first and never drops
+the mandatory planning guard (#57), and a missing/incompatible asset simply
+runs the turn without the guard (prompt guidance and the SDK's built-in
+`globMaxResults`/`grepMaxMatches`/spill-policy caps still bound output; path
+exclusions then depend on the plugin being available). The plugin:
+
+- registers a `ctx.tools.guard()` pre-dispatch check that refuses direct
+  `read`/`read_image`/`write`/`edit`/`apply_patch` access to internal/cache
+  paths (`.dsh-home`, `node_modules`, `.git`, build/dist/cache, package
+  caches/stores, root `logs/`) and explicit `glob`/`grep` paths/patterns/
+  include filters targeting them; reads of the session's own
+  `.dsh-home/tmp/dsh-spill-*` recovery files remain allowed and are capped;
+- registers a prepended `tools/post-execute` handler that reads canonical
+  `result.value` and transforms model-visible content with concise summaries:
+  `glob` keeps at most 100 paths / 12,000 bytes, `grep` at most 80 matches /
+  12,000 bytes (2,000-char line previews), `read` at most 16,384 bytes / 800
+  lines, and all other text tool results are capped at 16,384 bytes; excluded
+  paths are filtered from listings/matches with counts, and normal scoped
+  source glob/grep/read semantics are preserved when under the caps. Handling
+  `glob`/`grep` before downstream spill policies also prevents oversized
+  listing spill files from being created;
+- rejects giant inline `write` (>65,536 bytes), `apply_patch` (>65,536 bytes),
+  and `edit` (>32,768 bytes) payloads with incremental-write guidance so a
+  huge whole-file dump cannot balloon the transcript/model request;
+- catches all guard/handler errors: path checks fail open to the filesystem
+  sandbox, result transforms fall back to the original output, and the plugin
+  can never crash a turn. It adds no dependency, network, or secret access.
+
+**Known limitation:** arbitrary `bash`/`pwsh` command output is not path-filtered
+by the plugin (only the prompt tells the model to avoid dumping internal/cache
+trees); shell results are still bounded by the SDK `spill-policy`
+(`maxInlineTokens: 12500`), the 16,384-byte generic result cap, the 16,384-byte
+`read` cap for spill recovery, and per-turn spill cleanup. Built-in
+`tool-fs-search` still walks the tree for broad glob patterns, but its raw
+output is bounded and the model-visible listing is filtered/capped.
+
+### Prompt guidance
+
+`worker/isolation.py` adds `LISTING_SCOPE_GUIDANCE` to both
+`AGENT_INSTRUCTION_PREFIX` and `PLANNING_INSTRUCTION_PREFIX` (scope
+`glob`/`grep`/`read` to `app/` or specific paths; avoid `glob *` / `**/*` from
+the workspace root; never list/search/read `.dsh-home`, `node_modules`, `.git`,
+`logs`, build/dist/cache or package caches/stores; narrow patterns/paths or use
+`read` offset/limit) and `EXECUTION_WRITE_GUIDANCE` to the execution prefix
+(prefer `bash`/`pnpm build`/test commands when available; write files
+incrementally/modularly; avoid huge whole-file `write`/`edit`/`apply_patch`
+payloads; if shell is unavailable or fails, make smaller incremental changes
+and report what remains). Existing #57 plan-first/read-only guard,
+propose_plan, report_progress/#53, data-storage/#62, Aether brand/#91, and
+#93 gateway guidance remain intact and tested.
+
+### Spill cleanup and durable transcript soft reset
+
+`worker/context_guard.py` implements trusted hygiene with no new deps or DB
+touches:
+
+- **`.dsh-home/tmp` spills**: `dsh-spill-*` entries are removed after every
+  turn (child `finally` on success/error/cancel and supervisor
+  `_cleanup_active_artifacts` after the child exits), before execution turns,
+  and by startup/shutdown sweeps (`worker_lifespan` plus
+  `TurnSupervisor.shutdown`). The tmp directory is recreated safely as a real
+  `0700` directory (symlinks are never followed and abnormal entries are
+  replaced), non-spill tmp entries are pruned oldest-first past
+  `ATOMS_BACKEND_HARNESS_TMP_MAX_BYTES` (default `8 MiB`), and no durable
+  session state or workspace files are touched. Planning turns keep using
+  their disposable temp home/copy and never mutate the real workspace.
+- **Durable transcript/subagent bound**: before an execution turn
+  (supervisor pre-turn maintenance over `.dsh-home` under a scoped ownership
+  handoff on the root branch, plus the child's own pre-attempt check for direct
+  worker runs), `sessions/` (parent and subagent session logs) and
+  `storages/session_projcache` are measured. When their total exceeds
+  `ATOMS_BACKEND_HARNESS_DURABLE_STATE_MAX_BYTES` (default `1 MiB`), the old
+  durable Harness state and `.atoms-session` marker are removed so the turn
+  starts a fresh Harness session; the prompt's backend task context (requirement
+  history + approved plan), workspace files (`app/`, `requirements.md`,
+  `publish.json`, `logs/`), and DB messages/turns/history are unchanged.
+  Under-bound resumes resume normally, and post-turn growth is caught on the
+  next pre-turn check. A safe structured warning is logged with sizes/threshold
+  only (`event=harness_state_soft_reset session_id=... turn_id=...
+  durable_bytes=... threshold_bytes=... removed_files=...`; never prompts,
+  secrets, paths, or PII).
+- **Configurability**: both bounds are `ATOMS_BACKEND_` settings
+  (`ATOMS_BACKEND_HARNESS_DURABLE_STATE_MAX_BYTES`,
+  `ATOMS_BACKEND_HARNESS_TMP_MAX_BYTES`) documented in `.env.example` and the
+  env table above; defaults work with no env/Ops change and keep requests far
+  below #93's 16 MiB gateway limit.
+
+### Tests and Ops notes
+
+Deterministic coverage: `tests/test_context_guard.py` (asset precheck/patch/hash
+and Dockerfile `0444`, prompt guidance, settings/env bounds, spill cleanup with
+symlink/bounds/durable preservation, transcript+subagent soft reset and
+under-bound resume, ownership handoffs, child config, optional-patch fallback
+keeping the planning guard), `tests/test_context_guard_sdk.py` (real-SDK
+fake-SSE model-visible exclusions/caps/truncation summaries for glob/grep/read,
+scoped source semantics, refused internal paths, giant inline payload
+rejection, guard-unavailable fallback still bounded and spill-cleaned,
+oversized transcript/subagent soft reset preserving workspace and next-turn
+success, under-bound resume and configured threshold override), and
+`tests/test_worker_service.py` (completed/error/cancel spill cleanup, active-turn
+spill retention, pre-turn/sweep cleanup, supervisor oversized-state soft reset
+with safe log). Existing #57/#53/#62/#91/#93/harness-plugin/guard tests are
+updated with new prompt-guidance captures and stay green. No new dependency or
+migration is added; diff stays within `backend/**`.
 
 ## Quality checks
 

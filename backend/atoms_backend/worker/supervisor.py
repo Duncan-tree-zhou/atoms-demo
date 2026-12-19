@@ -35,6 +35,17 @@ from atoms_backend.services.workspace import (
     parse_session_id,
 )
 from atoms_backend.settings import settings
+from atoms_backend.worker.context_guard import (
+    cleanup_session_harness_tmp,
+    prepare_execution_turn_state,
+)
+from atoms_backend.worker.context_guard import (
+    sweep_stale_harness_tmp as sweep_workspace_harness_tmp,
+)
+from atoms_backend.worker.context_guard_plugin import (
+    cleanup_context_guard_patch,
+    create_context_guard_patch,
+)
 from atoms_backend.worker.isolation import (
     build_harness_env,
     cleanup_planning_workspace_copy,
@@ -108,8 +119,10 @@ class ActiveWorkerTurn:
     retained: bool = False
     progress_patch_path: Path | None = None
     plan_patch_path: Path | None = None
+    context_guard_patch_path: Path | None = None
     planning_guard_patch_path: Path | None = None
     planning_cleanup_path: Path | None = None
+    turn_kind: str = "execution"
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stderr_task: asyncio.Task[None] | None = None
@@ -329,10 +342,12 @@ class TurnSupervisor:
         plan_patch_path: Path | None,
         planning_guard_patch_path: Path | None,
         planning_cleanup_path: Path | None,
+        context_guard_patch_path: Path | None = None,
     ) -> None:
         """Remove temporary patches and planning temp paths after a failed spawn."""
         cleanup_progress_patch(progress_patch_path)
         cleanup_plan_patch(plan_patch_path)
+        cleanup_context_guard_patch(context_guard_patch_path)
         cleanup_planning_guard_patch(planning_guard_patch_path)
         if planning_cleanup_path is not None:
             await asyncio.to_thread(
@@ -365,6 +380,13 @@ class TurnSupervisor:
                     session_id,
                     ensure_app_writable=True,
                 )
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        prepare_execution_turn_state,
+                        context.workspace_path,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                    )
         except WorkspaceError as exc:
             raise WorkerTurnError(
                 500,
@@ -381,6 +403,9 @@ class TurnSupervisor:
             workspace_path=context.workspace_path,
         )
         plan_patch_path, _plan_reason = create_plan_patch(
+            workspace_path=context.workspace_path,
+        )
+        context_guard_patch_path, _context_reason = create_context_guard_patch(
             workspace_path=context.workspace_path,
         )
         guard_patch_path = planning_guard_patch_path
@@ -430,6 +455,7 @@ class TurnSupervisor:
                 plan_patch_path,
                 guard_patch_path,
                 planning_cleanup_path,
+                context_guard_patch_path,
             )
             raise
         except BaseException as exc:
@@ -438,6 +464,7 @@ class TurnSupervisor:
                 plan_patch_path,
                 guard_patch_path,
                 planning_cleanup_path,
+                context_guard_patch_path,
             )
             if isinstance(exc, OSError):
                 raise WorkerTurnError(
@@ -459,8 +486,10 @@ class TurnSupervisor:
             process=process,
             progress_patch_path=progress_patch_path,
             plan_patch_path=plan_patch_path,
+            context_guard_patch_path=context_guard_patch_path,
             planning_guard_patch_path=guard_patch_path,
             planning_cleanup_path=planning_cleanup_path,
+            turn_kind=turn_kind,
         )
         active.stderr_task = asyncio.create_task(self._drain_stderr(process))
         start_message: dict[str, object] = {
@@ -473,11 +502,15 @@ class TurnSupervisor:
             "workspace_path": str(context.workspace_path),
             "gateway_base_url": gateway_base_url(),
             "gateway_token": settings.worker_token,
+            "harness_durable_state_max_bytes": settings.harness_durable_state_max_bytes,
+            "harness_tmp_max_bytes": settings.harness_tmp_max_bytes,
         }
         if progress_patch_path is not None:
             start_message["progress_patch_path"] = str(progress_patch_path)
         if plan_patch_path is not None:
             start_message["plan_patch_path"] = str(plan_patch_path)
+        if context_guard_patch_path is not None:
+            start_message["context_guard_patch_path"] = str(context_guard_patch_path)
         if guard_patch_path is not None:
             start_message["planning_guard_patch_path"] = str(guard_patch_path)
         if turn_kind == "planning":
@@ -933,6 +966,8 @@ class TurnSupervisor:
                 turn.stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await turn.stderr_task
+        if not self._active:
+            await self.sweep_stale_harness_tmp()
 
     @staticmethod
     async def _wait_returncode(
@@ -980,6 +1015,8 @@ class TurnSupervisor:
             active.progress_patch_path = None
             cleanup_plan_patch(active.plan_patch_path)
             active.plan_patch_path = None
+            cleanup_context_guard_patch(active.context_guard_patch_path)
+            active.context_guard_patch_path = None
             cleanup_planning_guard_patch(active.planning_guard_patch_path)
             active.planning_guard_patch_path = None
             planning_cleanup_path = active.planning_cleanup_path
@@ -989,6 +1026,13 @@ class TurnSupervisor:
                     cleanup_planning_workspace_copy,
                     planning_cleanup_path,
                 )
+            if active.turn_kind != "planning":
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        cleanup_session_harness_tmp,
+                        self._workspace_service,
+                        active.session_id,
+                    )
 
     async def _unregister_active(self, active: ActiveWorkerTurn) -> None:
         """Remove active/session tracking for a finished child."""
@@ -1091,6 +1135,22 @@ class TurnSupervisor:
                     self._retain_alive_child(active)
         if cancelled:
             raise asyncio.CancelledError
+
+    async def sweep_stale_harness_tmp(self) -> int:
+        """Remove stale .dsh-home/tmp spill artifacts for retained workspaces."""
+        try:
+            async with self._lock:
+                active_session_ids = frozenset(self._session_active)
+            return await asyncio.to_thread(
+                sweep_workspace_harness_tmp,
+                self._workspace_service,
+                exclude_session_ids=active_session_ids,
+            )
+        except Exception:
+            logger.warning(
+                "Harness tmp sweep skipped: event=harness_tmp_sweep_failed",
+            )
+            return 0
 
     def active_count(self) -> int:
         """Return the number of active worker turns."""
