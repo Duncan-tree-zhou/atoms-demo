@@ -157,6 +157,103 @@ async def test_validation_rejects_bad_sessions_and_collection_traversal(
     assert not (data_dir / "session-storage").exists()
 
 
+async def test_backend_owned_0755_storage_root_is_tightened_on_first_open(
+    tmp_path: Path,
+) -> None:
+    """Fresh Docker volume root 0755 is safely tightened to 0700 (GET/POST)."""
+    # GET first on a fresh 0755 root returns empty instead of 500 and repairs it.
+    store, data_dir = _store(tmp_path)
+    root = data_dir / "session-storage"
+    root.mkdir(parents=True)
+    root.chmod(0o755)
+    empty = await store.read_session_data(
+        session_id=str(uuid.uuid4()),
+        collection=None,
+        limit=200,
+    )
+    assert empty == {
+        "collections": [],
+        "records": [],
+        "total_records": 0,
+        "truncated": False,
+    }
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+
+    # POST first on another fresh 0755 root creates 0700 session dir/0600 file.
+    post_dir = tmp_path / "post-data"
+    post_store = SessionDataStore(data_dir=post_dir)
+    post_root = post_dir / "session-storage"
+    post_root.mkdir(parents=True)
+    post_root.chmod(0o755)
+    session_id = str(uuid.uuid4())
+    envelope = await post_store.append_record(
+        session_id=session_id,
+        collection="submissions",
+        data={"name": "fresh volume"},
+    )
+    assert envelope.collection == "submissions"
+    assert stat.S_IMODE(post_root.stat().st_mode) == 0o700
+    session_dir = post_root / session_id
+    file_path = session_dir / "submissions.jsonl"
+    assert stat.S_IMODE(session_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(file_path.stat().st_mode) == 0o600
+    read = await post_store.read_session_data(
+        session_id=session_id,
+        collection=None,
+        limit=200,
+    )
+    assert read["total_records"] == 1
+    assert read["records"][0]["data"] == {"name": "fresh volume"}
+
+
+async def test_wrong_owner_0755_storage_root_is_rejected_without_repair(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Only backend-owned real storage roots are tightened; wrong owner fails."""
+    store, data_dir = _store(tmp_path)
+    root = data_dir / "session-storage"
+    root.mkdir(parents=True)
+    root.chmod(0o755)
+    expected_uid = session_data_storage._expected_uid  # noqa: SLF001
+    monkeypatch.setattr(
+        session_data_storage,
+        "_expected_uid",
+        lambda: expected_uid() + 1,
+    )
+    with pytest.raises(SessionStorageError):
+        await store.read_session_data(
+            session_id=str(uuid.uuid4()),
+            collection=None,
+            limit=200,
+        )
+    with pytest.raises(SessionStorageError):
+        await store.append_record(
+            session_id=str(uuid.uuid4()),
+            collection="submissions",
+            data={"a": 1},
+        )
+    assert stat.S_IMODE(root.stat().st_mode) == 0o755
+
+
+def test_local_compose_session_storage_volume_and_fresh_volume_docs() -> None:
+    """Local compose mounts backend-only storage volume and docs explain first run."""
+    backend_root = Path(__file__).resolve().parents[1]
+    compose = (backend_root / "docker-compose.yml").read_text(encoding="utf-8")
+    api_block = compose.split("\n  worker:\n", 1)[0]
+    worker_block = compose.split("\n  worker:\n", 1)[1].split("\n  db:\n", 1)[0]
+    assert "atoms-backend-session-storage:/data/session-storage" in api_block
+    assert "session-storage" not in worker_block
+    assert (
+        "atoms-backend-session-storage:\n    name: atoms-backend-16-session-storage"
+        in compose
+    )
+    readme = (backend_root / "README.md").read_text(encoding="utf-8")
+    assert "fresh named-volume mountpoint" in readme
+    assert "install -d -m 700" in readme
+    assert "not writable on a normal dev host" in readme
+
+
 async def test_read_missing_storage_is_empty_and_never_creates_dirs(
     tmp_path: Path,
 ) -> None:

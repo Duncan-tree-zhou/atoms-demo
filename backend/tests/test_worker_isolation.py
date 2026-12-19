@@ -175,6 +175,7 @@ def test_build_harness_prompt_includes_data_storage_guidance_for_both_modes() ->
         for required in (
             "src/lib/atomsData.js",
             "submitFormData(collection, data)",
+            "app/src/lib/atomsData.js",
             "/api/public/sessions/<session-id>/data/<collection>",
             "submissions",
             "success and error feedback",
@@ -184,8 +185,15 @@ def test_build_harness_prompt_includes_data_storage_guidance_for_both_modes() ->
             "never write storage files directly",
             "console Data tab",
             "Legacy workspaces without `src/lib/atomsData.js`",
-            "copy it from the site-starter template",
-            "root-relative fetch",
+            "cannot read the site-starter template from the worker",
+            "window.location.pathname.match(new RegExp(",
+            "^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/",
+            "import.meta.env.VITE_SESSION_ID",
+            "fetch('/api/public/sessions/' + id + '/data/submissions'",
+            "Content-Type': 'application/json'",
+            "JSON.stringify(data)",
+            "plain text only",
+            "never HTML/`innerHTML`",
             "If the site does not need to store data, do not add storage",
         ):
             assert required in prompt

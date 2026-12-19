@@ -6,7 +6,7 @@ import logging
 import stat
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -671,6 +671,130 @@ async def test_body_size_content_type_and_strict_json_validation_matrix(
             error = _assert_error(response, 400, "invalid_request")
             assert len(error["error"]["message"]) < 200
         assert len(file_path.read_bytes().split(b"\n")) - 1 == len(valid_cases) + 1
+
+
+async def test_trailing_slash_data_paths_include_no_store_and_redirects(
+    fastapi_app: FastAPI,
+    test_redis_pool: ConnectionPool,
+    isolated_data_dir: Path,
+) -> None:
+    """Trailing-slash GET/POST redirects and oversize 413 include no-store."""
+    async with _http_client(fastapi_app) as client:
+        session_id = await _create_session(client)
+        for path in (
+            f"/api/sessions/{session_id}/data/",
+            f"/api/sessions/{session_id}/data//",
+        ):
+            response = await client.get(path)
+            assert response.status_code in {307, 308}
+            assert response.headers.get("cache-control") == "no-store"
+        for path in (
+            f"/api/public/sessions/{session_id}/data/submissions/",
+            f"/api/public/sessions/{session_id}/data/submissions//",
+        ):
+            response = await client.post(
+                path,
+                content=b'{"name":"Ada"}',
+                headers={"Content-Type": "application/json"},
+            )
+            assert response.status_code in {307, 308}
+            assert response.headers.get("cache-control") == "no-store"
+        # Redirects never reach rate counting or storage writes.
+        assert await _rate_keys(test_redis_pool) == []
+        assert not (
+            isolated_data_dir / "session-storage" / session_id / "submissions.jsonl"
+        ).exists()
+
+        huge = b"x" * (settings.max_request_body_bytes + 1)
+        for path in (
+            f"/api/public/sessions/{session_id}/data/submissions/",
+            f"/api/public/sessions/{session_id}/data/submissions",
+        ):
+            response = await client.post(
+                path,
+                content=huge,
+                headers={"Content-Type": "application/json"},
+            )
+            _assert_error(response, 413, "payload_too_large")
+
+
+async def test_large_public_post_aborts_early_without_buffering(
+    fastapi_app: FastAPI,
+    isolated_data_dir: Path,
+) -> None:
+    """A 900 KiB public POST returns 413 early and aborts streaming receive."""
+    async with _http_client(fastapi_app) as client:
+        session_id = await _create_session(client)
+        response = await client.post(
+            f"/api/public/sessions/{session_id}/data/submissions",
+            content=b"x" * (900 * 1024),
+            headers={"Content-Type": "application/json"},
+        )
+        _assert_error(response, 413, "payload_too_large")
+        assert not (
+            isolated_data_dir / "session-storage" / session_id / "submissions.jsonl"
+        ).exists()
+
+        # Direct ASGI streaming probe: only the first chunk is read before the
+        # 413 response is produced (never buffering the remaining chunks).
+        chunks = [b"x" * 20000, *([b"y" * 20000] * 10)]
+        state = {"calls": 0, "index": 0}
+        total = sum(len(chunk) for chunk in chunks)
+
+        async def receive() -> dict[str, Any]:
+            state["calls"] += 1
+            if state["index"] < len(chunks):
+                chunk = chunks[state["index"]]
+                state["index"] += 1
+                return {
+                    "type": "http.request",
+                    "body": chunk,
+                    "more_body": True,
+                }
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        messages: list[dict[str, Any]] = []
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            messages.append(dict(message))
+
+        path = f"/api/public/sessions/{session_id}/data/submissions"
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"test"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(total).encode()),
+            ],
+            "client": ("127.0.0.1", 45678),
+            "server": ("test", 80),
+            "state": {},
+        }
+        await fastapi_app(scope, receive, send)
+        start = next(
+            message
+            for message in messages
+            if message.get("type") == "http.response.start"
+        )
+        assert start["status"] == 413
+        header_map = {name.lower(): value for name, value in start.get("headers", [])}
+        assert header_map.get(b"cache-control") == b"no-store"
+        body = b"".join(
+            message.get("body", b"")
+            for message in messages
+            if message.get("type") == "http.response.body"
+        )
+        assert json.loads(body)["error"]["code"] == "payload_too_large"
+        assert state["index"] == 1
+        assert state["calls"] <= 2
 
 
 async def test_quota_boundaries_via_api_and_concurrent_atomic_appends(

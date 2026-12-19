@@ -588,7 +588,14 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   `session-storage/` and each `<session-id>/` as real directories mode `0700`
   owned `root:root`, and `.jsonl` files mode `0600` owned `root:root`. Local
   bare-process/dev/test runs use the backend process uid/gid with the same
-  `0700`/`0600` modes. No group/other access bits are accepted.
+  `0700`/`0600` modes. No group/other access bits are accepted for session
+  directories or files. The top-level `session-storage` root is also verified
+  as a real backend-owned directory; if an existing backend-owned root has
+  another mode (for example Docker's fresh named-volume mountpoint at `0755`),
+  the store safely tightens that root to `0700` on open and re-verifies it.
+  Wrong owner, symlink, non-directory, or malformed entries are always rejected
+  (never repaired), and session child directories/files never relax or repair
+  their strict `0700`/`0600` checks.
 - **Path-safe I/O** (`services/session_data_storage.py`): open directory chain
   via `*at`/dirfd `os.open` with `O_DIRECTORY|O_NOFOLLOW`, `O_NOFOLLOW` for
   every collection file, `O_EXCL` on create, strict `fstat` checks for real
@@ -642,10 +649,17 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
 - **Local dev compose/fallback:** `backend/docker-compose.yml` adds the named
   volume `atoms-backend-session-storage` (`atoms-backend-16-session-storage`)
   mounted at `/data/session-storage` on the API only; the worker still mounts
-  only workspaces/staging. A bare host API process uses `ATOMS_BACKEND_DATA_DIR`
-  directly (default fallback is a writable local data dir) with its own
-  process uid/gid `0700`/`0600`; `.env.example` and README document the layout.
-  Production `ops/compose.yaml` already mounts the full data dir on the API and
+  only workspaces/staging. On first local-compose run Docker creates a fresh
+  named-volume mountpoint as `root:root 0755`; the API's root-uid process
+  safely tightens that backend-owned `session-storage` root to `0700` on the
+  first GET/POST (then creates `0700` session dirs/`0600` files), so data APIs
+  do not 500 on a fresh volume. A bare host API process must have a writable
+  `ATOMS_BACKEND_DATA_DIR` configured explicitly for dev (the `settings.py`
+  default `/opt/atoms-demo/data` is not writable on a normal dev host); the
+  store uses that directory directly with the host process uid/gid `0700`/`0600`
+  and can create `session-storage/` under it as `0700`. For host bind mounts
+  operators can also pre-create the directory with `install -d -m 700`. The
+  production `ops/compose.yaml` already mounts the full data dir on the API and
   must keep it root-owned `0700`/`0600` (`session-storage` created/maintained
   by the root API process); no ops change is made by #62. Ops batch deploy
   should verify `data/session-storage` is root:root `0700` and files `0600` on
@@ -669,7 +683,14 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   path-safe append (re-checks session status under the storage lock) →
   (6) `201 {"ok":true,"id":"<uuid>","collection":"<slug>","submitted_at":"<ISO UTC>"}`
   with `Cache-Control: no-store`. Malformed/duplicate/NaN/surrogate/oversized
-  JSON never returns 500.
+  JSON never returns 500. Data path matching normalizes optional trailing
+  slashes so redirects, middleware `413`, and error responses also carry
+  `Cache-Control: no-store`. Public data POST bodies are read as a bounded
+  stream after the strict order checks, so bodies over `16 KiB` abort with
+  `413 payload_too_large` immediately rather than buffering up to the global
+  `1 MiB` middleware limit (a declared `Content-Length` >1 MiB may still be
+  rejected earlier by the global middleware with `413 payload_too_large` and
+  no-store, as allowed by the contract).
 - **Errors:** `400 invalid_request`, `404 session_not_found`, `413
   payload_too_large`, `413 storage_quota_exceeded`, `429 rate_limited` + numeric
   `Retry-After` (ceil seconds until next aligned window, at least 1),
@@ -691,7 +712,13 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   `X-Real-IP`/`X-Forwarded-For`/`Forwarded` while setting
   `X-Real-IP {remote_host}` on `/api/*`. Local/dev/tests leave it unset (peer
   IP only). No Ops changes are made by #62; if Ops changes the subnet/IPs this
-  env must match.
+  env must match. Malformed CIDR entries are ignored and never trusted
+  (fail-closed); if the configured proxy entry is malformed the allowlist ends
+  up empty, so `X-Real-IP` trust is disabled and requests fall back to the
+  proxy peer IP (sharing its budget and potentially causing spurious 429s). A
+  safe generic warning with no raw config values or IPs is logged once per
+  malformed config value; valid sibling entries in a comma list remain
+  trusted.
 - **Resolution** (`services/trusted_proxy.py`): trust `X-Real-IP` only when the
   direct ASGI peer is inside the configured allowlist; require exactly one
   header value that is a single literal IPv4/IPv6 address (missing, malformed,
@@ -775,9 +802,15 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   root-relative `POST /api/public/sessions/<session-id>/data/<collection>` with a
   clear lowercase slug (e.g. `submissions`), show success/error feedback, never
   rely on `localStorage`-only/`mailto:`-only/custom backend, never write storage
-  files directly, do not add storage when not needed, mention the console Data
-  tab in the final answer, and for legacy workspaces copy the helper from the
-  site-starter template or implement the same root-relative fetch. Existing
+  files directly, render values as plain text only (never HTML/`innerHTML`),
+  do not add storage when not needed, mention the console Data tab in the final
+  answer, and for legacy workspaces (which have no helper and cannot read the
+  site-starter template from the worker) create the helper or use the inline
+  root-relative fetch shape in the prompt: extract the session UUID from
+  `window.location.pathname` using regex
+  `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` with
+  `import.meta.env.VITE_SESSION_ID` dev fallback, then POST JSON with
+  `Content-Type: application/json`. Existing
   #57 plan-first/read-only/propose_plan/progress/activity/WS behavior is
   unchanged; no plugin asset/plugin hash/Dockerfile asset packaging change was
   needed (only prompt text and the template helper changed). Real-SDK fake-SSE
@@ -827,7 +860,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_WORKER_PORT` | `8001` | Worker | Worker uvicorn port |
 | `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | API | Published URL origin: `<origin>/p/<session-id>/` (trailing slashes stripped) |
 | `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` | `300` | API/worker | Bounded publish build timeout in seconds; worker kills the build process group on timeout; set the same value on API and worker |
-| `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` | unset/empty (production `172.30.0.2/32`) | API | Comma-separated IPv4/IPv6 CIDRs allowed to supply `X-Real-IP`; empty means peer IP only; production Ops #63 sets `172.30.0.2/32` on `api-proxy` `172.30.0.0/24` |
+| `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` | unset/empty (production `172.30.0.2/32`) | API | Comma-separated IPv4/IPv6 CIDRs allowed to supply `X-Real-IP`; empty means peer IP only; production Ops #63 sets `172.30.0.2/32` on `api-proxy` `172.30.0.0/24`; malformed entries are ignored/never trusted (fail-closed) with a generic warning (no raw values/IPs) |
 | `ATOMS_BACKEND_DATA_RATE_LIMIT_PER_MINUTE` | `60` | API | Fixed-window website-data submissions per (client IP, session) per contract |
 | `ATOMS_BACKEND_DATA_GLOBAL_RATE_LIMIT_PER_MINUTE` | `300` | API | Global per-IP fixed-window website-data cap bounding random-session UUID/key-cardinality abuse |
 
@@ -1860,7 +1893,14 @@ docker compose down
   `atoms-backend-16-session-storage`.
 - Website data storage persistence (#62): the API mounts
   `atoms-backend-session-storage` at `/data/session-storage` (backend-only
-  JSONL files `0700` dirs/`0600` files). The worker does not mount it.
+  JSONL files `0700` dirs/`0600` files). The worker does not mount it. On a
+  fresh compose volume Docker creates the mountpoint as `root:root 0755`; the
+  API safely tightens that existing backend-owned storage root to `0700` on
+  first open (GET/POST), while wrong-owner/symlink/non-directory roots and
+  session/file mode violations still fail safely. Host-dev runs outside
+  compose must set a writable `ATOMS_BACKEND_DATA_DIR` (and may pre-create
+  `session-storage` with `install -d -m 700`); production Ops keeps its
+  root-owned `0700`/`0600` data layout unchanged.
 - Host ports default to non-standard values (`18084`/`15432`/`16379`) and are
   overridable with `ATOMS_BACKEND_API_HOST_PORT`,
   `ATOMS_BACKEND_DB_HOST_PORT`, and `ATOMS_BACKEND_REDIS_HOST_PORT`; every

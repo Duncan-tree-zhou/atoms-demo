@@ -346,6 +346,10 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "src/lib/atomsData.js",
         "submitFormData(collection, data)",
         "/api/public/sessions/<session-id>/data/<collection>",
+        "cannot read the site-starter template from the worker",
+        "import.meta.env.VITE_SESSION_ID",
+        "^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/",
+        "plain text only",
         "`localStorage`-only",
         "console Data tab",
     ):

@@ -91,14 +91,20 @@ def _identity_matches(info: os.stat_result) -> bool:
     return info.st_uid == _expected_uid() and info.st_gid == _expected_gid()
 
 
-def _verify_directory(fd: int, *, code: str) -> os.stat_result:
-    """Require a real 0700 directory owned by the backend uid/gid."""
+def _verify_directory_identity(fd: int, *, code: str) -> os.stat_result:
+    """Require a real directory owned by the backend uid/gid."""
     try:
         info = os.fstat(fd)
     except OSError as exc:
         raise SessionStorageError(code) from exc
     if not stat.S_ISDIR(info.st_mode) or not _identity_matches(info):
         raise SessionStorageError(code)
+    return info
+
+
+def _verify_directory(fd: int, *, code: str) -> os.stat_result:
+    """Require a real 0700 directory owned by the backend uid/gid."""
+    info = _verify_directory_identity(fd, code=code)
     if stat.S_IMODE(info.st_mode) != STORAGE_DIR_MODE:
         raise SessionStorageError(code)
     return info
@@ -278,6 +284,7 @@ class SessionDataStore:
             SESSION_STORAGE_DIRNAME,
             create=create,
             code="unsafe_storage_root",
+            repair_mode=True,
         )
 
     def _open_session_dir(
@@ -295,15 +302,23 @@ class SessionDataStore:
             code="unsafe_session_dir",
         )
 
-    def _open_child_dir(
+    def _open_child_dir(  # noqa: C901
         self,
         parent_fd: int,
         name: str,
         *,
         create: bool,
         code: str,
+        repair_mode: bool = False,
     ) -> int | None:
-        """Open one direct child directory with strict ownership checks."""
+        """Open one direct child directory with strict ownership checks.
+
+        Only the top-level ``session-storage`` root opts into ``repair_mode``:
+        a fresh Docker named volume can mount as backend-owned ``0755``, so a
+        real backend-owned root is safely tightened to ``0700``. Session
+        directories and collection files never repair modes; wrong owner,
+        symlink, non-directory, and malformed entries are always rejected.
+        """
         try:
             fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -330,6 +345,12 @@ class SessionDataStore:
         except OSError as exc:
             raise SessionStorageError(code) from exc
         try:
+            info = _verify_directory_identity(fd, code=code)
+            if repair_mode and stat.S_IMODE(info.st_mode) != STORAGE_DIR_MODE:
+                try:
+                    os.fchmod(fd, STORAGE_DIR_MODE)
+                except OSError as exc:
+                    raise SessionStorageError(code) from exc
             _verify_directory(fd, code=code)
         except SessionStorageError:
             os.close(fd)

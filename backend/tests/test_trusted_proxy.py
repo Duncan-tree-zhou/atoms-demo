@@ -1,5 +1,7 @@
 """Tests for trusted reverse-proxy client IP resolution and uvicorn config."""
 
+import logging
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +150,54 @@ def test_ipv6_peer_and_allowlist_and_unmapped_ipv4() -> None:
         )
         == "unknown"
     )
+
+
+def test_malformed_cidr_entries_fail_closed_and_warn_generically(
+    caplog: Any,
+) -> None:
+    """Malformed CIDRs are never trusted, warn once without raw values/IPs."""
+    caplog.set_level(logging.WARNING)
+    malformed = f"not-a-cidr-{uuid.uuid4().hex}"
+    assert parse_trusted_proxy_cidrs(malformed) == ()
+    assert (
+        resolve_client_ip(
+            peer_host="172.30.0.2",
+            x_real_ip_values=["203.0.113.9"],
+            trusted_proxy_cidrs=malformed,
+        )
+        == "172.30.0.2"
+    )
+    # A valid sibling entry remains usable while the malformed entry is ignored.
+    assert len(parse_trusted_proxy_cidrs(f"{malformed}, 172.30.0.2/32")) == 1
+    assert (
+        resolve_client_ip(
+            peer_host="172.30.0.2",
+            x_real_ip_values=["203.0.113.9"],
+            trusted_proxy_cidrs=f"{malformed}, 172.30.0.2/32",
+        )
+        == "203.0.113.9"
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "Invalid trusted-proxy CIDR entry" in record.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert malformed not in caplog.text
+    assert "172.30.0.2" not in caplog.text
+    assert "203.0.113.9" not in caplog.text
+
+
+def test_docs_document_malformed_cidr_fail_closed_behavior() -> None:
+    """README and .env.example document fail-closed malformed CIDR handling."""
+    backend_root = Path(__file__).resolve().parents[1]
+    readme = (backend_root / "README.md").read_text(encoding="utf-8")
+    env_example = (backend_root / ".env.example").read_text(encoding="utf-8")
+    for text in (readme, env_example):
+        lowered = text.lower()
+        assert "malformed" in lowered
+        assert "fail" in lowered and "closed" in lowered
+        assert "never trusted" in lowered or "ignored" in lowered
 
 
 def test_production_api_server_does_not_enable_uvicorn_proxy_headers(

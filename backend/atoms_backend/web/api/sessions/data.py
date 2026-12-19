@@ -1,5 +1,6 @@
 """Website data submission and console read endpoints (issue #62)."""
 
+import contextlib
 import logging
 import re
 import uuid
@@ -108,6 +109,27 @@ async def _ensure_session_writable(
         )
 
 
+async def _read_limited_body(request: Request) -> bytes:
+    """Read a request body bounded to 16 KiB without buffering larger bodies."""
+    buffer = bytearray()
+    stream = request.stream()
+    try:
+        async for chunk in stream:
+            if not chunk:
+                continue
+            if len(buffer) + len(chunk) > MAX_RAW_BODY_BYTES:
+                raise ApiError(
+                    413,
+                    ErrorCode.PAYLOAD_TOO_LARGE,
+                    "The request body is too large.",
+                )
+            buffer.extend(chunk)
+    finally:
+        with contextlib.suppress(Exception):
+            await stream.aclose()
+    return bytes(buffer)
+
+
 async def _get_session_or_404(
     db_session: AsyncSession,
     raw_session_id: str,
@@ -133,7 +155,7 @@ async def _get_session_or_404(
 
 
 @router.post("/public/sessions/{session_id}/data/{collection}", status_code=201)
-async def submit_public_data(  # noqa: C901
+async def submit_public_data(
     session_id: str,
     collection: str,
     request: Request,
@@ -190,13 +212,9 @@ async def submit_public_data(  # noqa: C901
         )
 
     # (4) Raw body size, content type, strict JSON object and data limits.
-    raw_body = await request.body()
-    if len(raw_body) > MAX_RAW_BODY_BYTES:
-        raise ApiError(
-            413,
-            ErrorCode.PAYLOAD_TOO_LARGE,
-            "The request body is too large.",
-        )
+    # The body is read with a bounded stream so >16 KiB aborts immediately
+    # instead of buffering up to the global 1 MiB middleware limit.
+    raw_body = await _read_limited_body(request)
     try:
         validate_content_type(request.headers.get("content-type"))
         data_payload = parse_data_payload(raw_body)

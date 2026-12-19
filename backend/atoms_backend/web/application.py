@@ -11,7 +11,10 @@ from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.web.api.internal import router as internal_router
 from atoms_backend.web.api.router import api_router
 from atoms_backend.web.lifespan import lifespan_setup
-from atoms_backend.web.middleware import BodySizeLimitMiddleware
+from atoms_backend.web.middleware import (
+    BodySizeLimitMiddleware,
+    DataNoStoreMiddleware,
+)
 
 
 def get_app() -> FastAPI:
@@ -33,6 +36,7 @@ def get_app() -> FastAPI:
 
     register_exception_handlers(app)
     app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(DataNoStoreMiddleware)
 
     app.state.session_hub = SessionHub()
     app.state.workspace_service = WorkspaceService()

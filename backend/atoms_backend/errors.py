@@ -88,11 +88,23 @@ _PUBLIC_DATA_PATTERN = re.compile(
 )
 
 
+def _normalized_request_path(path: str) -> str:
+    """Normalize duplicate/trailing slashes for data-endpoint matching."""
+    normalized = re.sub(r"/{2,}", "/", path)
+    return normalized.rstrip("/") or "/"
+
+
 def is_data_endpoint_path(path: str) -> bool:
     """Return whether a path is a website-data read/write endpoint."""
+    normalized = _normalized_request_path(path)
     return bool(
-        _SESSION_ID_PATTERN.match(path) or _PUBLIC_DATA_PATTERN.match(path),
+        _SESSION_ID_PATTERN.match(normalized) or _PUBLIC_DATA_PATTERN.match(normalized),
     )
+
+
+def is_public_data_submit_path(path: str) -> bool:
+    """Return whether a path is the public website-data submit endpoint."""
+    return bool(_PUBLIC_DATA_PATTERN.match(_normalized_request_path(path)))
 
 
 def data_endpoint_headers(

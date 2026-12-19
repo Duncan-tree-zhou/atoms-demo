@@ -4,7 +4,12 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from atoms_backend.errors import ErrorCode, error_payload, is_data_endpoint_path
+from atoms_backend.errors import (
+    ErrorCode,
+    error_payload,
+    is_data_endpoint_path,
+    is_public_data_submit_path,
+)
 from atoms_backend.settings import settings
 
 ASGIApp = Callable[
@@ -23,7 +28,7 @@ class BodySizeLimitMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(
+    async def __call__(  # noqa: C901
         self,
         scope: dict[str, Any],
         receive: Callable[[], Awaitable[dict[str, Any]]],
@@ -35,10 +40,19 @@ class BodySizeLimitMiddleware:
             return
 
         limit = settings.max_request_body_bytes
-        no_store = is_data_endpoint_path(str(scope.get("path", "")))
+        path = str(scope.get("path", ""))
+        no_store = is_data_endpoint_path(path)
         content_length = self._content_length(scope)
         if content_length is not None and content_length > limit:
             await self._send_too_large(send, no_store=no_store)
+            return
+        # Public website-data POSTs enforce their exact 16 KiB raw-body limit
+        # with a bounded streaming read after strict processing-order checks,
+        # so do not buffer 16 KiB..1 MiB bodies here.
+        if str(
+            scope.get("method", "")
+        ).upper() == "POST" and is_public_data_submit_path(path):
+            await self.app(scope, receive, send)
             return
 
         buffered = bytearray()
@@ -105,3 +119,33 @@ class BodySizeLimitMiddleware:
             },
         )
         await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+
+class DataNoStoreMiddleware:
+    """Attach ``Cache-Control: no-store`` to every website-data response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        """Wrap response-start messages for data paths/redirects/errors."""
+        if scope.get("type") != "http" or not is_data_endpoint_path(
+            str(scope.get("path", "")),
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_store(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(name.lower() == b"cache-control" for name, _ in headers):
+                    headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_store)

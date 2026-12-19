@@ -6,21 +6,28 @@ when that peer is inside the configured trusted-proxy CIDR allowlist. Arbitrary
 """
 
 import ipaddress
+import logging
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
+
+logger = logging.getLogger(__name__)
 
 IPAddress = IPv4Address | IPv6Address
 IPNetwork = IPv4Network | IPv6Network
+
+_warned_invalid_configs: set[str] = set()
 
 
 def parse_trusted_proxy_cidrs(raw: str | None) -> tuple[IPNetwork, ...]:
     """Parse comma-separated IPv4/IPv6 CIDRs, trimming whitespace.
 
-    Empty/unset means no trusted proxy. Malformed entries are ignored so a
-    broken allowlist fails closed (trusts no proxy) instead of crashing routes.
+    Empty/unset means no trusted proxy. Malformed entries are ignored and
+    never trusted (fail-closed); a generic warning without raw config values
+    or IPs is logged once per malformed config value.
     """
     if not isinstance(raw, str) or not raw.strip():
         return ()
     networks: list[IPNetwork] = []
+    has_invalid = False
     for token in raw.split(","):
         candidate = token.strip()
         if not candidate:
@@ -28,7 +35,13 @@ def parse_trusted_proxy_cidrs(raw: str | None) -> tuple[IPNetwork, ...]:
         try:
             networks.append(ipaddress.ip_network(candidate, strict=False))
         except ValueError:
-            continue
+            has_invalid = True
+    if has_invalid and raw not in _warned_invalid_configs:
+        _warned_invalid_configs.add(raw)
+        logger.warning(
+            "Invalid trusted-proxy CIDR entry ignored; malformed entries are "
+            "never trusted (fail-closed)",
+        )
     return tuple(networks)
 
 

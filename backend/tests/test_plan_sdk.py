@@ -466,6 +466,10 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "<<<ATOMS_TASK_DATA_JSON>>>",
             "src/lib/atomsData.js",
             "submitFormData(collection, data)",
+            "cannot read the site-starter template from the worker",
+            "import.meta.env.VITE_SESSION_ID",
+            "^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/",
+            "plain text only",
             "`localStorage`-only",
             "console Data tab",
         ):
@@ -547,6 +551,10 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "<<<ATOMS_TASK_DATA_JSON>>>",
             "src/lib/atomsData.js",
             "submitFormData(collection, data)",
+            "cannot read the site-starter template from the worker",
+            "import.meta.env.VITE_SESSION_ID",
+            "^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/",
+            "plain text only",
             "`localStorage`-only",
             "console Data tab",
         ):

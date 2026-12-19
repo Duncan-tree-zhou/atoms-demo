@@ -68,7 +68,9 @@ services:
       - atoms-backend-staging:/data/staging
       - atoms-backend-published:/data/published
       # Website data JSONL storage (root/backend-owned 0700/0600 outside
-      # worker mounts). The worker never mounts session-storage.
+      # worker mounts). The worker never mounts session-storage. A fresh named
+      # volume mountpoint (0755 root:root) is safely tightened to 0700 by the
+      # root API process on first open.
       - atoms-backend-session-storage:/data/session-storage
     networks:
       - backend-data

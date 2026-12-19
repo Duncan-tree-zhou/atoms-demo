@@ -105,7 +105,8 @@ async function handleSubmit(event) {
   stable lowercase slug (for example `submissions`, `contact`, `signup`). It is
   the only platform API a generated site may call.
 - The helper derives the session UUID from `window.location.pathname` matching
-  `^/p/<session-id>/`. In local development (`pnpm dev`, pathname `/`), set
+  `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/`. In
+  local development (`pnpm dev`, pathname `/`), set
   `VITE_SESSION_ID=<session-id>` in the dev environment; otherwise it throws a
   clear error instead of posting to a guessed URL.
 - It sends one root-relative `POST /api/public/sessions/<session-id>/data/<collection>`
@@ -118,9 +119,11 @@ async function handleSubmit(event) {
   the final answer to the user.
 - Never write storage files directly, never include hidden server paths or
   secrets, and never render submitted values as HTML (plain text only).
-- Legacy workspaces created before this helper existed should copy
-  `src/lib/atomsData.js` from this starter or implement the same root-relative
-  `fetch('/api/public/sessions/<session-id>/data/<collection>', ...)` request.
+- Legacy workspaces created before this helper existed (and workers cannot
+  read the site-starter template from the worker container) should create the
+  same helper from the prompt guidance or implement the same root-relative
+  `fetch('/api/public/sessions/<session-id>/data/<collection>', ...)` request
+  using the `/p/<uuid>/` regex or `VITE_SESSION_ID` fallback.
 
 Run the helper tests (from the template directory):
 
