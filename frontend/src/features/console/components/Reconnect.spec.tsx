@@ -315,7 +315,7 @@ describe('Reconnect and race safety', () => {
     expect(within(nav).getAllByText('Idle').length).toBeGreaterThanOrEqual(2);
   });
 
-  test('Should stop reconnecting and show an error when the session no longer exists', async () => {
+  test('Should stop reconnecting and remove a vanished session after a 404 on reconnect', async () => {
     const user = userEvent.setup();
     const session = makeSession({ title: 'Vanishing app' });
     let gone = false;
@@ -347,13 +347,16 @@ describe('Reconnect and race safety', () => {
     gone = true;
     await closeSocketFromServer(first);
 
-    expect(await screen.findByText('Session unavailable')).toBeInTheDocument();
     expect(
-      screen.getByText(/no longer exists\. start a new session/i),
+      await screen.findByRole('heading', { name: 'Build a site with Atoms' }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Start a new session' }),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /^Vanishing app/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Session unavailable')).not.toBeInTheDocument();
     expect(sessionFetches).toBeGreaterThanOrEqual(2);
 
     await act(async () => {

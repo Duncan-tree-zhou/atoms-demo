@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { consoleApi } from '../api';
-import type { ConnectionState } from '../chat-state';
+import type { ChatState, ConnectionState } from '../chat-state';
 import {
   ConsoleApiError,
   describeConsoleError,
@@ -72,6 +72,24 @@ function ConsolePage() {
   const selectedIdRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>(sessions);
   const targetConnectionRef = useRef<ConnectionState>('idle');
+  // Per-session chat cache (plan cards, progress, Technical details, messages)
+  // so switching sessions keeps each session's history. Removed on deletion.
+  const sessionCacheRef = useRef<Record<string, ChatState>>({});
+  const removedCacheIdsRef = useRef<Set<string>>(new Set());
+
+  const getCachedChatState = useCallback(
+    (sessionId: string): ChatState | null =>
+      sessionCacheRef.current[sessionId] ?? null,
+    [],
+  );
+
+  const handleChatStateChange = useCallback(
+    (sessionId: string, state: ChatState) => {
+      if (removedCacheIdsRef.current.has(sessionId)) return;
+      sessionCacheRef.current[sessionId] = state;
+    },
+    [],
+  );
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -132,6 +150,8 @@ function ConsolePage() {
       if (deleteTargetRef.current === sessionId) {
         closeDeleteDialog();
       }
+      removedCacheIdsRef.current.add(sessionId);
+      delete sessionCacheRef.current[sessionId];
       removeSession(sessionId);
       setSelectedId((current) => {
         if (current !== sessionId) return current;
@@ -400,6 +420,7 @@ function ConsolePage() {
   const handleNewSession = useCallback(async () => {
     const session = await createSession();
     if (session) {
+      removedCacheIdsRef.current.delete(session.id);
       setSelectedId(session.id);
       setSidebarOpen(false);
     }
@@ -602,6 +623,7 @@ function ConsolePage() {
             <ChatView
               creating={creating}
               deletionResetToken={deleteResetKey}
+              initialState={getCachedChatState(selectedId)}
               key={selectedId}
               onDeleteProgress={handleDeleteProgress}
               onDeleteSession={handleDeleteAction}
@@ -611,6 +633,7 @@ function ConsolePage() {
               onPublished={applyPublished}
               onSessionDeleted={handleSessionDeleted}
               onSessionSnapshot={applySessionSnapshot}
+              onStateChange={handleChatStateChange}
               onStatus={applyStatus}
               sessionId={selectedId}
               titleFallback={selectedSession?.title}

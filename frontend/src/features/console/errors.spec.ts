@@ -41,6 +41,15 @@ describe('Console error messages', () => {
     expect(messageForErrorCode('invalid_request')).toMatch(/not valid/i);
     expect(messageForErrorCode('internal_error')).toMatch(/unexpected error/i);
     expect(messageForErrorCode('network_error')).toMatch(/could not reach/i);
+    expect(messageForErrorCode('plan_pending')).toMatch(
+      /approve the plan first/i,
+    );
+    expect(messageForErrorCode('plan_not_pending')).toMatch(
+      /no longer awaiting approval/i,
+    );
+    expect(messageForErrorCode('plan_not_found')).toMatch(
+      /could not be found/i,
+    );
   });
 
   test('Should fall back to the server message for unknown codes', () => {

@@ -1,10 +1,21 @@
 import {
   isMessage,
+  isPlan,
   isSession,
+  isTurnRecord,
   parseServerFrame,
   parseServerFrameObject,
+  readActivityItems,
+  readPlan,
+  readTurnRecord,
 } from './frames';
-import type { Message, Session } from './types';
+import type {
+  Message,
+  Plan,
+  ProgressSnapshot,
+  Session,
+  TurnRecord,
+} from './types';
 
 const session: Session = {
   id: 's1',
@@ -1020,5 +1031,571 @@ describe('Contract frame parsing', () => {
     for (const frame of inconsistent) {
       expect(parseServerFrameObject(frame)).toBeNull();
     }
+  });
+
+  test('Should validate Message.turn_id and optional turn_kind fields', () => {
+    expect(isMessage(message)).toBe(true);
+    expect(isMessage({ ...message, turn_id: null })).toBe(true);
+    expect(isMessage({ ...message, turn_id: 't1' })).toBe(true);
+    expect(isMessage({ ...message, turn_id: '' })).toBe(false);
+    expect(isMessage({ ...message, turn_id: '   ' })).toBe(false);
+    expect(isMessage({ ...message, turn_id: 7 })).toBe(false);
+
+    expect(
+      parseServerFrameObject({
+        type: 'user_message',
+        turn_id: 't1',
+        turn_kind: 'planning',
+        message: { ...message, turn_id: 't1' },
+      }),
+    ).toEqual({
+      type: 'user_message',
+      turn_id: 't1',
+      turn_kind: 'planning',
+      message: { ...message, turn_id: 't1' },
+    });
+    expect(
+      parseServerFrameObject({
+        type: 'user_message',
+        turn_id: 't1',
+        turn_kind: 'execution',
+        message,
+      }),
+    ).toMatchObject({ turn_kind: 'execution' });
+    expect(
+      parseServerFrameObject({
+        type: 'user_message',
+        turn_id: 't1',
+        turn_kind: 'mystery',
+        message,
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        type: 'turn_finished',
+        turn_id: 't1',
+        finish_reason: 'completed',
+        turn_kind: 'planning',
+      }),
+    ).toEqual({
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+      turn_kind: 'planning',
+    });
+    expect(
+      parseServerFrameObject({
+        type: 'turn_finished',
+        turn_id: 't1',
+        finish_reason: 'completed',
+        turn_kind: 'other',
+      }),
+    ).toBeNull();
+  });
+
+  test('Should validate Plan bounds, unique steps, enums and timestamps', () => {
+    const plan: Plan = {
+      plan_id: 'plan-1',
+      turn_id: 't1',
+      title: '  Cozy \n tea  shop  ',
+      summary: ' A single responsive page. ',
+      steps: [
+        { id: 'inspect', title: ' Review  template ', detail: null },
+        {
+          id: 'build',
+          title: 'Build page',
+          detail: '  Warm \t palette  ',
+        },
+      ],
+      status: 'pending',
+      created_at: '2026-12-19T04:00:00Z',
+      decided_at: null,
+    };
+    expect(isPlan(plan)).toBe(true);
+    expect(readPlan(plan)).toEqual({
+      ...plan,
+      title: 'Cozy tea shop',
+      summary: 'A single responsive page.',
+      steps: [
+        { id: 'inspect', title: 'Review template', detail: null },
+        { id: 'build', title: 'Build page', detail: 'Warm palette' },
+      ],
+    });
+    // Omitted detail and unknown extra fields are tolerated/ignored.
+    expect(
+      readPlan({
+        ...plan,
+        extra: true,
+        steps: [
+          { id: 'a', title: 'Step', extra: 1 },
+          { id: 'b', title: 'Step 2', detail: undefined },
+        ],
+      }),
+    ).toMatchObject({
+      steps: [
+        { id: 'a', title: 'Step', detail: null },
+        { id: 'b', title: 'Step 2', detail: null },
+      ],
+    });
+
+    for (const status of ['approved', 'superseded'] as const) {
+      const decided = {
+        ...plan,
+        status,
+        decided_at: '2026-12-19T04:05:00Z',
+      };
+      expect(readPlan(decided)?.status).toBe(status);
+      expect(readPlan({ ...decided, decided_at: null })).toBeNull();
+    }
+    expect(
+      readPlan({
+        ...plan,
+        status: 'pending',
+        decided_at: '2026-12-19T04:05:00Z',
+      }),
+    ).toBeNull();
+    expect(
+      readPlan({ ...plan, status: 'pending', decided_at: 'x' }),
+    ).toBeNull();
+    expect(readPlan({ ...plan, status: 'unknown' })).toBeNull();
+    expect(readPlan({ ...plan, created_at: 'not-a-date' })).toBeNull();
+
+    // Title/summary/step bounds use Unicode code points.
+    expect(readPlan({ ...plan, title: '😀'.repeat(120) })).not.toBeNull();
+    expect(readPlan({ ...plan, title: '😀'.repeat(121) })).toBeNull();
+    expect(readPlan({ ...plan, summary: 's'.repeat(400) })).not.toBeNull();
+    expect(readPlan({ ...plan, summary: 's'.repeat(401) })).toBeNull();
+    expect(readPlan({ ...plan, summary: '   ' })).toBeNull();
+    expect(readPlan({ ...plan, title: '  ' })).toBeNull();
+
+    // Steps count/id rules.
+    expect(readPlan({ ...plan, steps: [] })).toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: Array.from({ length: 9 }, (_, index) => ({
+          id: `s${index}`,
+          title: 'Step',
+          detail: null,
+        })),
+      }),
+    ).toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: Array.from({ length: 8 }, (_, index) => ({
+          id: `s${index}`,
+          title: 'Step',
+          detail: null,
+        })),
+      }),
+    ).not.toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: [
+          { id: 'same', title: 'One', detail: null },
+          { id: 'same', title: 'Two', detail: null },
+        ],
+      }),
+    ).toBeNull();
+    for (const id of ['Upper', '-bad', 'a'.repeat(25), 'has space', '']) {
+      expect(
+        readPlan({
+          ...plan,
+          steps: [{ id, title: 'Step', detail: null }],
+        }),
+      ).toBeNull();
+    }
+    expect(
+      readPlan({
+        ...plan,
+        steps: [{ id: 'a-1_b', title: 'Step', detail: null }],
+      }),
+    ).not.toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: [{ id: 'a', title: 't'.repeat(81), detail: null }],
+      }),
+    ).toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: [{ id: 'a', title: 'Step', detail: 'd'.repeat(241) }],
+      }),
+    ).toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: [{ id: 'a', title: 'Step', detail: 'd'.repeat(240) }],
+      }),
+    ).not.toBeNull();
+    expect(
+      readPlan({
+        ...plan,
+        steps: [{ id: 'a', title: 'Step', detail: 123 }],
+      }),
+    ).toBeNull();
+    expect(readPlan({ ...plan, plan_id: '' })).toBeNull();
+    expect(readPlan({ ...plan, turn_id: '' })).toBeNull();
+    expect(readPlan(null)).toBeNull();
+  });
+
+  test('Should parse and validate plan frames strictly', () => {
+    const plan: Plan = {
+      plan_id: 'plan-1',
+      turn_id: 't1',
+      title: 'Plan title',
+      summary: 'Plan summary',
+      steps: [{ id: 'a', title: 'Step A', detail: null }],
+      status: 'pending',
+      created_at: '2026-12-19T04:00:00Z',
+      decided_at: null,
+    };
+    const frame = {
+      type: 'plan',
+      session_id: 's1',
+      turn_id: 't1',
+      plan,
+    };
+    expect(parseServerFrame(JSON.stringify(frame))).toEqual(frame);
+    expect(
+      parseServerFrameObject({
+        ...frame,
+        plan: {
+          ...plan,
+          status: 'approved',
+          decided_at: '2026-12-19T04:01:00Z',
+        },
+      }),
+    ).toMatchObject({ type: 'plan', turn_id: 't1' });
+    // Mismatched turn ids and malformed fields are ignored.
+    expect(
+      parseServerFrameObject({
+        ...frame,
+        turn_id: 'other',
+      }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...frame,
+        session_id: '',
+      }),
+    ).toBeNull();
+    expect(parseServerFrameObject({ ...frame, plan: {} })).toBeNull();
+    expect(
+      parseServerFrameObject({ ...frame, plan: { ...plan, steps: [] } }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...frame,
+        plan: { ...plan, title: 'x'.repeat(121) },
+      }),
+    ).toBeNull();
+  });
+
+  test('Should validate persisted activity items and activity_snapshot frames', () => {
+    const items = [
+      { kind: 'thinking', step: 1, text: 'Thinking text' },
+      {
+        kind: 'tool_call',
+        step: 2,
+        call_id: 'call-1',
+        name: 'read',
+        arguments: '{"path":"a.ts"}',
+      },
+      {
+        kind: 'tool_result',
+        step: 2,
+        call_id: 'call-1',
+        name: 'read',
+        is_error: false,
+        summary: 'ok',
+      },
+      {
+        kind: 'tool_result',
+        step: 3,
+        call_id: 'orphan',
+        name: 'unknown',
+        is_error: true,
+        summary: 'failed',
+      },
+    ];
+    expect(readActivityItems(items)).toEqual(items);
+    expect(readActivityItems([])).toEqual([]);
+    expect(
+      readActivityItems(Array.from({ length: 200 }, () => items[0])),
+    ).toHaveLength(200);
+    expect(
+      readActivityItems(Array.from({ length: 201 }, () => items[0])),
+    ).toBeNull();
+    expect(readActivityItems('x')).toBeNull();
+
+    const malformed = [
+      null,
+      {},
+      { kind: 'mystery', step: 1, text: 'x' },
+      { kind: 'thinking', step: 1.5, text: 'x' },
+      { kind: 'thinking', step: '1', text: 'x' },
+      { kind: 'thinking', step: 1, text: 1 },
+      { kind: 'thinking', step: 1, text: 'x'.repeat(8001) },
+      {
+        kind: 'tool_call',
+        step: 1,
+        call_id: '',
+        name: 'read',
+        arguments: '',
+      },
+      {
+        kind: 'tool_call',
+        step: 1,
+        call_id: 'c',
+        name: 'n'.repeat(201),
+        arguments: '',
+      },
+      {
+        kind: 'tool_call',
+        step: 1,
+        call_id: 'c',
+        name: 'read',
+        arguments: 'a'.repeat(4001),
+      },
+      {
+        kind: 'tool_call',
+        step: 1,
+        call_id: 'c',
+        name: 'read',
+        arguments: 12,
+      },
+      {
+        kind: 'tool_result',
+        step: 1,
+        call_id: 'c',
+        name: 'read',
+        is_error: 'false',
+        summary: 'ok',
+      },
+      {
+        kind: 'tool_result',
+        step: 1,
+        call_id: 'c',
+        name: 'read',
+        is_error: false,
+        summary: 's'.repeat(1001),
+      },
+      {
+        kind: 'tool_result',
+        step: 1,
+        call_id: 'c',
+        name: 'read',
+        is_error: false,
+      },
+    ];
+    for (const item of malformed) {
+      expect(readActivityItems([item])).toBeNull();
+    }
+    expect(
+      readActivityItems([
+        { kind: 'thinking', step: 1, text: 'x'.repeat(8000) },
+        {
+          kind: 'tool_call',
+          step: 1,
+          call_id: 'c',
+          name: 'read',
+          arguments: 'a'.repeat(4000),
+        },
+        {
+          kind: 'tool_result',
+          step: 1,
+          call_id: 'c',
+          name: 'read',
+          is_error: false,
+          summary: 's'.repeat(1000),
+        },
+      ]),
+    ).toHaveLength(3);
+
+    // Extra fields are ignored in normalized items/frames.
+    expect(
+      readActivityItems([
+        { kind: 'thinking', step: 1, text: 'x', extra: true },
+      ]),
+    ).toEqual([{ kind: 'thinking', step: 1, text: 'x' }]);
+
+    // Empty/whitespace persisted tool names normalize to "unknown", matching
+    // the live frame/orphan fallback instead of rejecting the whole row.
+    expect(
+      readActivityItems([
+        {
+          kind: 'tool_call',
+          step: 1,
+          call_id: 'c',
+          name: '',
+          arguments: '{}',
+        },
+        {
+          kind: 'tool_result',
+          step: 1,
+          call_id: 'c',
+          name: '   ',
+          is_error: false,
+          summary: 'ok',
+        },
+      ]),
+    ).toEqual([
+      {
+        kind: 'tool_call',
+        step: 1,
+        call_id: 'c',
+        name: 'unknown',
+        arguments: '{}',
+      },
+      {
+        kind: 'tool_result',
+        step: 1,
+        call_id: 'c',
+        name: 'unknown',
+        is_error: false,
+        summary: 'ok',
+      },
+    ]);
+
+    const snapshot = {
+      type: 'activity_snapshot',
+      session_id: 's1',
+      turn_id: 't1',
+      activity: items,
+      truncated: true,
+    };
+    expect(parseServerFrameObject(snapshot)).toEqual(snapshot);
+    expect(
+      parseServerFrameObject({ ...snapshot, activity: [], truncated: false }),
+    ).toEqual({ ...snapshot, activity: [], truncated: false });
+    expect(
+      parseServerFrameObject({
+        ...snapshot,
+        activity: [
+          {
+            kind: 'tool_result',
+            step: 1,
+            call_id: 'c',
+            name: '',
+            is_error: true,
+            summary: 'failed',
+          },
+        ],
+        truncated: false,
+      }),
+    ).toMatchObject({
+      activity: [{ kind: 'tool_result', name: 'unknown', is_error: true }],
+    });
+    expect(
+      parseServerFrameObject({ ...snapshot, truncated: 'true' }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({ ...snapshot, truncated: undefined }),
+    ).toBeNull();
+    expect(parseServerFrameObject({ ...snapshot, activity: 'x' })).toBeNull();
+    expect(
+      parseServerFrameObject({ ...snapshot, activity: [null] }),
+    ).toBeNull();
+    expect(
+      parseServerFrameObject({
+        ...snapshot,
+        activity: Array.from({ length: 201 }, () => items[0]),
+      }),
+    ).toBeNull();
+    expect(parseServerFrameObject({ ...snapshot, turn_id: '' })).toBeNull();
+    expect(parseServerFrameObject({ ...snapshot, session_id: '' })).toBeNull();
+  });
+
+  test('Should validate Turn records including plan/progress/activity consistency', () => {
+    const plan: Plan = {
+      plan_id: 'plan-1',
+      turn_id: 't1',
+      title: 'Plan title',
+      summary: 'Plan summary',
+      steps: [{ id: 'a', title: 'Step A', detail: 'Detail' }],
+      status: 'approved',
+      created_at: '2026-12-19T04:00:00Z',
+      decided_at: '2026-12-19T04:01:00Z',
+    };
+    const progress: ProgressSnapshot = {
+      stage: 'analyzing',
+      title: 'Planning',
+      detail: null,
+      plan: [],
+      status: 'done',
+      source: 'derived',
+      updated_at: '2026-12-19T04:00:08Z',
+    };
+    const turn: TurnRecord = {
+      turn_id: 't1',
+      kind: 'planning',
+      status: 'completed',
+      plan,
+      progress,
+      activity: [
+        { kind: 'thinking', step: 1, text: 'Thought' },
+        {
+          kind: 'tool_call',
+          step: 1,
+          call_id: 'c1',
+          name: 'read',
+          arguments: '{}',
+        },
+      ],
+      truncated: true,
+      created_at: '2026-12-19T04:00:00Z',
+      updated_at: '2026-12-19T04:00:08Z',
+    };
+    expect(isTurnRecord(turn)).toBe(true);
+    expect(readTurnRecord(turn)).toEqual(turn);
+    expect(
+      readTurnRecord({
+        ...turn,
+        kind: 'execution',
+        plan: null,
+      }),
+    ).toMatchObject({ kind: 'execution', plan: null });
+    expect(
+      readTurnRecord({
+        ...turn,
+        progress: null,
+        plan: null,
+        activity: [],
+        truncated: false,
+      }),
+    ).toMatchObject({ progress: null, plan: null, activity: [] });
+
+    for (const malformed of [
+      null,
+      {},
+      { ...turn, turn_id: '' },
+      { ...turn, kind: 'unknown' },
+      { ...turn, status: 'paused' },
+      { ...turn, truncated: 'false' },
+      { ...turn, created_at: 'yesterday' },
+      { ...turn, updated_at: 'yesterday' },
+      { ...turn, plan: { ...plan, turn_id: 'other' } },
+      { ...turn, kind: 'execution', plan },
+      { ...turn, kind: 'execution', plan: null, activity: [{ kind: 'bad' }] },
+      { ...turn, progress: { ...progress, stage: 'unknown' } },
+      { ...turn, activity: 'nope' },
+      {
+        ...turn,
+        activity: Array.from({ length: 201 }, () => turn.activity[0]),
+      },
+    ]) {
+      expect(readTurnRecord(malformed)).toBeNull();
+    }
+    expect(
+      readTurnRecord({
+        ...turn,
+        plan: { ...plan, status: 'pending', decided_at: null },
+        progress: null,
+      }),
+    ).not.toBeNull();
   });
 });

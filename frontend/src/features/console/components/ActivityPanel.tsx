@@ -107,6 +107,11 @@ export function ActivityPanel({
       <span aria-live="polite" className="sr-only" role="status">
         {status}
       </span>
+      {activity.truncated && (
+        <p className="px-3 pb-2 text-[11px] leading-snug text-muted-foreground sm:text-xs">
+          Activity truncated — some details were omitted.
+        </p>
+      )}
       <div
         className="border-t border-border/70 px-3 py-2"
         hidden={!expanded}
@@ -216,9 +221,16 @@ function ToolRow({
   const contentId = useId();
   const expanded = isActivityItemExpanded(item);
   const running = item.status === 'running';
+  const truncated = item.status === 'truncated';
   const isError = item.isError || item.status === 'error';
   const displayName = item.name.trim() === '' ? 'unknown' : item.name;
-  const statusLabel = running ? 'Running' : isError ? 'Error' : 'Completed';
+  const statusLabel = running
+    ? 'Running'
+    : isError
+      ? 'Error'
+      : truncated
+        ? 'Activity truncated'
+        : 'Completed';
   const summaryPreview = compactPreview(item.summary);
   const argumentsPreview = compactPreview(
     item.arguments,
@@ -262,7 +274,11 @@ function ToolRow({
             className={cn(
               'inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium',
               running && 'bg-info/10 text-info',
-              !running && !isError && 'bg-success/15 text-foreground',
+              !running &&
+                !isError &&
+                !truncated &&
+                'bg-success/15 text-foreground',
+              truncated && 'bg-muted text-muted-foreground',
               isError && 'bg-destructive/10 text-destructive',
             )}
           >
@@ -274,7 +290,7 @@ function ToolRow({
             )}
             {statusLabel}
           </span>
-          {!running && summaryPreview !== '' && (
+          {!running && !truncated && summaryPreview !== '' && (
             <span
               className={cn(
                 'min-w-0 flex-1 truncate text-xs',
@@ -284,7 +300,7 @@ function ToolRow({
               {summaryPreview}
             </span>
           )}
-          {running && argumentsPreview !== '' && (
+          {(running || truncated) && argumentsPreview !== '' && (
             <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
               {argumentsPreview}
             </span>
@@ -309,7 +325,7 @@ function ToolRow({
             </code>
           </div>
         )}
-        {!running && (
+        {!running && !truncated && (
           <div className="min-w-0">
             <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
               Result
@@ -325,6 +341,11 @@ function ToolRow({
                 : item.summary}
             </p>
           </div>
+        )}
+        {truncated && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            The matching tool result was omitted by the activity cap.
+          </p>
         )}
         {!running && item.callId !== '' && (
           <p className="text-[11px] wrap-break-word text-muted-foreground">

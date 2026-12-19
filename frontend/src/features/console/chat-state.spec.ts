@@ -1,5 +1,16 @@
 import {
+  makeActivitySnapshotFrame,
+  makePersistedThinking,
+  makePersistedToolCall,
+  makePersistedToolResult,
+  makePlan,
+  makePlanFrame,
+  makeTurnRecord,
+  PLAN_ID,
+} from '@/test/fixtures';
+import {
   activeStreamingText,
+  activityForTurn,
   applyServerFrame,
   type ChatState,
   chatReducer,
@@ -7,6 +18,8 @@ import {
   isActivityItemExpanded,
   isActivityPanelExpanded,
   mergeMessages,
+  pendingPlan,
+  planForTurn,
   progressCardsForState,
   upsertMessage,
 } from './chat-state';
@@ -3025,5 +3038,1044 @@ describe('Chat state reducer', () => {
       expect(cards[0]?.progress?.status).toBe(outcome.progressStatus);
       expect(cards[0]?.progress?.plan).toEqual([]);
     }
+  });
+});
+
+describe('Plan-first and persisted turn history state', () => {
+  const sessionId = 's1';
+  const userMessage = (
+    id: string,
+    turnId: string,
+    content = `content ${id}`,
+  ) => ({
+    ...makeMessage(id, 'user', content, '2026-12-19T04:00:00Z'),
+    turn_id: turnId,
+  });
+  const assistantMessage = (
+    id: string,
+    turnId: string,
+    content = `answer ${id}`,
+  ) => ({
+    ...makeMessage(id, 'assistant', content, '2026-12-19T04:00:08Z'),
+    turn_id: turnId,
+  });
+
+  const planFrame = (overrides: Parameters<typeof makePlanFrame>[0] = {}) =>
+    makePlanFrame({ session_id: sessionId, ...overrides });
+  const snapshotFrame = (
+    overrides: Parameters<typeof makeActivitySnapshotFrame>[0] = {},
+  ) => makeActivitySnapshotFrame({ session_id: sessionId, ...overrides });
+
+  const loadState = (
+    session: Session,
+    messages: Message[],
+    turns: ReturnType<typeof makeTurnRecord>[],
+  ) => {
+    let state = chatReducer(createInitialChatState(), { type: 'load_started' });
+    state = chatReducer(state, {
+      type: 'load_succeeded',
+      session,
+      messages,
+      turns,
+    });
+    return state;
+  };
+
+  test('Should hydrate plans, progress, activity and message associations keyed by turn_id', () => {
+    const session = makeSession({ status: 'awaiting_plan' });
+    const plan = makePlan({
+      plan_id: PLAN_ID,
+      turn_id: 't1',
+      status: 'pending',
+    });
+    const planningTurn = makeTurnRecord({
+      turn_id: 't1',
+      kind: 'planning',
+      status: 'completed',
+      plan,
+      progress: makeProgressSnapshot({
+        stage: 'planning',
+        title: 'Planned the site',
+        status: 'done',
+        source: 'model',
+        updated_at: '2026-12-19T04:00:08Z',
+      }),
+      activity: [
+        makePersistedThinking(1, 'Planning thought'),
+        makePersistedToolCall({
+          step: 2,
+          call_id: 'call-1',
+          name: 'read',
+          arguments: '{"path":"README.md"}',
+        }),
+        makePersistedToolResult({
+          step: 2,
+          call_id: 'call-1',
+          name: 'read',
+          summary: 'Read README',
+        }),
+        makePersistedToolCall({
+          step: 2,
+          call_id: 'rp-1',
+          name: 'report_progress',
+          arguments: '{}',
+        }),
+        makePersistedToolResult({
+          step: 2,
+          call_id: 'rp-1',
+          name: 'report_progress',
+          summary: '{"ok":true}',
+        }),
+        makePersistedToolCall({
+          step: 3,
+          call_id: 'plan-1',
+          name: 'propose_plan',
+          arguments: '{}',
+        }),
+        makePersistedToolResult({
+          step: 3,
+          call_id: 'plan-1',
+          name: 'propose_plan',
+          summary: '{"ok":true}',
+        }),
+      ],
+      truncated: true,
+      created_at: '2026-12-19T04:00:00Z',
+      updated_at: '2026-12-19T04:00:08Z',
+    });
+    const executionTurn = makeTurnRecord({
+      turn_id: 't2',
+      kind: 'execution',
+      status: 'completed',
+      plan: null,
+      progress: makeProgressSnapshot({
+        stage: 'building',
+        title: 'Built the site',
+        status: 'done',
+        source: 'model',
+        updated_at: '2026-12-19T04:02:00Z',
+      }),
+      activity: [
+        makePersistedThinking(1, 'Build thought'),
+        makePersistedToolCall({
+          step: 2,
+          call_id: 'call-unmatched',
+          name: 'write',
+          arguments: '{"path":"src/App.tsx"}',
+        }),
+      ],
+      truncated: false,
+      created_at: '2026-12-19T04:01:00Z',
+      updated_at: '2026-12-19T04:02:00Z',
+    });
+    const messages = [
+      userMessage('u1', 't1', 'Build a coffee shop site'),
+      assistantMessage('a1', 't1', 'Here is my plan.'),
+      userMessage('u2', 't2', 'Approve plan: Cozy tea shop landing page'),
+      assistantMessage('a2', 't2', 'Built the site.'),
+    ];
+    const state = loadState(session, messages, [planningTurn, executionTurn]);
+
+    expect(planForTurn(state, 't1')).toEqual(plan);
+    expect(planForTurn(state, 't2')).toBeNull();
+    expect(pendingPlan(state)?.plan_id).toBe(PLAN_ID);
+    expect(state.turnMeta.t1).toMatchObject({
+      kind: 'planning',
+      status: 'completed',
+    });
+    expect(state.turnMeta.t2).toMatchObject({
+      kind: 'execution',
+      status: 'completed',
+      plan: null,
+    });
+    expect(state.turnOrder).toEqual(['t1', 't2']);
+    expect(state.progressByTurn.t1).toMatchObject({
+      userMessageId: 'u1',
+      closed: true,
+      finishReason: 'completed',
+      startedAt: Date.parse('2026-12-19T04:00:00Z'),
+    });
+    expect(state.progressByTurn.t1?.progress?.status).toBe('done');
+    expect(state.progressByTurn.t2).toMatchObject({
+      userMessageId: 'u2',
+      closed: true,
+      finishReason: 'completed',
+      startedAt: Date.parse('2026-12-19T04:00:00Z'),
+    });
+    expect(state.progressByTurn.t2?.progress?.title).toBe('Built the site');
+
+    const planningActivity = activityForTurn(state, 't1');
+    expect(planningActivity).toMatchObject({
+      finished: true,
+      finishReason: 'completed',
+      truncated: true,
+      source: 'history',
+      panelOverride: null,
+    });
+    const planningItems = planningActivity?.items ?? [];
+    expect(planningItems.map((item) => item.kind)).toEqual([
+      'thinking',
+      'tool',
+    ]);
+    expect(planningItems[0]).toMatchObject({
+      kind: 'thinking',
+      step: 1,
+      text: 'Planning thought',
+      status: 'ended',
+      manualExpanded: null,
+    });
+    expect(planningItems[1]).toMatchObject({
+      kind: 'tool',
+      callId: 'call-1',
+      name: 'read',
+      arguments: '{"path":"README.md"}',
+      status: 'completed',
+      summary: 'Read README',
+      isError: false,
+    });
+    expect(
+      planningItems.some(
+        (item) => item.kind === 'tool' && item.name === 'report_progress',
+      ),
+    ).toBe(false);
+    expect(
+      planningItems.some(
+        (item) => item.kind === 'tool' && item.name === 'propose_plan',
+      ),
+    ).toBe(false);
+
+    const executionItems = activityForTurn(state, 't2')?.items ?? [];
+    expect(executionItems).toHaveLength(2);
+    expect(executionItems[1]).toMatchObject({
+      kind: 'tool',
+      callId: 'call-unmatched',
+      name: 'write',
+      arguments: '{"path":"src/App.tsx"}',
+      status: 'truncated',
+      isError: false,
+    });
+
+    const cards = progressCardsForState(state);
+    expect(
+      cards.map((card) => ({
+        turnId: card.turnId,
+        userMessageId: card.userMessageId,
+        status: card.progress?.status,
+      })),
+    ).toEqual([
+      { turnId: 't1', userMessageId: 'u1', status: 'done' },
+      { turnId: 't2', userMessageId: 'u2', status: 'done' },
+    ]);
+
+    // ready for awaiting_plan keeps persisted history/plans and creates no
+    // fabricated placeholder.
+    const ready = apply(state, { type: 'ready', session });
+    expect(ready.activeTurnId).toBeNull();
+    expect(ready.progressReplayPending).toBe(false);
+    expect(planForTurn(ready, 't1')).toEqual(plan);
+    expect(activityForTurn(ready, 't1')?.items).toHaveLength(2);
+    expect(progressCardsForState(ready)).toHaveLength(2);
+  });
+
+  test('Should not fabricate cards for legacy or empty turn history', () => {
+    const session = makeSession();
+    const legacyMessages = [
+      makeMessage('u1', 'user', 'Legacy ask'),
+      makeMessage('a1', 'assistant', 'Legacy answer'),
+    ];
+    const legacy = loadState(session, legacyMessages, []);
+    expect(progressCardsForState(legacy)).toEqual([]);
+    expect(pendingPlan(legacy)).toBeNull();
+    expect(legacy.activitiesByTurn).toEqual({});
+    expect(legacy.turnMeta).toEqual({});
+    expect(legacy.turnOrder).toEqual([]);
+    expect(legacy.messages).toEqual(legacyMessages);
+
+    const emptyTurn = makeTurnRecord({
+      turn_id: 't-empty',
+      kind: 'planning',
+      status: 'completed',
+      plan: null,
+      progress: null,
+      activity: [],
+      truncated: false,
+    });
+    const empty = loadState(session, [], [emptyTurn]);
+    expect(progressCardsForState(empty)).toEqual([]);
+    expect(planForTurn(empty, 't-empty')).toBeNull();
+    expect(activityForTurn(empty, 't-empty')).toBeNull();
+    expect(empty.turnMeta['t-empty']).toMatchObject({
+      kind: 'planning',
+      status: 'completed',
+      plan: null,
+    });
+  });
+
+  test('Should normalize terminal persisted progress so finished timers do not run', () => {
+    const cases = [
+      {
+        status: 'completed' as const,
+        progressStatus: 'done' as const,
+      },
+      {
+        status: 'cancelled' as const,
+        progressStatus: 'cancelled' as const,
+      },
+      { status: 'error' as const, progressStatus: 'error' as const },
+    ];
+    for (const outcome of cases) {
+      const turn = makeTurnRecord({
+        turn_id: 't1',
+        kind: 'execution',
+        status: outcome.status,
+        progress: makeProgressSnapshot({
+          title: 'Left running by best-effort persistence',
+          status: 'running',
+          updated_at: '2026-12-19T04:00:08Z',
+        }),
+      });
+      const state = loadState(makeSession(), [], [turn]);
+      expect(state.progressByTurn.t1).toMatchObject({
+        closed: true,
+        finishReason:
+          outcome.progressStatus === 'done'
+            ? 'completed'
+            : outcome.progressStatus,
+      });
+      expect(state.progressByTurn.t1?.progress).toMatchObject({
+        title: 'Left running by best-effort persistence',
+        status: outcome.progressStatus,
+      });
+      const cards = progressCardsForState(state);
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.progress?.status).toBe(outcome.progressStatus);
+    }
+
+    const noProgress = loadState(
+      makeSession(),
+      [],
+      [
+        makeTurnRecord({
+          turn_id: 't1',
+          kind: 'planning',
+          status: 'completed',
+          progress: null,
+        }),
+      ],
+    );
+    expect(progressCardsForState(noProgress)).toEqual([]);
+  });
+
+  test('Should ignore stale GET history after newer live plan/progress/snapshot frames', () => {
+    let state = readyState(makeSession({ status: 'generating' }));
+    state = apply(state, {
+      type: 'user_message',
+      turn_id: 't1',
+      turn_kind: 'planning',
+      message: userMessage('u1', 't1'),
+    });
+    const startedEpoch = state.frameEpoch;
+
+    const pendingPlan = makePlan({
+      plan_id: PLAN_ID,
+      turn_id: 't1',
+      status: 'pending',
+    });
+    state = apply(
+      state,
+      planFrame({
+        turn_id: 't1',
+        plan: { plan_id: PLAN_ID, status: 'pending' },
+      }),
+    );
+    state = apply(
+      state,
+      makeProgress({
+        turn_id: 't1',
+        seq: 2,
+        progress: { title: 'Live progress', status: 'running' },
+      }),
+    );
+    state = apply(
+      state,
+      snapshotFrame({
+        turn_id: 't1',
+        activity: [makePersistedThinking(1, 'Snapshot thought')],
+        truncated: false,
+      }),
+    );
+    state = apply(
+      state,
+      planFrame({
+        turn_id: 't1',
+        plan: {
+          plan_id: PLAN_ID,
+          status: 'approved',
+          decided_at: '2026-12-19T04:01:00Z',
+        },
+      }),
+    );
+
+    const staleTurn = makeTurnRecord({
+      turn_id: 't1',
+      kind: 'planning',
+      status: 'running',
+      plan: pendingPlan,
+      progress: makeProgressSnapshot({
+        title: 'Stale progress',
+        status: 'running',
+        updated_at: '2026-12-19T04:00:01Z',
+      }),
+      activity: [makePersistedThinking(1, 'Stale thought')],
+    });
+    const afterStale = chatReducer(state, {
+      type: 'turns_refreshed',
+      turns: [staleTurn],
+      startedEpoch,
+    });
+    expect(planForTurn(afterStale, 't1')?.status).toBe('approved');
+    expect(afterStale.progressByTurn.t1?.progress?.title).toBe('Live progress');
+    expect(activityForTurn(afterStale, 't1')?.items[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'Snapshot thought',
+    });
+
+    // A fresh refresh (started after the live frames) is authoritative for
+    // finished history and applies the latest persisted state.
+    const fresh = chatReducer(state, {
+      type: 'turns_refreshed',
+      turns: [
+        makeTurnRecord({
+          turn_id: 't1',
+          kind: 'planning',
+          status: 'completed',
+          plan: makePlan({
+            plan_id: PLAN_ID,
+            turn_id: 't1',
+            status: 'approved',
+            decided_at: '2026-12-19T04:01:00Z',
+          }),
+          progress: makeProgressSnapshot({
+            title: 'Persisted latest',
+            status: 'done',
+          }),
+          activity: [makePersistedThinking(1, 'Fresh persisted thought')],
+        }),
+      ],
+      startedEpoch: state.frameEpoch,
+    });
+    expect(planForTurn(fresh, 't1')?.status).toBe('approved');
+    expect(fresh.progressByTurn.t1?.progress?.title).toBe('Persisted latest');
+    expect(activityForTurn(fresh, 't1')?.items[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'Fresh persisted thought',
+    });
+    expect(activityForTurn(fresh, 't1')?.finished).toBe(true);
+  });
+
+  test('Should let an active activity_snapshot replace live activity and merge subsequent frames without duplicates', () => {
+    let state = activeTurnState(makeSession({ status: 'generating' }));
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Live thought',
+    });
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'c1',
+      name: 'read',
+      arguments: '{"old":true}',
+    });
+    expect(activityForTurn(state, 't1')?.items).toHaveLength(2);
+
+    state = chatReducer(state, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    expect(activityForTurn(state, 't1')).toBeNull();
+    expect(state.activity).toBeNull();
+
+    state = apply(state, {
+      type: 'ready',
+      session: makeSession({ status: 'generating' }),
+    });
+    expect(state.progressReplayPending).toBe(true);
+
+    state = apply(
+      state,
+      snapshotFrame({
+        turn_id: 't1',
+        activity: [
+          makePersistedToolCall({
+            step: 2,
+            call_id: 'c1',
+            name: 'read',
+            arguments: '{"persisted":true}',
+          }),
+          makePersistedThinking(1, 'Persisted '),
+          makePersistedToolResult({
+            step: 2,
+            call_id: 'c1',
+            name: 'read',
+            summary: 'Read ok',
+          }),
+          makePersistedToolCall({
+            step: 3,
+            call_id: 'c2',
+            name: 'write',
+            arguments: '{"path":"src/App.tsx"}',
+          }),
+        ],
+        truncated: true,
+      }),
+    );
+    const snapshotActivity = activityForTurn(state, 't1');
+    expect(snapshotActivity).toMatchObject({
+      source: 'snapshot',
+      truncated: true,
+      finished: false,
+      panelOverride: null,
+    });
+    expect(
+      snapshotActivity?.items.map((item) =>
+        item.kind === 'tool' ? item.callId : `thinking:${item.step}`,
+      ),
+    ).toEqual(['c1', 'thinking:1', 'c2']);
+    expect(snapshotActivity?.items[1]).toMatchObject({
+      kind: 'thinking',
+      text: 'Persisted ',
+      status: 'ended',
+      manualExpanded: null,
+    });
+    expect(snapshotActivity?.items[0]).toMatchObject({
+      kind: 'tool',
+      callId: 'c1',
+      status: 'completed',
+      summary: 'Read ok',
+    });
+    expect(snapshotActivity?.items[2]).toMatchObject({
+      kind: 'tool',
+      callId: 'c2',
+      status: 'truncated',
+    });
+
+    // Subsequent thinking chunks append in place without duplicating rows.
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'more',
+    });
+    let items = activityForTurn(state, 't1')?.items ?? [];
+    expect(
+      items.map((item) =>
+        item.kind === 'tool' ? item.callId : `thinking:${item.step}`,
+      ),
+    ).toEqual(['c1', 'thinking:1', 'c2']);
+    expect(items[1]).toMatchObject({
+      kind: 'thinking',
+      text: 'Persisted more',
+      status: 'streaming',
+    });
+    state = apply(state, { type: 'thinking_end', turn_id: 't1', step: 1 });
+    items = activityForTurn(state, 't1')?.items ?? [];
+    expect(items[1]).toMatchObject({ status: 'ended' });
+
+    // A live tool_call upserts by call_id; a tool_result updates it in place.
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'c1',
+      name: 'read',
+      arguments: '{"updated":true}',
+    });
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'c1',
+      name: 'read',
+      is_error: true,
+      summary: 'Boom',
+    });
+    items = activityForTurn(state, 't1')?.items ?? [];
+    expect(
+      items.map((item) =>
+        item.kind === 'tool' ? item.callId : `thinking:${item.step}`,
+      ),
+    ).toEqual(['c1', 'thinking:1', 'c2']);
+    expect(items[0]).toMatchObject({
+      kind: 'tool',
+      callId: 'c1',
+      arguments: '{"updated":true}',
+      status: 'error',
+      isError: true,
+      summary: 'Boom',
+    });
+
+    // Orphan live results render standalone; later frames still display even
+    // after a truncated snapshot.
+    state = apply(state, {
+      type: 'tool_result',
+      turn_id: 't1',
+      step: 4,
+      call_id: 'orphan',
+      name: 'unknown',
+      is_error: false,
+      summary: 'standalone',
+    });
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 5,
+      text: 'Third thought',
+    });
+    items = activityForTurn(state, 't1')?.items ?? [];
+    expect(
+      items.map((item) =>
+        item.kind === 'tool' ? item.callId : `thinking:${item.step}`,
+      ),
+    ).toEqual(['c1', 'thinking:1', 'c2', 'orphan', 'thinking:5']);
+    expect(items[3]).toMatchObject({
+      kind: 'tool',
+      callId: 'orphan',
+      arguments: '',
+      status: 'completed',
+      summary: 'standalone',
+    });
+    expect(activityForTurn(state, 't1')?.truncated).toBe(true);
+    expect(state.messages).toHaveLength(1);
+  });
+
+  test('Should freeze thinking at 8000 code points and ignore later deltas', () => {
+    let state = activeTurnState(makeSession({ status: 'generating' }));
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'a'.repeat(7990),
+    });
+    expect(state.activity?.items[0]).toMatchObject({ frozen: false });
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: '😀'.repeat(20),
+    });
+    const item = activityForTurn(state, 't1')?.items[0];
+    expect(item).toMatchObject({
+      kind: 'thinking',
+      step: 1,
+      status: 'streaming',
+      frozen: true,
+    });
+    if (item?.kind === 'thinking') {
+      expect(Array.from(item.text)).toHaveLength(8000);
+      expect(item.text.endsWith('…[truncated]')).toBe(true);
+    }
+    expect(activityForTurn(state, 't1')?.truncated).toBe(true);
+
+    const beforeFrozen = state;
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'ignored',
+    });
+    expect(state).toBe(beforeFrozen);
+
+    state = apply(state, { type: 'thinking_end', turn_id: 't1', step: 1 });
+    expect(activityForTurn(state, 't1')?.items[0]).toMatchObject({
+      status: 'ended',
+      frozen: true,
+    });
+
+    // A persisted snapshot thinking row at/over the cap is frozen too and
+    // ignores later deltas.
+    let snapState = activeTurnState(makeSession({ status: 'generating' }));
+    snapState = apply(
+      snapState,
+      snapshotFrame({
+        turn_id: 't1',
+        activity: [makePersistedThinking(1, 'x'.repeat(8000))],
+        truncated: true,
+      }),
+    );
+    const snapshotBefore = snapState;
+    snapState = apply(snapState, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'more',
+    });
+    expect(snapState).toBe(snapshotBefore);
+    expect(activityForTurn(snapState, 't1')?.items[0]).toMatchObject({
+      kind: 'thinking',
+      status: 'ended',
+      frozen: true,
+    });
+  });
+
+  test('Should apply plan frames: pending, replacement, approved, superseded, snapshot and revision', () => {
+    let state = apply(readyState(makeSession({ status: 'awaiting_plan' })), {
+      type: 'ready',
+      session: makeSession({ status: 'awaiting_plan' }),
+    });
+    expect(pendingPlan(state)).toBeNull();
+
+    const planA = makePlan({
+      plan_id: PLAN_ID,
+      turn_id: 't1',
+      title: 'Plan A',
+      status: 'pending',
+    });
+    state = apply(state, planFrame({ turn_id: 't1', plan: planA }));
+    expect(planForTurn(state, 't1')).toEqual(planA);
+    expect(pendingPlan(state)?.plan_id).toBe(PLAN_ID);
+    expect(state.turnMeta.t1?.kind).toBe('planning');
+    expect(state.turnOrder).toContain('t1');
+
+    // A newer same-turn proposal replaces the card with no superseded record.
+    const planB = makePlan({
+      plan_id: '6c2d9a2e-6f14-4c3b-9d1a-2b7e8f0a1c24',
+      turn_id: 't1',
+      title: 'Plan B',
+      status: 'pending',
+    });
+    state = apply(state, planFrame({ turn_id: 't1', plan: planB }));
+    expect(planForTurn(state, 't1')?.plan_id).toBe(planB.plan_id);
+    expect(pendingPlan(state)?.plan_id).toBe(planB.plan_id);
+    expect(
+      Object.values(state.turnMeta).filter(
+        (meta) => meta.plan?.status === 'pending',
+      ),
+    ).toHaveLength(1);
+
+    state = apply(
+      state,
+      planFrame({
+        turn_id: 't1',
+        plan: {
+          plan_id: planB.plan_id,
+          status: 'approved',
+          decided_at: '2026-12-19T04:05:00Z',
+        },
+      }),
+    );
+    expect(planForTurn(state, 't1')?.status).toBe('approved');
+    expect(pendingPlan(state)).toBeNull();
+
+    // Stale pending replays of an already decided plan are ignored.
+    const approvedState = state;
+    state = apply(
+      state,
+      planFrame({
+        turn_id: 't1',
+        plan: { plan_id: planB.plan_id, status: 'pending', decided_at: null },
+      }),
+    );
+    expect(state).toBe(approvedState);
+    expect(planForTurn(state, 't1')?.status).toBe('approved');
+
+    // Revision: superseded frame on the old planning turn, then a new turn.
+    let revising = readyState(makeSession({ status: 'awaiting_plan' }));
+    revising = apply(revising, {
+      type: 'plan',
+      session_id: sessionId,
+      turn_id: 't1',
+      plan: planA,
+    });
+    revising = apply(
+      revising,
+      planFrame({
+        turn_id: 't1',
+        plan: {
+          plan_id: planA.plan_id,
+          status: 'superseded',
+          decided_at: '2026-12-19T04:06:00Z',
+        },
+      }),
+    );
+    expect(planForTurn(revising, 't1')?.status).toBe('superseded');
+    expect(pendingPlan(revising)).toBeNull();
+    revising = apply(revising, {
+      type: 'user_message',
+      turn_id: 't2',
+      turn_kind: 'planning',
+      message: userMessage('u2', 't2', 'Make it simpler'),
+    });
+    expect(revising.turnOrder).toEqual(['t1', 't2']);
+    expect(revising.turnMeta.t2?.kind).toBe('planning');
+    expect(revising.messages.map((message) => message.id)).toEqual(['u2']);
+    const planC = makePlan({
+      plan_id: '7c2d9a2e-6f14-4c3b-9d1a-2b7e8f0a1c25',
+      turn_id: 't2',
+      title: 'Simpler plan',
+      status: 'pending',
+    });
+    revising = apply(revising, planFrame({ turn_id: 't2', plan: planC }));
+    expect(planForTurn(revising, 't1')?.status).toBe('superseded');
+    expect(planForTurn(revising, 't2')).toEqual(planC);
+    expect(pendingPlan(revising)?.plan_id).toBe(planC.plan_id);
+
+    // Wrong-session plan frames are ignored without changing state.
+    expect(
+      apply(
+        revising,
+        planFrame({
+          session_id: 'other',
+          turn_id: 't3',
+          plan: makePlan({ turn_id: 't3', status: 'pending' }),
+        }),
+      ),
+    ).toBe(revising);
+  });
+
+  test('Should mark awaiting_plan as non-active and track approval request state', () => {
+    let state = activeTurnState(makeSession({ status: 'generating' }));
+    state = apply(
+      state,
+      makeProgress({
+        turn_id: 't1',
+        seq: 1,
+        progress: { title: 'Working', status: 'done' },
+      }),
+    );
+    const awaiting = apply(state, {
+      type: 'session',
+      session: makeSession({
+        status: 'awaiting_plan',
+        updated_at: '2026-12-19T04:10:00Z',
+      }),
+    });
+    expect(awaiting.session?.status).toBe('awaiting_plan');
+    expect(awaiting.activeTurnId).toBeNull();
+    expect(awaiting.streamingByTurn).toEqual({});
+    expect(progressCardsForState(awaiting)).toHaveLength(1);
+
+    // Pending placeholders disappear for a refreshed awaiting_plan session.
+    let noCard = readyState(makeSession({ status: 'awaiting_plan' }));
+    noCard = apply(noCard, {
+      type: 'user_message',
+      turn_id: 't1',
+      message: userMessage('u1', 't1'),
+    });
+    expect(progressCardsForState(noCard)).toHaveLength(1);
+    noCard = apply(noCard, {
+      type: 'session',
+      session: makeSession({
+        status: 'awaiting_plan',
+        updated_at: '2026-12-19T04:11:00Z',
+      }),
+    });
+    expect(noCard.activeTurnId).toBeNull();
+    expect(progressCardsForState(noCard)).toEqual([]);
+
+    // Approval request lifecycle.
+    let approving = chatReducer(awaiting, {
+      type: 'action_error',
+      message: 'old',
+    });
+    approving = chatReducer(approving, {
+      type: 'approve_started',
+      planId: PLAN_ID,
+    });
+    expect(approving.planApprovePending).toBe(PLAN_ID);
+    expect(approving.actionError).toBeNull();
+
+    const generating = makeSession({
+      status: 'generating',
+      updated_at: '2026-12-19T04:12:00Z',
+    });
+    const succeeded = chatReducer(approving, {
+      type: 'approve_succeeded',
+      session: generating,
+    });
+    expect(succeeded.planApprovePending).toBeNull();
+    expect(succeeded.session?.status).toBe('generating');
+    expect(succeeded.actionError).toBeNull();
+
+    const failedWhileRefreshing = chatReducer(approving, {
+      type: 'approve_failed',
+      message: 'Plan is no longer pending.',
+      keepPending: true,
+    });
+    expect(failedWhileRefreshing.planApprovePending).toBe(PLAN_ID);
+    expect(failedWhileRefreshing.actionError).toBe(
+      'Plan is no longer pending.',
+    );
+
+    const failed = chatReducer(failedWhileRefreshing, {
+      type: 'approve_failed',
+      message: 'Plan is no longer pending.',
+    });
+    expect(failed.planApprovePending).toBeNull();
+    expect(failed.actionError).toBe('Plan is no longer pending.');
+
+    const settled = chatReducer(approving, { type: 'approve_settled' });
+    expect(settled.planApprovePending).toBeNull();
+
+    // A stale approve 202 snapshot never regresses a newer WS session state.
+    const older = makeSession({
+      status: 'awaiting_plan',
+      updated_at: '2026-12-19T04:00:00Z',
+    });
+    const afterNewer = chatReducer(
+      apply(succeeded, {
+        type: 'session',
+        session: {
+          ...generating,
+          status: 'idle',
+          updated_at: '2026-12-19T04:20:00Z',
+        },
+      }),
+      { type: 'approve_succeeded', session: older },
+    );
+    expect(afterNewer.session?.status).toBe('idle');
+    expect(afterNewer.planApprovePending).toBeNull();
+
+    // Switching/loading resets a transient in-flight approval marker but
+    // keeps persisted turn cards.
+    expect(
+      chatReducer(approving, { type: 'load_started' }).planApprovePending,
+    ).toBeNull();
+  });
+
+  test('Should preserve history across switch/reconnect boundaries and clear it on deletion/fatal', () => {
+    const plan = makePlan({
+      plan_id: PLAN_ID,
+      turn_id: 't1',
+      status: 'pending',
+    });
+    const history = loadState(
+      makeSession({ status: 'idle' }),
+      [userMessage('u1', 't1')],
+      [
+        makeTurnRecord({
+          turn_id: 't1',
+          kind: 'planning',
+          status: 'completed',
+          plan,
+          progress: makeProgressSnapshot({
+            status: 'done',
+            title: 'Plan done',
+          }),
+          activity: [makePersistedThinking(1, 'History thought')],
+        }),
+      ],
+    );
+    const reloaded = chatReducer(history, { type: 'load_started' });
+    expect(planForTurn(reloaded, 't1')).toEqual(plan);
+    expect(activityForTurn(reloaded, 't1')?.items[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'History thought',
+    });
+    expect(reloaded.progressByTurn.t1?.progress?.title).toBe('Plan done');
+    expect(reloaded.messages).toHaveLength(1);
+
+    // Live transient activity is dropped while finished/history rows remain.
+    let live = activeTurnState(makeSession({ status: 'generating' }));
+    live = apply(live, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Live only',
+    });
+    const historyActivity = history.activitiesByTurn.t1;
+    if (!historyActivity) throw new Error('Expected hydrated history activity');
+    live = {
+      ...live,
+      activitiesByTurn: {
+        ...live.activitiesByTurn,
+        t0: { ...historyActivity, turnId: 't0' },
+      },
+    };
+    const reconnecting = chatReducer(live, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    expect(activityForTurn(reconnecting, 't1')).toBeNull();
+    expect(activityForTurn(reconnecting, 't0')?.items).toHaveLength(1);
+    const ready = apply(reconnecting, {
+      type: 'ready',
+      session: makeSession({ status: 'generating' }),
+    });
+    expect(activityForTurn(ready, 't0')?.items).toHaveLength(1);
+    expect(activityForTurn(ready, 't1')).toBeNull();
+
+    // Hydration preserves manual panel/item overrides while updating content.
+    let expanded = chatReducer(history, {
+      type: 'toggle_activity_panel',
+      turnId: 't1',
+    });
+    expanded = chatReducer(expanded, {
+      type: 'toggle_activity_item',
+      turnId: 't1',
+      itemId: 'thinking:1',
+    });
+    const expandedActivity = activityForTurn(expanded, 't1');
+    expect(expandedActivity && isActivityPanelExpanded(expandedActivity)).toBe(
+      true,
+    );
+    const expandedItem = activityForTurn(expanded, 't1')?.items[0];
+    expect(expandedItem ? isActivityItemExpanded(expandedItem) : null).toBe(
+      true,
+    );
+    const hydratedAgain = chatReducer(expanded, {
+      type: 'turns_refreshed',
+      turns: [
+        makeTurnRecord({
+          turn_id: 't1',
+          kind: 'planning',
+          status: 'completed',
+          plan,
+          progress: makeProgressSnapshot({
+            status: 'done',
+            title: 'Updated plan done',
+          }),
+          activity: [makePersistedThinking(1, 'Updated thought')],
+          truncated: true,
+        }),
+      ],
+    });
+    const updatedActivity = activityForTurn(hydratedAgain, 't1');
+    expect(updatedActivity?.items[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'Updated thought',
+      manualExpanded: true,
+    });
+    expect(updatedActivity?.truncated).toBe(true);
+    expect(
+      updatedActivity ? isActivityPanelExpanded(updatedActivity) : false,
+    ).toBe(true);
+    expect(hydratedAgain.progressByTurn.t1?.progress?.title).toBe(
+      'Updated plan done',
+    );
+
+    // Session deletion and fatal errors clear per-turn caches.
+    const deleted = apply(history, {
+      type: 'session_deleted',
+      session_id: sessionId,
+    });
+    expect(deleted.turnMeta).toEqual({});
+    expect(deleted.activitiesByTurn).toEqual({});
+    expect(deleted.turnOrder).toEqual([]);
+    expect(deleted.progressByTurn).toEqual({});
+    expect(deleted.messageTurnByMessageId).toEqual({});
+    expect(deleted.planApprovePending).toBeNull();
+
+    const fatal = chatReducer(history, {
+      type: 'fatal_error',
+      message: 'gone',
+    });
+    expect(fatal.turnMeta).toEqual({});
+    expect(fatal.activitiesByTurn).toEqual({});
+    expect(fatal.turnOrder).toEqual([]);
+    expect(fatal.messageTurnByMessageId).toEqual({});
+    expect(fatal.planApprovePending).toBeNull();
   });
 });

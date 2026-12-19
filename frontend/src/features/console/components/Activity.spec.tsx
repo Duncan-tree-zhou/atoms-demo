@@ -478,25 +478,33 @@ describe('Console technical details (secondary activity)', () => {
     await user.click(panelButton);
     expect(panelButton).toHaveAttribute('aria-expanded', 'true');
 
-    // A new turn clears prior activity, overrides and returns to collapsed.
+    // A new turn keeps the finished turn's per-turn panel (with its manual
+    // override) and gives the new turn's panel its own collapsed default.
     await emitFrame(socket, {
       type: 'user_message',
       turn_id: 't2',
       message: makeMessage('u2', 'user', 'Second'),
     });
     expect(
-      screen.queryByRole('region', { name: 'Technical details' }),
-    ).not.toBeInTheDocument();
+      screen.getAllByRole('region', { name: 'Technical details' }),
+    ).toHaveLength(1);
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
 
     await emitFrame(
       socket,
       makeThinkingDelta({ turn_id: 't2', text: 'Second thought' }),
     );
-    const freshActivity = screen.getByRole('region', {
+    const regions = screen.getAllByRole('region', {
       name: 'Technical details',
     });
+    expect(regions).toHaveLength(2);
+    const freshActivity =
+      regions.find((region) =>
+        region.textContent?.includes('Second thought'),
+      ) ?? regions[1];
+    if (!freshActivity) throw new Error('Missing fresh activity panel');
     const freshPanelButton = within(freshActivity).getByRole('button', {
-      name: /thinking step/i,
+      name: /Technical details.*thinking step/i,
     });
     expect(freshPanelButton).toHaveAttribute('aria-expanded', 'false');
     await user.click(freshPanelButton);
@@ -507,6 +515,7 @@ describe('Console technical details (secondary activity)', () => {
       }),
     ).toHaveAttribute('aria-expanded', 'true');
     expect(freshActivity).toMatchTextContent(/Second thought/);
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
   });
 
   test('Should clear transient live activity on reconnect and return to collapsed default', async () => {

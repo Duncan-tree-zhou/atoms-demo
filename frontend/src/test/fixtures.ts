@@ -1,13 +1,17 @@
 import type {
+  ActivityItem,
   DeleteProgress,
   Message,
+  Plan,
   ProgressSnapshot,
   ServerFrame,
   Session,
+  TurnRecord,
 } from '@/features/console/types';
 
 export const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 export const OTHER_SESSION_ID = '22222222-2222-4222-8222-222222222222';
+export const PLAN_ID = '5c2d9a2e-6f14-4c3b-9d1a-2b7e8f0a1c23';
 
 export function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -28,8 +32,134 @@ export function makeMessage(
   role: 'user' | 'assistant',
   content: string,
   created_at = '2026-12-18T12:01:00Z',
+  turn_id?: string | null,
 ): Message {
-  return { id, role, content, created_at };
+  return {
+    id,
+    role,
+    content,
+    ...(turn_id !== undefined ? { turn_id } : {}),
+    created_at,
+  };
+}
+
+export function makePlan(overrides: Partial<Plan> = {}): Plan {
+  const status = overrides.status ?? 'pending';
+  const decidedAt =
+    overrides.decided_at !== undefined
+      ? overrides.decided_at
+      : status === 'pending'
+        ? null
+        : '2026-12-19T04:01:00Z';
+  return {
+    plan_id: PLAN_ID,
+    turn_id: 't1',
+    title: 'Cozy tea shop landing page',
+    summary:
+      'A single responsive page with hero, tea menu, hours, and a story section.',
+    steps: [
+      {
+        id: 'inspect',
+        title: 'Review the starter template and requirements',
+        detail: null,
+      },
+      {
+        id: 'design',
+        title: 'Design the page structure and visual direction',
+        detail: 'Warm palette, hero, menu, hours.',
+      },
+      {
+        id: 'build',
+        title: 'Build the page',
+        detail: null,
+      },
+    ],
+    status,
+    created_at: '2026-12-19T04:00:00Z',
+    decided_at: decidedAt,
+    ...overrides,
+  };
+}
+
+export function makePlanFrame(
+  overrides: {
+    session_id?: string;
+    turn_id?: string;
+    plan?: Partial<Plan>;
+  } = {},
+): Extract<ServerFrame, { type: 'plan' }> {
+  const turnId = overrides.turn_id ?? overrides.plan?.turn_id ?? 't1';
+  const plan = makePlan({ ...overrides.plan, turn_id: turnId });
+  return {
+    type: 'plan',
+    session_id: overrides.session_id ?? SESSION_ID,
+    turn_id: turnId,
+    plan,
+  };
+}
+
+export function makePersistedThinking(
+  step: number,
+  text: string,
+): Extract<ActivityItem, { kind: 'thinking' }> {
+  return { kind: 'thinking', step, text };
+}
+
+export function makePersistedToolCall(
+  overrides: Partial<Extract<ActivityItem, { kind: 'tool_call' }>> = {},
+): Extract<ActivityItem, { kind: 'tool_call' }> {
+  return {
+    kind: 'tool_call',
+    step: 1,
+    call_id: 'call-1',
+    name: 'read_file',
+    arguments: '{"path":"src/App.tsx"}',
+    ...overrides,
+  };
+}
+
+export function makePersistedToolResult(
+  overrides: Partial<Extract<ActivityItem, { kind: 'tool_result' }>> = {},
+): Extract<ActivityItem, { kind: 'tool_result' }> {
+  return {
+    kind: 'tool_result',
+    step: 1,
+    call_id: 'call-1',
+    name: 'read_file',
+    is_error: false,
+    summary: 'Read src/App.tsx',
+    ...overrides,
+  };
+}
+
+export function makeActivitySnapshotFrame(
+  overrides: Partial<Extract<ServerFrame, { type: 'activity_snapshot' }>> = {},
+): Extract<ServerFrame, { type: 'activity_snapshot' }> {
+  return {
+    type: 'activity_snapshot',
+    session_id: SESSION_ID,
+    turn_id: 't1',
+    activity: [],
+    truncated: false,
+    ...overrides,
+  };
+}
+
+export function makeTurnRecord(
+  overrides: Partial<TurnRecord> = {},
+): TurnRecord {
+  return {
+    turn_id: 't1',
+    kind: 'planning',
+    status: 'completed',
+    plan: null,
+    progress: null,
+    activity: [],
+    truncated: false,
+    created_at: '2026-12-19T04:00:00Z',
+    updated_at: '2026-12-19T04:00:08Z',
+    ...overrides,
+  };
 }
 
 export const publishedUrl = (id = SESSION_ID) =>

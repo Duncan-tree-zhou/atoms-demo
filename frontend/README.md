@@ -12,26 +12,38 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 ## What the console does
 
 - **Session sidebar** — loads `GET /api/sessions` on mount, shows each session's title,
-  status (`idle`, `queued`, `generating`, `publishing`, `failed`, `deleting`,
-  `delete_ready`, `delete_failed`), a published-link indicator and a per-session delete
-  control, and opens the selected chat. "New session" creates a session with
-  `POST /api/sessions` (`{}`) and opens it. Loading skeletons, an empty state, and an
-  error state with Retry are included. The list refreshes on window focus/visibility and
-  polls while any session is active (`queued`/`generating`/`publishing`/`deleting`).
-- **Live chat** — loads session state and message history, then connects to
-  WebSocket `/api/sessions/{id}/ws` (derived from the page origin and API base). It
-  handles `ready`, `user_message`, `session`, `status`, `assistant_delta`,
-  `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `progress`,
-  `assistant_message`, `turn_finished`, `published`, `delete_progress`,
-  `session_deleted` and `error` frames, renders history + live messages in order
-  without duplicates, shows streaming assistant text, supports best-effort Cancel while
-  a turn is active, and reconnects with bounded backoff (1s → 2s → 4s, capped) while
-  re-fetching session + messages to recover missed state. Progress frames are strictly
-  validated (normalized plain-text bounds in Unicode code points, plan/id/status rules,
-  malformed frames ignored) and tracked per `turn_id` with monotonic `seq`; after a
-  reconnect `ready`, the active-turn snapshot is applied authoritatively. Session
-  switches close the old socket and ignore stale events/loads; `session_deleted`
-  removes that session's state and never reconnects.
+  status (`idle`, `queued`, `generating`, `awaiting_plan` shown as **Plan ready**,
+  `publishing`, `failed`, `deleting`, `delete_ready`, `delete_failed`), a published-link
+  indicator and a per-session delete control, and opens the selected chat. "New session"
+  creates a session with `POST /api/sessions` (`{}`) and opens it. Loading skeletons, an
+  empty state, and an error state with Retry are included. The list refreshes on window
+  focus/visibility and polls while any session is active
+  (`queued`/`generating`/`publishing`/`deleting`; `awaiting_plan` is non-active).
+- **Live chat** — loads session state, message history and persisted turn history
+  (`GET /api/sessions/{id}/turns`), then connects to WebSocket
+  `/api/sessions/{id}/ws` (derived from the page origin and API base). It handles
+  `ready`, `user_message` (including `turn_kind`), `session`, `status`,
+  `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`,
+  `progress`, `plan`, `activity_snapshot`, `assistant_message`, `turn_finished`,
+  `published`, `delete_progress`, `session_deleted` and `error` frames, and renders
+  history plus live messages in order without duplicates. It shows streaming assistant
+  text, supports best-effort Cancel while a turn is active, and reconnects with bounded
+  backoff (1s → 2s → 4s, capped) while re-fetching session, messages and turns to
+  recover missed state. Messages, plans, progress and activity are strictly validated
+  (normalized plain-text bounds in Unicode code points, plan/step id and uniqueness
+  rules, activity item bounds/200-item cap, malformed/unknown/stale frames ignored) and
+  tracked per `turn_id` with monotonic `seq`; `Message.turn_id` associates persisted
+  messages with turns while legacy messages without `turn_id` still render (legacy
+  fallback only pairs unassigned messages). Session switches use a per-session in-memory
+  cache so plan cards, progress cards and Technical details for other sessions are
+  preserved; switching back shows the cache immediately and then refreshes session,
+  messages and turns (latest persisted history wins, active WS snapshot/live frames
+  override). Concurrent focus/visibility refreshes are request-sequence guarded so
+  older out-of-order responses cannot overwrite newer hydrated state. Window
+  focus/visibility and reconnect also refresh turns for the selected session, and only
+  the selected session keeps a WebSocket. `session_deleted`, final deletion, or a
+  `404 session_not_found` on load/reconnect/refresh clears that session's cache and
+  state, removes it from the sidebar, and never reconnects.
 - **Friendly progress card** — each live turn shows a primary user-friendly **Progress
   card** in the chat flow (after the user message, above Technical details and above the
   final assistant answer): title, optional detail, ordered plan checklist/stepper
@@ -49,36 +61,63 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   placeholder) is the only waiting indicator: there is no standalone "…"/typing bubble
   below it in any phase (queued, generating, done, error, cancelled), while streaming
   assistant text still renders normally.
-- **Technical details (secondary live activity)** — visibility is controlled by an
-  accessible global **Technical details** switch in the chat header (`role="switch"`,
+- **Plan-first approval flow** — each chat turn renders in order: that turn's user
+  message (normal or the approval message `Approve plan: <title>`), its Progress card,
+  its **Plan card** (planning turns with a plan), Technical details (only when the global
+  switch is on), and the final assistant answer. Grouping uses `Message.turn_id` /
+  WS `turn_id` with legacy fallback. The Plan card shows title, summary, numbered steps
+  (1–8, step title + optional detail) and a `Pending` / `Approved` / `Superseded` status
+  badge, all as plain text with accessible heading/ordered-list semantics and responsive
+  wrapping. When a plan is current pending and session status is `awaiting_plan`, the card
+  shows **Start implementation** (`POST /api/sessions/{id}/plans/{plan_id}/approve`,
+  body-less) and **Modify plan** buttons: Start disables both buttons with small pending
+  feedback while in flight, handles the `plan` approved frame + approval user message +
+  execution turn progress/answer, and on 404/409/500/network errors shows a clear mapped
+  message, refreshes session/turns, and ensures stale approve buttons are no longer
+  enabled. Pending plans during an active planning turn or legacy pending plans on a
+  non-`awaiting_plan` session show a historical/disabled state with no active buttons;
+  approved/superseded plans are immutable historical cards with no buttons. Modify plan
+  focuses (and scrolls to) the composer with the `Describe changes to the plan…` hint/
+  placeholder; sending a normal message starts a new planning turn, the old pending plan
+  is marked superseded by its frame, and the new plan card appears. `awaiting_plan`
+  sessions show a **Plan ready** badge in sidebar/header, keep the composer enabled for
+  revisions, keep Delete allowed (staged cleanup supersedes the pending plan and removes
+  active buttons during `deleting`/`delete_ready`/`delete_failed`), and render Publish as
+  disabled with the explanation that the plan must be approved first (the `plan_pending`
+  409 error is also mapped if it races). The `plan` frame snapshot after reconnect/ready
+  and persisted `Turn.plan` restore pending cards and enabled buttons on reload/switch.
+- **Technical details (per-turn activity)** — visibility is controlled by an accessible
+  global **Technical details** switch in the chat header (`role="switch"`,
   `aria-checked`, keyboard Space/Enter, visible label and focus ring, responsive on
   mobile). The switch defaults **off** when no preference is saved; only its global
   on/off state is persisted in `localStorage` under
   `atoms.console.show-technical-details` (`"true"`/`"false"`, invalid/corrupt values fall
   back off) and survives session switching and reloads. While off, all per-turn
-  Technical details panels/sections are hidden entirely (live and finished) with no
-  placeholder or layout gap, while activity frame collection/state/reconnect logic keeps
-  running unchanged. When on, transient live-only thinking segments and tool calls
-  render in arrival order above the final assistant answer inside the current/last-turn
-  **Technical details** panel with a compact count summary. Per-turn Progress cards are
-  retained on the live page, while Technical details remains a single current/last-turn
-  raw activity slot: its rows clear on the next turn and on `ready`/reconnect (preserving
-  existing #36 behavior), so earlier turns keep their Progress card but not their raw
-  Technical details rows. The panel is collapsed by default in every state, updates live
-  in the background and never auto-expands while generating; manual panel/item toggles
-  are respected for that turn through `turn_finished`, are preserved while toggling the
-  global switch in the same page session, and reset collapsed on the next turn. When
-  manually expanded, thinking segments stream with an indicator, and running tool calls
-  show their name + a safe single-line opaque `arguments` preview (never JSON-parsed).
-  `thinking_end` (or the next non-thinking phase) collapses a thinking segment to a
-  one-line summary; `tool_result` collapses a tool row to name, success/error status and
-  a result snippet, visibly marking errors and safely rendering `summary` as plain text.
-  Orphan `tool_result` frames create standalone rows (`name` falls back to `unknown`), and
-  `report_progress` and `propose_plan` control calls are defensively filtered out.
-  `ready`/reconnect clears transient activity, turns with no activity frames render no
-  panel, and activity frames never enter the message history. Toggles are real accessible
-  buttons with `aria-expanded`/`aria-controls`, keyboard support and a polite live
-  status.
+  Technical details panels are hidden entirely (live and historical) with no placeholder
+  or layout gap, while activity collection/caching/hydration keeps running unchanged.
+  When on, each turn with activity renders its own expandable **Technical details** panel
+  with a compact count summary, driven by live activity frames for the active turn and by
+  persisted `Turn.activity` from `GET /turns` for historical/finished turns (restored
+  after reload and session switching). Panels are collapsed by default in every state,
+  update live in the background and never auto-expand while generating; manual panel/item
+  toggles are respected per turn through `turn_finished`, preserved in the per-session
+  cache across session switches and across toggling the global switch, and start
+  collapsed for each new turn (they reset on full reload). An active `activity_snapshot`
+  replaces that turn's live activity and then subsequent frames merge without
+  duplicates: thinking items are keyed by `(turn_id, step)` and appended in place
+  (frozen after 8000 code points, ignoring further deltas), `thinking_end` finishes a
+  segment, `tool_call` upserts by `call_id`, and `tool_result` updates the matching row
+  or renders standalone when orphaned. Persisted snapshot thinking rows render ended/
+  collapsed without a streaming indicator; unmatched persisted `tool_call` rows render
+  neutral (`name` + argument preview + `Activity truncated`) with no running spinner; a
+  `truncated: true` flag shows a small truncated note. Live frames after a truncated
+  snapshot still render in memory, and stale `GET /turns` responses started before a
+  snapshot/progress/plan frame are ignored. Persisted empty/whitespace tool names
+  normalize to `unknown`, matching live frame and orphan-row handling.
+  `report_progress` / `propose_plan` control tools are filtered out of both live frames
+  and hydrated history. Toggles are real
+  accessible buttons with `aria-expanded`/`aria-controls`, keyboard support and a polite
+  live status; activity frames never enter the message history.
 - **Staged session deletion** — the sidebar row and chat header expose an accessible
   delete action (`Delete session <title>`). Starting cleanup calls
   `POST /api/sessions/{id}/delete` (no body) and opens an accessible modal flowchart
@@ -101,11 +140,12 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   status-driven. Conflicts on the start call (`turn_in_progress`, `publish_in_progress`,
   `delete_in_progress`, `cleanup_already_complete`) show clear messages; chat, publish
   and starting another cleanup are disabled while the session is in a deletion status.
-- **Manual publish** — Publish is available only when the session is `idle` or `failed`,
-  calls `POST /api/sessions/{id}/publish` (no body), shows `publishing` feedback, and
-  surfaces the published URL as an external link (`target="_blank"`,
-  `rel="noopener noreferrer"`) with a Copy button (clipboard failure is handled
-  gracefully). REST errors (`turn_in_progress`, `publish_in_progress`, `publish_busy`,
+- **Manual publish** — Publish is available when the session is `idle` or `failed`
+  (and is shown disabled with an explanation while `awaiting_plan`), calls
+  `POST /api/sessions/{id}/publish` (no body), shows `publishing` feedback, and surfaces
+  the published URL as an external link (`target="_blank"`, `rel="noopener noreferrer"`)
+  with a Copy button (clipboard failure is handled gracefully). REST errors
+  (`turn_in_progress`, `publish_in_progress`, `publish_busy`, `plan_pending`,
   `session_not_found`, `invalid_request`, `internal_error`, network failures) map to
   clear messages without losing the chat; failed status shows `last_error` and keeps the
   previous published URL visible.
@@ -210,8 +250,10 @@ browser still talks to the same-origin `/api` base without CORS.
   (`src/**/*.spec.tsx`, headless Chromium via Playwright) for component/integration tests.
   Install Chromium once with `pnpm exec playwright install chromium`.
 - REST is mocked with MSW 3 handlers (`src/mocks/handlers/sessions.ts`) through the
-  browser service worker in tests; tests override handlers per scenario to return
-  fixtures, 409/500 envelopes, deferred responses, etc. No real backend is required.
+  browser service worker in tests; the defaults include `GET /turns` (empty history by
+  default, seeded via `seedMockSession`) and `POST /plans/{plan_id}/approve`. Tests
+  override handlers per scenario to return fixtures, 409/500 envelopes, deferred
+  responses, etc. No real backend is required.
 - WebSocket behavior is tested deterministically with `MockWebSocket`
   (`src/test/mock-websocket.ts`), a fake `WebSocket` installed with `vi.stubGlobal` that
   records sent frames and lets tests emit contract frames (including bursts via

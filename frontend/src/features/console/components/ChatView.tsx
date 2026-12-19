@@ -1,5 +1,12 @@
 import { cn } from 'cn';
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Alert,
   AlertAction,
@@ -15,12 +22,26 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
-import { type ProgressCardModel, progressCardsForState } from '../chat-state';
+import {
+  type ChatState,
+  type ProgressCardModel,
+  pendingPlan,
+  progressCardsForState,
+  type TurnActivity,
+} from '../chat-state';
 import {
   readTechnicalDetailsPreference,
   writeTechnicalDetailsPreference,
 } from '../technical-details-preference';
-import type { DeleteProgress, Session, SessionStatus } from '../types';
+import {
+  type DeleteProgress,
+  isDeletionStatus,
+  type Message,
+  messageTurnId,
+  type Plan,
+  type Session,
+  type SessionStatus,
+} from '../types';
 import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
 import { ChatMessage, StreamingMessage } from './ChatMessage';
@@ -32,6 +53,7 @@ import {
   TrashIcon,
   UploadIcon,
 } from './Icons';
+import { PlanCard } from './PlanCard';
 import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
@@ -42,6 +64,8 @@ type ChatViewProps = {
   titleFallback?: string;
   creating?: boolean;
   deletionResetToken?: number;
+  initialState?: ChatState | null;
+  onStateChange?: (sessionId: string, state: ChatState) => void;
   onSessionSnapshot: (session: Session) => void;
   onStatus: (sessionId: string, status: SessionStatus) => void;
   onPublished: (
@@ -77,6 +101,11 @@ const statusBannerConfig: Record<
     className: 'border-info/30 bg-info/10 text-foreground',
     dotClass: 'bg-info',
   },
+  awaiting_plan: {
+    text: 'Plan ready — approve the plan to start implementation. Approve the plan first before publishing.',
+    className: 'border-primary/30 bg-primary/5 text-foreground',
+    dotClass: 'bg-primary',
+  },
   publishing: {
     text: 'Publishing — building and uploading your site.',
     className: 'border-primary/20 bg-primary/5 text-foreground',
@@ -93,6 +122,19 @@ const statusBannerConfig: Record<
     dotClass: 'bg-success',
   },
 };
+
+interface TurnRenderGroup {
+  key: string;
+  turnId: string | null;
+  anchorIndex: number;
+  order: number;
+  userMessages: Message[];
+  assistantMessages: Message[];
+  progressCards: ProgressCardModel[];
+  plan: Plan | null;
+  activity: TurnActivity | null;
+  streamingText: string;
+}
 
 function LoadingChat({ titleFallback }: { titleFallback?: string }) {
   return (
@@ -135,6 +177,8 @@ export function ChatView({
   titleFallback,
   creating = false,
   deletionResetToken = 0,
+  initialState = null,
+  onStateChange,
   onSessionSnapshot,
   onStatus,
   onPublished,
@@ -151,6 +195,7 @@ export function ChatView({
     isTurnActive,
     showPublish,
     publishDisabled,
+    approvePlan,
     sendMessage,
     cancelTurn,
     publish,
@@ -160,10 +205,12 @@ export function ChatView({
     toggleActivityItem,
   } = useSessionChat({
     deletionResetToken,
+    initialState,
     onDeleteProgress,
     onPublished,
     onSessionDeleted,
     onSessionSnapshot,
+    onStateChange,
     onStatus,
     sessionId,
   });
@@ -179,55 +226,36 @@ export function ChatView({
     });
   }, []);
 
+  const [modifyHint, setModifyHint] = useState(false);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const session = state.session;
   const status = session?.status;
   const messageCount = state.messages.length;
-  const visibleActivity =
-    showTechnicalDetails &&
-    state.activity !== null &&
-    state.activity.items.length > 0
-      ? state.activity
-      : null;
-  const activityScrollKey =
-    visibleActivity === null
-      ? ''
-      : `${visibleActivity.turnId}:${visibleActivity.items
+  const progressCards = progressCardsForState(state);
+
+  const activityScrollKey = Object.values(state.activitiesByTurn)
+    .map(
+      (activity) =>
+        `${activity.turnId}:${activity.finished ? 1 : 0}:${
+          activity.truncated ? 1 : 0
+        }:${activity.items
           .map((item) =>
             item.kind === 'thinking'
               ? `t${item.step}:${item.status}:${item.text.length}`
               : `u${item.id}:${item.status}:${item.arguments.length}:${item.summary.length}`,
           )
-          .join('|')}`;
-  const progressCards = progressCardsForState(state);
-  let lastUserMessageIndex = -1;
-  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
-    if (state.messages[index]?.role === 'user') {
-      lastUserMessageIndex = index;
-      break;
-    }
-  }
-  const progressCardsByIndex = new Map<number, ProgressCardModel[]>();
-  for (const card of progressCards) {
-    let targetIndex = -1;
-    if (card.userMessageId !== null) {
-      targetIndex = state.messages.findIndex(
-        (message) => message.id === card.userMessageId,
-      );
-    }
-    if (targetIndex === -1) {
-      targetIndex =
-        lastUserMessageIndex !== -1
-          ? lastUserMessageIndex
-          : state.messages.length;
-    }
-    const bucket = progressCardsByIndex.get(targetIndex);
-    if (bucket) {
-      bucket.push(card);
-    } else {
-      progressCardsByIndex.set(targetIndex, [card]);
-    }
-  }
+          .join(',')}`,
+    )
+    .join('|');
+  const planScrollKey = Object.values(state.turnMeta)
+    .map(
+      (meta) =>
+        `${meta.plan?.plan_id ?? ''}:${meta.plan?.status ?? ''}:${
+          meta.status ?? ''
+        }`,
+    )
+    .join('|');
   const progressScrollKey = progressCards
     .map((card) =>
       card.progress
@@ -238,7 +266,7 @@ export function ChatView({
     )
     .join('|');
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to the newest message when history, status, streaming, activity or progress changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to the newest message when history, status, streaming, activity, plan or progress changes
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
@@ -248,8 +276,188 @@ export function ChatView({
     status,
     streamingText,
     activityScrollKey,
+    planScrollKey,
     progressScrollKey,
+    state.planApprovePending,
   ]);
+
+  useEffect(() => {
+    if (status !== 'awaiting_plan') setModifyHint(false);
+  }, [status]);
+
+  const handleModifyPlan = useCallback(() => {
+    setModifyHint(true);
+    const element = composerTextareaRef.current;
+    if (!element) return;
+    element.focus();
+    try {
+      element.scrollIntoView({ block: 'center' });
+    } catch {
+      // scrollIntoView may be unavailable in minimal environments
+    }
+  }, []);
+
+  const handleSend = useCallback(
+    (text: string): boolean => {
+      const sent = sendMessage(text);
+      if (sent) setModifyHint(false);
+      return sent;
+    },
+    [sendMessage],
+  );
+
+  const turnGroups = useMemo(() => {
+    if (!session) return null;
+    const messages = state.messages;
+    const messageIndexById = new Map<string, number>();
+    for (const [index, message] of messages.entries()) {
+      messageIndexById.set(message.id, index);
+    }
+    const messageById = new Map(
+      messages.map((message) => [message.id, message]),
+    );
+    const turnIdForMessage = (message: Message): string | null =>
+      messageTurnId(message) ??
+      state.messageTurnByMessageId[message.id] ??
+      null;
+
+    const turnIds: string[] = [];
+    const seen = new Set<string>();
+    const addTurnId = (turnId: string | null | undefined) => {
+      if (!turnId || seen.has(turnId)) return;
+      seen.add(turnId);
+      turnIds.push(turnId);
+    };
+    for (const turnId of state.turnOrder) addTurnId(turnId);
+    for (const message of messages) addTurnId(turnIdForMessage(message));
+    for (const card of progressCards) addTurnId(card.turnId);
+    for (const turnId of Object.keys(state.turnMeta)) addTurnId(turnId);
+    for (const turnId of Object.keys(state.activitiesByTurn)) addTurnId(turnId);
+    if (state.activeTurnId) addTurnId(state.activeTurnId);
+
+    const cardsByTurn = new Map<string, ProgressCardModel[]>();
+    const orphanCards: ProgressCardModel[] = [];
+    for (const card of progressCards) {
+      const messageTurn = card.userMessageId
+        ? (() => {
+            const message = messageById.get(card.userMessageId);
+            return message ? turnIdForMessage(message) : null;
+          })()
+        : null;
+      const turnId = card.turnId ?? messageTurn;
+      if (!turnId) {
+        orphanCards.push(card);
+        continue;
+      }
+      const bucket = cardsByTurn.get(turnId);
+      if (bucket) bucket.push(card);
+      else cardsByTurn.set(turnId, [card]);
+    }
+
+    const consumed = new Set<string>();
+    const groups: TurnRenderGroup[] = [];
+    const turnOrderIndex = new Map(turnIds.map((id, index) => [id, index]));
+
+    for (const turnId of turnIds) {
+      const progressEntry = state.progressByTurn[turnId];
+      const cards = cardsByTurn.get(turnId) ?? [];
+      const userMessages: Message[] = [];
+      const assistantMessages: Message[] = [];
+      for (const message of messages) {
+        if (turnIdForMessage(message) !== turnId) continue;
+        if (message.role === 'user') userMessages.push(message);
+        else assistantMessages.push(message);
+      }
+      if (userMessages.length === 0) {
+        const candidates = new Set<string>();
+        if (progressEntry?.userMessageId) {
+          candidates.add(progressEntry.userMessageId);
+        }
+        for (const card of cards) {
+          if (card.userMessageId) candidates.add(card.userMessageId);
+        }
+        for (const messageId of candidates) {
+          const message = messageById.get(messageId);
+          if (
+            message?.role === 'user' &&
+            // Legacy fallback only claims unassigned legacy messages that no
+            // other turn already owns/rendered.
+            turnIdForMessage(message) === null &&
+            !consumed.has(message.id) &&
+            !userMessages.some((m) => m.id === message.id)
+          ) {
+            userMessages.push(message);
+          }
+        }
+        userMessages.sort((a, b) => {
+          const indexA = messages.findIndex((m) => m.id === a.id);
+          const indexB = messages.findIndex((m) => m.id === b.id);
+          return indexA - indexB;
+        });
+      }
+      const meta = state.turnMeta[turnId];
+      const plan = meta?.plan ?? null;
+      const activity =
+        state.activitiesByTurn[turnId] ??
+        (state.activity?.turnId === turnId ? state.activity : null);
+      const streaming = state.activeTurnId === turnId ? streamingText : '';
+      const hasActivityItems = activity !== null && activity.items.length > 0;
+      if (
+        userMessages.length === 0 &&
+        assistantMessages.length === 0 &&
+        cards.length === 0 &&
+        plan === null &&
+        !hasActivityItems &&
+        streaming === ''
+      ) {
+        continue;
+      }
+      const anchorMessage = userMessages[0] ?? assistantMessages[0] ?? null;
+      const anchorIndex = anchorMessage
+        ? (messageIndexById.get(anchorMessage.id) ?? messages.length)
+        : messages.length;
+      for (const message of [...userMessages, ...assistantMessages]) {
+        consumed.add(message.id);
+      }
+      groups.push({
+        key: `turn:${turnId}`,
+        turnId,
+        anchorIndex,
+        order: turnOrderIndex.get(turnId) ?? groups.length,
+        userMessages,
+        assistantMessages,
+        progressCards: cards,
+        plan,
+        activity: hasActivityItems ? activity : null,
+        streamingText: streaming,
+      });
+    }
+
+    if (orphanCards.length > 0) {
+      let fallbackIndex = messages.length;
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        if (messages[index]?.role === 'user') {
+          fallbackIndex = index;
+          break;
+        }
+      }
+      groups.push({
+        key: `legacy-cards:${orphanCards.map((card) => card.key).join(',')}`,
+        turnId: null,
+        anchorIndex: fallbackIndex,
+        order: groups.length,
+        userMessages: [],
+        assistantMessages: [],
+        progressCards: orphanCards,
+        plan: null,
+        activity: null,
+        streamingText: '',
+      });
+    }
+
+    groups.sort((a, b) => a.anchorIndex - b.anchorIndex || a.order - b.order);
+    return { groups, consumed, messages };
+  }, [session, state, progressCards, streamingText]);
 
   if (state.sessionDeleted) return null;
 
@@ -283,7 +491,7 @@ export function ChatView({
     );
   }
 
-  if (!session) {
+  if (!session || !turnGroups) {
     return (
       <section
         aria-label="Session chat"
@@ -310,19 +518,7 @@ export function ChatView({
     state.actionError && state.actionError !== session.last_error
       ? state.actionError
       : null;
-
-  let activityInsertIndex = -1;
-  if (visibleActivity) {
-    if (lastUserMessageIndex !== -1) {
-      activityInsertIndex = lastUserMessageIndex + 1;
-    } else {
-      const lastMessage = state.messages.at(-1);
-      activityInsertIndex =
-        lastMessage?.role === 'assistant'
-          ? state.messages.length - 1
-          : state.messages.length;
-    }
-  }
+  const currentPendingPlan = pendingPlan(state);
 
   let composerHint = 'Enter to send · Shift+Enter for a new line';
   if (state.connection === 'reconnecting') {
@@ -345,7 +541,80 @@ export function ChatView({
     composerHint = 'Cancel the active turn to send another message.';
   } else if (state.pendingSend) {
     composerHint = 'Sending your message…';
+  } else if (state.planApprovePending !== null) {
+    composerHint = 'Starting implementation…';
+  } else if (currentStatus === 'awaiting_plan') {
+    composerHint = modifyHint
+      ? 'Describe changes to the plan…'
+      : 'Approve the plan or describe changes to revise it.';
   }
+
+  const showModifyPlaceholder = modifyHint && currentStatus === 'awaiting_plan';
+  const composerPlaceholder = showModifyPlaceholder
+    ? 'Describe changes to the plan…'
+    : 'Describe the site you want to build…';
+
+  const { groups, consumed, messages } = turnGroups;
+  const anchorGroups = new Map<number, TurnRenderGroup[]>();
+  for (const group of groups) {
+    const bucket = anchorGroups.get(group.anchorIndex);
+    if (bucket) bucket.push(group);
+    else anchorGroups.set(group.anchorIndex, [group]);
+  }
+  const hasChatContent =
+    messages.length > 0 ||
+    streamingText !== '' ||
+    isTurnActive ||
+    progressCards.length > 0 ||
+    groups.length > 0;
+
+  const renderGroup = (group: TurnRenderGroup) => (
+    <Fragment key={group.key}>
+      {group.userMessages.map((message) => (
+        <ChatMessage key={message.id} message={message} />
+      ))}
+      {group.progressCards.map((card) => (
+        <ProgressCard
+          key={card.key}
+          placeholder={card.placeholder}
+          progress={card.progress}
+          startedAt={card.startedAt}
+        />
+      ))}
+      {group.plan !== null && (
+        <PlanCard
+          approvePending={state.planApprovePending === group.plan.plan_id}
+          canApprove={
+            group.plan.status === 'pending' &&
+            currentStatus === 'awaiting_plan' &&
+            !isDeletionStatus(currentStatus) &&
+            !isTurnActive &&
+            currentPendingPlan?.plan_id === group.plan.plan_id
+          }
+          onApprove={(planId) => {
+            void approvePlan(planId);
+          }}
+          onModify={handleModifyPlan}
+          plan={group.plan}
+        />
+      )}
+      {showTechnicalDetails && group.activity !== null && (
+        <ActivityPanel
+          activity={group.activity}
+          onToggleItem={(itemId) =>
+            toggleActivityItem(itemId, group.turnId ?? undefined)
+          }
+          onTogglePanel={() => toggleActivityPanel(group.turnId ?? undefined)}
+        />
+      )}
+      {group.assistantMessages.map((message) => (
+        <ChatMessage key={message.id} message={message} />
+      ))}
+      {group.streamingText !== '' && (
+        <StreamingMessage text={group.streamingText} />
+      )}
+    </Fragment>
+  );
 
   return (
     <section aria-label="Session chat" className="flex min-h-0 flex-1 flex-col">
@@ -367,6 +636,11 @@ export function ChatView({
                 void publish();
               }}
               size="sm"
+              title={
+                currentStatus === 'awaiting_plan'
+                  ? 'Approve the plan first before publishing.'
+                  : undefined
+              }
               type="button"
             >
               <UploadIcon className="size-3.5" />
@@ -470,11 +744,7 @@ export function ChatView({
         className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
         ref={scrollRef}
       >
-        {messageCount === 0 &&
-        streamingText === '' &&
-        !isTurnActive &&
-        visibleActivity === null &&
-        progressCards.length === 0 ? (
+        {!hasChatContent ? (
           <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
             <Empty className="border-0 p-0">
               <EmptyHeader className="gap-2">
@@ -491,43 +761,13 @@ export function ChatView({
           </div>
         ) : (
           <div className="mx-auto flex max-w-3xl flex-col gap-4">
-            {state.messages.map((message, index) => (
+            {messages.map((message, index) => (
               <Fragment key={message.id}>
-                {visibleActivity && index === activityInsertIndex && (
-                  <ActivityPanel
-                    activity={visibleActivity}
-                    onToggleItem={toggleActivityItem}
-                    onTogglePanel={toggleActivityPanel}
-                  />
-                )}
-                <ChatMessage message={message} />
-                {progressCardsByIndex.get(index)?.map((card) => (
-                  <ProgressCard
-                    key={card.key}
-                    placeholder={card.placeholder}
-                    progress={card.progress}
-                    startedAt={card.startedAt}
-                  />
-                ))}
+                {anchorGroups.get(index)?.map(renderGroup)}
+                {!consumed.has(message.id) && <ChatMessage message={message} />}
               </Fragment>
             ))}
-            {progressCardsByIndex.get(state.messages.length)?.map((card) => (
-              <ProgressCard
-                key={card.key}
-                placeholder={card.placeholder}
-                progress={card.progress}
-                startedAt={card.startedAt}
-              />
-            ))}
-            {visibleActivity &&
-              activityInsertIndex >= state.messages.length && (
-                <ActivityPanel
-                  activity={visibleActivity}
-                  onToggleItem={toggleActivityItem}
-                  onTogglePanel={toggleActivityPanel}
-                />
-              )}
-            {streamingText !== '' && <StreamingMessage text={streamingText} />}
+            {anchorGroups.get(messages.length)?.map(renderGroup)}
           </div>
         )}
       </div>
@@ -539,7 +779,9 @@ export function ChatView({
         hint={composerHint}
         isTurnActive={isTurnActive}
         onCancel={cancelTurn}
-        onSend={sendMessage}
+        onSend={handleSend}
+        placeholder={composerPlaceholder}
+        textareaRef={composerTextareaRef}
       />
     </section>
   );

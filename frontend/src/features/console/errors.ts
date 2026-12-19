@@ -15,6 +15,12 @@ const errorMessages: Record<string, string> = {
     'Cleanup has not completed yet. Start or retry the staged cleanup before deleting the session.',
   cleanup_already_complete:
     'Cleanup is already complete. Use the Final cleanup / Delete session button to remove the session.',
+  plan_pending:
+    'Approve the plan first before publishing, or revise the plan while awaiting approval.',
+  plan_not_pending:
+    'This plan is no longer awaiting approval. Refresh the session to see the latest plan.',
+  plan_not_found:
+    'This plan could not be found. Refresh the session to see the latest plan.',
   session_not_found:
     'This session no longer exists. Start a new session to continue.',
   invalid_request: 'The request was not valid. Check your input and try again.',
