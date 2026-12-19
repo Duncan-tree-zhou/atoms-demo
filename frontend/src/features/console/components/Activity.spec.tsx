@@ -50,6 +50,7 @@ async function openSession(
   user: ReturnType<typeof userEvent.setup>,
   session: Session,
   messages: Message[] = [],
+  options: { technicalDetails?: boolean } = {},
 ) {
   mockSessionRoutes(session, messages);
   renderRoutes(createRoutes, { route: '/' });
@@ -62,6 +63,15 @@ async function openSession(
   const socket = latestSocket();
   await connectSocket(socket, session);
   expect(await screen.findByText('Connected')).toBeInTheDocument();
+  if (options.technicalDetails ?? true) {
+    const technicalDetailsSwitch = screen.getByRole('switch', {
+      name: /Technical details/i,
+    });
+    if (technicalDetailsSwitch.getAttribute('aria-checked') !== 'true') {
+      await user.click(technicalDetailsSwitch);
+    }
+    expect(technicalDetailsSwitch).toHaveAttribute('aria-checked', 'true');
+  }
   return socket;
 }
 
@@ -632,7 +642,7 @@ describe('Console technical details (secondary activity)', () => {
     expect(thinkingButton).toHaveAttribute('aria-expanded', 'false');
   });
 
-  test('Should never render report_progress as a technical details row', async () => {
+  test('Should never render report_progress or propose_plan as technical details rows', async () => {
     const user = userEvent.setup();
     const session = makeSession({
       title: 'Filtered app',
@@ -674,6 +684,31 @@ describe('Console technical details (secondary activity)', () => {
       socket,
       makeToolCall({
         turn_id: 't1',
+        call_id: 'plan-call',
+        name: 'propose_plan',
+        arguments: '{"title":"Plan"}',
+      }),
+    );
+    expect(
+      screen.queryByRole('region', { name: 'Technical details' }),
+    ).not.toBeInTheDocument();
+    await emitFrame(
+      socket,
+      makeToolResult({
+        turn_id: 't1',
+        call_id: 'plan-call',
+        name: 'propose_plan',
+        summary: '{"ok":true}',
+      }),
+    );
+    expect(
+      screen.queryByRole('region', { name: 'Technical details' }),
+    ).not.toBeInTheDocument();
+
+    await emitFrame(
+      socket,
+      makeToolCall({
+        turn_id: 't1',
         call_id: 'real-call',
         name: 'read_file',
         arguments: '{"path":"src/App.tsx"}',
@@ -684,6 +719,30 @@ describe('Console technical details (secondary activity)', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchTextContent(/read_file/);
     expect(activity).not.toMatchTextContent(/report_progress/);
+    expect(activity).not.toMatchTextContent(/propose_plan/);
+
+    // Control tool frames arriving after a real row still add no rows.
+    await emitFrame(
+      socket,
+      makeToolCall({
+        turn_id: 't1',
+        call_id: 'late-progress',
+        name: 'report_progress',
+        arguments: '{"stage":"building"}',
+      }),
+    );
+    await emitFrame(
+      socket,
+      makeToolCall({
+        turn_id: 't1',
+        call_id: 'late-plan',
+        name: 'propose_plan',
+        arguments: '{"title":"Updated plan"}',
+      }),
+    );
+    expect(within(activity).getAllByRole('listitem')).toHaveLength(1);
+    expect(activity).not.toMatchTextContent(/report_progress/);
+    expect(activity).not.toMatchTextContent(/propose_plan/);
   });
 
   test('Should auto-scroll to newest activity while streaming', async () => {

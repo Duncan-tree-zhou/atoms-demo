@@ -78,6 +78,18 @@ async function openSession(
   return socket;
 }
 
+async function enableTechnicalDetails(
+  user: ReturnType<typeof userEvent.setup>,
+) {
+  const technicalDetailsSwitch = screen.getByRole('switch', {
+    name: /Technical details/i,
+  });
+  if (technicalDetailsSwitch.getAttribute('aria-checked') !== 'true') {
+    await user.click(technicalDetailsSwitch);
+  }
+  expect(technicalDetailsSwitch).toHaveAttribute('aria-checked', 'true');
+}
+
 async function waitForSocketCount(count: number) {
   for (let attempt = 0; attempt < 150; attempt += 1) {
     if (MockWebSocket.instances.length >= count) return;
@@ -135,6 +147,7 @@ describe('Console progress card', () => {
     const user = userEvent.setup();
     const session = makeSession({ title: 'Progress flow' });
     const socket = await openSession(user, session);
+    await enableTechnicalDetails(user);
 
     useFakeClock('2026-12-18T12:01:00Z');
 
@@ -502,6 +515,14 @@ describe('Console progress card', () => {
       const session = makeSession({ title: `Outcome ${outcome.status}` });
       const socket = await openSession(user, session);
       await startAcceptedTurn(socket);
+      expect(
+        screen.queryByLabelText('Atoms is working'),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+      expect(document.querySelector('.animate-bounce')).toBeNull();
+      expect(
+        screen.getAllByRole('region', { name: /^Progress:/ }),
+      ).toHaveLength(1);
       await emitFrame(
         socket,
         makeProgressFrame({
@@ -592,6 +613,12 @@ describe('Console progress card', () => {
         name: `Progress: Turn ${outcome.status}`,
       });
       expect(within(persisted).getByText(outcome.badge)).toBeInTheDocument();
+      expect(
+        screen.queryByLabelText('Atoms is working'),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+      expect(document.querySelector('.animate-bounce')).toBeNull();
+      expect(screen.queryByRole('timer')).not.toBeInTheDocument();
       if (outcome.finishReason === 'error') {
         expect(
           await screen.findByText('Last action failed'),
@@ -895,6 +922,7 @@ describe('Console progress card', () => {
     const user = userEvent.setup();
     const session = makeSession({ title: 'Reconnect progress' });
     const socket = await openSession(user, session);
+    await enableTechnicalDetails(user);
     useFakeClock('2026-12-18T12:01:00Z');
 
     await startAcceptedTurn(socket, {
@@ -1127,5 +1155,149 @@ describe('Console progress card', () => {
     expect(within(card).queryByRole('timer')).not.toBeInTheDocument();
     expect(card.querySelector('[class*="animate-spin"]')).toBeNull();
     expect(screen.getByText('Finished without progress')).toBeInTheDocument();
+  });
+
+  test('Should use the Progress card as the only waiting indicator and never show a standalone typing or ellipsis bubble', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Waiting app' });
+    const socket = await openSession(user, session);
+    const chat = screen.getByRole('region', { name: 'Session chat' });
+    const expectNoTypingBubble = () => {
+      expect(
+        screen.queryByLabelText('Atoms is working'),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText('Atoms is working…')).not.toBeInTheDocument();
+      expect(chat.querySelector('.animate-bounce')).toBeNull();
+      expect(
+        screen
+          .queryAllByRole('status')
+          .filter(
+            (element) =>
+              element.getAttribute('aria-label') === 'Atoms is working',
+          ),
+      ).toHaveLength(0);
+    };
+
+    // Accepted turn before any session/status/progress frame: placeholder.
+    await emitFrame(socket, {
+      type: 'user_message',
+      turn_id: 't1',
+      message: makeMessage('u1', 'user', 'Build it'),
+    });
+    let card = screen.getByRole('region', {
+      name: 'Progress: Working on your request…',
+    });
+    expect(within(card).getByText('Starting')).toBeInTheDocument();
+    expect(within(card).getByRole('timer')).toBeInTheDocument();
+    expect(within(card).queryByRole('list')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('timer')).toHaveLength(1);
+    expectNoTypingBubble();
+
+    // Queued phase uses the queued placeholder as the only waiting indicator.
+    await emitFrame(socket, {
+      type: 'session',
+      session: makeSession({ title: 'Waiting app', status: 'queued' }),
+    });
+    await emitFrame(socket, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'queued',
+    });
+    card = screen.getByRole('region', {
+      name: 'Progress: Waiting for a generation slot…',
+    });
+    expect(
+      within(card).getByText('Waiting for a free slot'),
+    ).toBeInTheDocument();
+    expect(within(card).getByRole('timer')).toBeInTheDocument();
+    expect(screen.getAllByRole('timer')).toHaveLength(1);
+    expectNoTypingBubble();
+
+    // Generating placeholder before progress arrives.
+    await emitFrame(socket, {
+      type: 'session',
+      session: makeSession({ title: 'Waiting app', status: 'generating' }),
+    });
+    await emitFrame(socket, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'generating',
+    });
+    card = screen.getByRole('region', {
+      name: 'Progress: Working on your request…',
+    });
+    expect(within(card).getByText('Starting')).toBeInTheDocument();
+    expectNoTypingBubble();
+
+    // Running progress card with checklist shows Working + elapsed timer only.
+    await emitFrame(
+      socket,
+      makeProgressFrame({
+        turn_id: 't1',
+        seq: 1,
+        progress: {
+          stage: 'building',
+          title: 'Building',
+          plan: [{ id: 'build', label: 'Build', status: 'in_progress' }],
+          source: 'model',
+        },
+      }),
+    );
+    card = screen.getByRole('region', { name: 'Progress: Building' });
+    expect(within(card).getByText('Working')).toBeInTheDocument();
+    expect(within(card).getByRole('timer')).toBeInTheDocument();
+    expect(screen.getAllByRole('timer')).toHaveLength(1);
+    expectNoTypingBubble();
+
+    // Streaming assistant text renders normally without reviving a bubble.
+    await emitFrame(socket, {
+      type: 'assistant_delta',
+      turn_id: 't1',
+      text: 'Here is ',
+    });
+    expect(
+      await screen.findByRole('article', { name: 'Atoms is responding' }),
+    ).toMatchTextContent(/Here is/);
+    expectNoTypingBubble();
+
+    // Done phase: no timer and no typing/ellipsis bubble.
+    await emitFrame(
+      socket,
+      makeProgressFrame({
+        turn_id: 't1',
+        seq: 2,
+        progress: {
+          stage: 'wrapping_up',
+          title: 'Building',
+          plan: [{ id: 'build', label: 'Build', status: 'done' }],
+          status: 'done',
+          source: 'model',
+        },
+      }),
+    );
+    await emitFrame(socket, {
+      type: 'assistant_message',
+      turn_id: 't1',
+      message: makeMessage('a1', 'assistant', 'All done'),
+    });
+    await emitFrame(socket, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    await emitFrame(socket, {
+      type: 'status',
+      session_id: SESSION_ID,
+      status: 'idle',
+    });
+    await emitFrame(socket, {
+      type: 'session',
+      session: makeSession({ title: 'Waiting app', status: 'idle' }),
+    });
+    card = screen.getByRole('region', { name: 'Progress: Building' });
+    expect(within(card).getAllByText('Done').length).toBeGreaterThanOrEqual(1);
+    expect(within(card).queryByRole('timer')).not.toBeInTheDocument();
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    expectNoTypingBubble();
   });
 });

@@ -51,29 +51,3 @@ export function StreamingMessage({ text }: { text: string }) {
     </article>
   );
 }
-
-export function TypingIndicator() {
-  return (
-    <div
-      aria-label="Atoms is working"
-      className="flex w-full justify-start"
-      role="status"
-    >
-      <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-sm bg-card px-4 py-3 shadow-xs ring-1 ring-foreground/10">
-        <span
-          aria-hidden="true"
-          className="size-1.5 rounded-full bg-muted-foreground motion-safe:animate-bounce"
-        />
-        <span
-          aria-hidden="true"
-          className="size-1.5 rounded-full bg-muted-foreground [animation-delay:120ms] motion-safe:animate-bounce"
-        />
-        <span
-          aria-hidden="true"
-          className="size-1.5 rounded-full bg-muted-foreground [animation-delay:240ms] motion-safe:animate-bounce"
-        />
-        <span className="sr-only">Atoms is working…</span>
-      </div>
-    </div>
-  );
-}
