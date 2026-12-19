@@ -6,9 +6,10 @@ import logging
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -29,6 +30,7 @@ from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
     build_path_rules,
     clean_secrets,
+    sanitize_text_encoding,
     valid_step,
 )
 from atoms_backend.services.engine import (
@@ -38,12 +40,24 @@ from atoms_backend.services.engine import (
     EngineCompleted,
     EngineDelta,
     EngineError,
+    EngineProgress,
     EngineThinkingDelta,
     EngineThinkingEnd,
     EngineToolCall,
     EngineToolResult,
     TurnEngine,
     TurnRequest,
+)
+from atoms_backend.services.progress import (
+    CONTROL_TOOL_NAME,
+    PROGRESS_SOURCES,
+    PROGRESS_STAGES,
+    classify_derived_tool_trigger,
+    derived_final_fallback_text,
+    derived_progress_text,
+    make_progress_frame,
+    promote_derived_stage,
+    sanitize_progress_payload,
 )
 from atoms_backend.services.serialization import (
     serialize_message,
@@ -52,7 +66,7 @@ from atoms_backend.services.serialization import (
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import settings
-from atoms_backend.time_utils import next_after, utc_now
+from atoms_backend.time_utils import format_iso_utc, next_after, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +100,7 @@ def auto_title_for_message(text: str) -> str:
 
 def sanitize_error_message(message: str | None) -> str:
     """Return a short single-line error summary with secrets redacted."""
-    raw = message or ""
+    raw = sanitize_text_encoding(message or "")
     for secret in (
         settings.deepseek_api_key,
         settings.worker_token,
@@ -119,6 +133,13 @@ class ActiveTurn:
     cancel_requested: bool = False
     pending: bool = False
     task: asyncio.Task[None] | None = None
+    progress: dict[str, object] | None = None
+    progress_seq: int = 0
+    model_progress: bool = False
+    derived_stage: str = "analyzing"
+    mutation_seen: bool = False
+    final_progress_done: bool = False
+    control_call_ids: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -316,68 +337,69 @@ class TurnCoordinator:
         reserved_generating = False
         queued_reserved = False
         is_generating = False
-        async with self._accept_lock:
-            try:
-                async with self._db() as db:
-                    session = await db.get(Session, uuid.UUID(session_id))
-                    if session is None:
-                        return (
-                            ErrorCode.SESSION_NOT_FOUND.value,
-                            "Session not found.",
-                        )
-                    rejection = self._validate_session_accept(session)
-                    if rejection is not None:
-                        return rejection
-                    user_message = await self._build_user_message(
-                        db,
-                        session,
-                        text,
-                        now,
-                    )
-                    db.add(user_message)
-                    self._apply_title_and_clear_error(session, text, now)
-                    async with self._sched_lock:
-                        if self._shutting_down:
+        async with self._hub.locked(session_id):
+            async with self._accept_lock:
+                try:
+                    async with self._db() as db:
+                        session = await db.get(Session, uuid.UUID(session_id))
+                        if session is None:
                             return (
-                                ErrorCode.INTERNAL_ERROR.value,
-                                "The server is shutting down.",
+                                ErrorCode.SESSION_NOT_FOUND.value,
+                                "Session not found.",
                             )
-                        # FIFO admission: never bypass older queued turns that
-                        # are waiting for a freed generation slot.
-                        is_generating = (
-                            self._generating_count < self._max_concurrent_turns()
-                            and not self._queue
+                        rejection = self._validate_session_accept(session)
+                        if rejection is not None:
+                            return rejection
+                        user_message = await self._build_user_message(
+                            db,
+                            session,
+                            text,
+                            now,
                         )
-                        if is_generating:
-                            self._generating_count += 1
-                            reserved_generating = True
-                            turn.state = "generating"
-                            session.status = SessionStatus.GENERATING
-                        else:
-                            self._queue.append(turn)
-                            queued_reserved = True
-                            turn.state = "queued"
-                            session.status = SessionStatus.QUEUED
-                    await db.commit()
-                    user_message_json = serialize_message(user_message)
-                    session_json = serialize_session(session)
-            except BaseException:
-                await self._release_accept_reservation(
-                    turn,
-                    reserved_generating=reserved_generating,
-                    queued_reserved=queued_reserved,
-                )
-                raise
-            async with self._sched_lock:
-                turn.pending = False
-                self._active[session_id] = turn
-        await self._broadcast_accept(
-            session_id,
-            turn,
-            user_message_json,
-            session_json,
-            client_message_id,
-        )
+                        db.add(user_message)
+                        self._apply_title_and_clear_error(session, text, now)
+                        async with self._sched_lock:
+                            if self._shutting_down:
+                                return (
+                                    ErrorCode.INTERNAL_ERROR.value,
+                                    "The server is shutting down.",
+                                )
+                            # FIFO admission: never bypass older queued turns
+                            # that wait for a freed generation slot.
+                            is_generating = (
+                                self._generating_count < self._max_concurrent_turns()
+                                and not self._queue
+                            )
+                            if is_generating:
+                                self._generating_count += 1
+                                reserved_generating = True
+                                turn.state = "generating"
+                                session.status = SessionStatus.GENERATING
+                            else:
+                                self._queue.append(turn)
+                                queued_reserved = True
+                                turn.state = "queued"
+                                session.status = SessionStatus.QUEUED
+                        await db.commit()
+                        user_message_json = serialize_message(user_message)
+                        session_json = serialize_session(session)
+                    async with self._sched_lock:
+                        turn.pending = False
+                        self._active[session_id] = turn
+                except BaseException:
+                    await self._release_accept_reservation(
+                        turn,
+                        reserved_generating=reserved_generating,
+                        queued_reserved=queued_reserved,
+                    )
+                    raise
+            await self._broadcast_accept(
+                session_id,
+                turn,
+                user_message_json,
+                session_json,
+                client_message_id,
+            )
         if is_generating:
             await self._start_task(turn)
         return None
@@ -449,19 +471,27 @@ class TurnCoordinator:
         }
         if client_message_id is not None:
             ack_frame["client_message_id"] = client_message_id
-        await self._hub.broadcast(session_id, ack_frame)
-        await self._hub.broadcast(
-            session_id,
-            {"type": "session", "session": session_json},
-        )
-        await self._hub.broadcast(
-            session_id,
-            {
-                "type": "status",
-                "session_id": session_id,
-                "status": turn.state,
-            },
-        )
+        async with self._hub.locked(session_id) as scope:
+            await scope.broadcast(ack_frame)
+            await scope.broadcast(
+                {"type": "session", "session": session_json},
+            )
+            await scope.broadcast(
+                {
+                    "type": "status",
+                    "session_id": session_id,
+                    "status": turn.state,
+                },
+            )
+            progress = self._initial_progress(turn)
+            await scope.publish_progress(
+                make_progress_frame(
+                    session_id=session_id,
+                    turn_id=turn.turn_id,
+                    seq=turn.progress_seq,
+                    progress=progress,
+                ),
+            )
 
     async def cancel(self, session_id: str) -> None:
         """Best-effort cancel this session's queued or generating turn."""
@@ -509,52 +539,40 @@ class TurnCoordinator:
         """Persist and broadcast a queued turn cancelled before start."""
         session_frame: dict[str, object] | None = None
         db_failed = False
-        try:
-            session_frame = await self._update_session_status(
-                turn.session_id,
-                SessionStatus.IDLE,
-                None,
+        async with self._hub.locked(turn.session_id) as scope:
+            try:
+                session_frame = await self._update_session_status(
+                    turn.session_id,
+                    SessionStatus.IDLE,
+                    None,
+                )
+            except Exception:
+                logger.error("Failed to persist queued turn cancellation")
+                db_failed = True
+                session_frame = await self._try_mark_session_failed(
+                    turn.session_id,
+                    "The cancelled turn status could not be saved.",
+                )
+            status_value = (
+                SessionStatus.FAILED.value if db_failed else SessionStatus.IDLE.value
             )
-        except Exception:
-            logger.error("Failed to persist queued turn cancellation")
-            db_failed = True
-            session_frame = await self._try_mark_session_failed(
-                turn.session_id,
-                "The cancelled turn status could not be saved.",
+            frames: list[dict[str, object]] = [
+                {
+                    "type": "turn_finished",
+                    "turn_id": turn.turn_id,
+                    "finish_reason": "cancelled",
+                },
+            ]
+            if session_frame is not None:
+                frames.append({"type": "session", "session": session_frame})
+            frames.append(
+                {
+                    "type": "status",
+                    "session_id": turn.session_id,
+                    "status": status_value,
+                },
             )
-        status_value = (
-            SessionStatus.FAILED.value if db_failed else SessionStatus.IDLE.value
-        )
-        await self._broadcast_cancelled(turn, session_frame, status_value)
-
-    async def _broadcast_cancelled(
-        self,
-        turn: ActiveTurn,
-        session_frame: dict[str, object] | None,
-        status_value: str,
-    ) -> None:
-        """Broadcast the cancelled outcome frames in contract order."""
-        await self._hub.broadcast(
-            turn.session_id,
-            {
-                "type": "turn_finished",
-                "turn_id": turn.turn_id,
-                "finish_reason": "cancelled",
-            },
-        )
-        if session_frame is not None:
-            await self._hub.broadcast(
-                turn.session_id,
-                {"type": "session", "session": session_frame},
-            )
-        await self._hub.broadcast(
-            turn.session_id,
-            {
-                "type": "status",
-                "session_id": turn.session_id,
-                "status": status_value,
-            },
-        )
+            await self._broadcast_final_frames_locked(scope, turn, frames)
 
     async def shutdown(self) -> None:
         """Quiesce admission/scheduling, cancel tasks, and reconcile statuses."""
@@ -586,6 +604,7 @@ class TurnCoordinator:
             self._active.clear()
             self._queue.clear()
             self._generating_count = 0
+        await self._hub.clear_all_progress_snapshots()
         for session_id in list(self._session_locks):
             self._evict_session_lock_if_idle(session_id)
 
@@ -601,18 +620,18 @@ class TurnCoordinator:
             logger.error("Failed to reconcile non-terminal session statuses")
             return []
         for session_id, session_json, target_status in updated:
-            await self._hub.broadcast(
-                session_id,
-                {"type": "session", "session": session_json},
-            )
-            await self._hub.broadcast(
-                session_id,
-                {
-                    "type": "status",
-                    "session_id": session_id,
-                    "status": target_status.value,
-                },
-            )
+            async with self._hub.locked(session_id) as scope:
+                scope.clear_progress()
+                await scope.broadcast(
+                    {"type": "session", "session": session_json},
+                )
+                await scope.broadcast(
+                    {
+                        "type": "status",
+                        "session_id": session_id,
+                        "status": target_status.value,
+                    },
+                )
         return [session_id for session_id, _, _ in updated]
 
     async def _mark_non_terminal_failed(
@@ -793,6 +812,267 @@ class TurnCoordinator:
             ),
         )
 
+    @staticmethod
+    def _progress_object(
+        *,
+        stage: str,
+        title: str,
+        detail: str | None,
+        plan: list[dict[str, str]],
+        status: str,
+        source: str,
+        now: datetime,
+    ) -> dict[str, object]:
+        """Build one progress snapshot payload without sequence metadata."""
+        return {
+            "stage": stage,
+            "title": title,
+            "detail": detail,
+            "plan": [dict(item) for item in plan],
+            "status": status,
+            "source": source,
+            "updated_at": format_iso_utc(now),
+        }
+
+    def _initial_progress(self, turn: ActiveTurn) -> dict[str, object]:
+        """Create and store the initial derived progress snapshot (seq 1)."""
+        queued = turn.state == "queued"
+        title, detail = derived_progress_text("analyzing", queued=queued)
+        progress = self._progress_object(
+            stage="analyzing",
+            title=title,
+            detail=detail,
+            plan=[],
+            status="running",
+            source="derived",
+            now=utc_now(),
+        )
+        turn.progress = progress
+        turn.progress_seq = 1
+        turn.derived_stage = "analyzing"
+        return progress
+
+    async def _publish_derived_progress_locked(
+        self,
+        turn: ActiveTurn,
+        target_stage: str | None = None,
+    ) -> None:
+        """Update derived progress under the session lock without spam."""
+        async with self._hub.locked(turn.session_id) as scope:
+            if turn.model_progress or turn.final_progress_done:
+                return
+            if target_stage is not None:
+                turn.derived_stage = promote_derived_stage(
+                    turn.derived_stage,
+                    target_stage,
+                )
+            stage = turn.derived_stage
+            title, detail = derived_progress_text(
+                stage,
+                queued=turn.state == "queued" and stage == "analyzing",
+            )
+            existing = turn.progress
+            if (
+                existing is not None
+                and existing.get("stage") == stage
+                and existing.get("title") == title
+                and existing.get("detail") == detail
+                and existing.get("plan") == []
+                and existing.get("status") == "running"
+                and existing.get("source") == "derived"
+            ):
+                return
+            progress = self._progress_object(
+                stage=stage,
+                title=title,
+                detail=detail,
+                plan=[],
+                status="running",
+                source="derived",
+                now=utc_now(),
+            )
+            turn.progress_seq += 1
+            turn.progress = progress
+            frame = make_progress_frame(
+                session_id=turn.session_id,
+                turn_id=turn.turn_id,
+                seq=turn.progress_seq,
+                progress=progress,
+            )
+            await scope.publish_progress(frame)
+
+    async def _emit_derived_progress(
+        self,
+        turn: ActiveTurn,
+        target_stage: str | None = None,
+    ) -> None:
+        """Serialize one derived update with acceptance and finalization."""
+        async with self._session_lock_guard(turn.session_id):
+            await self._publish_derived_progress_locked(turn, target_stage)
+
+    async def _handle_model_progress(
+        self,
+        turn: ActiveTurn,
+        event: EngineProgress,
+        sanitizer: ActivitySanitizer,
+    ) -> None:
+        """Validate, sanitize, and publish one report_progress update."""
+        raw = {
+            "stage": event.stage,
+            "title": event.title,
+            "detail": event.detail,
+            "plan": event.plan,
+        }
+        sanitized = sanitize_progress_payload(raw, sanitizer)
+        if sanitized is None:
+            logger.info("Ignored an invalid internal progress event")
+            return
+        async with (
+            self._session_lock_guard(turn.session_id),
+            self._hub.locked(turn.session_id) as scope,
+        ):
+            if turn.final_progress_done:
+                return
+            turn.model_progress = True
+            progress = self._progress_object(
+                stage=str(sanitized["stage"]),
+                title=str(sanitized["title"]),
+                detail=(
+                    str(sanitized["detail"])
+                    if isinstance(sanitized["detail"], str)
+                    else None
+                ),
+                plan=list(sanitized["plan"])
+                if isinstance(sanitized["plan"], list)
+                else [],
+                status="running",
+                source="model",
+                now=utc_now(),
+            )
+            turn.progress_seq += 1
+            turn.progress = progress
+            frame = make_progress_frame(
+                session_id=turn.session_id,
+                turn_id=turn.turn_id,
+                seq=turn.progress_seq,
+                progress=progress,
+            )
+            await scope.publish_progress(frame)
+
+    @staticmethod
+    def _final_status_from_frames(frames: list[dict[str, object]]) -> str:
+        """Map the turn_finished reason in frames to a final progress status."""
+        for frame in frames:
+            if frame.get("type") != "turn_finished":
+                continue
+            reason = frame.get("finish_reason")
+            if reason == "completed":
+                return "done"
+            if reason == "cancelled":
+                return "cancelled"
+            return "error"
+        return "error"
+
+    def _final_progress_frame(
+        self,
+        turn: ActiveTurn,
+        final_status: str,
+    ) -> dict[str, object]:
+        """Create the terminal progress frame, keeping the latest snapshot state."""
+        existing = turn.progress
+        stage = "analyzing"
+        title = ""
+        detail: str | None = None
+        plan: list[dict[str, str]] = []
+        source = "derived"
+        if existing is not None:
+            raw_stage = existing.get("stage")
+            if isinstance(raw_stage, str) and raw_stage in PROGRESS_STAGES:
+                stage = raw_stage
+            raw_title = existing.get("title")
+            if isinstance(raw_title, str):
+                title = raw_title
+            raw_detail = existing.get("detail")
+            if isinstance(raw_detail, str):
+                detail = raw_detail
+            raw_plan = existing.get("plan")
+            if isinstance(raw_plan, list):
+                plan = [dict(item) for item in raw_plan if isinstance(item, dict)]
+            raw_source = existing.get("source")
+            if isinstance(raw_source, str) and raw_source in PROGRESS_SOURCES:
+                source = raw_source
+        if not title:
+            title, fallback_detail = derived_final_fallback_text(final_status)
+            if detail is None:
+                detail = fallback_detail
+        progress = self._progress_object(
+            stage=stage,
+            title=title,
+            detail=detail,
+            plan=plan,
+            status=final_status,
+            source=source,
+            now=utc_now(),
+        )
+        turn.progress_seq += 1
+        turn.progress = progress
+        turn.final_progress_done = True
+        return make_progress_frame(
+            session_id=turn.session_id,
+            turn_id=turn.turn_id,
+            seq=turn.progress_seq,
+            progress=progress,
+        )
+
+    async def _broadcast_final_frames_locked(
+        self,
+        scope: Any,
+        turn: ActiveTurn,
+        frames: list[dict[str, object]],
+    ) -> None:
+        """Broadcast frames with final progress immediately before turn_finished."""
+        final_status = self._final_status_from_frames(frames)
+        if not turn.final_progress_done:
+            final_frame = self._final_progress_frame(turn, final_status)
+        else:
+            final_frame = None
+        cut = next(
+            (
+                index
+                for index, frame in enumerate(frames)
+                if frame.get("type") == "turn_finished"
+            ),
+            len(frames),
+        )
+        try:
+            if cut == len(frames) and final_frame is not None:
+                await scope.finalize_progress(final_frame)
+                final_frame = None
+            for index, frame in enumerate(frames):
+                if index == cut and final_frame is not None:
+                    await scope.finalize_progress(final_frame)
+                    final_frame = None
+                await scope.broadcast(frame)
+            if final_frame is not None:
+                await scope.finalize_progress(final_frame)
+        finally:
+            scope.clear_progress()
+
+    async def _handle_tool_progress_trigger(
+        self,
+        turn: ActiveTurn,
+        name: str,
+        arguments: str,
+    ) -> None:
+        """Derive a progress stage trigger from one public tool call."""
+        trigger = classify_derived_tool_trigger(name, arguments)
+        if trigger == "planning" and turn.mutation_seen:
+            return
+        if trigger == "building":
+            turn.mutation_seen = True
+        if trigger is not None:
+            await self._emit_derived_progress(turn, trigger)
+
     async def _handle_engine_event(
         self,
         turn: ActiveTurn,
@@ -812,6 +1092,9 @@ class TurnCoordinator:
                     },
                 )
             return
+        if isinstance(event, EngineProgress):
+            await self._handle_model_progress(turn, event, sanitizer)
+            return
         if isinstance(
             event,
             (
@@ -825,12 +1108,14 @@ class TurnCoordinator:
             return
         if isinstance(event, EngineCompleted):
             raw.completed = event
+            if not turn.cancel_requested:
+                await self._emit_derived_progress(turn, "wrapping_up")
         elif isinstance(event, EngineCancelled):
             raw.cancelled = True
         elif isinstance(event, EngineError):
             raw.error = event
 
-    async def _handle_activity_event(
+    async def _handle_activity_event(  # noqa: C901
         self,
         turn: ActiveTurn,
         event: EngineActivity,
@@ -850,8 +1135,39 @@ class TurnCoordinator:
                     },
                 )
         elif isinstance(event, EngineToolCall):
+            if (
+                valid_step(event.step) is None
+                or not isinstance(event.call_id, str)
+                or not isinstance(event.name, str)
+                or not isinstance(event.arguments, str)
+            ):
+                return
+            if event.name == CONTROL_TOOL_NAME:
+                call_id = sanitizer.call_id(event.call_id)
+                if call_id:
+                    turn.control_call_ids.add(call_id)
+                return
             await self._broadcast_tool_call(turn, event, sanitizer)
+            await self._handle_tool_progress_trigger(
+                turn,
+                event.name,
+                event.arguments,
+            )
         elif isinstance(event, EngineToolResult):
+            if (
+                valid_step(event.step) is None
+                or not isinstance(event.call_id, str)
+                or not isinstance(event.name, str)
+                or not isinstance(event.is_error, bool)
+                or not isinstance(event.summary, str)
+            ):
+                return
+            call_id = sanitizer.call_id(event.call_id)
+            if event.name == CONTROL_TOOL_NAME or (
+                call_id and call_id in turn.control_call_ids
+            ):
+                turn.control_call_ids.discard(call_id)
+                return
             await self._broadcast_tool_result(turn, event, sanitizer)
 
     async def _broadcast_thinking_delta(
@@ -983,9 +1299,13 @@ class TurnCoordinator:
         """Persist and broadcast the outcome, then start the next queued turn."""
         try:
             async with self._session_lock_guard(turn.session_id):
-                frames = await self._persist_and_build_frames(turn, outcome)
-                for frame in frames:
-                    await self._hub.broadcast(turn.session_id, frame)
+                async with self._hub.locked(turn.session_id) as scope:
+                    frames = await self._persist_and_build_frames(turn, outcome)
+                    await self._broadcast_final_frames_locked(
+                        scope,
+                        turn,
+                        frames,
+                    )
                 async with self._sched_lock:
                     if turn.state == "generating":
                         self._generating_count = max(0, self._generating_count - 1)
@@ -1042,6 +1362,7 @@ class TurnCoordinator:
     ) -> list[dict[str, object]]:
         """Persist a completed turn (assistant row only for non-empty text)."""
         now = utc_now()
+        final_text = sanitize_text_encoding(final_text)
         assistant_json: dict[str, object] | None = None
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(turn.session_id))
@@ -1194,34 +1515,33 @@ class TurnCoordinator:
                 async with self._sched_lock:
                     if self._shutting_down:
                         return
-                session_json: dict[str, object] | None = None
-                try:
-                    session_json = await self._update_session_status(
-                        turn.session_id,
-                        SessionStatus.GENERATING,
-                        None,
-                    )
-                    if session_json is None:
-                        raise RuntimeError("Session disappeared before queued start")
-                except Exception:
-                    logger.error("Failed to start queued turn")
-                    await self._fail_queued_start_locked(turn)
-                    return
-                async with self._sched_lock:
-                    if self._shutting_down:
+                async with self._hub.locked(turn.session_id) as scope:
+                    session_json: dict[str, object] | None = None
+                    try:
+                        session_json = await self._update_session_status(
+                            turn.session_id,
+                            SessionStatus.GENERATING,
+                            None,
+                        )
+                        if session_json is None:
+                            raise RuntimeError(
+                                "Session disappeared before queued start",
+                            )
+                    except Exception:
+                        logger.error("Failed to start queued turn")
+                        await self._fail_queued_start_locked(turn)
                         return
-                await self._hub.broadcast(
-                    turn.session_id,
-                    {"type": "session", "session": session_json},
-                )
-                await self._hub.broadcast(
-                    turn.session_id,
-                    {
-                        "type": "status",
-                        "session_id": turn.session_id,
-                        "status": SessionStatus.GENERATING.value,
-                    },
-                )
+                    await scope.broadcast(
+                        {"type": "session", "session": session_json},
+                    )
+                    await scope.broadcast(
+                        {
+                            "type": "status",
+                            "session_id": turn.session_id,
+                            "status": SessionStatus.GENERATING.value,
+                        },
+                    )
+                    await self._publish_derived_progress_locked(turn, "analyzing")
                 async with self._sched_lock:
                     if self._shutting_down:
                         return
@@ -1232,36 +1552,33 @@ class TurnCoordinator:
     async def _fail_queued_start_locked(self, turn: ActiveTurn) -> None:
         """Attempt safe failure persistence/broadcast for a queued start error."""
         message = "The queued turn could not be started."
-        session_json = await self._try_mark_session_failed(
-            turn.session_id,
-            message,
-        )
-        await self._hub.broadcast(
-            turn.session_id,
-            {
-                "type": "turn_finished",
-                "turn_id": turn.turn_id,
-                "finish_reason": "error",
-                "error": {
-                    "code": ErrorCode.INTERNAL_ERROR.value,
-                    "message": message,
-                },
-            },
-        )
-        if session_json is not None:
-            await self._hub.broadcast(
+        async with self._hub.locked(turn.session_id) as scope:
+            session_json = await self._try_mark_session_failed(
                 turn.session_id,
-                {"type": "session", "session": session_json},
+                message,
             )
-        await self._hub.broadcast(
-            turn.session_id,
-            {
-                "type": "status",
-                "session_id": turn.session_id,
-                "status": SessionStatus.FAILED.value,
-            },
-        )
-        async with self._sched_lock:
-            self._generating_count = max(0, self._generating_count - 1)
-            if self._active.get(turn.session_id) is turn:
-                self._active.pop(turn.session_id, None)
+            frames: list[dict[str, object]] = [
+                {
+                    "type": "turn_finished",
+                    "turn_id": turn.turn_id,
+                    "finish_reason": "error",
+                    "error": {
+                        "code": ErrorCode.INTERNAL_ERROR.value,
+                        "message": message,
+                    },
+                },
+            ]
+            if session_json is not None:
+                frames.append({"type": "session", "session": session_json})
+            frames.append(
+                {
+                    "type": "status",
+                    "session_id": turn.session_id,
+                    "status": SessionStatus.FAILED.value,
+                },
+            )
+            await self._broadcast_final_frames_locked(scope, turn, frames)
+            async with self._sched_lock:
+                self._generating_count = max(0, self._generating_count - 1)
+                if self._active.get(turn.session_id) is turn:
+                    self._active.pop(turn.session_id, None)

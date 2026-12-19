@@ -2,13 +2,16 @@
 
 import json
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
 
 from atoms_backend.errors import ErrorCode
-from atoms_backend.services.activity_sanitize import valid_step
+from atoms_backend.services.activity_sanitize import (
+    has_unpaired_surrogate,
+    valid_step,
+)
 from atoms_backend.settings import settings
 
 ALLOWED_ENGINE_ERROR_CODES = frozenset(
@@ -69,6 +72,16 @@ class EngineToolResult:
 
 
 @dataclass(slots=True)
+class EngineProgress:
+    """A raw progress update reported by the worker control tool."""
+
+    stage: str
+    title: str
+    detail: str | None = None
+    plan: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class EngineCompleted:
     """The turn completed with authoritative final assistant text."""
 
@@ -92,7 +105,12 @@ EngineActivity = (
     EngineThinkingDelta | EngineThinkingEnd | EngineToolCall | EngineToolResult
 )
 EngineEvent = (
-    EngineDelta | EngineActivity | EngineCompleted | EngineCancelled | EngineError
+    EngineDelta
+    | EngineActivity
+    | EngineProgress
+    | EngineCompleted
+    | EngineCancelled
+    | EngineError
 )
 
 
@@ -260,6 +278,7 @@ class WorkerTurnEngine:
             "thinking_end": WorkerTurnEngine._parse_thinking_end,
             "tool_call": WorkerTurnEngine._parse_tool_call,
             "tool_result": WorkerTurnEngine._parse_tool_result,
+            "progress": WorkerTurnEngine._parse_progress,
         }
         parser = (
             activity_parsers.get(frame_type) if isinstance(frame_type, str) else None
@@ -342,6 +361,59 @@ class WorkerTurnEngine:
             name=name,
             is_error=is_error,
             summary=summary,
+        )
+
+    @staticmethod
+    def _parse_progress(  # noqa: PLR0911
+        data: dict[str, object],
+    ) -> EngineProgress | _SkippedLine:
+        """Parse one progress line strictly, skipping malformed lines."""
+        stage = data.get("stage")
+        title = data.get("title")
+        detail = data.get("detail")
+        raw_plan = data.get("plan")
+        if (
+            not isinstance(stage, str)
+            or not isinstance(title, str)
+            or (detail is not None and not isinstance(detail, str))
+        ):
+            return _SKIPPED_LINE
+        if (
+            has_unpaired_surrogate(stage)
+            or has_unpaired_surrogate(title)
+            or (isinstance(detail, str) and has_unpaired_surrogate(detail))
+        ):
+            return _SKIPPED_LINE
+        plan: list[dict[str, str]] = []
+        if raw_plan is not None:
+            if not isinstance(raw_plan, list):
+                return _SKIPPED_LINE
+            for entry in raw_plan:
+                if not isinstance(entry, dict):
+                    return _SKIPPED_LINE
+                item_id = entry.get("id")
+                label = entry.get("label")
+                status = entry.get("status")
+                if (
+                    not isinstance(item_id, str)
+                    or not isinstance(label, str)
+                    or not isinstance(status, str)
+                ):
+                    return _SKIPPED_LINE
+                if (
+                    has_unpaired_surrogate(item_id)
+                    or has_unpaired_surrogate(label)
+                    or has_unpaired_surrogate(status)
+                ):
+                    return _SKIPPED_LINE
+                plan.append(
+                    {"id": item_id, "label": label, "status": status},
+                )
+        return EngineProgress(
+            stage=stage,
+            title=title,
+            detail=detail,
+            plan=plan,
         )
 
     @staticmethod

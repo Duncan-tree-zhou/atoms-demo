@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from atoms_backend.errors import ErrorCode
-from atoms_backend.services.activity_sanitize import valid_step
+from atoms_backend.services.activity_sanitize import (
+    encode_json_escape_safe,
+    has_unpaired_surrogate,
+    sanitize_text_encoding,
+    valid_step,
+)
 from atoms_backend.services.engine import ALLOWED_ENGINE_ERROR_CODES
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -28,6 +33,10 @@ from atoms_backend.worker.isolation import (
     gateway_base_url,
     prepare_session_isolation,
     subprocess_privileges,
+)
+from atoms_backend.worker.progress_plugin import (
+    cleanup_progress_patch,
+    create_progress_patch,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +79,7 @@ class ActiveWorkerTurn:
     process: asyncio.subprocess.Process
     cancel_requested: bool = False
     retained: bool = False
+    progress_patch_path: Path | None = None
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stderr_task: asyncio.Task[None] | None = None
     cancel_task: asyncio.Task[None] | None = None
@@ -83,7 +93,7 @@ def default_child_command() -> list[str]:
 
 def _sanitize_worker_message(message: str | None) -> str:
     """Shorten and redact internal tokens from a worker error summary."""
-    raw = message or ""
+    raw = sanitize_text_encoding(message or "")
     for secret in (settings.worker_token, settings.internal_token):
         if secret:
             raw = raw.replace(secret, "[redacted]")
@@ -212,6 +222,9 @@ class TurnSupervisor:
             settings.worker_token,
         )
         privileges = subprocess_privileges(context)
+        progress_patch_path, _reason = create_progress_patch(
+            workspace_path=context.workspace_path,
+        )
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
@@ -233,6 +246,7 @@ class TurnSupervisor:
                 **spawn_kwargs,
             )
         except OSError as exc:
+            cleanup_progress_patch(progress_patch_path)
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
@@ -243,9 +257,10 @@ class TurnSupervisor:
             session_id=session_id,
             turn_id=turn_id,
             process=process,
+            progress_patch_path=progress_patch_path,
         )
         active.stderr_task = asyncio.create_task(self._drain_stderr(process))
-        start_message = {
+        start_message: dict[str, object] = {
             "type": "start",
             "session_id": str(parsed_session),
             "turn_id": turn_id,
@@ -255,12 +270,16 @@ class TurnSupervisor:
             "gateway_base_url": gateway_base_url(),
             "gateway_token": settings.worker_token,
         }
+        if progress_patch_path is not None:
+            start_message["progress_patch_path"] = str(progress_patch_path)
         try:
             await self._write_stdin(active, start_message)
         except OSError as exc:
             exited = await self._terminate_process(active)
             if not exited:
                 self._retain_alive_child(active)
+            else:
+                cleanup_progress_patch(progress_patch_path)
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
@@ -288,9 +307,7 @@ class TurnSupervisor:
         stdin = active.process.stdin
         if stdin is None or stdin.is_closing():
             raise OSError("Child stdin is closed")
-        payload = (
-            json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
-        ).encode()
+        payload = (encode_json_escape_safe(message) + "\n").encode()
         async with active.stdin_lock:
             stdin.write(payload)
             await stdin.drain()
@@ -346,7 +363,7 @@ class TurnSupervisor:
         finally:
             await self._cleanup(active, terminal_emitted)
 
-    async def _iter_child_frames(
+    async def _iter_child_frames(  # noqa: C901
         self,
         active: ActiveWorkerTurn,
     ) -> AsyncIterator[dict[str, Any]]:
@@ -369,7 +386,7 @@ class TurnSupervisor:
             if frame_type == "delta":
                 text = data.get("text")
                 if isinstance(text, str) and text:
-                    yield {"type": "delta", "text": text}
+                    yield {"type": "delta", "text": sanitize_text_encoding(text)}
             elif frame_type in {
                 "thinking_delta",
                 "thinking_end",
@@ -379,6 +396,10 @@ class TurnSupervisor:
                 activity = self._normalize_activity(frame_type, data)
                 if activity is not None:
                     yield activity
+            elif frame_type == "progress":
+                progress = self._normalize_progress(data)
+                if progress is not None:
+                    yield progress
             elif frame_type == "result":
                 yield self._normalize_result(data, active)
                 return
@@ -396,7 +417,11 @@ class TurnSupervisor:
         if frame_type == "thinking_delta":
             text = data.get("text")
             if isinstance(text, str) and text:
-                frame = {"type": "thinking_delta", "step": step, "text": text}
+                frame = {
+                    "type": "thinking_delta",
+                    "step": step,
+                    "text": sanitize_text_encoding(text),
+                }
         elif frame_type == "thinking_end":
             frame = {"type": "thinking_end", "step": step}
         elif frame_type == "tool_call":
@@ -413,9 +438,9 @@ class TurnSupervisor:
                 frame = {
                     "type": "tool_call",
                     "step": step,
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": arguments,
+                    "call_id": sanitize_text_encoding(call_id),
+                    "name": sanitize_text_encoding(name),
+                    "arguments": sanitize_text_encoding(arguments),
                 }
         elif frame_type == "tool_result":
             call_id = data.get("call_id")
@@ -433,12 +458,64 @@ class TurnSupervisor:
                 frame = {
                     "type": "tool_result",
                     "step": step,
-                    "call_id": call_id,
-                    "name": name,
+                    "call_id": sanitize_text_encoding(call_id),
+                    "name": sanitize_text_encoding(name),
                     "is_error": is_error,
-                    "summary": summary,
+                    "summary": sanitize_text_encoding(summary),
                 }
         return frame
+
+    @staticmethod
+    def _normalize_progress(  # noqa: PLR0911
+        data: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Validate and relay one child progress line, skipping malformed lines."""
+        stage = data.get("stage")
+        title = data.get("title")
+        detail = data.get("detail")
+        raw_plan = data.get("plan")
+        if (
+            not isinstance(stage, str)
+            or not isinstance(title, str)
+            or (detail is not None and not isinstance(detail, str))
+        ):
+            return None
+        if (
+            has_unpaired_surrogate(stage)
+            or has_unpaired_surrogate(title)
+            or (isinstance(detail, str) and has_unpaired_surrogate(detail))
+        ):
+            return None
+        plan: list[dict[str, str]] = []
+        if raw_plan is not None:
+            if not isinstance(raw_plan, list):
+                return None
+            for entry in raw_plan:
+                if not isinstance(entry, dict):
+                    return None
+                item_id = entry.get("id")
+                label = entry.get("label")
+                status = entry.get("status")
+                if (
+                    not isinstance(item_id, str)
+                    or not isinstance(label, str)
+                    or not isinstance(status, str)
+                ):
+                    return None
+                if (
+                    has_unpaired_surrogate(item_id)
+                    or has_unpaired_surrogate(label)
+                    or has_unpaired_surrogate(status)
+                ):
+                    return None
+                plan.append({"id": item_id, "label": label, "status": status})
+        return {
+            "type": "progress",
+            "stage": stage,
+            "title": title,
+            "detail": detail,
+            "plan": plan,
+        }
 
     @staticmethod
     def _decode_child_line(raw_line: bytes) -> dict[str, Any] | None:
@@ -466,7 +543,11 @@ class TurnSupervisor:
             return {
                 "type": "result",
                 "outcome": "completed",
-                "final_text": final_text if isinstance(final_text, str) else "",
+                "final_text": (
+                    sanitize_text_encoding(final_text)
+                    if isinstance(final_text, str)
+                    else ""
+                ),
             }
         if outcome == "cancelled":
             return {"type": "result", "outcome": "cancelled"}
@@ -612,6 +693,8 @@ class TurnSupervisor:
             self._active.pop(active.turn_id, None)
             if self._session_active.get(active.session_id) == active.turn_id:
                 self._session_active.pop(active.session_id, None)
+        cleanup_progress_patch(active.progress_patch_path)
+        active.progress_patch_path = None
 
     async def _reap_retained_turn(self, active: ActiveWorkerTurn) -> None:
         """Wait for a retained child to exit, then release its tracking."""

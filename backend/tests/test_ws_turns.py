@@ -164,17 +164,38 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "assistant_delta",
                 "assistant_delta",
+                "progress",
                 "assistant_message",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
-            ack, session_gen, status_gen, delta_1, delta_2, assistant, finished = (
-                frames_a[:7]
-            )
-            session_idle, status_idle = frames_a[7], frames_a[8]
+            (
+                ack,
+                session_gen,
+                status_gen,
+                initial_progress,
+                delta_1,
+                delta_2,
+                wrapping_progress,
+                assistant,
+                final_progress,
+                finished,
+                session_idle,
+                status_idle,
+            ) = frames_a
+            assert initial_progress["seq"] == 1
+            assert initial_progress["progress"]["status"] == "running"
+            assert initial_progress["progress"]["source"] == "derived"
+            assert wrapping_progress["seq"] == 2
+            assert wrapping_progress["progress"]["stage"] == "wrapping_up"
+            assert final_progress["seq"] == 3
+            assert final_progress["progress"]["status"] == "done"
+            assert final_progress["progress"]["stage"] == "wrapping_up"
             turn_id = ack["turn_id"]
             uuid.UUID(turn_id)
             assert ack["client_message_id"] == "cid-1"
@@ -346,18 +367,21 @@ def test_ws_completed_empty_has_no_assistant_message() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "assistant_delta",
+                "progress",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
-            assert frames[4] == {
+            assert frames[7] == {
                 "type": "turn_finished",
                 "turn_id": frames[0]["turn_id"],
                 "finish_reason": "completed",
             }
-            assert frames[5]["session"]["status"] == "idle"
-            assert frames[5]["session"]["last_error"] is None
+            assert frames[8]["session"]["status"] == "idle"
+            assert frames[8]["session"]["last_error"] is None
 
             ws.send_json({"type": "user_message", "text": "whitespace"})
             frames = recv_status(ws, "idle")
@@ -366,6 +390,9 @@ def test_ws_completed_empty_has_no_assistant_message() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
+                "progress",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
@@ -475,9 +502,12 @@ def test_ws_running_cancel_and_cancel_noop() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "assistant_delta",
                 "assistant_delta",
+                "progress",
                 "assistant_message",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
@@ -531,16 +561,22 @@ def test_ws_queued_cancel_before_start() -> None:
         opened[3].send_json({"type": "cancel"})
         cancelled_frames = recv_status(opened[3], "idle")
         assert [frame["type"] for frame in cancelled_frames] == [
+            "progress",
+            "progress",
             "turn_finished",
             "session",
             "status",
         ]
-        assert cancelled_frames[0] == {
+        assert cancelled_frames[0]["seq"] == 1
+        assert cancelled_frames[0]["progress"]["status"] == "running"
+        assert cancelled_frames[1]["seq"] == 2
+        assert cancelled_frames[1]["progress"]["status"] == "cancelled"
+        assert cancelled_frames[2] == {
             "type": "turn_finished",
             "turn_id": queued_turn_id,
             "finish_reason": "cancelled",
         }
-        assert cancelled_frames[1]["session"]["status"] == "idle"
+        assert cancelled_frames[3]["session"]["status"] == "idle"
         assert [m["role"] for m in get_messages(client, sessions[3]["id"])] == [
             "user",
         ]
@@ -600,8 +636,12 @@ def test_ws_global_max_three_fifo_queue() -> None:
         assert fake.wait_started("gate-f4", timeout=5.0)
         assert not fake.wait_started("gate-f5", timeout=0.2)
         start_frames_4 = recv_status(websockets[3], "generating")
-        assert [frame["type"] for frame in start_frames_4] == ["session", "status"]
-        assert start_frames_4[0]["session"]["status"] == "generating"
+        assert [frame["type"] for frame in start_frames_4] == [
+            "progress",
+            "session",
+            "status",
+        ]
+        assert start_frames_4[1]["session"]["status"] == "generating"
         done_1 = recv_status(websockets[0], "idle")
         assert any(
             frame.get("type") == "turn_finished"
@@ -612,7 +652,11 @@ def test_ws_global_max_three_fifo_queue() -> None:
         fake.release("gate-f2")
         assert fake.wait_started("gate-f5", timeout=5.0)
         start_frames_5 = recv_status(websockets[4], "generating")
-        assert [frame["type"] for frame in start_frames_5] == ["session", "status"]
+        assert [frame["type"] for frame in start_frames_5] == [
+            "progress",
+            "session",
+            "status",
+        ]
         done_2 = recv_status(websockets[1], "idle")
         assert any(
             frame.get("type") == "turn_finished"
@@ -688,7 +732,8 @@ def test_ws_invalid_frames_turn_in_progress_and_publish_in_progress() -> None:
                 "message": "A turn is already in progress for this session.",
             }
             assert all(
-                frame.get("type") == "assistant_delta" for frame in conflict_frames[:-1]
+                frame.get("type") in {"assistant_delta", "progress"}
+                for frame in conflict_frames[:-1]
             )
             assert [m["content"] for m in get_messages(client, session["id"])] == [
                 "gate-active",

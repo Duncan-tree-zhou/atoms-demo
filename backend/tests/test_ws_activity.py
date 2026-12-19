@@ -55,36 +55,40 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "thinking_delta",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
+                "progress",
                 "tool_result",
                 "assistant_delta",
+                "progress",
                 "assistant_message",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
             turn_id = frames_a[0]["turn_id"]
-            assert frames_a[3] == {
+            assert frames_a[4] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 1,
                 "text": "plan ",
             }
-            assert frames_a[4] == {
+            assert frames_a[5] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 1,
                 "text": "more",
             }
-            assert frames_a[5] == {
+            assert frames_a[6] == {
                 "type": "thinking_end",
                 "turn_id": turn_id,
                 "step": 1,
             }
-            assert frames_a[6] == {
+            assert frames_a[7] == {
                 "type": "tool_call",
                 "turn_id": turn_id,
                 "step": 1,
@@ -92,7 +96,8 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "name": "read",
                 "arguments": '{"file_path": "requirements.md"}',
             }
-            assert frames_a[7] == {
+            assert frames_a[8]["progress"]["stage"] == "planning"
+            assert frames_a[9] == {
                 "type": "tool_result",
                 "turn_id": turn_id,
                 "step": 1,
@@ -101,12 +106,12 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "is_error": False,
                 "summary": "requirements text",
             }
-            assert frames_a[8] == {
+            assert frames_a[10] == {
                 "type": "assistant_delta",
                 "turn_id": turn_id,
                 "text": "Answer ",
             }
-            assert frames_a[10] == {
+            assert frames_a[14] == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
                 "finish_reason": "completed",
@@ -165,9 +170,12 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "assistant_delta",
                 "assistant_delta",
+                "progress",
                 "assistant_message",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
@@ -194,24 +202,26 @@ def test_ws_activity_error_and_cancel_turns() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
                 "tool_result",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
             turn_id = frames[0]["turn_id"]
-            assert frames[3] == {
+            assert frames[4] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 1,
                 "text": "hmm",
             }
-            assert frames[5]["type"] == "tool_call"
-            assert frames[5]["call_id"] == "toolu_e"
-            assert frames[6] == {
+            assert frames[6]["type"] == "tool_call"
+            assert frames[6]["call_id"] == "toolu_e"
+            assert frames[7] == {
                 "type": "tool_result",
                 "turn_id": turn_id,
                 "step": 1,
@@ -220,7 +230,8 @@ def test_ws_activity_error_and_cancel_turns() -> None:
                 "is_error": True,
                 "summary": "boom",
             }
-            assert frames[7] == {
+            assert frames[8]["progress"]["status"] == "error"
+            assert frames[9] == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
                 "finish_reason": "error",
@@ -246,20 +257,24 @@ def test_ws_activity_error_and_cancel_turns() -> None:
                 lambda frame: frame.get("type") == "tool_result",
             )
             assert [frame["type"] for frame in activity] == [
+                "progress",
                 "assistant_delta",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
+                "progress",
                 "tool_result",
             ]
 
             ws.send_json({"type": "cancel"})
             rest = recv_status(ws, "idle")
             assert [frame["type"] for frame in rest] == [
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
+            assert rest[0]["progress"]["status"] == "cancelled"
             finished = next(frame for frame in rest if frame["type"] == "turn_finished")
             assert finished == {
                 "type": "turn_finished",
@@ -296,23 +311,32 @@ def test_ws_activity_multi_step_ordering() -> None:
                 "user_message",
                 "session",
                 "status",
+                "progress",
                 "thinking_delta",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
+                "progress",
                 "tool_result",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
                 "tool_result",
                 "assistant_delta",
+                "progress",
                 "assistant_message",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
             turn_id = frames[0]["turn_id"]
-            activity = frames[3:12]
+            activity = [
+                frame
+                for frame in frames
+                if frame["type"]
+                in {"thinking_delta", "thinking_end", "tool_call", "tool_result"}
+            ]
             assert activity == [
                 {
                     "type": "thinking_delta",
@@ -641,10 +665,12 @@ def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
                 lambda frame: frame.get("type") == "tool_result",
             )
             assert [frame["type"] for frame in past] == [
+                "progress",
                 "assistant_delta",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
+                "progress",
                 "tool_result",
             ]
 
@@ -657,31 +683,37 @@ def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
             fake.release("gate-activity")
             frames = recv_status(ws_two, "idle")
             assert [frame["type"] for frame in frames] == [
+                "progress",
                 "thinking_delta",
                 "thinking_end",
                 "assistant_delta",
+                "progress",
                 "assistant_message",
+                "progress",
                 "turn_finished",
                 "session",
                 "status",
             ]
-            assert frames[0] == {
+            assert frames[0]["seq"] == 2
+            assert frames[0]["progress"]["source"] == "derived"
+            assert frames[0]["progress"]["stage"] == "planning"
+            assert frames[1] == {
                 "type": "thinking_delta",
                 "turn_id": turn_id,
                 "step": 2,
                 "text": "after reconnect",
             }
-            assert frames[1] == {
+            assert frames[2] == {
                 "type": "thinking_end",
                 "turn_id": turn_id,
                 "step": 2,
             }
-            assert frames[2] == {
+            assert frames[3] == {
                 "type": "assistant_delta",
                 "turn_id": turn_id,
                 "text": "done",
             }
-            assert frames[4] == {
+            assert frames[7] == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
                 "finish_reason": "completed",
@@ -719,10 +751,12 @@ def test_ws_activity_shutdown_during_active_turn() -> None:
                 lambda frame: frame.get("type") == "tool_result",
             )
             assert [frame["type"] for frame in activity] == [
+                "progress",
                 "assistant_delta",
                 "thinking_delta",
                 "thinking_end",
                 "tool_call",
+                "progress",
                 "tool_result",
             ]
             assert [m["role"] for m in get_messages(client, session_id)] == [

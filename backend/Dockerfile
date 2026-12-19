@@ -43,6 +43,10 @@ RUN --mount=from=uv,source=/usr/local/bin/uv,target=/bin/uv \
 # or adapt the Ops build context/layout (issue #19).
 COPY . .
 
+# Trusted worker progress plugin asset: root-owned, read-only, outside session
+# workspaces, and never writable by per-session uids.
+RUN chmod 0444 /app/src/atoms_backend/worker/assets/report_progress/plugin.mjs
+
 RUN --mount=from=uv,source=/usr/local/bin/uv,target=/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev

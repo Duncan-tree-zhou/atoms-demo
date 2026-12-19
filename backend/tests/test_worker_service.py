@@ -658,3 +658,133 @@ async def test_worker_http_api_auth_streaming_and_errors(  # noqa: PLR0915
         rest = [frame async for frame in iterator]
         assert rest[-1]["outcome"] == "cancelled"
         assert supervisor.active_count() == 0
+
+
+async def test_supervisor_relays_progress_and_skips_malformed(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Progress lines relay raw accepted fields; malformed progress lines skip."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-progress",
+        )
+    ]
+    assert frames == [
+        {"type": "delta", "text": "fake-progress "},
+        {
+            "type": "progress",
+            "stage": "planning",
+            "title": "Planning the page",
+            "detail": None,
+            "plan": [
+                {
+                    "id": "analyze",
+                    "label": "Understand request",
+                    "status": "done",
+                },
+            ],
+        },
+        {"type": "delta", "text": "done"},
+        {
+            "type": "result",
+            "outcome": "completed",
+            "final_text": "Fake final: fake-progress",
+        },
+    ]
+    meta = _read_meta(service.workspace_path(session_id))
+    patch_path = meta["start"].get("progress_patch_path")
+    assert isinstance(patch_path, str) and patch_path
+    assert not Path(patch_path).exists()
+
+
+async def test_supervisor_turn_succeeds_when_progress_plugin_unavailable(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A rejected progress plugin omits the patch and still runs the turn."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    monkeypatch.setattr(
+        supervisor_module,
+        "create_progress_patch",
+        lambda **_kwargs: (None, "hash_mismatch"),
+    )
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "hello worker",
+        )
+    ]
+    assert frames[-1]["outcome"] == "completed"
+    meta = _read_meta(service.workspace_path(session_id))
+    assert "progress_patch_path" not in meta["start"]
+
+
+async def test_supervisor_and_api_stream_surrogate_lines_safely(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Surrogate child lines never crash the supervisor or worker NDJSON stream."""
+    high = chr(0xD800)
+    low = chr(0xDC00)
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-surrogate",
+        )
+    ]
+    assert frames[0] == {"type": "delta", "text": f"fake{chr(0xFFFD)}delta"}
+    assert any(frame.get("type") == "thinking_delta" for frame in frames)
+    assert any(frame.get("type") == "tool_call" for frame in frames)
+    assert any(frame.get("type") == "tool_result" for frame in frames)
+    assert all(frame.get("type") != "progress" for frame in frames)
+    assert frames[-1]["outcome"] == "completed"
+    assert high not in str(frames)
+    assert low not in str(frames)
+    assert chr(0xFFFD) in str(frames)
+    json.dumps(frames, ensure_ascii=False).encode("utf-8")
+    assert supervisor.active_count() == 0
+
+    api_session = uuid.uuid4()
+    service.create_session_workspace(api_session)
+    app = get_worker_app()
+    app.state.supervisor = supervisor
+    auth = {"Authorization": f"Bearer {settings.internal_token}"}
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://worker.test",
+    ) as client:
+        response = await client.post(
+            "/internal/worker/turns",
+            json={
+                "session_id": str(api_session),
+                "turn_id": str(uuid.uuid4()),
+                "prompt": "fake-surrogate",
+            },
+            headers=auth,
+        )
+        assert response.status_code == 200
+        body = response.content.decode("utf-8")
+        lines = [json.loads(line) for line in body.splitlines() if line.strip()]
+        assert lines[-1]["outcome"] == "completed"
+        assert high not in body
+        assert low not in body
