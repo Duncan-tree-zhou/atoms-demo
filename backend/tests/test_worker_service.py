@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import stat
@@ -17,6 +18,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 
+from atoms_backend.services.model_errors import MODEL_REQUEST_TOO_LARGE_MESSAGE
 from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
@@ -1042,6 +1044,45 @@ async def test_supervisor_maps_child_error_result(
             "message": "Fake worker model error",
         },
     ]
+    assert supervisor.active_count() == 0
+
+
+async def test_supervisor_maps_raw_llm_too_large_child_error_safely(
+    tmp_path: Path,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Raw gateway 413 text is mapped friendly and logged without raw content."""
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.supervisor")
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    turn_id = str(uuid.uuid4())
+    prompt = "fake-llm-too-large PROMPT_MARKER_93"
+
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            turn_id,
+            prompt,
+        )
+    ]
+    assert frames[-1] == {
+        "type": "result",
+        "outcome": "error",
+        "code": "model_error",
+        "message": MODEL_REQUEST_TOO_LARGE_MESSAGE,
+    }
+    assert "The request body is too large." not in str(frames)
+    assert "event=model_error_mapped" in caplog.text
+    assert "status=413" in caplog.text
+    assert f"session_id={session_id}" in caplog.text
+    assert f"turn_id={turn_id}" in caplog.text
+    assert "error_code=model_error" in caplog.text
+    assert "PROMPT_MARKER_93" not in caplog.text
+    assert "The request body is too large." not in caplog.text
     assert supervisor.active_count() == 0
 
 

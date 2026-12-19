@@ -22,6 +22,11 @@ from atoms_backend.services.activity_sanitize import (
     valid_step,
 )
 from atoms_backend.services.engine import ALLOWED_ENGINE_ERROR_CODES
+from atoms_backend.services.model_errors import (
+    MODEL_REQUEST_TOO_LARGE_MESSAGE,
+    is_model_request_too_large,
+    normalize_model_failure,
+)
 from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -825,11 +830,29 @@ class TurnSupervisor:
             message = _sanitize_worker_message(
                 raw_message if isinstance(raw_message, str) else None,
             )
+            message = message or "The agent turn failed."
+            if is_model_request_too_large(code=code, message=message):
+                # Defense in depth: a child result with raw gateway 413 text
+                # is still mapped to the friendly user-facing error (#93).
+                logger.warning(
+                    "Mapped oversized model request error: "
+                    "event=model_error_mapped status=413 session_id=%s "
+                    "turn_id=%s error_code=model_error original_code=%s",
+                    active.session_id,
+                    active.turn_id,
+                    code,
+                )
+                mapped_code, mapped_message = normalize_model_failure(
+                    code,
+                    message,
+                )
+                code = mapped_code or code
+                message = mapped_message or MODEL_REQUEST_TOO_LARGE_MESSAGE
             return {
                 "type": "result",
                 "outcome": "error",
                 "code": code,
-                "message": message or "The agent turn failed.",
+                "message": message,
             }
         return self._error_frame(
             "internal_error", "The Harness process returned an invalid result."

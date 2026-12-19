@@ -89,6 +89,7 @@ _SESSION_ID_PATTERN = re.compile(r"^/api/sessions/[^/]+/data$")
 _PUBLIC_DATA_PATTERN = re.compile(
     r"^/api/public/sessions/[^/]+/data/[^/]+$",
 )
+_INTERNAL_LLM_PREFIX = "/internal/llm"
 
 
 def _normalized_request_path(path: str) -> str:
@@ -108,6 +109,26 @@ def is_data_endpoint_path(path: str) -> bool:
 def is_public_data_submit_path(path: str) -> bool:
     """Return whether a path is the public website-data submit endpoint."""
     return bool(_PUBLIC_DATA_PATTERN.match(_normalized_request_path(path)))
+
+
+def is_internal_llm_path(path: str) -> bool:
+    """Return whether a path canonically targets the internal model gateway.
+
+    Matches exact ``/internal/llm`` (and the bare ``/internal/llm/``) or
+    canonical ``/internal/llm/<segments>`` strings on the ASGI path without
+    slash/dot normalization. Noncanonical variants, double/backslash/percent
+    segments, dot segments, trailing slashes on subpaths, and lookalikes such
+    as ``/internal/llm-evil`` stay on the public limit/fail-closed scope.
+    """
+    if path in {_INTERNAL_LLM_PREFIX, f"{_INTERNAL_LLM_PREFIX}/"}:
+        return True
+    prefix = f"{_INTERNAL_LLM_PREFIX}/"
+    if not path.startswith(prefix):
+        return False
+    if "//" in path or "\\" in path or "%" in path:
+        return False
+    remainder = path[len(prefix) :]
+    return all(segment not in {"", ".", ".."} for segment in remainder.split("/"))
 
 
 def data_endpoint_headers(

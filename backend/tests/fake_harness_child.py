@@ -47,7 +47,9 @@ def _run_group_script(workspace: Path) -> None:
     _wait_for_cancel()
 
 
-def _run_prompt(workspace: Path, prompt: str) -> None:
+def _run_prompt(  # noqa: PLR0915
+    workspace: Path, prompt: str
+) -> None:
     """Run the scripted behavior selected by the prompt."""
     if "fake-cancel" in prompt:
         _run_cancel_script()
@@ -59,6 +61,16 @@ def _run_prompt(workspace: Path, prompt: str) -> None:
                 "outcome": "error",
                 "code": "model_error",
                 "message": "Fake worker model error",
+            },
+        )
+    elif "fake-llm-too-large" in prompt:
+        emit({"type": "delta", "text": "fake-too-large "})
+        emit(
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "model_error",
+                "message": "The request body is too large.",
             },
         )
     elif "fake-hang" in prompt:

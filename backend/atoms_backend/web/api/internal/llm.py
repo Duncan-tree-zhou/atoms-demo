@@ -7,7 +7,10 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from atoms_backend.errors import ApiError, ErrorCode
-from atoms_backend.internal_auth import tokens_match
+from atoms_backend.internal_auth import (
+    extract_internal_token_from_headers,
+    tokens_match,
+)
 from atoms_backend.settings import settings
 
 router = APIRouter()
@@ -53,14 +56,7 @@ _DROP_RESPONSE_HEADERS = (
 
 def extract_internal_token(request: Request) -> str | None:
     """Extract the worker token from supported internal auth headers."""
-    for header in ("x-api-key", "x-internal-token"):
-        value = request.headers.get(header)
-        if value:
-            return value.strip()
-    authorization = request.headers.get("authorization")
-    if authorization and authorization.lower().startswith("bearer "):
-        return authorization[7:].strip()
-    return None
+    return extract_internal_token_from_headers(request.headers.items())
 
 
 def require_worker_token(request: Request) -> None:

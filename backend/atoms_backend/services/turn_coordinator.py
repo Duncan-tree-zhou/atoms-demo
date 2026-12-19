@@ -58,6 +58,11 @@ from atoms_backend.services.engine import (
     TurnEngine,
     TurnRequest,
 )
+from atoms_backend.services.model_errors import (
+    MODEL_REQUEST_TOO_LARGE_CODE,
+    MODEL_REQUEST_TOO_LARGE_MESSAGE,
+    is_model_request_too_large,
+)
 from atoms_backend.services.plan import (
     CONTROL_TOOL_NAMES,
     PLAN_MISSING_MESSAGE,
@@ -2249,11 +2254,28 @@ class TurnCoordinator:
             outcome = TurnOutcome(kind="cancelled")
         elif raw.error is not None:
             code = self._valid_error_code(raw.error.code)
-            message = (
-                PLANNING_GUARD_UNAVAILABLE_MESSAGE
-                if code == "planning_guard_unavailable"
-                else raw.error.message
-            )
+            if is_model_request_too_large(
+                code=raw.error.code,
+                message=raw.error.message,
+            ):
+                # Defense in depth: never expose raw model-gateway 413 text
+                # ("The request body is too large.") as a user-facing turn
+                # error / session.last_error (#93).
+                logger.warning(
+                    "Mapped oversized model request error: "
+                    "event=model_error_mapped status=413 session_id=%s "
+                    "turn_id=%s error_code=%s original_code=%s",
+                    turn.session_id,
+                    turn.turn_id,
+                    MODEL_REQUEST_TOO_LARGE_CODE,
+                    raw.error.code,
+                )
+                code = MODEL_REQUEST_TOO_LARGE_CODE
+                message = MODEL_REQUEST_TOO_LARGE_MESSAGE
+            elif code == "planning_guard_unavailable":
+                message = PLANNING_GUARD_UNAVAILABLE_MESSAGE
+            else:
+                message = raw.error.message
             outcome = TurnOutcome(
                 kind="error",
                 error_code=code,
@@ -2575,6 +2597,19 @@ class TurnCoordinator:
             message = PLAN_MISSING_MESSAGE
         else:
             message = sanitize_error_message(outcome.error_message)
+            if is_model_request_too_large(message=message):
+                # Defense in depth if an outcome bypassed _normalize_outcome.
+                logger.warning(
+                    "Mapped oversized model request error: "
+                    "event=model_error_mapped status=413 session_id=%s "
+                    "turn_id=%s error_code=%s original_code=%s",
+                    turn.session_id,
+                    turn.turn_id,
+                    MODEL_REQUEST_TOO_LARGE_CODE,
+                    code,
+                )
+                code = MODEL_REQUEST_TOO_LARGE_CODE
+                message = MODEL_REQUEST_TOO_LARGE_MESSAGE
         now = utc_now()
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(turn.session_id))
