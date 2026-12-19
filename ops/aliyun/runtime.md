@@ -24,14 +24,16 @@ This module describes the production runtime defined in `ops/compose.yaml`: serv
 ## Networks (isolation)
 
 ```text
-edge (bridge, outbound)            proxy, frontend, backend
-backend-data (internal: true)      backend, postgres, redis
-gateway-backend (internal: true)   backend, internal-gateway
-worker-control (internal: true)    worker, internal-gateway
-worker-egress (bridge)             worker only (npm/outbound internet)
+edge (bridge, outbound)                    proxy, frontend, backend
+api-proxy (internal, 172.30.0.0/24)        proxy 172.30.0.2 <-> backend 172.30.0.3
+backend-data (internal: true)              backend, postgres, redis
+gateway-backend (internal: true)           backend, internal-gateway
+worker-control (internal: true)            worker, internal-gateway
+worker-egress (bridge)                     worker only (npm/outbound internet)
 ```
 
-- Proxy ↔ backend + frontend on `edge`; backend also uses `edge` for outbound DeepSeek provider access.
+- Proxy ↔ frontend and outbound backend traffic use `edge`; backend also uses `edge` for outbound DeepSeek provider access. The public `/api/*` route uses the dedicated internal `api-proxy` network with pinned subnet/static IPs: Caddy (proxy) is `172.30.0.2`, backend is `172.30.0.3`; Caddy upstreams `/api/*` to `172.30.0.3:8000` (no new public route).
+- **Canonical client IP / trusted proxy (#60/#62/#63):** on `/api/*` Caddy sends `header_up X-Real-IP {remote_host}`, overwrites inbound `X-Real-IP` and `X-Forwarded-For` with `{remote_host}`, and strips `Forwarded`; Caddy sets `X-Forwarded-Host`/`X-Forwarded-Proto` itself. The backend uses only `X-Real-IP` when the direct TCP peer is inside `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` (compose default `172.30.0.2/32`, i.e. only this Caddy proxy) — never uvicorn proxy-header trust and never arbitrary client `X-Forwarded-For`; from any other peer it uses the direct peer IP. The existing `edge` network is left without pinned IPAM so batch deploys create the new `api-proxy` network without recreating/mutating `edge`.
 - PostgreSQL and Redis are reachable only by the backend on `backend-data` (`internal: true`). They have no external connectivity.
 - **Backend and worker share no network.** `internal-gateway` is attached to `gateway-backend` (with backend) and `worker-control` (with worker). The worker reaches only `http://internal-gateway:8080`: it forwards `/internal` and `/internal/*` to `backend:8000` (model gateway etc.) and returns **404** for `/api/*` and all other paths. The backend reaches only `http://internal-gateway:8001`: it forwards `/internal/worker` and `/internal/worker/*` to `worker:8001` and 404s everything else. This prevents untrusted agent code in the worker from reaching the backend's public unauthenticated `/api/*` (which would expose/control all sessions).
 - The worker has no attachment to `edge`, `backend-data`, or `gateway-backend`: it has **no network route to PostgreSQL/Redis, `backend:8000`, the proxy, or the public edge**; only `worker-control` (gateway only) and outbound internet via `worker-egress` (needed for the npm registry; restricting egress by domain would require a separate egress proxy/ACL follow-up).
@@ -71,6 +73,9 @@ On the host, all persistent runtime data is outside `releases/` and `current`, o
       <session-id>/             # worker copies built dist/ here; not agent-writable
     published/                  # 755 root:root; served read-only by proxy at /p/<id>/
       <session-id>/             # last published dist/ snapshot (API moves it here)
+    session-storage/            # 700 root:root; backend-only website data (created lazily)
+      <session-id>/             # 0700 root:root
+        <collection>.jsonl      # 0600 root:root; append-only JSONL data records
 ```
 
 Why these permissions:
@@ -79,6 +84,7 @@ Why these permissions:
 - The worker supervisor (root + `CHOWN`, no `DAC_OVERRIDE`) can chown/rename inside the roots it owns (`workspaces/`, `staging/`) but cannot read a session workspace after dropping it to the session uid.
 - A session uid can traverse `workspaces/` (`0711`, execute only, no listing) to its own `0700` directory, cannot read other sessions, and cannot enter `staging/` (`0700` root) or `published/` (not mounted).
 - The proxy (non-root uid 10002) only mounts `published/` read-only and needs world-readable traverse/read (`755` dirs, `644` files); published snapshots are created with normal umask-022 modes.
+- `data/session-storage/` is backend-only website-generated data (#60/#62): the backend API (root) creates the root and per-session dirs `0700 root:root` and `.jsonl` files `0600 root:root`, validates real dirs/regular files (`O_NOFOLLOW`, owner/mode), and appends single JSONL envelopes under a per-session lock. The worker mounts only `workspaces/` + `staging/`; the proxy mounts only `published/` read-only; the frontend has no data mount. Storage is never copied into `published/` or served by `/p/`, is not cleared by publish/rebuild, and is removed by session deletion `clean_files` (with final-delete residual cleanup). Never put submitted data values in logs, errors, messages, WS frames, or URLs.
 
 Prepare once on the host (already done on the target, adjusted for the worker split):
 
@@ -87,6 +93,7 @@ install -d -m 755 /opt/atoms-demo/releases /opt/atoms-demo/backups
 install -d -m 755 /opt/atoms-demo/data /opt/atoms-demo/data/published
 install -d -m 711 /opt/atoms-demo/data/workspaces
 install -d -m 700 /opt/atoms-demo/data/staging
+install -d -m 700 /opt/atoms-demo/data/session-storage
 chown -R root:root /opt/atoms-demo/data
 ```
 
@@ -96,7 +103,7 @@ Never store secrets under `data/`. Never mount `data/published` or `.env` into t
 
 The real file lives only at `/opt/atoms-demo/.env` (mode 600, root-owned). Variable names are documented in [`ops/.env.example`](../.env.example); the server fills in real values. Compose loads it with `--env-file /opt/atoms-demo/.env`; the backend API reads it through `env_file` (path defaults to `/opt/atoms-demo/.env`, override with `ATOMS_DEMO_ENV_FILE` for a local full-stack run); the migrator gets only explicit DB settings; the worker does not read `.env`.
 
-Required server values: `ATOMS_DOMAIN`, `ATOMS_DEMO_DATA_DIR`, `ATOMS_BACKEND_DB_USER/PASS/BASE`, `ATOMS_BACKEND_REDIS_PASS`, `ATOMS_BACKEND_DEEPSEEK_API_KEY`, `ATOMS_BACKEND_DEEPSEEK_MODEL`, `ATOMS_BACKEND_PUBLIC_ORIGIN`, `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` (default `3`), `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS`, `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS`, `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES`, `ATOMS_BACKEND_TEMPLATE_DIR=/app/templates/site-starter`, `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` (default `300`; passed to both API and worker when set), and the two internal tokens: `ATOMS_BACKEND_INTERNAL_TOKEN` (backend↔worker API) and `ATOMS_BACKEND_WORKER_TOKEN` (worker→model gateway). Verified against DeepSeek `GET /models` on 2026-12-18: available model ids are `deepseek-flash` (cheap default) and `deepseek-v4-pro`.
+Required server values: `ATOMS_DOMAIN`, `ATOMS_DEMO_DATA_DIR`, `ATOMS_BACKEND_DB_USER/PASS/BASE`, `ATOMS_BACKEND_REDIS_PASS`, `ATOMS_BACKEND_DEEPSEEK_API_KEY`, `ATOMS_BACKEND_DEEPSEEK_MODEL`, `ATOMS_BACKEND_PUBLIC_ORIGIN`, `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` (default `3`), `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS`, `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS`, `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES`, `ATOMS_BACKEND_TEMPLATE_DIR=/app/templates/site-starter`, `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` (default `300`; passed to both API and worker when set), `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` (comma-separated IPv4/IPv6 CIDRs; compose defaults it to the single pinned Caddy peer `172.30.0.2/32`; this is a trust allowlist, not a credential; empty/unset trusts no proxy and local/dev falls back to the direct peer IP), and the two internal tokens: `ATOMS_BACKEND_INTERNAL_TOKEN` (backend↔worker API) and `ATOMS_BACKEND_WORKER_TOKEN` (worker→model gateway). Verified against DeepSeek `GET /models` on 2026-12-18: available model ids are `deepseek-flash` (cheap default) and `deepseek-v4-pro`.
 
 Generate DB, Redis, internal, and worker tokens on the server with `openssl rand -hex 32`; never reuse example values and never print values. Container service URLs (`internal-gateway:8080` for worker→API, `internal-gateway:8001` for API→worker) and data/template paths are set explicitly in `ops/compose.yaml`.
 

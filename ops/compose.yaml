@@ -64,7 +64,9 @@ services:
       - caddy_config:/config
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/published:/srv/published:ro
     networks:
-      - edge
+      edge:
+      api-proxy:
+        ipv4_address: 172.30.0.2
     mem_limit: 256m
     cpus: 0.5
     healthcheck:
@@ -168,6 +170,8 @@ services:
       # Backend reaches the worker only through the internal-gateway sidecar.
       ATOMS_BACKEND_WORKER_API_BASE_URL: http://internal-gateway:8001
       ATOMS_BACKEND_INTERNAL_API_BASE_URL: http://internal-gateway:8080
+      # Only Caddy on the pinned api-proxy network is trusted to supply X-Real-IP (#63).
+      ATOMS_BACKEND_TRUSTED_PROXY_CIDRS: ${ATOMS_BACKEND_TRUSTED_PROXY_CIDRS:-172.30.0.2/32}
       ATOMS_BACKEND_PUBLIC_ORIGIN: ${ATOMS_BACKEND_PUBLIC_ORIGIN:-https://atoms.treezh.com}
       ATOMS_BACKEND_MAX_CONCURRENT_TURNS: ${ATOMS_BACKEND_MAX_CONCURRENT_TURNS:-3}
       ATOMS_BACKEND_DEEPSEEK_MODEL: ${ATOMS_BACKEND_DEEPSEEK_MODEL:-deepseek-flash}
@@ -181,9 +185,11 @@ services:
     volumes:
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}:/opt/atoms-demo/data
     networks:
-      - edge
-      - backend-data
-      - gateway-backend
+      edge:
+      backend-data:
+      gateway-backend:
+      api-proxy:
+        ipv4_address: 172.30.0.3
     mem_limit: 1g
     cpus: 1.0
     healthcheck:
@@ -337,9 +343,19 @@ services:
 
 networks:
   # Public edge: proxy <-> frontend + backend; backend uses it for outbound
-  # DeepSeek provider access. Worker is NOT on this network.
+  # DeepSeek provider access. Worker is NOT on this network. Existing edge
+  # network is left pinned-free so batch deploys do not mutate/recreate it.
   edge:
     driver: bridge
+  # Dedicated internal public-API path: proxy (172.30.0.2) -> backend
+  # (172.30.0.3). Pinned subnet/static IPs give a deterministic trusted proxy
+  # peer; backend trusts X-Real-IP only from 172.30.0.2/32 (#63).
+  api-proxy:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   # Internal-only network for PostgreSQL and Redis; backend only, no external
   # connectivity, no worker/proxy/frontend.
   backend-data:
