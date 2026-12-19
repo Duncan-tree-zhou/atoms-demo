@@ -11,6 +11,7 @@ import secrets
 import shutil
 import signal
 import stat
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -33,7 +34,7 @@ from atoms_backend.services.workspace import (
     encode_publish_metadata,
     parse_session_id,
 )
-from atoms_backend.settings import settings
+from atoms_backend.settings import publish_registry_host, settings
 from atoms_backend.time_utils import utc_now
 from atoms_backend.worker.isolation import (
     IsolationContext,
@@ -41,14 +42,42 @@ from atoms_backend.worker.isolation import (
     handoff_workspace_to_session,
     prepare_session_isolation,
     reclaim_workspace_for_supervisor,
+    session_pnpm_store_dir,
     subprocess_privileges,
 )
 
 logger = logging.getLogger(__name__)
 
+
+def _stage_marker(stage: str, event: str) -> str:
+    """Return one stdout marker line emitted around a default build stage."""
+    return f"[atoms-publish-stage] {stage} {event}"
+
+
+STAGE_MARKER_INSTALL_START = _stage_marker("install", "start")
+STAGE_MARKER_INSTALL_DONE = _stage_marker("install", "done")
+STAGE_MARKER_BUILD_START = _stage_marker("build", "start")
+STAGE_MARKER_BUILD_DONE = _stage_marker("build", "done")
 DEFAULT_BUILD_SCRIPT = (
-    'set -eu\ncd -- "$1"\npnpm install --frozen-lockfile\npnpm build\n'
+    'set -eu\ncd -- "$1"\n'
+    f"printf '%s\\n' '{STAGE_MARKER_INSTALL_START}'\n"
+    'pnpm install --frozen-lockfile --prefer-offline --registry "$2" '
+    '--store-dir "$3"\n'
+    f"printf '%s\\n' '{STAGE_MARKER_INSTALL_DONE}'\n"
+    f"printf '%s\\n' '{STAGE_MARKER_BUILD_START}'\n"
+    "pnpm build\n"
+    f"printf '%s\\n' '{STAGE_MARKER_BUILD_DONE}'\n"
 )
+PUBLISH_SLOW_STAGE_SECONDS = 60.0
+STAGE_MARKER_MAX_BUFFER_BYTES = 512
+_STAGE_START_MARKERS = {
+    STAGE_MARKER_INSTALL_START.encode("utf-8"): "install",
+    STAGE_MARKER_BUILD_START.encode("utf-8"): "build",
+}
+_STAGE_DONE_MARKERS = {
+    STAGE_MARKER_INSTALL_DONE.encode("utf-8"): "install",
+    STAGE_MARKER_BUILD_DONE.encode("utf-8"): "build",
+}
 PUBLISH_LOG_MAX_BYTES = 10 * 1024 * 1024
 PUBLISH_DIST_MAX_BYTES = 100 * 1024 * 1024
 PUBLISH_DIST_MAX_FILES = 2000
@@ -113,6 +142,147 @@ class _CopyBudget:
     max_files: int
     total_bytes: int = 0
     total_files: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _PublishBuildConfig:
+    """Safe publish-only build environment and log metadata."""
+
+    env: dict[str, str]
+    registry_url: str
+    registry_host: str
+    store_dir: str
+    store_source: str = "session"
+    store_status: str = "empty"
+
+
+@dataclass(slots=True)
+class _BuildStageTracker:
+    """Track build stage markers and their wall-clock durations."""
+
+    started_at: float
+    current_stage: str = "starting"
+    stage_started_at: float = 0.0
+    completed: dict[str, float] = field(default_factory=dict)
+    _stage_seen: dict[str, float] = field(default_factory=dict)
+    _buffer: bytearray = field(default_factory=bytearray)
+
+    def __post_init__(self) -> None:
+        """Start the first stage clock at the overall build start."""
+        self.stage_started_at = self.started_at
+
+    def feed(self, chunk: bytes) -> None:
+        """Consume build output chunks and update stage timestamps."""
+        if not chunk:
+            return
+        self._buffer.extend(chunk)
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline < 0:
+                break
+            line = bytes(self._buffer[:newline]).rstrip(b"\r")
+            del self._buffer[: newline + 1]
+            self._observe_line(line)
+        if len(self._buffer) > STAGE_MARKER_MAX_BUFFER_BYTES:
+            self._buffer.clear()
+
+    def _observe_line(self, line: bytes) -> None:
+        """Apply one complete output line if it is a known stage marker."""
+        stage = _STAGE_START_MARKERS.get(line)
+        if stage is not None:
+            now = time.monotonic()
+            self.current_stage = stage
+            self.stage_started_at = now
+            self._stage_seen[stage] = now
+            return
+        done_stage = _STAGE_DONE_MARKERS.get(line)
+        if done_stage is not None:
+            now = time.monotonic()
+            started = self._stage_seen.pop(done_stage, None)
+            if started is not None:
+                self.completed[done_stage] = max(0.0, now - started)
+            self.current_stage = "finishing"
+            self.stage_started_at = now
+
+
+def _is_real_directory(path: Path) -> bool:
+    """Return True only for an existing non-symlink directory."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _directory_has_entries(path: Path) -> bool:
+    """Return whether a real directory has at least one entry."""
+    if not _is_real_directory(path):
+        return False
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
+
+def _read_modules_store_dir(modules_file: Path) -> str | None:
+    """Safely read the recorded pnpm storeDir from node_modules/.modules.yaml."""
+    try:
+        fd = os.open(
+            modules_file,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+    except OSError:
+        return None
+    result: str | None = None
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size <= PUBLISH_JSON_MAX_BYTES:
+            data = os.read(fd, PUBLISH_JSON_MAX_BYTES + 1)
+            if len(data) <= PUBLISH_JSON_MAX_BYTES:
+                payload: Any = json.loads(data.decode("utf-8"))
+                store_dir = (
+                    payload.get("storeDir") if isinstance(payload, dict) else None
+                )
+                if isinstance(store_dir, str) and store_dir:
+                    result = store_dir
+    except (OSError, ValueError, UnicodeDecodeError):
+        result = None
+    finally:
+        os.close(fd)
+    return result
+
+
+def _store_matches(recorded_store_dir: str, store_dir: Path) -> bool:
+    """Return whether a recorded pnpm storeDir is the session store path."""
+    try:
+        recorded = Path(recorded_store_dir)
+    except (TypeError, ValueError):
+        return False
+    if not recorded.is_absolute():
+        return False
+    return recorded == store_dir or store_dir in recorded.parents
+
+
+def inspect_publish_store_status(workspace: Path, dsh_home: Path) -> str:
+    """Classify publish pnpm store reuse without reading untrusted symlinks."""
+    store_dir = session_pnpm_store_dir(dsh_home)
+    node_modules = workspace / APP_DIRNAME / "node_modules"
+    if _is_real_directory(node_modules):
+        recorded = _read_modules_store_dir(node_modules / ".modules.yaml")
+        if recorded is None:
+            return "unknown"
+        return "reuse" if _store_matches(recorded, store_dir) else "mismatch"
+    if _directory_has_entries(store_dir):
+        return "cached"
+    return "empty"
+
+
+def _format_ms(seconds: float | None) -> str:
+    """Format a fractional duration as integer milliseconds or 'na'."""
+    if seconds is None:
+        return "na"
+    return str(max(0, round(seconds * 1000)))
 
 
 def validate_session_id(value: str) -> str:
@@ -243,12 +413,14 @@ class PublishSupervisor:
         timeout_seconds: float | None = None,
         exit_grace_seconds: float = DEFAULT_GRACE_SECONDS,
         kill_grace_seconds: float = DEFAULT_GRACE_SECONDS,
+        slow_log_seconds: float | None = None,
     ) -> None:
         self._workspace_service = workspace_service
         self._build_script = build_script or DEFAULT_BUILD_SCRIPT
         self._timeout_seconds = timeout_seconds
         self._exit_grace_seconds = exit_grace_seconds
         self._kill_grace_seconds = kill_grace_seconds
+        self._slow_log_threshold = slow_log_seconds
         self._lock = asyncio.Lock()
         self._metadata_lock = asyncio.Lock()
         self._active: ActivePublish | None = None
@@ -376,6 +548,22 @@ class PublishSupervisor:
             )
             if invalid_app is not None:
                 return invalid_app
+            try:
+                build_config = await asyncio.to_thread(
+                    self._prepare_build_config,
+                    context,
+                    workspace,
+                    build_home,
+                    log_handle,
+                )
+            except _PublishSetupError as exc:
+                logger.warning("publish failed outcome=worker_error stage=setup")
+                return _failure(
+                    metadata.session_id,
+                    "worker_error",
+                    str(exc),
+                    log_name,
+                )
             await asyncio.to_thread(
                 handoff_workspace_to_session,
                 context,
@@ -388,7 +576,7 @@ class PublishSupervisor:
                 parsed=parsed,
                 context=context,
                 workspace=workspace,
-                build_home=build_home,
+                build_config=build_config,
                 log_handle=log_handle,
                 log_name=log_name,
             )
@@ -413,19 +601,28 @@ class PublishSupervisor:
         parsed: uuid.UUID,
         context: IsolationContext,
         workspace: Path,
-        build_home: Path,
+        build_config: _PublishBuildConfig,
         log_handle: BinaryIO,
         log_name: str,
     ) -> dict[str, Any]:
         """Spawn the build script, wait for it, and stage a successful dist."""
         app_path = workspace / APP_DIRNAME
+        tracker = _BuildStageTracker(started_at=time.monotonic())
         try:
-            process = await self._spawn_build(context, app_path, build_home)
+            process = await self._spawn_build(context, app_path, build_config)
         except _PublishSetupError as exc:
+            self._emit_build_timing(
+                log_handle,
+                tracker,
+                build_config,
+                "worker_error",
+                stage_override="spawn",
+            )
             return _failure(metadata.session_id, "worker_error", str(exc), log_name)
         active.process = process
         if active.cancel_requested:
             await self._terminate_process(process)
+            self._emit_build_timing(log_handle, tracker, build_config, "cancelled")
             return _failure(
                 metadata.session_id,
                 "cancelled",
@@ -438,6 +635,8 @@ class PublishSupervisor:
             log_handle,
             metadata.session_id,
             log_name,
+            tracker=tracker,
+            build_config=build_config,
         )
         if failure is not None:
             return failure
@@ -499,6 +698,149 @@ class PublishSupervisor:
                         context,
                         self._workspace_service,
                     )
+
+    def _prepare_build_config(
+        self,
+        context: IsolationContext,
+        workspace: Path,
+        build_home: Path,
+        log_handle: BinaryIO,
+    ) -> _PublishBuildConfig:
+        """Build publish-only env config and classify store reuse safely."""
+        registry = settings.publish_npm_registry
+        try:
+            env = build_publish_env(
+                build_home,
+                dsh_home=context.dsh_home,
+                registry=registry,
+            )
+        except ValueError as exc:
+            logger.error("Publish registry configuration is invalid")
+            raise _PublishSetupError(
+                "Publish failed: the publish registry configuration is invalid "
+                "(see logs).",
+            ) from exc
+        registry_host = publish_registry_host(registry)
+        store_status = inspect_publish_store_status(workspace, context.dsh_home)
+        store_dir = session_pnpm_store_dir(context.dsh_home)
+        timeout_text = self._format_timeout()
+        config_line = (
+            f"publish config registry_host={registry_host} store_source=session "
+            f"store_status={store_status} timeout_seconds={timeout_text}\n"
+        )
+        with contextlib.suppress(OSError):
+            log_handle.write(config_line.encode("utf-8"))
+            log_handle.flush()
+        logger.info(
+            "publish config registry_host=%s store_source=session "
+            "store_status=%s timeout_seconds=%s",
+            registry_host,
+            store_status,
+            timeout_text,
+        )
+        return _PublishBuildConfig(
+            env=env,
+            registry_url=registry,
+            registry_host=registry_host,
+            store_dir=str(store_dir),
+            store_source="session",
+            store_status=store_status,
+        )
+
+    def _slow_log_seconds(self) -> float:
+        """Return the slow-build warning threshold in seconds."""
+        if self._slow_log_threshold is not None:
+            return self._slow_log_threshold
+        return PUBLISH_SLOW_STAGE_SECONDS
+
+    def _emit_build_timing(
+        self,
+        log_handle: BinaryIO,
+        tracker: _BuildStageTracker,
+        build_config: _PublishBuildConfig,
+        outcome: str,
+        *,
+        stage_override: str | None = None,
+    ) -> None:
+        """Write safe timing fields to the log and structured worker logs."""
+        now = time.monotonic()
+        total_seconds = max(0.0, now - tracker.started_at)
+        total_ms = _format_ms(total_seconds)
+        if outcome == "succeeded":
+            stage = "complete"
+            stage_elapsed_ms = "na"
+        else:
+            stage = stage_override or tracker.current_stage
+            stage_elapsed_ms = _format_ms(
+                max(0.0, now - tracker.stage_started_at),
+            )
+        install_ms = _format_ms(tracker.completed.get("install"))
+        build_ms = _format_ms(tracker.completed.get("build"))
+        timeout_text = self._format_timeout()
+        line = (
+            f"publish timing outcome={outcome} stage={stage} total_ms={total_ms} "
+            f"stage_elapsed_ms={stage_elapsed_ms} install_ms={install_ms} "
+            f"build_ms={build_ms} registry_host={build_config.registry_host} "
+            f"store_source={build_config.store_source} "
+            f"store_status={build_config.store_status} "
+            f"timeout_seconds={timeout_text}\n"
+        )
+        with contextlib.suppress(OSError):
+            log_handle.write(line.encode("utf-8"))
+            log_handle.flush()
+        logger.info(
+            "publish timing outcome=%s stage=%s total_ms=%s "
+            "stage_elapsed_ms=%s install_ms=%s build_ms=%s registry_host=%s "
+            "store_source=%s store_status=%s timeout_seconds=%s",
+            outcome,
+            stage,
+            total_ms,
+            stage_elapsed_ms,
+            install_ms,
+            build_ms,
+            build_config.registry_host,
+            build_config.store_source,
+            build_config.store_status,
+            timeout_text,
+        )
+        slow_threshold = self._slow_log_seconds()
+        slow = total_seconds >= slow_threshold or any(
+            duration >= slow_threshold for duration in tracker.completed.values()
+        )
+        if outcome != "succeeded":
+            logger.warning(
+                "publish failed outcome=%s stage=%s total_ms=%s "
+                "stage_elapsed_ms=%s install_ms=%s build_ms=%s "
+                "registry_host=%s store_source=%s store_status=%s "
+                "timeout_seconds=%s",
+                outcome,
+                stage,
+                total_ms,
+                stage_elapsed_ms,
+                install_ms,
+                build_ms,
+                build_config.registry_host,
+                build_config.store_source,
+                build_config.store_status,
+                timeout_text,
+            )
+        elif slow:
+            logger.warning(
+                "publish build slow outcome=%s stage=%s total_ms=%s "
+                "stage_elapsed_ms=%s install_ms=%s build_ms=%s "
+                "registry_host=%s store_source=%s store_status=%s "
+                "timeout_seconds=%s",
+                outcome,
+                stage,
+                total_ms,
+                stage_elapsed_ms,
+                install_ms,
+                build_ms,
+                build_config.registry_host,
+                build_config.store_source,
+                build_config.store_status,
+                timeout_text,
+            )
 
     def _prepare_build_paths(
         self,
@@ -597,17 +939,16 @@ class PublishSupervisor:
         self,
         context: IsolationContext,
         app_path: Path,
-        build_home: Path,
+        build_config: _PublishBuildConfig,
     ) -> asyncio.subprocess.Process:
         """Spawn the build shell command as the per-session uid."""
-        env = build_publish_env(build_home)
         privileges = subprocess_privileges(context)
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.STDOUT,
             "cwd": str(self._workspace_service.workspaces_root()),
-            "env": env,
+            "env": build_config.env,
             "limit": 8 * 1024 * 1024,
             "start_new_session": True,
         }
@@ -621,6 +962,8 @@ class PublishSupervisor:
             self._build_script,
             "atoms-publish",
             str(app_path),
+            build_config.registry_url,
+            build_config.store_dir,
         ]
         try:
             return await asyncio.create_subprocess_exec(*command, **spawn_kwargs)
@@ -636,9 +979,14 @@ class PublishSupervisor:
         log_handle: BinaryIO,
         session_id: str,
         log_name: str,
+        *,
+        tracker: _BuildStageTracker,
+        build_config: _PublishBuildConfig,
     ) -> dict[str, Any] | None:
         """Wait for the build with a bounded timeout and capture its output."""
-        pump_task = asyncio.create_task(self._pump_output(process, log_handle))
+        pump_task = asyncio.create_task(
+            self._pump_output(process, log_handle, tracker),
+        )
         timed_out = False
         failure: dict[str, Any] | None = None
         try:
@@ -668,6 +1016,13 @@ class PublishSupervisor:
             _signal_process_group(process, signal.SIGKILL)
             await self._finish_pump(pump_task)
             self._write_footer(log_handle, process.returncode, timed_out, failure)
+            outcome = "succeeded" if failure is None else str(failure.get("code"))
+            self._emit_build_timing(
+                log_handle,
+                tracker,
+                build_config,
+                outcome,
+            )
             return failure
         except asyncio.CancelledError:
             active.cancel_requested = True
@@ -736,6 +1091,7 @@ class PublishSupervisor:
         self,
         process: asyncio.subprocess.Process,
         log_handle: BinaryIO,
+        tracker: _BuildStageTracker | None = None,
     ) -> None:
         """Copy build stdout/stderr into the log file with a size cap."""
         stdout = process.stdout
@@ -748,6 +1104,8 @@ class PublishSupervisor:
                 chunk = await stdout.read(READ_CHUNK_SIZE)
                 if not chunk:
                     return
+                if tracker is not None:
+                    tracker.feed(chunk)
                 if written >= PUBLISH_LOG_MAX_BYTES:
                     if not truncated:
                         self._write_truncation(log_handle)
@@ -934,7 +1292,7 @@ class PublishSupervisor:
         budget: _CopyBudget,
     ) -> None:
         """Copy one regular file without following symlinks within the cap."""
-        src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(src_fd)
             if not stat.S_ISREG(info.st_mode):
@@ -1330,7 +1688,10 @@ class PublishSupervisor:
     def _read_backup_file(backup_path: Path) -> dict[str, Any] | None:
         """Read a backup snapshot JSON object, or return None if absent."""
         try:
-            fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(
+                backup_path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -1391,7 +1752,10 @@ class PublishSupervisor:
         """Read the current publish.json bytes without following symlinks."""
         publish_path = workspace / PUBLISH_METADATA_FILENAME
         try:
-            fd = os.open(publish_path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(
+                publish_path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
         except FileNotFoundError:
             return None
         except OSError as exc:

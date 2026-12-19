@@ -1,12 +1,59 @@
 import enum
 from pathlib import Path
 from tempfile import gettempdir
+from urllib.parse import urlparse
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from yarl import URL
 
 TEMP_DIR = Path(gettempdir())
+DEFAULT_PUBLISH_NPM_REGISTRY = "https://registry.npmmirror.com"
+PUBLISH_TIMEOUT_DEFAULT_SECONDS = 600.0
+PUBLISH_TIMEOUT_MIN_SECONDS = 30.0
+PUBLISH_TIMEOUT_MAX_SECONDS = 3600.0
+PUBLISH_NPM_REGISTRY_MAX_LENGTH = 512
+
+
+def validate_publish_registry_url(value: str) -> str:
+    """Validate a publish-only npm registry URL without exposing credentials."""
+    candidate = value.strip()
+    if (
+        not candidate
+        or len(candidate) > PUBLISH_NPM_REGISTRY_MAX_LENGTH
+        or any(
+            ch.isspace() or ch in "\\" or ord(ch) < 0x20 or ord(ch) == 0x7F
+            for ch in value
+        )
+    ):
+        raise ValueError("publish_npm_registry must be a valid http(s) URL.")
+    try:
+        parsed = urlparse(candidate)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("publish_npm_registry must be a valid http(s) URL.") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "publish_npm_registry must be an http(s) URL without credentials.",
+        )
+    return candidate
+
+
+def publish_registry_host(value: str) -> str:
+    """Return only the registry hostname for safe structured publish logs."""
+    try:
+        return urlparse(value).hostname or "unknown"
+    except ValueError:
+        return "unknown"
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_TEMPLATE_DIR = REPO_ROOT / "templates" / "site-starter"
@@ -110,9 +157,25 @@ class Settings(BaseSettings):
     worker_host: str = "127.0.0.1"
     worker_port: int = 8001
 
-    # Manual publish pipeline (issue #17)
+    # Manual publish pipeline (issue #17, #97)
     public_origin: str = "https://atoms.treezh.com"
-    publish_timeout_seconds: float = Field(default=300.0, gt=0)
+    # Build install/build timeout with safety margin for slow networks. Bounded
+    # so a misconfiguration cannot disable publish timeout protection.
+    publish_timeout_seconds: float = Field(
+        default=PUBLISH_TIMEOUT_DEFAULT_SECONDS,
+        ge=PUBLISH_TIMEOUT_MIN_SECONDS,
+        le=PUBLISH_TIMEOUT_MAX_SECONDS,
+    )
+    # Publish-only npm registry mirror (pnpm/npm cannot use npmjs reliably from
+    # the worker). Never passed to the agent harness env; never mutates the
+    # worker process env. Credentials/query/fragment are rejected.
+    publish_npm_registry: str = DEFAULT_PUBLISH_NPM_REGISTRY
+
+    @field_validator("publish_npm_registry")
+    @classmethod
+    def _validate_publish_npm_registry(cls, value: str) -> str:
+        """Validate the configured publish-only registry URL."""
+        return validate_publish_registry_url(value)
 
     # Public website data submission (issue #62)
     # Comma-separated IPv4/IPv6 CIDRs whose direct peer may supply X-Real-IP.
@@ -205,6 +268,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_prefix="ATOMS_BACKEND_",
         env_file_encoding="utf-8",
+        hide_input_in_errors=True,
     )
 
 

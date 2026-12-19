@@ -1,13 +1,17 @@
 """Tests for the worker publish supervisor, staging, logs, and HTTP API."""
 
 import asyncio
+import contextlib
 import errno
 import io
 import json
+import logging
 import os
+import re
 import shutil
 import stat
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,8 @@ from atoms_backend.worker.isolation import (
     handoff_workspace_to_session,
     prepare_session_isolation,
     reclaim_workspace_for_supervisor,
+    session_pnpm_cache_dir,
+    session_pnpm_store_dir,
 )
 from atoms_backend.worker.publish import (
     DEFAULT_BUILD_SCRIPT,
@@ -93,18 +99,92 @@ def _read_publish(workspace: Path) -> dict[str, Any]:
     return result
 
 
-def test_build_publish_env_is_minimal_and_passes_store_settings(
+def _write_fake_pnpm(
+    bin_dir: Path,
+    capture_dir: Path,
+    *,
+    install_sleep: float = 0.0,
+    build_sleep: float = 0.0,
+    install_exit: int = 0,
+) -> Path:
+    """Write a deterministic fake pnpm executable recording args and env."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "pnpm"
+    script.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"printf '%s\\n' \"$*\" >> '{capture_dir}/pnpm-args.txt'\n"
+        f"env | sort > '{capture_dir}/pnpm-env-'\"$1\"'.txt'\n"
+        'case "$1" in\n'
+        "  install)\n"
+        f"    sleep {install_sleep}\n"
+        f"    exit {install_exit}\n"
+        "    ;;\n"
+        "  build)\n"
+        f"    sleep {build_sleep}\n"
+        "    mkdir -p dist\n"
+        "    printf '%s' '<html><body>fake pnpm build</body></html>' "
+        "> dist/index.html\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *)\n"
+        "    exit 64\n"
+        "    ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _capture_env(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE lines captured from the fake pnpm environment."""
+    result: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            result[key] = value
+    return result
+
+
+def _seed_modules_store_metadata(workspace: Path, store_dir: Path) -> None:
+    """Create pnpm .modules.yaml metadata recording a given store directory."""
+    node_modules = workspace / "app" / "node_modules"
+    node_modules.mkdir(parents=True, exist_ok=True)
+    (node_modules / ".modules.yaml").write_text(
+        json.dumps(
+            {
+                "layoutVersion": 5,
+                "nodeLinker": "isolated",
+                "storeDir": str(store_dir / "v11"),
+            },
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_settings_publish_env_defaults_and_preserve_worker_env(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Build env only includes toolchain/home/npm settings, never secrets."""
+    """Publish env uses default mirror/session store and never mutates worker env."""
     tool_path = f"{tmp_path / 'node' / 'bin'}:{tmp_path / 'pnpm' / 'bin'}"
-    store_dir = str(tmp_path / "store")
-    cache_dir = str(tmp_path / "cache")
+    workspace = tmp_path / "workspace"
+    dsh_home = workspace / ".dsh-home"
+    home = workspace / ".publish-home"
     monkeypatch.setenv("PATH", tool_path)
-    monkeypatch.setenv("PNPM_STORE_DIR", store_dir)
-    monkeypatch.setenv("XDG_CACHE_HOME", cache_dir)
-    monkeypatch.setenv("npm_config_registry", "https://registry.example")
+    monkeypatch.setenv("PNPM_STORE_DIR", "/worker/store")
+    monkeypatch.setenv("pnpm_config_store_dir", "/worker/pnpm-store")
+    monkeypatch.setenv("XDG_CACHE_HOME", "/worker/cache")
+    monkeypatch.setenv("XDG_DATA_HOME", "/worker/data")
+    monkeypatch.setenv("npm_config_registry", "https://worker.example")
+    monkeypatch.setenv("pnpm_config_registry", "https://worker-pnpm.example")
+    monkeypatch.setattr(
+        settings,
+        "publish_npm_registry",
+        "https://registry.npmmirror.com",
+    )
     for key in (
         "ATOMS_BACKEND_DEEPSEEK_API_KEY",
         "ATOMS_BACKEND_DB_PASS",
@@ -113,29 +193,638 @@ def test_build_publish_env_is_minimal_and_passes_store_settings(
         "ATOMS_BACKEND_WORKER_TOKEN",
     ):
         monkeypatch.setenv(key, "secret-value")
-    home = tmp_path / "home"
+    caller_env_before = dict(os.environ)
 
-    env = build_publish_env(home)
+    env = build_publish_env(home, dsh_home=dsh_home)
 
     assert env["PATH"] == tool_path
     assert env["HOME"] == str(home)
     assert env["TMPDIR"] == str(home / "tmp")
     assert env["CI"] == "true"
-    assert env["PNPM_STORE_DIR"] == store_dir
-    assert env["XDG_CACHE_HOME"] == cache_dir
-    assert env["npm_config_registry"] == "https://registry.example"
+    assert env["LANG"] == "C.UTF-8"
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["pnpm_config_registry"] == "https://registry.npmmirror.com"
+    assert env["npm_config_registry"] == "https://registry.npmmirror.com"
+    assert env["pnpm_config_store_dir"] == str(session_pnpm_store_dir(dsh_home))
+    assert env["pnpm_config_cache_dir"] == str(session_pnpm_cache_dir(dsh_home))
+    assert "PNPM_STORE_DIR" not in env
+    assert "XDG_CACHE_HOME" not in env
+    assert "XDG_DATA_HOME" not in env
+    assert os.environ == caller_env_before
     serialized = repr(env)
-    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+    for leaked in (
+        *SECRET_VALUES,
+        "ATOMS_BACKEND_",
+        "worker.example",
+        "worker-pnpm.example",
+        "/worker/store",
+    ):
         assert leaked not in serialized
 
 
-def test_default_build_script_uses_frozen_commands() -> None:
-    """The default build runs the frozen frozen-lockfile install and build."""
+def test_build_publish_env_registry_override_and_platform_store_dirs(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A publish registry override applies only to the publish subprocess env."""
+    workspace = tmp_path / "workspace"
+    dsh_home = workspace / ".dsh-home"
+    home = workspace / ".publish-home"
+    monkeypatch.setenv("npm_config_registry", "https://worker.example")
+    caller_env_before = dict(os.environ)
+
+    env = build_publish_env(
+        home,
+        dsh_home=dsh_home,
+        registry="https://mirror.example/npm/",
+    )
+
+    assert env["pnpm_config_registry"] == "https://mirror.example/npm/"
+    assert env["npm_config_registry"] == "https://mirror.example/npm/"
+    assert os.environ == caller_env_before
+
+    monkeypatch.setattr(isolation_module.sys, "platform", "linux")
+    assert session_pnpm_store_dir(dsh_home) == (
+        dsh_home / ".local" / "share" / "pnpm" / "store"
+    )
+    monkeypatch.setattr(isolation_module.sys, "platform", "darwin")
+    assert session_pnpm_store_dir(dsh_home) == (dsh_home / "Library" / "pnpm" / "store")
+    assert session_pnpm_cache_dir(dsh_home) == dsh_home / ".cache" / "pnpm"
+
+
+def test_build_publish_env_rejects_invalid_registry(tmp_path: Path) -> None:
+    """Invalid publish registry URLs fail closed without mutating env."""
+    with pytest.raises(ValueError, match="publish_npm_registry"):
+        build_publish_env(
+            tmp_path / "home",
+            dsh_home=tmp_path / "dsh",
+            registry="https://user:secret@registry.example",
+        )
+
+
+def test_default_build_script_uses_frozen_commands_and_markers() -> None:
+    """The default build runs frozen install with mirror/store stages."""
     assert "pnpm install --frozen-lockfile" in DEFAULT_BUILD_SCRIPT
+    assert "--prefer-offline" in DEFAULT_BUILD_SCRIPT
+    assert '--registry "$2"' in DEFAULT_BUILD_SCRIPT
+    assert '--store-dir "$3"' in DEFAULT_BUILD_SCRIPT
     assert "pnpm build" in DEFAULT_BUILD_SCRIPT
     assert DEFAULT_BUILD_SCRIPT.index("pnpm install") < DEFAULT_BUILD_SCRIPT.index(
         "pnpm build",
     )
+    for marker in (
+        publish_module.STAGE_MARKER_INSTALL_START,
+        publish_module.STAGE_MARKER_INSTALL_DONE,
+        publish_module.STAGE_MARKER_BUILD_START,
+        publish_module.STAGE_MARKER_BUILD_DONE,
+    ):
+        assert marker in DEFAULT_BUILD_SCRIPT
+
+
+def test_inspect_publish_store_status_variants(tmp_path: Path) -> None:
+    """Store reuse status distinguishes reuse/mismatch/cached/empty/unknown."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    session_store = session_pnpm_store_dir(dsh_home)
+
+    assert publish_module.inspect_publish_store_status(workspace, dsh_home) == ("empty")
+
+    session_store.mkdir(parents=True, exist_ok=True)
+    (session_store / "v11").mkdir()
+    assert publish_module.inspect_publish_store_status(workspace, dsh_home) == (
+        "cached"
+    )
+
+    unknown_node_modules = workspace / "app" / "node_modules"
+    unknown_node_modules.mkdir(parents=True)
+    assert publish_module.inspect_publish_store_status(workspace, dsh_home) == (
+        "unknown"
+    )
+
+    _seed_modules_store_metadata(workspace, session_store)
+    assert publish_module.inspect_publish_store_status(workspace, dsh_home) == ("reuse")
+
+    _seed_modules_store_metadata(workspace, tmp_path / "other-store")
+    assert publish_module.inspect_publish_store_status(workspace, dsh_home) == (
+        "mismatch"
+    )
+
+    (workspace / "app" / "node_modules" / ".modules.yaml").unlink()
+    target = tmp_path / "outside-modules.yaml"
+    target.write_text(
+        json.dumps({"storeDir": str(session_store / "v11")}),
+        encoding="utf-8",
+    )
+    (workspace / "app" / "node_modules" / ".modules.yaml").symlink_to(target)
+    assert publish_module.inspect_publish_store_status(workspace, dsh_home) == (
+        "unknown"
+    )
+
+
+def test_inspect_publish_store_status_fifo_returns_unknown_without_blocking(
+    tmp_path: Path,
+) -> None:
+    """A FIFO .modules.yaml is rejected before reading and cannot block."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    node_modules = workspace / "app" / "node_modules"
+    node_modules.mkdir(parents=True)
+    fifo = node_modules / ".modules.yaml"
+    os.mkfifo(fifo)
+    dsh_home = workspace / ".dsh-home"
+
+    started = time.monotonic()
+    status = publish_module.inspect_publish_store_status(workspace, dsh_home)
+    elapsed = time.monotonic() - started
+
+    assert status == "unknown"
+    assert elapsed < 1.0
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+def test_read_publish_bytes_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """A FIFO publish.json is rejected as invalid without blocking the loop."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    publish_path = workspace / "publish.json"
+    publish_path.unlink()
+    os.mkfifo(publish_path)
+
+    started = time.monotonic()
+    with pytest.raises(publish_module._PublishStageError) as exc_info:  # noqa: SLF001
+        PublishSupervisor._read_publish_bytes(workspace)  # noqa: SLF001
+    elapsed = time.monotonic() - started
+
+    assert exc_info.value.code == "metadata_error"
+    assert exc_info.value.message == (
+        "Publish failed: the publish metadata is invalid."
+    )
+    assert elapsed < 1.0
+
+
+async def test_fifo_modules_file_does_not_block_publish_or_heartbeat(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Full publish with a .modules.yaml FIFO returns and keeps event loop live."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    node_modules = workspace / "app" / "node_modules"
+    node_modules.mkdir(parents=True)
+    fifo = node_modules / ".modules.yaml"
+    os.mkfifo(fifo)
+    script = (
+        'cd -- "$1"\nsleep 0.3\nmkdir -p dist\n'
+        "printf '<html>fifo-safe</html>' > dist/index.html\n"
+    )
+    supervisor = PublishSupervisor(
+        service,
+        build_script=script,
+        timeout_seconds=5.0,
+    )
+    heartbeat_ticks = 0
+
+    async def heartbeat() -> None:
+        nonlocal heartbeat_ticks
+        while True:
+            heartbeat_ticks += 1
+            await asyncio.sleep(0.05)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        result = await asyncio.wait_for(
+            supervisor.publish(_metadata(session_id)),
+            timeout=3.0,
+        )
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+
+    assert result["outcome"] == "succeeded"
+    assert heartbeat_ticks >= 2
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "store_source=session store_status=unknown timeout_seconds=5" in log_text
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+async def test_prepare_build_config_runs_off_event_loop(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+) -> None:
+    """Slow store inspection runs in a thread and does not freeze the loop."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    heartbeat_ticks = 0
+    observed: list[tuple[int, int]] = []
+
+    def slow_inspect(_workspace: Path, _dsh_home: Path) -> str:
+        before = heartbeat_ticks
+        time.sleep(0.15)
+        after = heartbeat_ticks
+        observed.append((before, after))
+        return "unknown"
+
+    monkeypatch.setattr(
+        publish_module,
+        "inspect_publish_store_status",
+        slow_inspect,
+    )
+    script = (
+        'cd -- "$1"\nmkdir -p dist\n'
+        "printf '<html>off-loop</html>' > dist/index.html\n"
+    )
+    supervisor = PublishSupervisor(
+        service,
+        build_script=script,
+        timeout_seconds=5.0,
+    )
+
+    async def heartbeat() -> None:
+        nonlocal heartbeat_ticks
+        while True:
+            heartbeat_ticks += 1
+            await asyncio.sleep(0.01)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        result = await asyncio.wait_for(
+            supervisor.publish(_metadata(session_id)),
+            timeout=3.0,
+        )
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+
+    assert result["outcome"] == "succeeded"
+    assert observed and observed[0][1] > observed[0][0]
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "store_status=unknown" in log_text
+
+
+async def test_default_build_reuses_session_store_and_publish_registry(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Default publish build aligns store/cache and uses the publish mirror."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    session_store = session_pnpm_store_dir(dsh_home)
+    (session_store / "v11").mkdir(parents=True)
+    _seed_modules_store_metadata(workspace, session_store)
+    bin_dir = tmp_path / "fake-bin"
+    capture_dir = tmp_path / "capture"
+    _write_fake_pnpm(bin_dir, capture_dir)
+    monkeypatch.setattr(
+        settings,
+        "publish_npm_registry",
+        "https://mirror.example/npm",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("npm_config_registry", "https://worker.example")
+    monkeypatch.setenv("pnpm_config_registry", "https://worker-pnpm.example")
+    caller_env_before = dict(os.environ)
+
+    supervisor = PublishSupervisor(service)
+    with caplog.at_level(logging.INFO, logger=publish_module.logger.name):
+        result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "succeeded"
+    assert os.environ == caller_env_before
+    args = (capture_dir / "pnpm-args.txt").read_text(encoding="utf-8").splitlines()
+    assert args == [
+        "install --frozen-lockfile --prefer-offline --registry "
+        "https://mirror.example/npm --store-dir " + str(session_store),
+        "build",
+    ]
+    install_env = _capture_env(capture_dir / "pnpm-env-install.txt")
+    assert install_env["pnpm_config_registry"] == "https://mirror.example/npm"
+    assert install_env["npm_config_registry"] == "https://mirror.example/npm"
+    assert install_env["pnpm_config_store_dir"] == str(session_store)
+    assert install_env["pnpm_config_cache_dir"] == str(
+        session_pnpm_cache_dir(dsh_home),
+    )
+    assert install_env["HOME"] == str(workspace / ".publish-home")
+    for leaked in (
+        *SECRET_VALUES,
+        "ATOMS_BACKEND_",
+        "worker.example",
+        "worker-pnpm.example",
+    ):
+        assert leaked not in repr(install_env)
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert (
+        "publish config registry_host=mirror.example "
+        "store_source=session store_status=reuse timeout_seconds=600"
+    ) in log_text
+    assert re.search(
+        r"publish timing outcome=succeeded stage=complete total_ms=\d+ "
+        r"stage_elapsed_ms=na install_ms=\d+ build_ms=\d+ "
+        r"registry_host=mirror\.example store_source=session "
+        r"store_status=reuse timeout_seconds=600",
+        log_text,
+    )
+    for marker in (
+        publish_module.STAGE_MARKER_INSTALL_START,
+        publish_module.STAGE_MARKER_INSTALL_DONE,
+        publish_module.STAGE_MARKER_BUILD_START,
+        publish_module.STAGE_MARKER_BUILD_DONE,
+    ):
+        assert marker in log_text
+    assert "publish timing outcome=succeeded stage=complete" in caplog.text
+    assert "publish config registry_host=mirror.example" in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (
+        *SECRET_VALUES,
+        "ATOMS_BACKEND_",
+        "worker.example",
+        "worker-pnpm.example",
+    ):
+        assert leaked not in log_text
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
+
+
+async def test_default_build_fresh_workspace_installs_via_publish_mirror(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+) -> None:
+    """A fresh workspace without cache/node_modules installs via the mirror."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    bin_dir = tmp_path / "fake-bin"
+    capture_dir = tmp_path / "capture"
+    _write_fake_pnpm(bin_dir, capture_dir)
+    monkeypatch.setattr(
+        settings,
+        "publish_npm_registry",
+        "https://mirror.example/npm",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    result = await PublishSupervisor(service).publish(_metadata(session_id))
+
+    assert result["outcome"] == "succeeded"
+    args = (capture_dir / "pnpm-args.txt").read_text(encoding="utf-8").splitlines()
+    assert len(args) == 2
+    assert args[0].startswith("install --frozen-lockfile")
+    assert "--registry https://mirror.example/npm" in args[0]
+    assert args[1] == "build"
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "store_status=empty" in log_text
+    assert re.search(
+        r"install_ms=\d+ build_ms=\d+ registry_host=mirror\.example",
+        log_text,
+    )
+    assert "ATOMS_BACKEND_" not in log_text
+
+
+async def test_default_build_timeout_logs_stage_and_safe_fields(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A timeout during pnpm install reports the active stage and no secrets."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    bin_dir = tmp_path / "fake-bin"
+    capture_dir = tmp_path / "capture"
+    _write_fake_pnpm(bin_dir, capture_dir, install_sleep=30)
+    monkeypatch.setattr(
+        settings,
+        "publish_npm_registry",
+        "https://mirror.example/npm",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    supervisor = PublishSupervisor(
+        service,
+        timeout_seconds=0.2,
+        exit_grace_seconds=0.1,
+        kill_grace_seconds=0.1,
+    )
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "timeout"
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert re.search(
+        r"publish timing outcome=timeout stage=install total_ms=\d+ "
+        r"stage_elapsed_ms=\d+ install_ms=na build_ms=na "
+        r"registry_host=mirror\.example store_source=session "
+        r"store_status=empty timeout_seconds=0\.2",
+        log_text,
+    )
+    assert "publish failed outcome=timeout stage=install" in caplog.text
+    assert "registry_host=mirror.example" in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+        assert leaked not in log_text
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
+
+
+async def test_build_stage_timeout_logs_stage_build(
+    tmp_path: Path,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A timeout during the build stage logs stage=build and install_ms."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    script = (
+        'cd -- "$1"\n'
+        f"printf '%s\\n' '{publish_module.STAGE_MARKER_INSTALL_START}'\n"
+        f"printf '%s\\n' '{publish_module.STAGE_MARKER_INSTALL_DONE}'\n"
+        f"printf '%s\\n' '{publish_module.STAGE_MARKER_BUILD_START}'\n"
+        "sleep 30\n"
+    )
+    supervisor = PublishSupervisor(
+        service,
+        build_script=script,
+        timeout_seconds=0.2,
+        exit_grace_seconds=0.1,
+        kill_grace_seconds=0.1,
+    )
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        result = await supervisor.publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "timeout"
+    assert result["message"] == (
+        "Publish failed: the build timed out after 0.2 seconds (see logs)."
+    )
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert re.search(
+        r"publish timing outcome=timeout stage=build total_ms=\d+ "
+        r"stage_elapsed_ms=\d+ install_ms=\d+ build_ms=na "
+        r"registry_host=registry\.npmmirror\.com store_source=session "
+        r"store_status=empty timeout_seconds=0\.2",
+        log_text,
+    )
+    assert "publish failed outcome=timeout stage=build" in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+        assert leaked not in log_text
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
+
+
+async def test_spawn_build_failure_logs_stage_spawn(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A build spawn failure logs safe stage=spawn timing/failure fields."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+
+    async def failing_spawn(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(errno.ENOENT, "no shell")
+
+    monkeypatch.setattr(
+        publish_module.asyncio,
+        "create_subprocess_exec",
+        failing_spawn,
+    )
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        result = await PublishSupervisor(service).publish(_metadata(session_id))
+
+    assert result["outcome"] == "failed"
+    assert result["code"] == "worker_error"
+    assert result["message"] == (
+        "Publish failed: the build process could not be started (see logs)."
+    )
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert re.search(
+        r"publish timing outcome=worker_error stage=spawn total_ms=\d+ "
+        r"stage_elapsed_ms=\d+ install_ms=na build_ms=na "
+        r"registry_host=registry\.npmmirror\.com store_source=session "
+        r"store_status=empty timeout_seconds=600",
+        log_text,
+    )
+    assert "publish failed outcome=worker_error stage=spawn" in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+        assert leaked not in log_text
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
+
+
+async def test_default_build_failure_logs_stage_and_slow_warning(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Install failures log stage; slow successful stages emit safe warnings."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    bin_dir = tmp_path / "fake-bin"
+    capture_dir = tmp_path / "capture"
+    _write_fake_pnpm(bin_dir, capture_dir, install_exit=7)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        failed = await PublishSupervisor(service).publish(_metadata(session_id))
+
+    assert failed["outcome"] == "failed"
+    assert failed["code"] == "build_error"
+    assert failed["message"] == "Publish failed: build exited with code 7 (see logs)."
+    assert publish_module.STAGE_MARKER_BUILD_START not in (
+        workspace / "logs" / failed["log_file"]
+    ).read_text(encoding="utf-8")
+    failed_log = (workspace / "logs" / failed["log_file"]).read_text(
+        encoding="utf-8",
+    )
+    assert "publish timing outcome=build_error stage=install" in failed_log
+    assert "publish failed outcome=build_error stage=install" in caplog.text
+
+    slow_session = uuid.uuid4()
+    slow_workspace = service.create_session_workspace(slow_session)
+    slow_bin = tmp_path / "slow-bin"
+    slow_capture = tmp_path / "slow-capture"
+    _write_fake_pnpm(
+        slow_bin,
+        slow_capture,
+        install_sleep=0.05,
+        build_sleep=0.05,
+    )
+    monkeypatch.setenv("PATH", f"{slow_bin}:{os.environ.get('PATH', '')}")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=publish_module.logger.name):
+        slow = await PublishSupervisor(
+            service,
+            slow_log_seconds=0.005,
+        ).publish(_metadata(slow_session))
+
+    assert slow["outcome"] == "succeeded"
+    slow_log = (slow_workspace / "logs" / slow["log_file"]).read_text(
+        encoding="utf-8",
+    )
+    match = re.search(
+        r"publish timing outcome=succeeded stage=complete total_ms=\d+ "
+        r"stage_elapsed_ms=na install_ms=(\d+) build_ms=(\d+)",
+        slow_log,
+    )
+    assert match is not None
+    assert int(match.group(1)) >= 1
+    assert int(match.group(2)) >= 1
+    assert re.search(
+        r"publish build slow outcome=succeeded stage=complete "
+        r"total_ms=\d+ stage_elapsed_ms=na install_ms=\d+ build_ms=\d+",
+        caplog.text,
+    )
+    assert "publish failed" not in caplog.text
+    publish_logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == publish_module.logger.name
+    )
+    for leaked in (*SECRET_VALUES, "ATOMS_BACKEND_"):
+        assert leaked not in slow_log
+        assert leaked not in publish_logs
+    for leaked in SECRET_VALUES:
+        assert leaked not in caplog.text
 
 
 async def test_publish_success_stages_dist_logs_and_finalizes_publish_json(
@@ -257,6 +946,15 @@ async def test_publish_failure_exit_code_retains_publish_json_and_cleans_staging
             ),
             "validation_error",
             "Publish failed: the build output contains symlinks (see logs).",
+        ),
+        (
+            (
+                'cd -- "$1"\nmkdir -p dist\n'
+                "echo ok > dist/index.html\n"
+                "mkfifo dist/pipe\n"
+            ),
+            "validation_error",
+            "Publish failed: the build output contains unsupported files (see logs).",
         ),
         (
             'mkdir -p "$1/dist"\necho ok > "$1/dist/index.html"\n',
