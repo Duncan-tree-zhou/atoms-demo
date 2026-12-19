@@ -47,11 +47,51 @@ def _run_group_script(workspace: Path) -> None:
     _wait_for_cancel()
 
 
-def _run_prompt(  # noqa: PLR0915
+def _seed_turn_artifacts(workspace: Path) -> None:
+    """Seed a spill artifact and a durable session file inside the workspace."""
+    dsh_home = workspace / ".dsh-home"
+    spill = dsh_home / "tmp" / "dsh-spill-test"
+    spill.mkdir(parents=True, exist_ok=True)
+    (spill / "out.txt").write_text("spill", encoding="utf-8")
+    session = dsh_home / "sessions" / "project" / "session-1"
+    session.mkdir(parents=True, exist_ok=True)
+    (session / "session.v4.jsonl.zstd").write_text("durable", encoding="utf-8")
+    app_dir = workspace / "app" / "src"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "keep.txt").write_text("keep", encoding="utf-8")
+
+
+def _run_prompt(  # noqa: C901, PLR0912, PLR0915
     workspace: Path, prompt: str
 ) -> None:
     """Run the scripted behavior selected by the prompt."""
-    if "fake-cancel" in prompt:
+    if "fake-spill-complete" in prompt:
+        _seed_turn_artifacts(workspace)
+        emit({"type": "delta", "text": "fake-spill "})
+        emit(
+            {
+                "type": "result",
+                "outcome": "completed",
+                "final_text": "Fake spilled complete",
+            },
+        )
+    elif "fake-spill-error" in prompt:
+        _seed_turn_artifacts(workspace)
+        emit({"type": "delta", "text": "fake-spill "})
+        emit(
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "model_error",
+                "message": "Fake spilled error",
+            },
+        )
+    elif "fake-spill-cancel" in prompt:
+        _seed_turn_artifacts(workspace)
+        emit({"type": "delta", "text": "fake-spill "})
+        _wait_for_cancel()
+        emit({"type": "result", "outcome": "cancelled"})
+    elif "fake-cancel" in prompt:
         _run_cancel_script()
     elif "fake-error" in prompt:
         emit({"type": "delta", "text": "fake-err "})

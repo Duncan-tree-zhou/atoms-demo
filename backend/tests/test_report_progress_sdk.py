@@ -352,6 +352,14 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "plain text only",
         "`localStorage`-only",
         "console Data tab",
+        "Scope `glob`, `grep`, and `read` to `app/` or specific source paths",
+        "avoid `glob *` or `**/*` from the workspace root",
+        "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
+        "Tool results exclude internal/cache paths",
+        "Prefer the shell (`bash`) and `pnpm build`/test commands when available",
+        "Write files incrementally and modularly",
+        "avoid giant whole-file payloads in one `write`, `edit`, or `apply_patch`",
+        "If the shell is unavailable or fails, avoid massive inline edits",
     ):
         assert expected in rendered_prompt
     assert rendered_prompt.endswith(f"User request:\n{prompt}")

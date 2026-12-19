@@ -457,6 +457,13 @@ async def test_supervisor_successful_planning_turn_leaves_workspace_untouched(
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
     _make_read_only_app(workspace)
+    # Stale workspace runtime/spill state must stay untouched during planning.
+    spill = workspace / ".dsh-home" / "tmp" / "dsh-spill-planning-stale"
+    spill.mkdir(parents=True)
+    (spill / "out.txt").write_text("spill", encoding="utf-8")
+    durable = workspace / ".dsh-home" / "sessions" / "p" / "s"
+    durable.mkdir(parents=True)
+    (durable / "session.v4.jsonl.zstd").write_text("durable", encoding="utf-8")
     before = _workspace_snapshot(workspace)
     cleanup_paths: list[Path] = []
     original_prepare = supervisor_module.prepare_planning_isolation
@@ -488,32 +495,43 @@ async def test_supervisor_successful_planning_turn_leaves_workspace_untouched(
         origin = server.url.removesuffix("/internal/llm/v1")
         monkeypatch.setattr(settings, "internal_api_base_url", origin)
         supervisor = TurnSupervisor(service)
-        try:
-            frames = [
-                frame
-                async for frame in await supervisor.start_turn(
-                    str(session_id),
-                    str(uuid.uuid4()),
-                    build_planning_task_context(["Build a tea shop"]),
-                    turn_kind="planning",
-                )
-            ]
-        finally:
-            await supervisor.shutdown()
-    assert frames[-1] == {
-        "type": "result",
-        "outcome": "completed",
-        "final_text": "Planning done",
-    }
-    assert any(frame.get("type") == "plan" for frame in frames)
-    assert cleanup_paths
-    assert cleanup_paths[0] != workspace
-    assert workspace not in cleanup_paths[0].parents
-    assert not cleanup_paths[0].exists()
-    assert not (workspace / ".dsh-home").exists()
-    assert _workspace_snapshot(workspace) == before
-    assert not service.staging_path(session_id).exists()
-    assert not service.staging_root().exists()
+        frames = [
+            frame
+            async for frame in await supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                build_planning_task_context(["Build a tea shop"]),
+                turn_kind="planning",
+            )
+        ]
+        # Planning cleanup never touches the real workspace; stale spills stay
+        # until a later execution turn or worker shutdown sweep cleans them.
+        assert frames[-1] == {
+            "type": "result",
+            "outcome": "completed",
+            "final_text": "Planning done",
+        }
+        assert any(frame.get("type") == "plan" for frame in frames)
+        assert cleanup_paths
+        assert cleanup_paths[0] != workspace
+        assert workspace not in cleanup_paths[0].parents
+        assert not cleanup_paths[0].exists()
+        assert spill.exists() and (durable / "session.v4.jsonl.zstd").exists()
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+        assert not service.staging_root().exists()
+        await supervisor.shutdown()
+    # Shutdown sweeps stale tmp spills only; durable state and source remain.
+    assert not spill.exists()
+    assert (durable / "session.v4.jsonl.zstd").read_text(encoding="utf-8") == "durable"
+    assert (
+        (workspace / "requirements.md")
+        .read_text(encoding="utf-8")
+        .startswith(
+            "# Requirements",
+        )
+    )
+    assert (workspace / "app").is_dir()
 
 
 async def test_planning_spawn_cwd_is_workspaces_root_and_cleans_on_error(
@@ -1558,3 +1576,343 @@ async def test_supervisor_and_api_stream_surrogate_lines_safely(
         assert lines[-1]["outcome"] == "completed"
         assert high not in body
         assert low not in body
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected_outcome"),
+    [
+        ("fake-spill-complete", "completed"),
+        ("fake-spill-error", "error"),
+    ],
+)
+async def test_supervisor_cleans_turn_spills_after_success_and_error(
+    tmp_path: Path,
+    worker_settings: None,
+    prompt: str,
+    expected_outcome: str,
+) -> None:
+    """Spills are removed after completed/failed turns; durable/workspace stay."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            prompt,
+        )
+    ]
+    assert frames[-1]["outcome"] == expected_outcome
+    dsh_home = workspace / ".dsh-home"
+    assert not list((dsh_home / "tmp").glob("dsh-spill-*"))
+    assert (dsh_home / "tmp").is_dir()
+    assert stat.S_IMODE((dsh_home / "tmp").stat().st_mode) == 0o700
+    assert (
+        dsh_home / "sessions" / "project" / "session-1" / "session.v4.jsonl.zstd"
+    ).read_text(encoding="utf-8") == "durable"
+    assert (workspace / "app" / "src" / "keep.txt").read_text(
+        encoding="utf-8",
+    ) == "keep"
+
+
+async def test_supervisor_keeps_active_turn_spill_then_cleans_on_cancel(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """A running turn keeps its spill file until cancellation cleanup."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+    turn_id = str(uuid.uuid4())
+    stream = await supervisor.start_turn(
+        str(session_id),
+        turn_id,
+        "fake-spill-cancel",
+    )
+    iterator = stream.__aiter__()
+    first = await iterator.__anext__()
+    assert first == {"type": "delta", "text": "fake-spill "}
+    dsh_home = workspace / ".dsh-home"
+    assert list((dsh_home / "tmp").glob("dsh-spill-*"))
+    # Startup/shutdown sweeps skip workspaces with an active turn.
+    assert await supervisor.sweep_stale_harness_tmp() == 0
+    assert list((dsh_home / "tmp").glob("dsh-spill-*"))
+    assert await supervisor.cancel(turn_id) is True
+    rest = [frame async for frame in iterator]
+    assert rest[-1] == {"type": "result", "outcome": "cancelled"}
+    for _ in range(100):
+        if supervisor.active_count() == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert supervisor.active_count() == 0
+    assert not list((dsh_home / "tmp").glob("dsh-spill-*"))
+    assert (
+        dsh_home / "sessions" / "project" / "session-1" / "session.v4.jsonl.zstd"
+    ).read_text(encoding="utf-8") == "durable"
+    assert (workspace / "app" / "src" / "keep.txt").read_text(
+        encoding="utf-8",
+    ) == "keep"
+
+
+async def test_supervisor_sweeps_stale_spills_before_turn_and_on_sweep(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Stale spills are removed before turns and by explicit startup/shutdown sweeps."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    stale = dsh_home / "tmp" / "dsh-spill-stale"
+    stale.mkdir(parents=True)
+    (stale / "out.txt").write_text("spill", encoding="utf-8")
+    durable = dsh_home / "sessions" / "project" / "session-1"
+    durable.mkdir(parents=True)
+    (durable / "session.v4.jsonl.zstd").write_text("durable", encoding="utf-8")
+    app_file = workspace / "app" / "src" / "keep.txt"
+    app_file.write_text("keep", encoding="utf-8")
+
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "hello worker",
+        )
+    ]
+    assert frames[-1]["outcome"] == "completed"
+    assert not stale.exists()
+    assert (durable / "session.v4.jsonl.zstd").exists()
+    assert app_file.read_text(encoding="utf-8") == "keep"
+
+    second = uuid.uuid4()
+    second_ws = service.create_session_workspace(second)
+    second_stale = second_ws / ".dsh-home" / "tmp" / "dsh-spill-stale"
+    second_stale.mkdir(parents=True)
+    (second_stale / "out.txt").write_text("spill", encoding="utf-8")
+    second_durable = second_ws / ".dsh-home" / "sessions" / "p" / "s"
+    second_durable.mkdir(parents=True)
+    (second_durable / "session.v4.jsonl.zstd").write_text("durable", encoding="utf-8")
+    await supervisor.sweep_stale_harness_tmp()
+    assert not second_stale.exists()
+    assert (second_durable / "session.v4.jsonl.zstd").exists()
+
+    third = uuid.uuid4()
+    third_ws = service.create_session_workspace(third)
+    third_stale = third_ws / ".dsh-home" / "tmp" / "dsh-spill-shutdown"
+    third_stale.mkdir(parents=True)
+    (third_stale / "out.txt").write_text("spill", encoding="utf-8")
+    await supervisor.shutdown()
+    assert not third_stale.exists()
+    assert (third_ws / "app").is_dir()
+
+
+async def test_supervisor_soft_resets_oversized_state_before_turn(
+    tmp_path: Path,
+    worker_settings: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Supervisor pre-turn maintenance soft-resets oversized durable state."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    session = dsh_home / "sessions" / "project" / "session-1"
+    session.mkdir(parents=True)
+    (session / "session.v4.jsonl.zstd").write_text(
+        "OLD_SECRET_PROMPT" + ("z" * 1_200_000),
+        encoding="utf-8",
+    )
+    subagent = dsh_home / "sessions" / "project" / "child-1"
+    subagent.mkdir(parents=True)
+    (subagent / "session.v4.jsonl.zstd").write_text(
+        "OLD_SUBAGENT_PROMPT" + ("w" * 600_000),
+        encoding="utf-8",
+    )
+    cache = dsh_home / "storages" / "session_projcache" / "sessions"
+    cache.mkdir(parents=True)
+    (cache / "old.json").write_text("OLD_CACHE_SECRET", encoding="utf-8")
+    (dsh_home / ".atoms-session").write_text(str(session_id), encoding="utf-8")
+    requirements = workspace / "requirements.md"
+    requirements.write_text("Keep this requirement\n", encoding="utf-8")
+    app_file = workspace / "app" / "src" / "App.jsx"
+    app_file.write_text("source stays\n", encoding="utf-8")
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.context_guard")
+
+    supervisor = _supervisor(service)
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "hello after oversized transcript",
+        )
+    ]
+    assert frames[-1]["outcome"] == "completed"
+    assert not session.exists()
+    assert not subagent.exists()
+    assert not (cache / "old.json").exists()
+    assert list((dsh_home / "sessions").iterdir()) == []
+    assert requirements.read_text(encoding="utf-8") == "Keep this requirement\n"
+    assert app_file.read_text(encoding="utf-8") == "source stays\n"
+    assert "event=harness_state_soft_reset" in caplog.text
+    assert "durable_bytes=" in caplog.text
+    assert "threshold_bytes=1048576" in caplog.text
+    assert "OLD_SECRET_PROMPT" not in caplog.text
+    assert "OLD_SUBAGENT_PROMPT" not in caplog.text
+    assert "hello after oversized transcript" not in caplog.text
+    meta = _read_meta(workspace)
+    assert meta["start"]["harness_durable_state_max_bytes"] == 1_048_576
+    assert meta["start"]["harness_tmp_max_bytes"] == 8_388_608
+    assert isinstance(meta["start"].get("context_guard_patch_path"), str)
+    assert not Path(meta["start"]["context_guard_patch_path"]).exists()
+
+
+async def test_supervisor_forwards_only_safe_child_soft_reset_stderr_events(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only UUID/unknown, expected-id child soft-reset lines are forwarded safely."""
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.supervisor")
+    session_id = "11111111-1111-4111-8111-111111111111"
+    turn_id = "22222222-2222-4222-8222-222222222222"
+    safe_event = (
+        "WARNING:atoms_backend.worker.context_guard:"
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        f"session_id={session_id} turn_id={turn_id} "
+        "durable_bytes=3000 threshold_bytes=1048576 removed_files=2\n"
+    ).encode()
+    safe_unreadable = (
+        "WARNING:atoms_backend.worker.context_guard:"
+        "Harness durable state inspection incomplete: "
+        "event=harness_state_unreadable "
+        f"session_id={session_id} turn_id={turn_id} "
+        "unreadable_dirs=2 threshold_bytes=1048576\n"
+    ).encode()
+    crafted_lines = [
+        safe_event,
+        safe_unreadable,
+        b"WARNING: raw secret prompt SECRET_PROMPT_DO_NOT_LOG\n",
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset session_id=SECRET_PROMPT_TOKEN"
+            b"\x1b[31m turn_id=x durable_bytes=1 threshold_bytes=1 "
+            b"removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset "
+            b"session_id=33333333-3333-4333-8333-333333333333 "
+            b"turn_id=44444444-4444-4444-8444-444444444444 "
+            b"durable_bytes=1 threshold_bytes=1 removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=55555555-5555-4555-8555-555555555555 "
+            b"durable_bytes=1 threshold_bytes=1 removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset session_id=unknown "
+            b"turn_id=unknown durable_bytes=1 threshold_bytes=1 "
+            b"removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=22222222-2222-4222-8222-222222222222 "
+            b"durable_bytes=1 threshold_bytes=1 removed_files=1 EXTRA_SECRET\n"
+        ),
+        (
+            b"Harness durable state inspection incomplete: "
+            b"event=harness_state_unreadable session_id=SECRET_UNREADABLE_TOKEN"
+            b"\x1b[31m turn_id=unknown unreadable_dirs=1 "
+            b"threshold_bytes=1\n"
+        ),
+        (
+            b"Harness durable state inspection incomplete: "
+            b"event=harness_state_unreadable "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=99999999-9999-4999-8999-999999999999 "
+            b"unreadable_dirs=1 threshold_bytes=1\n"
+        ),
+        (
+            b"Harness durable state inspection incomplete: "
+            b"event=harness_state_unreadable "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=22222222-2222-4222-8222-222222222222 "
+            b"unreadable_dirs=1 threshold_bytes=1 EXTRA_SECRET\n"
+        ),
+    ]
+
+    class FakeStderr:
+        def __init__(self) -> None:
+            self._lines = list(crafted_lines)
+
+        async def readline(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+    class FakeProcess:
+        stderr = FakeStderr()
+
+    fake_process: Any = FakeProcess()
+    await TurnSupervisor._drain_stderr(  # noqa: SLF001
+        fake_process,
+        expected_session_id=session_id,
+        expected_turn_id=turn_id,
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    reset_messages = [
+        message for message in messages if "event=harness_state_soft_reset" in message
+    ]
+    unreadable_messages = [
+        message for message in messages if "event=harness_state_unreadable" in message
+    ]
+    assert len(reset_messages) == 1
+    assert len(unreadable_messages) == 1
+    assert "unreadable_dirs=2" in unreadable_messages[0]
+    assert "threshold_bytes=1048576" in unreadable_messages[0]
+    reset_message = reset_messages[0]
+    assert f"session_id={session_id}" in reset_message
+    assert f"turn_id={turn_id}" in reset_message
+    assert "durable_bytes=3000" in reset_message
+    assert "threshold_bytes=1048576" in reset_message
+    assert "removed_files=2" in reset_message
+    for leaked in (
+        "SECRET_PROMPT_DO_NOT_LOG",
+        "SECRET_PROMPT_TOKEN",
+        "EXTRA_SECRET",
+        "33333333-3333-4333-8333-333333333333",
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555",
+        "99999999-9999-4999-8999-999999999999",
+        "SECRET_UNREADABLE_TOKEN",
+        "unknown",
+        "\x1b",
+    ):
+        assert leaked not in caplog.text
+
+    # Without expected ids, UUID and literal unknown forms are forwarded, but
+    # arbitrary/control/secret tokens are still rejected.
+    caplog.clear()
+    supervisor_module._forward_child_stderr_line(  # noqa: SLF001
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        "session_id=unknown turn_id=unknown durable_bytes=1 "
+        "threshold_bytes=1 removed_files=1",
+    )
+    supervisor_module._forward_child_stderr_line(  # noqa: SLF001
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        "session_id=SECRET_TOKEN\x1b[31m turn_id=unknown durable_bytes=1 "
+        "threshold_bytes=1 removed_files=1",
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert "session_id=unknown turn_id=unknown" in messages[0]
+    assert "SECRET_TOKEN" not in caplog.text
+    assert "\x1b" not in caplog.text

@@ -344,6 +344,15 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
         "You are in read-only planning mode for an Aether website session" in rendered
     )
     assert "MUST call `propose_plan`" in rendered
+    for expected in (
+        "Scope `glob`, `grep`, and `read` to `app/` or specific source paths",
+        "avoid `glob *` or `**/*` from the workspace root",
+        "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
+        "Tool results exclude internal/cache paths",
+        "concise truncation summary",
+    ):
+        assert expected in rendered
+    assert "Write files incrementally and modularly" not in rendered
     assert "Atoms" not in rendered
     assert "<<<ATOMS_TASK_DATA_JSON>>>" in rendered
     assert "Build a tea shop landing page" in rendered
@@ -475,8 +484,14 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "plain text only",
             "`localStorage`-only",
             "console Data tab",
+            "Scope `glob`, `grep`, and `read` to `app/` or specific source paths",
+            "avoid `glob *` or `**/*` from the workspace root",
+            "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
+            "Tool results exclude internal/cache paths",
+            "concise truncation summary",
         ):
             assert expected in revision_user
+        assert "Write files incrementally and modularly" not in revision_user
         assert "Atoms" not in revision_user
         revision_tools = [
             tool
@@ -561,6 +576,16 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "plain text only",
             "`localStorage`-only",
             "console Data tab",
+            "Scope `glob`, `grep`, and `read` to `app/` or specific source paths",
+            "avoid `glob *` or `**/*` from the workspace root",
+            "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
+            "Tool results exclude internal/cache paths",
+            "concise truncation summary",
+            "Prefer the shell (`bash`) and `pnpm build`/test commands when available",
+            "Write files incrementally and modularly",
+            "avoid giant whole-file payloads in one `write`, `edit`, or `apply_patch`",
+            "If the shell is unavailable or fails, avoid massive inline edits",
+            "make smaller incremental changes and report what still needs to be done",
         ):
             assert expected in exec_user
         assert "Atoms" not in exec_user
