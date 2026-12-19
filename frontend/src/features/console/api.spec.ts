@@ -264,6 +264,190 @@ describe('Console REST client', () => {
     });
   });
 
+  test('Should fetch session data with an encoded id and optional collection/limit query', async () => {
+    const payload = {
+      collections: [
+        {
+          name: 'submissions',
+          file: 'submissions.jsonl',
+          record_count: 1,
+          size_bytes: 512,
+          updated_at: '2026-12-19T08:00:00Z',
+        },
+      ],
+      records: [
+        {
+          collection: 'submissions',
+          file: 'submissions.jsonl',
+          line: 1,
+          id: 'record-1',
+          submitted_at: '2026-12-19T08:00:00Z',
+          data: { name: 'Ada', profile: { city: 'Paris' } },
+        },
+      ],
+      total_records: 1,
+      truncated: false,
+    };
+
+    const defaults = setupFetch(() => jsonResponse(payload));
+    await expect(defaults.api.getSessionData('s/1')).resolves.toEqual(payload);
+    expect(defaults.calls[0]?.url).toBe('/api/sessions/s%2F1/data');
+    expect(defaults.calls[0]?.init?.method).toBeUndefined();
+    expect(defaults.calls[0]?.init?.headers).toMatchObject({
+      Accept: 'application/json',
+    });
+
+    const controller = new AbortController();
+    const filtered = setupFetch(() => jsonResponse(payload));
+    await expect(
+      filtered.api.getSessionData('session-1', {
+        collection: 'contact',
+        limit: 500,
+        signal: controller.signal,
+      }),
+    ).resolves.toEqual(payload);
+    expect(filtered.calls[0]?.url).toBe(
+      '/api/sessions/session-1/data?collection=contact&limit=500',
+    );
+    expect(filtered.calls[0]?.init?.signal).toBe(controller.signal);
+
+    const limitOnly = setupFetch(() => jsonResponse(payload));
+    await expect(
+      limitOnly.api.getSessionData('s1', { limit: 1 }),
+    ).resolves.toEqual(payload);
+    expect(limitOnly.calls[0]?.url).toBe('/api/sessions/s1/data?limit=1');
+  });
+
+  test('Should reject invalid collection/limit query values before fetching', async () => {
+    for (const collection of [
+      '',
+      'Submissions',
+      'bad slug',
+      '-contact',
+      'a'.repeat(33),
+      'contact.json',
+    ]) {
+      const { api, calls } = setupFetch(() => jsonResponse({}));
+      await expect(
+        api.getSessionData('s1', { collection }),
+      ).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        code: 'invalid_request',
+        status: 0,
+      });
+      expect(calls).toHaveLength(0);
+    }
+    for (const limit of [
+      0,
+      501,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      const { api, calls } = setupFetch(() => jsonResponse({}));
+      await expect(api.getSessionData('s1', { limit })).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        code: 'invalid_request',
+        status: 0,
+      });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  test('Should reject malformed session data responses without crashing', async () => {
+    const malformedPayloads: unknown[] = [
+      null,
+      {},
+      { collections: [], records: [], total_records: 0 },
+      { collections: [], records: [], total_records: 0, truncated: 'no' },
+      {
+        collections: [
+          {
+            name: 'submissions',
+            file: 'submissions.jsonl',
+            record_count: -1,
+            size_bytes: 0,
+            updated_at: null,
+          },
+        ],
+        records: [],
+        total_records: 0,
+        truncated: false,
+      },
+      {
+        collections: [],
+        records: [
+          {
+            collection: 'submissions',
+            file: 'submissions.jsonl',
+            line: 0,
+            id: 'record-1',
+            submitted_at: '2026-12-19T08:00:00Z',
+            data: {},
+          },
+        ],
+        total_records: 1,
+        truncated: false,
+      },
+      {
+        collections: [],
+        records: [
+          {
+            collection: 'submissions',
+            file: 'submissions.jsonl',
+            line: 1,
+            id: 'record-1',
+            submitted_at: '2026-12-19T08:00:00Z',
+          },
+        ],
+        total_records: 1,
+        truncated: false,
+      },
+    ];
+    for (const payload of malformedPayloads) {
+      const { api } = setupFetch(() => jsonResponse(payload));
+      await expect(api.getSessionData('s1')).rejects.toBeInstanceOf(
+        ConsoleApiError,
+      );
+      await expect(api.getSessionData('s1')).rejects.toMatchObject({
+        code: 'internal_error',
+      });
+    }
+  });
+
+  test('Should map GET data 400/404/500, network and abort errors', async () => {
+    for (const [status, code] of [
+      [400, 'invalid_request'],
+      [404, 'session_not_found'],
+      [500, 'internal_error'],
+    ] as const) {
+      const { api } = setupFetch(() =>
+        jsonResponse({ error: { code, message: 'server detail' } }, status),
+      );
+      await expect(api.getSessionData('s1')).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        code,
+        status,
+        serverMessage: 'server detail',
+      });
+    }
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(network.api.getSessionData('s1')).rejects.toMatchObject({
+      code: 'network_error',
+      status: 0,
+    });
+
+    const abortError = new DOMException('Aborted', 'AbortError');
+    const aborted = setupFetch(() => {
+      throw abortError;
+    });
+    await expect(aborted.api.getSessionData('s1')).rejects.toBe(abortError);
+  });
+
   test('Should approve a plan with a body-less POST and return the 202 session', async () => {
     const generating = {
       ...session,

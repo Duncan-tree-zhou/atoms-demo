@@ -71,6 +71,35 @@ export interface Session {
   updated_at: string;
 }
 
+export type ConsoleTab = 'chat' | 'data';
+
+export type JsonValue =
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+export interface SiteDataCollection {
+  name: string;
+  file: string;
+  record_count: number;
+  size_bytes: number;
+  updated_at: string | null;
+}
+
+export interface SiteDataRecord {
+  collection: string;
+  file: string;
+  line: number;
+  id: string;
+  submitted_at: string;
+  data: JsonValue;
+}
+
+export interface SiteDataResponse {
+  collections: SiteDataCollection[];
+  records: SiteDataRecord[];
+  total_records: number;
+  truncated: boolean;
+}
+
 export type MessageRole = 'user' | 'assistant';
 
 export interface Message {

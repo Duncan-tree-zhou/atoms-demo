@@ -1,22 +1,41 @@
 import { HttpResponse, http } from 'msw';
+import {
+  DATA_LIMIT_DEFAULT,
+  isDataCollectionSlug,
+  isValidDataLimit,
+} from '@/features/console/data';
 import type {
   Message,
   Plan,
   Session,
+  SiteDataCollection,
+  SiteDataRecord,
   TurnRecord,
 } from '@/features/console/types';
 import { env } from '@/shared/config/env';
+
+export interface MockSessionDataSeed {
+  collections?: SiteDataCollection[];
+  records?: SiteDataRecord[];
+}
+
+interface MockSessionData {
+  collections: SiteDataCollection[];
+  records: SiteDataRecord[];
+}
 
 interface MockSessionRecord {
   session: Session;
   messages: Message[];
   turns: TurnRecord[];
+  data: MockSessionData;
 }
 
 export interface MockSessionSeed {
   session: Session;
   messages?: Message[];
   turns?: TurnRecord[];
+  data?: MockSessionDataSeed;
 }
 
 const store = new Map<string, MockSessionRecord>();
@@ -27,12 +46,61 @@ export function resetMockStore() {
   idCounter = 0;
 }
 
+function cloneSiteDataCollection(
+  collection: SiteDataCollection,
+): SiteDataCollection {
+  return { ...collection };
+}
+
+function cloneSiteDataRecord(record: SiteDataRecord): SiteDataRecord {
+  return { ...record };
+}
+
+function normalizeMockData(seed?: MockSessionDataSeed): MockSessionData {
+  const records = (seed?.records ?? []).map(cloneSiteDataRecord);
+  let collections: SiteDataCollection[];
+  if (seed?.collections) {
+    collections = seed.collections.map(cloneSiteDataCollection);
+  } else {
+    const byCollection = new Map<
+      string,
+      { count: number; size: number; updatedAt: string | null }
+    >();
+    for (const record of records) {
+      const current = byCollection.get(record.collection) ?? {
+        count: 0,
+        size: 0,
+        updatedAt: null,
+      };
+      current.count += 1;
+      current.size += new TextEncoder().encode(JSON.stringify(record)).length;
+      if (
+        current.updatedAt === null ||
+        record.submitted_at.localeCompare(current.updatedAt) > 0
+      ) {
+        current.updatedAt = record.submitted_at;
+      }
+      byCollection.set(record.collection, current);
+    }
+    collections = [...byCollection.entries()].map(([name, summary]) => ({
+      name,
+      file: `${name}.jsonl`,
+      record_count: summary.count,
+      size_bytes: summary.size,
+      updated_at: summary.updatedAt,
+    }));
+  }
+  collections.sort((a, b) => a.name.localeCompare(b.name));
+  return { collections, records };
+}
+
 /** Seeds a session record so the default MSW handlers can serve its history. */
 export function seedMockSession(seed: MockSessionSeed) {
   store.set(seed.session.id, {
     session: { ...seed.session },
     messages: (seed.messages ?? []).map((message) => ({ ...message })),
     turns: (seed.turns ?? []).map(cloneTurn),
+    data: normalizeMockData(seed.data),
   });
 }
 
@@ -146,7 +214,12 @@ export const sessionsHandlers = [
       created_at: timestamp,
       updated_at: timestamp,
     };
-    store.set(session.id, { session, messages: [], turns: [] });
+    store.set(session.id, {
+      session,
+      messages: [],
+      turns: [],
+      data: { collections: [], records: [] },
+    });
     return HttpResponse.json(session, { status: 201 });
   }),
 
@@ -162,6 +235,57 @@ export const sessionsHandlers = [
     return HttpResponse.json({
       messages: record.messages.map(cloneMessage),
     });
+  }),
+
+  http.get(`${sessionsUrl}/:id/data`, ({ params, request }) => {
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const url = new URL(request.url);
+    const collectionParam = url.searchParams.get('collection');
+    if (collectionParam !== null && !isDataCollectionSlug(collectionParam)) {
+      return errorResponse(
+        400,
+        'invalid_request',
+        'Invalid collection filter.',
+      );
+    }
+    const limitParam = url.searchParams.get('limit');
+    let limit = DATA_LIMIT_DEFAULT;
+    if (limitParam !== null) {
+      const parsedLimit = /^\d+$/.test(limitParam)
+        ? Number(limitParam)
+        : Number.NaN;
+      if (!isValidDataLimit(parsedLimit)) {
+        return errorResponse(400, 'invalid_request', 'Invalid limit.');
+      }
+      limit = parsedLimit;
+    }
+    const matching = record.data.records.filter(
+      (item) => collectionParam === null || item.collection === collectionParam,
+    );
+    const sorted = matching.slice().sort((a, b) => {
+      const timeA = Date.parse(a.submitted_at);
+      const timeB = Date.parse(b.submitted_at);
+      if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+        return timeB - timeA;
+      }
+      if (a.submitted_at !== b.submitted_at) {
+        return b.submitted_at.localeCompare(a.submitted_at);
+      }
+      const collectionOrder = b.collection.localeCompare(a.collection);
+      if (collectionOrder !== 0) return collectionOrder;
+      return b.line - a.line;
+    });
+    const records = sorted.slice(0, limit).map(cloneSiteDataRecord);
+    return HttpResponse.json(
+      {
+        collections: record.data.collections.map(cloneSiteDataCollection),
+        records,
+        total_records: matching.length,
+        truncated: matching.length > records.length,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   }),
 
   http.get(`${sessionsUrl}/:id/turns`, ({ params }) => {
