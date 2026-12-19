@@ -40,9 +40,19 @@
 	redir @published_no_slash {http.request.uri.path}/ 308
 
 	# Backend REST + WebSocket (must stay under /api, no path rewriting).
+	# Public API uses the pinned internal api-proxy network (172.30.0.0/24):
+	# proxy is 172.30.0.2, backend is 172.30.0.3. Backend trusts X-Real-IP only
+	# from 172.30.0.2/32 (ATOMS_BACKEND_TRUSTED_PROXY_CIDRS).
 	@api path /api/* /api
 	handle @api {
-		reverse_proxy backend:8000 {
+		reverse_proxy 172.30.0.3:8000 {
+			# Canonical client IP for backend trusted-proxy rate limiting (#63):
+			# overwrite client-supplied X-Real-IP/X-Forwarded-For and strip Forwarded
+			# so inbound spoofed values never reach the backend. Caddy sets
+			# X-Forwarded-Host/Proto itself.
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up -Forwarded
 			flush_interval -1
 			transport http {
 				dial_timeout 10s

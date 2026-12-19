@@ -27,6 +27,8 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Access details: [Access 
         <id>/                 # .dsh-home/, requirements.md, publish.json, app/, logs/
       staging/                # 700 root:root; worker supervisor-only dist snapshots
       published/              # 755 root:root; static sites served read-only at /p/<id>/
+      session-storage/        # 700 root:root; backend-only website data JSONL (created lazily)
+        <id>/                 # 0700 root:root; <collection>.jsonl files 0600 root:root
     backups/                  # database backups
   ```
 
@@ -81,6 +83,7 @@ Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the serv
    ```
 
    Use `up -d` only. Never `docker compose down -v`; never remove volumes or data.
+   Batch releases adding the pinned `api-proxy` network create that new internal network and recreate `proxy`/`backend` (existing `edge` network is unchanged); verify `docker network inspect atoms-demo_api-proxy` shows `172.30.0.0/24`, proxy `172.30.0.2`, backend `172.30.0.3`, and backend env `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` is `172.30.0.2/32`. Do not edit the IPAM of the existing `edge` network in place (Compose cannot update an attached network safely).
 7. **Do not clean up previous releases immediately.** Keep at least the last known-good release and its images for rollback. Never delete the release `current` points to.
 
 - The public edge must terminate HTTPS on 443 and redirect HTTP 80 to HTTPS. Only 80/443 (plus ICMP) are public. Keep PostgreSQL, Redis, backend, worker, and internal APIs private; `/internal/*` must return 404 publicly.
