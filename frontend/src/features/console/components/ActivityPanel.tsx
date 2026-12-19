@@ -31,13 +31,7 @@ function activitySummary(activity: TurnActivity): string {
   const toolCount = activity.items.filter(
     (item) => item.kind === 'tool',
   ).length;
-  const title =
-    thinkingCount > 0 && toolCount > 0
-      ? 'Thinking & tool calls'
-      : thinkingCount > 0
-        ? 'Thinking'
-        : 'Tool calls';
-  const parts = [title];
+  const parts = ['Technical details'];
   if (thinkingCount > 0) {
     parts.push(
       `${thinkingCount} thinking ${thinkingCount === 1 ? 'step' : 'steps'}`,
@@ -86,11 +80,8 @@ export function ActivityPanel({
 
   return (
     <section
-      aria-label="Agent activity"
-      className={cn(
-        'w-full min-w-0 rounded-xl border bg-card/70 text-sm text-card-foreground shadow-xs',
-        activity.finished ? 'border-border' : 'border-info/30',
-      )}
+      aria-label="Technical details"
+      className="w-full min-w-0 rounded-xl border border-border bg-card/60 text-sm text-card-foreground shadow-xs"
     >
       <button
         aria-controls={panelId}

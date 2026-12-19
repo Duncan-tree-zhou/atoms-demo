@@ -7,7 +7,6 @@ import {
   closeSocketFromServer,
   connectSocket,
   emitFrame,
-  emitFrames,
   installMockWebSocket,
   latestSocket,
   makeMessage,
@@ -66,8 +65,21 @@ async function openSession(
   return socket;
 }
 
-describe('Console live activity', () => {
-  test('Should stream thinking and tool activity live, collapse finished segments and auto-collapse after turn_finished', async () => {
+async function expandTechnicalDetails(
+  user: ReturnType<typeof userEvent.setup>,
+) {
+  const activity = screen.getByRole('region', { name: 'Technical details' });
+  const panelButton = within(activity).getByRole('button', {
+    name: /Technical details/i,
+  });
+  if (panelButton.getAttribute('aria-expanded') === 'false') {
+    await user.click(panelButton);
+  }
+  return { activity, panelButton };
+}
+
+describe('Console technical details (secondary activity)', () => {
+  test('Should update activity silently while collapsed, preserve row behavior when expanded, and keep manual expansion through turn_finished', async () => {
     const user = userEvent.setup();
     const session = makeSession({
       title: 'Activity flow',
@@ -81,18 +93,29 @@ describe('Console live activity', () => {
       message: makeMessage('u1', 'user', 'Build a landing page'),
     });
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
 
+    // Activity updates silently in the background; default is collapsed.
     await emitFrame(socket, makeThinkingDelta({ text: 'Plan the layout' }));
-    const activity = screen.getByRole('region', { name: 'Agent activity' });
+    const activity = screen.getByRole('region', { name: 'Technical details' });
     const panelButton = within(activity).getByRole('button', {
-      name: /thinking step/i,
+      name: /Technical details.*1 thinking step/i,
     });
-    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
+    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
     const panelId = panelButton.getAttribute('aria-controls');
     const panelContent = panelId ? document.getElementById(panelId) : null;
     expect(panelContent).not.toBeNull();
+    expect(panelContent).toHaveAttribute('hidden');
+    expect(
+      within(activity).queryByRole('list', {
+        name: 'Thinking and tool activity',
+      }),
+    ).not.toBeInTheDocument();
+
+    // Manual expand shows the retained live rows.
+    await user.click(panelButton);
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     expect(panelContent).not.toHaveAttribute('hidden');
     expect(activity).toMatchTextContent(/Plan the layout/);
     expect(within(activity).getByText('Streaming')).toBeInTheDocument();
@@ -212,7 +235,7 @@ describe('Console live activity', () => {
       within(activity).getAllByText('Build failed: syntax error').length,
     ).toBeGreaterThanOrEqual(1);
 
-    // Assistant output renders below the activity panel.
+    // Assistant output renders below the technical details panel.
     await emitFrame(socket, {
       type: 'assistant_delta',
       turn_id: 't1',
@@ -231,47 +254,25 @@ describe('Console live activity', () => {
       name: 'Atoms message',
     });
     const activityElement = within(chat).getByRole('region', {
-      name: 'Agent activity',
+      name: 'Technical details',
     });
     expect(
       activityElement.compareDocumentPosition(finalAnswer) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     const panelButtonAfterAnswer = within(activityElement).getByRole('button', {
-      name: /thinking step/i,
+      name: /Technical details.*thinking step/i,
     });
-    const panelIdAfterAnswer =
-      panelButtonAfterAnswer.getAttribute('aria-controls');
     expect(panelButtonAfterAnswer).toHaveAttribute('aria-expanded', 'true');
 
-    // turn_finished auto-collapses the whole panel; final answer stays visible.
+    // Manual expansion is respected through turn_finished.
     await emitFrame(socket, {
       type: 'turn_finished',
       turn_id: 't1',
       finish_reason: 'completed',
     });
-    expect(panelButtonAfterAnswer).toHaveAttribute('aria-expanded', 'false');
-    expect(panelButtonAfterAnswer).toMatchTextContent(/Thinking & tool calls/);
-    expect(panelButtonAfterAnswer).toMatchTextContent(/1 thinking step/);
-    expect(panelButtonAfterAnswer).toMatchTextContent(/2 tool calls/);
-    expect(panelButtonAfterAnswer).toMatchTextContent(/Expand/);
-    expect(
-      panelIdAfterAnswer ? document.getElementById(panelIdAfterAnswer) : null,
-    ).toHaveAttribute('hidden');
-    expect(finalAnswer).toBeInTheDocument();
-    expect(
-      within(activityElement).queryByRole('list', {
-        name: 'Thinking and tool activity',
-      }),
-    ).not.toBeInTheDocument();
-
-    // Manual expand after finishing shows the retained rows.
-    await user.click(panelButtonAfterAnswer);
     expect(panelButtonAfterAnswer).toHaveAttribute('aria-expanded', 'true');
-    expect(panelButtonAfterAnswer).toMatchTextContent(/Collapse/);
-    expect(
-      panelIdAfterAnswer ? document.getElementById(panelIdAfterAnswer) : null,
-    ).not.toHaveAttribute('hidden');
+    expect(finalAnswer).toBeInTheDocument();
     const expandedRows = within(
       within(activityElement).getByRole('list', {
         name: 'Thinking and tool activity',
@@ -281,6 +282,24 @@ describe('Console live activity', () => {
     expect(expandedRows[0]).toMatchTextContent(/Thinking/);
     expect(expandedRows[1]).toMatchTextContent(/read_file/);
     expect(expandedRows[2]).toMatchTextContent(/run_build/);
+
+    // Manual collapse hides the rows and keeps the compact counts.
+    await user.click(panelButtonAfterAnswer);
+    expect(panelButtonAfterAnswer).toHaveAttribute('aria-expanded', 'false');
+    expect(panelButtonAfterAnswer).toMatchTextContent(/Technical details/);
+    expect(panelButtonAfterAnswer).toMatchTextContent(/1 thinking step/);
+    expect(panelButtonAfterAnswer).toMatchTextContent(/2 tool calls/);
+    expect(panelButtonAfterAnswer).toMatchTextContent(/Expand/);
+    const panelIdAfterFinish =
+      panelButtonAfterAnswer.getAttribute('aria-controls');
+    expect(
+      panelIdAfterFinish ? document.getElementById(panelIdAfterFinish) : null,
+    ).toHaveAttribute('hidden');
+    expect(
+      within(activityElement).queryByRole('list', {
+        name: 'Thinking and tool activity',
+      }),
+    ).not.toBeInTheDocument();
   });
 
   test('Should process thinking delta/end bursts deterministically and show no panel before activity', async () => {
@@ -293,19 +312,19 @@ describe('Console live activity', () => {
       message: makeMessage('u1', 'user', 'Think first'),
     });
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
 
-    await emitFrames(socket, [
-      makeThinkingDelta({ text: 'Burst ' }),
-      makeThinkingDelta({ text: 'thinking' }),
-      makeThinkingEnd(),
-    ]);
+    await emitFrame(socket, makeThinkingDelta({ text: 'Burst ' }));
+    await emitFrame(socket, makeThinkingDelta({ text: 'thinking' }));
+    await emitFrame(socket, makeThinkingEnd());
 
-    const activity = screen.getByRole('region', { name: 'Agent activity' });
+    const activity = screen.getByRole('region', { name: 'Technical details' });
     const panelButton = within(activity).getByRole('button', {
-      name: /thinking step/i,
+      name: /Technical details.*1 thinking step/i,
     });
+    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
+    await user.click(panelButton);
     expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     const thinkingButton = within(activity).getByRole('button', {
       name: /Thinking.*step 1/i,
@@ -326,12 +345,10 @@ describe('Console live activity', () => {
       turn_id: 't1',
       finish_reason: 'completed',
     });
-    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
-    expect(panelButton).toMatchTextContent(/Thinking/);
-    expect(panelButton).toMatchTextContent(/1 thinking step/);
-    expect(panelButton).toMatchTextContent(/Expand/);
-    // Manual item expansion persists through automatic panel collapse.
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     expect(thinkingButton).toHaveAttribute('aria-expanded', 'true');
+    expect(panelButton).toMatchTextContent(/Technical details/);
+    expect(panelButton).toMatchTextContent(/1 thinking step/);
   });
 
   test('Should render orphan tool results and opaque text safely without crashing', async () => {
@@ -356,7 +373,7 @@ describe('Console live activity', () => {
         summary: dangerous,
       }),
     );
-    const activity = screen.getByRole('region', { name: 'Agent activity' });
+    const { activity } = await expandTechnicalDetails(user);
     const orphanButton = within(activity).getByRole('button', {
       name: /unknown/,
     });
@@ -402,7 +419,7 @@ describe('Console live activity', () => {
     expect(within(activity).getAllByRole('listitem')).toHaveLength(2);
   });
 
-  test('Should keep a manual panel collapse through live events and reset on the next turn', async () => {
+  test('Should keep manual technical details overrides through live events and turn_finished and reset collapsed on the next turn', async () => {
     const user = userEvent.setup();
     const session = makeSession({ title: 'Manual app', status: 'generating' });
     const socket = await openSession(user, session);
@@ -413,21 +430,31 @@ describe('Console live activity', () => {
     });
     await emitFrame(socket, makeThinkingDelta({ text: 'First thought' }));
 
-    const activity = screen.getByRole('region', { name: 'Agent activity' });
+    const activity = screen.getByRole('region', { name: 'Technical details' });
     const panelButton = within(activity).getByRole('button', {
       name: /thinking step/i,
     });
-    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
-    await user.click(panelButton);
     expect(panelButton).toHaveAttribute('aria-expanded', 'false');
 
+    // Manual expand while generating persists through live events.
+    await user.click(panelButton);
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     await emitFrame(socket, makeThinkingDelta({ text: ' more' }));
-    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     await emitFrame(socket, makeToolCall({ call_id: 'c1', name: 'ls' }));
-    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     await emitFrame(
       socket,
       makeToolResult({ call_id: 'c1', name: 'ls', summary: 'ok' }),
+    );
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
+
+    // Manual collapse sticks through later live events and finish.
+    await user.click(panelButton);
+    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
+    await emitFrame(
+      socket,
+      makeThinkingDelta({ turn_id: 't1', step: 2, text: 'Next' }),
     );
     expect(panelButton).toHaveAttribute('aria-expanded', 'false');
     await emitFrame(socket, {
@@ -437,17 +464,18 @@ describe('Console live activity', () => {
     });
     expect(panelButton).toHaveAttribute('aria-expanded', 'false');
 
+    // Manual expand after finish is also respected.
     await user.click(panelButton);
     expect(panelButton).toHaveAttribute('aria-expanded', 'true');
 
-    // A new turn clears prior activity, overrides and uses fresh defaults.
+    // A new turn clears prior activity, overrides and returns to collapsed.
     await emitFrame(socket, {
       type: 'user_message',
       turn_id: 't2',
       message: makeMessage('u2', 'user', 'Second'),
     });
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
 
     await emitFrame(
@@ -455,11 +483,14 @@ describe('Console live activity', () => {
       makeThinkingDelta({ turn_id: 't2', text: 'Second thought' }),
     );
     const freshActivity = screen.getByRole('region', {
-      name: 'Agent activity',
+      name: 'Technical details',
     });
-    expect(
-      within(freshActivity).getByRole('button', { name: /thinking step/i }),
-    ).toHaveAttribute('aria-expanded', 'true');
+    const freshPanelButton = within(freshActivity).getByRole('button', {
+      name: /thinking step/i,
+    });
+    expect(freshPanelButton).toHaveAttribute('aria-expanded', 'false');
+    await user.click(freshPanelButton);
+    expect(freshPanelButton).toHaveAttribute('aria-expanded', 'true');
     expect(
       within(freshActivity).getByRole('button', {
         name: /Thinking.*step 1/i,
@@ -468,7 +499,7 @@ describe('Console live activity', () => {
     expect(freshActivity).toMatchTextContent(/Second thought/);
   });
 
-  test('Should clear transient live activity on reconnect', async () => {
+  test('Should clear transient live activity on reconnect and return to collapsed default', async () => {
     const user = userEvent.setup();
     const session = makeSession({
       title: 'Reconnect activity',
@@ -481,14 +512,14 @@ describe('Console live activity', () => {
       message: makeMessage('u1', 'user', 'Long turn'),
     });
     await emitFrame(socket, makeThinkingDelta({ text: 'Live reasoning' }));
-    const activity = screen.getByRole('region', { name: 'Agent activity' });
+    const activity = screen.getByRole('region', { name: 'Technical details' });
     expect(
       within(activity).getByRole('button', { name: /thinking step/i }),
-    ).toHaveAttribute('aria-expanded', 'true');
+    ).toHaveAttribute('aria-expanded', 'false');
 
     await closeSocketFromServer(socket);
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
 
     await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2), {
@@ -497,19 +528,22 @@ describe('Console live activity', () => {
     const second = latestSocket();
     await connectSocket(second, session);
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
 
-    // Activity after reconnect starts a fresh expanded segment.
+    // Activity after reconnect starts fresh with the collapsed default.
     await emitFrame(
       second,
       makeThinkingDelta({ turn_id: 't1', step: 2, text: 'Resumed' }),
     );
-    const resumed = screen.getByRole('region', { name: 'Agent activity' });
+    const resumed = screen.getByRole('region', { name: 'Technical details' });
     expect(resumed).toMatchTextContent(/Resumed/);
+    expect(
+      within(resumed).getByRole('button', { name: /thinking step/i }),
+    ).toHaveAttribute('aria-expanded', 'false');
   });
 
-  test('Should not render an activity panel for a turn with no activity frames', async () => {
+  test('Should not render a technical details panel for a turn with no activity frames', async () => {
     const user = userEvent.setup();
     const session = makeSession({ title: 'Quiet app' });
     const socket = await openSession(user, session);
@@ -528,7 +562,7 @@ describe('Console live activity', () => {
       text: 'Hi',
     });
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
 
     await emitFrame(socket, {
@@ -542,12 +576,12 @@ describe('Console live activity', () => {
       finish_reason: 'completed',
     });
     expect(
-      screen.queryByRole('region', { name: 'Agent activity' }),
+      screen.queryByRole('region', { name: 'Technical details' }),
     ).not.toBeInTheDocument();
     expect(screen.getByText('Hi there')).toBeInTheDocument();
   });
 
-  test('Should expose accessible toggle buttons operable by keyboard', async () => {
+  test('Should expose accessible technical details toggle buttons operable by keyboard', async () => {
     const user = userEvent.setup();
     const session = makeSession({
       title: 'Keyboard app',
@@ -562,12 +596,12 @@ describe('Console live activity', () => {
     await emitFrame(socket, makeThinkingDelta({ text: 'Keyboard thinking' }));
     await emitFrame(socket, makeThinkingEnd());
 
-    const activity = screen.getByRole('region', { name: 'Agent activity' });
+    const activity = screen.getByRole('region', { name: 'Technical details' });
     const panelButton = within(activity).getByRole('button', {
       name: /thinking step/i,
     });
     expect(panelButton).toHaveAttribute('type', 'button');
-    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
+    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
     const panelId = panelButton.getAttribute('aria-controls');
     expect(panelId ? document.getElementById(panelId) : null).not.toBeNull();
     expect(activity.querySelector('[aria-live="polite"]')).not.toBeNull();
@@ -575,8 +609,10 @@ describe('Console live activity', () => {
     panelButton.focus();
     expect(document.activeElement).toBe(panelButton);
     await user.keyboard('{Enter}');
-    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
+    expect(panelButton).toHaveAttribute('aria-expanded', 'true');
     await user.keyboard(' ');
+    expect(panelButton).toHaveAttribute('aria-expanded', 'false');
+    await user.keyboard('{Enter}');
     expect(panelButton).toHaveAttribute('aria-expanded', 'true');
 
     const thinkingButton = within(activity).getByRole('button', {
@@ -594,6 +630,60 @@ describe('Console live activity', () => {
     expect(thinkingButton).toHaveAttribute('aria-expanded', 'true');
     await user.keyboard(' ');
     expect(thinkingButton).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  test('Should never render report_progress as a technical details row', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      title: 'Filtered app',
+      status: 'generating',
+    });
+    const socket = await openSession(user, session);
+    await emitFrame(socket, {
+      type: 'user_message',
+      turn_id: 't1',
+      message: makeMessage('u1', 'user', 'Track me'),
+    });
+
+    await emitFrame(
+      socket,
+      makeToolCall({
+        turn_id: 't1',
+        call_id: 'progress-call',
+        name: 'report_progress',
+        arguments: '{"stage":"planning"}',
+      }),
+    );
+    expect(
+      screen.queryByRole('region', { name: 'Technical details' }),
+    ).not.toBeInTheDocument();
+    await emitFrame(
+      socket,
+      makeToolResult({
+        turn_id: 't1',
+        call_id: 'progress-call',
+        name: 'report_progress',
+        summary: '{"ok":true}',
+      }),
+    );
+    expect(
+      screen.queryByRole('region', { name: 'Technical details' }),
+    ).not.toBeInTheDocument();
+
+    await emitFrame(
+      socket,
+      makeToolCall({
+        turn_id: 't1',
+        call_id: 'real-call',
+        name: 'read_file',
+        arguments: '{"path":"src/App.tsx"}',
+      }),
+    );
+    const { activity } = await expandTechnicalDetails(user);
+    const rows = within(activity).getAllByRole('listitem');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchTextContent(/read_file/);
+    expect(activity).not.toMatchTextContent(/report_progress/);
   });
 
   test('Should auto-scroll to newest activity while streaming', async () => {

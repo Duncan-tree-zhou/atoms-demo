@@ -7,6 +7,7 @@ import {
   isActivityItemExpanded,
   isActivityPanelExpanded,
   mergeMessages,
+  progressCardsForState,
   upsertMessage,
 } from './chat-state';
 import {
@@ -18,6 +19,7 @@ import type {
   DeleteProgress,
   Message,
   MessageRole,
+  ProgressSnapshot,
   ServerFrame,
   Session,
 } from './types';
@@ -43,6 +45,34 @@ const makeMessage = (
 
 const apply = (state: ChatState, frame: ServerFrame) =>
   applyServerFrame(state, frame);
+
+const makeProgressSnapshot = (
+  overrides: Partial<ProgressSnapshot> = {},
+): ProgressSnapshot => ({
+  stage: 'analyzing',
+  title: 'Working on your request',
+  detail: null,
+  plan: [],
+  status: 'running',
+  source: 'derived',
+  updated_at: '2026-12-18T12:01:05Z',
+  ...overrides,
+});
+
+const makeProgress = (
+  overrides: {
+    session_id?: string;
+    turn_id?: string;
+    seq?: number;
+    progress?: Partial<ProgressSnapshot>;
+  } = {},
+): Extract<ServerFrame, { type: 'progress' }> => ({
+  type: 'progress',
+  session_id: overrides.session_id ?? 's1',
+  turn_id: overrides.turn_id ?? 't1',
+  seq: overrides.seq ?? 1,
+  progress: makeProgressSnapshot(overrides.progress),
+});
 
 function readyState(
   session: Session = makeSession(),
@@ -743,7 +773,7 @@ describe('Chat state reducer', () => {
     expect(first ? isActivityItemExpanded(first) : null).toBe(true);
     expect(
       state.activity ? isActivityPanelExpanded(state.activity) : null,
-    ).toBe(true);
+    ).toBe(false);
 
     state = apply(state, {
       type: 'thinking_delta',
@@ -1132,7 +1162,7 @@ describe('Chat state reducer', () => {
       });
       expect(
         state.activity ? isActivityPanelExpanded(state.activity) : null,
-      ).toBe(true);
+      ).toBe(false);
 
       const finishedFrame: ServerFrame =
         finishReason === 'error'
@@ -1320,12 +1350,12 @@ describe('Chat state reducer', () => {
         : null,
     ).toBe(true);
 
-    // Manual panel collapse during streaming stays collapsed through live
+    // Manual panel expand during streaming stays expanded through live
     // events and turn_finished.
     state = chatReducer(state, { type: 'toggle_activity_panel' });
     expect(
       state.activity ? isActivityPanelExpanded(state.activity) : null,
-    ).toBe(false);
+    ).toBe(true);
     state = apply(state, {
       type: 'thinking_delta',
       turn_id: 't1',
@@ -1334,7 +1364,7 @@ describe('Chat state reducer', () => {
     });
     expect(
       state.activity ? isActivityPanelExpanded(state.activity) : null,
-    ).toBe(false);
+    ).toBe(true);
     state = apply(state, {
       type: 'tool_call',
       turn_id: 't1',
@@ -1345,7 +1375,7 @@ describe('Chat state reducer', () => {
     });
     expect(
       state.activity ? isActivityPanelExpanded(state.activity) : null,
-    ).toBe(false);
+    ).toBe(true);
     state = apply(state, {
       type: 'turn_finished',
       turn_id: 't1',
@@ -1354,13 +1384,13 @@ describe('Chat state reducer', () => {
     expect(state.activity?.finished).toBe(true);
     expect(
       state.activity ? isActivityPanelExpanded(state.activity) : null,
-    ).toBe(false);
+    ).toBe(true);
 
-    // Manual panel expand after finish stays expanded.
+    // Manual panel collapse after finish stays collapsed.
     state = chatReducer(state, { type: 'toggle_activity_panel' });
     expect(
       state.activity ? isActivityPanelExpanded(state.activity) : null,
-    ).toBe(true);
+    ).toBe(false);
 
     // New turn resets overrides and activity.
     const nextTurn = apply(state, {
@@ -1377,7 +1407,7 @@ describe('Chat state reducer', () => {
     });
     expect(
       fresh.activity ? isActivityPanelExpanded(fresh.activity) : null,
-    ).toBe(true);
+    ).toBe(false);
     const freshItem = fresh.activity?.items[0];
     expect(freshItem?.manualExpanded).toBeNull();
     expect(freshItem ? isActivityItemExpanded(freshItem) : null).toBe(true);
@@ -1966,5 +1996,696 @@ describe('Chat state reducer', () => {
       true,
     );
     expect(failedView.failureMessage).toBe('Session failure');
+  });
+
+  test('Should track per-turn progress keyed by turn_id, keep finished cards and avoid progress in messages', () => {
+    const session = makeSession({ status: 'generating' });
+    let state = activeTurnState(session);
+    const startedAt = Date.parse('2026-12-18T12:01:00Z');
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]).toMatchObject({ role: 'user' });
+
+    let cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      key: 'turn:t1',
+      turnId: 't1',
+      progress: null,
+      placeholder: 'generating',
+      startedAt,
+      userMessageId: 'u1',
+    });
+
+    state = apply(
+      state,
+      makeProgress({
+        seq: 1,
+        progress: {
+          stage: 'analyzing',
+          title: 'Analyzing your request',
+          plan: [{ id: 'plan', label: 'Plan the work', status: 'in_progress' }],
+        },
+      }),
+    );
+    cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.key).toBe('turn:t1');
+    expect(cards[0]?.placeholder).toBeNull();
+    expect(cards[0]?.progress?.title).toBe('Analyzing your request');
+    expect(state.messages).toHaveLength(1);
+
+    state = apply(
+      state,
+      makeProgress({
+        seq: 2,
+        progress: {
+          stage: 'building',
+          title: 'Building your site',
+          detail: 'Writing pages',
+          plan: [
+            { id: 'plan', label: 'Plan the work', status: 'done' },
+            { id: 'build', label: 'Build the site', status: 'in_progress' },
+            { id: 'check', label: 'Check the site', status: 'pending' },
+          ],
+          source: 'model',
+        },
+      }),
+    );
+    expect(state.progressByTurn.t1?.progress).toMatchObject({
+      stage: 'building',
+      title: 'Building your site',
+      detail: 'Writing pages',
+      source: 'model',
+      status: 'running',
+    });
+    expect(state.progressByTurn.t1?.lastSeq).toBe(2);
+
+    state = apply(
+      state,
+      makeProgress({
+        seq: 3,
+        progress: {
+          stage: 'building',
+          title: 'Building your site',
+          detail: 'Writing pages',
+          plan: [
+            { id: 'plan', label: 'Plan the work', status: 'done' },
+            { id: 'build', label: 'Build the site', status: 'in_progress' },
+            { id: 'check', label: 'Check the site', status: 'pending' },
+          ],
+          source: 'model',
+          status: 'done',
+          updated_at: '2026-12-18T12:02:00Z',
+        },
+      }),
+    );
+    expect(state.progressByTurn.t1?.progress?.status).toBe('done');
+    state = apply(state, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    state = apply(state, {
+      type: 'assistant_message',
+      turn_id: 't1',
+      message: makeMessage('a1', 'assistant', 'Here is the site.'),
+    });
+    state = apply(state, {
+      type: 'status',
+      session_id: 's1',
+      status: 'idle',
+    });
+    cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.progress?.status).toBe('done');
+    expect(cards[0]?.userMessageId).toBe('u1');
+
+    // A new turn adds a second card and keeps the finished card attached.
+    state = apply(state, {
+      type: 'user_message',
+      turn_id: 't2',
+      message: makeMessage(
+        'u2',
+        'user',
+        'Next request',
+        '2026-12-18T12:03:00Z',
+      ),
+    });
+    state = apply(state, {
+      type: 'status',
+      session_id: 's1',
+      status: 'generating',
+    });
+    cards = progressCardsForState(state);
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toMatchObject({
+      turnId: 't1',
+      userMessageId: 'u1',
+    });
+    expect(cards[0]?.progress?.status).toBe('done');
+    expect(cards[1]).toMatchObject({
+      key: 'turn:t2',
+      turnId: 't2',
+      placeholder: 'generating',
+      startedAt: Date.parse('2026-12-18T12:03:00Z'),
+      userMessageId: 'u2',
+    });
+
+    // A queued session shows the queued placeholder until progress arrives.
+    let queuedState = activeTurnState(makeSession({ status: 'queued' }));
+    expect(progressCardsForState(queuedState)).toEqual([
+      expect.objectContaining({
+        turnId: 't1',
+        progress: null,
+        placeholder: 'queued',
+      }),
+    ]);
+    queuedState = apply(
+      queuedState,
+      makeProgress({
+        seq: 1,
+        progress: {
+          stage: 'analyzing',
+          title: 'Started after queue',
+          status: 'done',
+        },
+      }),
+    );
+    expect(progressCardsForState(queuedState)[0]?.progress?.title).toBe(
+      'Started after queue',
+    );
+
+    // Progress frames never enter the persisted messages list.
+    expect(state.messages.map((message) => message.id)).toEqual([
+      'u1',
+      'a1',
+      'u2',
+    ]);
+  });
+
+  test('Should apply initial derived, model and final progress frames before turn_finished while preserving the latest plan', () => {
+    const outcomes = [
+      { finishReason: 'completed' as const, progressStatus: 'done' as const },
+      {
+        finishReason: 'cancelled' as const,
+        progressStatus: 'cancelled' as const,
+      },
+      { finishReason: 'error' as const, progressStatus: 'error' as const },
+    ];
+    for (const outcome of outcomes) {
+      let state = activeTurnState();
+      state = apply(
+        state,
+        makeProgress({
+          seq: 1,
+          progress: {
+            stage: 'analyzing',
+            title: 'Working on it',
+            plan: [{ id: 'a', label: 'Understand', status: 'in_progress' }],
+          },
+        }),
+      );
+      state = apply(
+        state,
+        makeProgress({
+          seq: 2,
+          progress: {
+            source: 'model',
+            stage: 'planning',
+            title: 'Planning',
+            detail: 'Making a plan',
+            plan: [
+              { id: 'a', label: 'Understand', status: 'done' },
+              { id: 'b', label: 'Build', status: 'in_progress' },
+            ],
+          },
+        }),
+      );
+      expect(state.progressByTurn.t1?.progress?.source).toBe('model');
+      expect(state.progressByTurn.t1?.progress?.stage).toBe('planning');
+
+      state = apply(
+        state,
+        makeProgress({
+          seq: 3,
+          progress: {
+            source: 'model',
+            stage: 'planning',
+            title: 'Planning',
+            detail: 'Making a plan',
+            status: outcome.progressStatus,
+            plan: [
+              { id: 'a', label: 'Understand', status: 'done' },
+              { id: 'b', label: 'Build', status: 'in_progress' },
+            ],
+          },
+        }),
+      );
+      const beforeFinish = state;
+      state = apply(
+        state,
+        outcome.finishReason === 'error'
+          ? {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: 'error',
+              error: { code: 'model_error', message: 'Boom' },
+            }
+          : {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: outcome.finishReason,
+            },
+      );
+      expect(state.progressByTurn.t1).toMatchObject({
+        closed: true,
+        finishReason: outcome.finishReason,
+        lastSeq: 3,
+      });
+      expect(state.progressByTurn.t1?.progress).toEqual(
+        beforeFinish.progressByTurn.t1?.progress,
+      );
+      expect(state.progressByTurn.t1?.progress?.plan).toEqual([
+        { id: 'a', label: 'Understand', status: 'done' },
+        { id: 'b', label: 'Build', status: 'in_progress' },
+      ]);
+
+      // Post-finish progress is ignored.
+      const late = apply(
+        state,
+        makeProgress({
+          seq: 4,
+          progress: { title: 'Late update', status: 'running' },
+        }),
+      );
+      expect(late).toBe(state);
+    }
+  });
+
+  test('Should fall back to a terminal card state from finish_reason when no final progress frame arrived without rewriting plan statuses', () => {
+    const outcomes = [
+      { finishReason: 'completed' as const, expected: 'done' as const },
+      { finishReason: 'cancelled' as const, expected: 'cancelled' as const },
+      { finishReason: 'error' as const, expected: 'error' as const },
+    ];
+    for (const outcome of outcomes) {
+      let state = activeTurnState();
+      state = apply(
+        state,
+        makeProgress({
+          seq: 1,
+          progress: {
+            stage: 'building',
+            title: 'Building the pages',
+            detail: 'Halfway there',
+            source: 'model',
+            plan: [
+              { id: 'a', label: 'Read', status: 'done' },
+              { id: 'b', label: 'Build', status: 'in_progress' },
+              { id: 'c', label: 'Check', status: 'pending' },
+            ],
+          },
+        }),
+      );
+      state = apply(
+        state,
+        outcome.finishReason === 'error'
+          ? {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: 'error',
+              error: { code: 'model_error', message: 'Boom' },
+            }
+          : {
+              type: 'turn_finished',
+              turn_id: 't1',
+              finish_reason: outcome.finishReason,
+            },
+      );
+      expect(state.progressByTurn.t1?.closed).toBe(true);
+      expect(state.progressByTurn.t1?.progress).toMatchObject({
+        stage: 'building',
+        title: 'Building the pages',
+        detail: 'Halfway there',
+        source: 'model',
+        status: outcome.expected,
+      });
+      expect(state.progressByTurn.t1?.progress?.plan).toEqual([
+        { id: 'a', label: 'Read', status: 'done' },
+        { id: 'b', label: 'Build', status: 'in_progress' },
+        { id: 'c', label: 'Check', status: 'pending' },
+      ]);
+      expect(progressCardsForState(state)[0]?.progress?.status).toBe(
+        outcome.expected,
+      );
+    }
+  });
+
+  test('Should ignore stale, duplicate, unknown-turn, closed-turn and wrong-session progress frames', () => {
+    let state = activeTurnState();
+    state = apply(state, makeProgress({ seq: 2, progress: { title: 'Two' } }));
+    expect(state.progressByTurn.t1?.lastSeq).toBe(2);
+
+    expect(
+      apply(state, makeProgress({ seq: 2, progress: { title: 'Dup' } })),
+    ).toBe(state);
+    expect(
+      apply(state, makeProgress({ seq: 1, progress: { title: 'Old' } })),
+    ).toBe(state);
+    expect(
+      apply(
+        state,
+        makeProgress({
+          turn_id: 'unknown',
+          seq: 9,
+          progress: { title: 'Nope' },
+        }),
+      ),
+    ).toBe(state);
+    expect(
+      apply(
+        state,
+        makeProgress({
+          session_id: 'other',
+          seq: 9,
+          progress: { title: 'Nope' },
+        }),
+      ),
+    ).toBe(state);
+
+    const accepted = apply(
+      state,
+      makeProgress({ seq: 3, progress: { title: 'Three' } }),
+    );
+    expect(accepted.progressByTurn.t1?.progress?.title).toBe('Three');
+
+    const finished = apply(accepted, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    expect(
+      apply(finished, makeProgress({ seq: 4, progress: { title: 'After' } })),
+    ).toBe(finished);
+  });
+
+  test('Should replay the reconnect snapshot authoritatively, enforce monotonic seq afterwards and keep the timer start', () => {
+    let state = activeTurnState(makeSession({ status: 'generating' }));
+    const startedAt = Date.parse('2026-12-18T12:01:00Z');
+    state = apply(
+      state,
+      makeProgress({
+        seq: 5,
+        progress: {
+          stage: 'building',
+          title: 'Local before reconnect',
+          source: 'model',
+          plan: [{ id: 'a', label: 'Build', status: 'in_progress' }],
+        },
+      }),
+    );
+    expect(state.progressByTurn.t1?.startedAt).toBe(startedAt);
+
+    state = chatReducer(state, {
+      type: 'connection_changed',
+      connection: 'reconnecting',
+    });
+    expect(progressCardsForState(state)[0]?.progress?.title).toBe(
+      'Local before reconnect',
+    );
+    state = apply(state, {
+      type: 'ready',
+      session: makeSession({ status: 'generating' }),
+    });
+    expect(state.activity).toBeNull();
+    expect(state.activeTurnId).toBeNull();
+    expect(state.progressReplayPending).toBe(true);
+    expect(progressCardsForState(state)[0]?.startedAt).toBe(startedAt);
+
+    // The snapshot has a lower seq than the stale local state; replay still
+    // replaces it authoritatively and does not reset the elapsed timer.
+    state = apply(
+      state,
+      makeProgress({
+        seq: 4,
+        progress: {
+          stage: 'checking',
+          title: 'Server snapshot',
+          detail: 'Checking the result',
+          source: 'derived',
+          plan: [{ id: 'b', label: 'Check', status: 'in_progress' }],
+          updated_at: '2026-12-18T12:09:00Z',
+        },
+      }),
+    );
+    expect(state.progressReplayPending).toBe(false);
+    expect(state.activeTurnId).toBe('t1');
+    expect(state.progressByTurn.t1).toMatchObject({
+      lastSeq: 4,
+      startedAt,
+    });
+    expect(state.progressByTurn.t1?.progress).toMatchObject({
+      stage: 'checking',
+      title: 'Server snapshot',
+      detail: 'Checking the result',
+      source: 'derived',
+    });
+    expect(progressCardsForState(state)[0]?.startedAt).toBe(startedAt);
+
+    // Duplicate/stale live frames after replay are ignored; higher seq applies.
+    expect(
+      apply(state, makeProgress({ seq: 4, progress: { title: 'Dup' } })),
+    ).toBe(state);
+    expect(
+      apply(state, makeProgress({ seq: 3, progress: { title: 'Old' } })),
+    ).toBe(state);
+    const next = apply(
+      state,
+      makeProgress({
+        seq: 5,
+        progress: { stage: 'wrapping_up', title: 'Almost done' },
+      }),
+    );
+    expect(next.progressByTurn.t1?.progress?.title).toBe('Almost done');
+  });
+
+  test('Should start a replayed timer from the persisted user message created_at, not progress updated_at', () => {
+    const userMessage = makeMessage(
+      'u1',
+      'user',
+      'Build a dashboard',
+      '2026-12-18T12:01:00Z',
+    );
+    let state = readyState(makeSession({ status: 'generating' }), {
+      messages: [userMessage],
+    });
+    // readyState applied ready as generating, so snapshot replay is pending.
+    expect(state.progressReplayPending).toBe(true);
+    let cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      key: 'placeholder:active',
+      progress: null,
+      placeholder: 'generating',
+      startedAt: Date.parse('2026-12-18T12:01:00Z'),
+      userMessageId: 'u1',
+    });
+
+    state = apply(
+      state,
+      makeProgress({
+        turn_id: 't7',
+        seq: 2,
+        progress: {
+          title: 'Server snapshot',
+          updated_at: '2026-12-18T12:05:00Z',
+        },
+      }),
+    );
+    expect(state.progressByTurn.t7?.startedAt).toBe(
+      Date.parse('2026-12-18T12:01:00Z'),
+    );
+    expect(state.progressByTurn.t7?.startedAt).not.toBe(
+      Date.parse('2026-12-18T12:05:00Z'),
+    );
+    expect(state.progressByTurn.t7?.userMessageId).toBeNull();
+    cards = progressCardsForState(state);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.progress?.title).toBe('Server snapshot');
+    expect(cards[0]?.startedAt).toBe(Date.parse('2026-12-18T12:01:00Z'));
+  });
+
+  test('Should clear stale active progress/placeholders on ready idle/failed while keeping finished cards and resetting activity', () => {
+    // Turn 1 finishes with a live card.
+    let state = activeTurnState(makeSession({ status: 'generating' }));
+    state = apply(
+      state,
+      makeProgress({
+        seq: 1,
+        progress: { title: 'First turn', status: 'done' },
+      }),
+    );
+    state = apply(state, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Live activity',
+    });
+    // Turn 2 is still running with a stale progress card.
+    state = apply(state, {
+      type: 'user_message',
+      turn_id: 't2',
+      message: makeMessage('u2', 'user', 'Second', '2026-12-18T12:03:00Z'),
+    });
+    state = apply(state, {
+      type: 'status',
+      session_id: 's1',
+      status: 'generating',
+    });
+    state = apply(
+      state,
+      makeProgress({
+        turn_id: 't2',
+        seq: 1,
+        progress: { title: 'Second turn running' },
+      }),
+    );
+    expect(progressCardsForState(state)).toHaveLength(2);
+
+    const readyIdle = apply(state, {
+      type: 'ready',
+      session: makeSession({ status: 'idle' }),
+    });
+    expect(readyIdle.activity).toBeNull();
+    expect(readyIdle.progressReplayPending).toBe(false);
+    expect(readyIdle.progressByTurn.t2).toBeUndefined();
+    expect(readyIdle.progressByTurn.t1?.progress?.title).toBe('First turn');
+    const idleCards = progressCardsForState(readyIdle);
+    expect(idleCards).toHaveLength(1);
+    expect(idleCards[0]?.turnId).toBe('t1');
+    expect(idleCards[0]?.progress?.status).toBe('done');
+
+    // A stale placeholder for an active turn is cleared on ready failed too.
+    let placeholderState = activeTurnState(
+      makeSession({ status: 'generating' }),
+    );
+    expect(progressCardsForState(placeholderState)).toHaveLength(1);
+    placeholderState = apply(placeholderState, {
+      type: 'ready',
+      session: makeSession({ status: 'failed', last_error: 'Boom' }),
+    });
+    expect(placeholderState.progressByTurn.t1).toBeUndefined();
+    expect(progressCardsForState(placeholderState)).toHaveLength(0);
+
+    // Ready active keeps finished cards and synthesizes a placeholder until
+    // the active-turn snapshot arrives.
+    let finishedOnly = activeTurnState(makeSession({ status: 'generating' }));
+    finishedOnly = apply(
+      finishedOnly,
+      makeProgress({
+        seq: 1,
+        progress: { title: 'Finished card', status: 'done' },
+      }),
+    );
+    finishedOnly = apply(finishedOnly, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'completed',
+    });
+    finishedOnly = apply(finishedOnly, {
+      type: 'ready',
+      session: makeSession({ status: 'generating' }),
+    });
+    expect(finishedOnly.progressReplayPending).toBe(true);
+    let cards = progressCardsForState(finishedOnly);
+    expect(cards).toHaveLength(2);
+    expect(cards[0]?.turnId).toBe('t1');
+    expect(cards[1]).toMatchObject({
+      key: 'placeholder:active',
+      progress: null,
+      placeholder: 'generating',
+    });
+
+    finishedOnly = apply(
+      finishedOnly,
+      makeProgress({
+        turn_id: 't2',
+        seq: 1,
+        progress: { title: 'Resumed turn' },
+      }),
+    );
+    cards = progressCardsForState(finishedOnly);
+    expect(cards).toHaveLength(2);
+    expect(cards[0]?.turnId).toBe('t1');
+    expect(cards[1]?.turnId).toBe('t2');
+    expect(cards[1]?.progress?.title).toBe('Resumed turn');
+  });
+
+  test('Should keep progress separate from activity, filter report_progress rows and reset activity on ready', () => {
+    let state = activeTurnState();
+    state = apply(
+      state,
+      makeProgress({
+        seq: 1,
+        progress: { stage: 'planning', title: 'Planning', source: 'model' },
+      }),
+    );
+    state = apply(state, {
+      type: 'thinking_delta',
+      turn_id: 't1',
+      step: 1,
+      text: 'Thinking text',
+    });
+    expect(state.activity?.items).toHaveLength(1);
+    expect(state.progressByTurn.t1?.progress?.title).toBe('Planning');
+
+    const beforeFiltered = state;
+    expect(
+      apply(state, {
+        type: 'tool_call',
+        turn_id: 't1',
+        step: 2,
+        call_id: 'rp-1',
+        name: 'report_progress',
+        arguments: '{"stage":"building"}',
+      }),
+    ).toBe(beforeFiltered);
+    expect(
+      apply(state, {
+        type: 'tool_result',
+        turn_id: 't1',
+        step: 2,
+        call_id: 'rp-1',
+        name: 'report_progress',
+        is_error: false,
+        summary: '{"ok":true}',
+      }),
+    ).toBe(beforeFiltered);
+
+    state = apply(state, {
+      type: 'tool_call',
+      turn_id: 't1',
+      step: 2,
+      call_id: 'c1',
+      name: 'read_file',
+      arguments: '{"path":"src/App.tsx"}',
+    });
+    expect(
+      state.activity?.items.filter((item) => item.kind === 'tool'),
+    ).toHaveLength(1);
+    expect(state.progressByTurn.t1?.progress?.title).toBe('Planning');
+
+    state = apply(state, {
+      type: 'ready',
+      session: makeSession({ status: 'generating' }),
+    });
+    expect(state.activity).toBeNull();
+    expect(state.progressByTurn.t1?.progress?.title).toBe('Planning');
+    expect(state.progressReplayPending).toBe(true);
+  });
+
+  test('Should clear progress state on session_deleted and fatal_error', () => {
+    let state = activeTurnState();
+    state = apply(state, makeProgress({ seq: 1, progress: { title: 'Live' } }));
+    const fatal = chatReducer(state, {
+      type: 'fatal_error',
+      message: 'gone',
+    });
+    expect(fatal.progressByTurn).toEqual({});
+    expect(fatal.progressTurnOrder).toEqual([]);
+    expect(fatal.progressReplayPending).toBe(false);
+
+    const deleted = apply(state, {
+      type: 'session_deleted',
+      session_id: 's1',
+    });
+    expect(deleted.progressByTurn).toEqual({});
+    expect(deleted.progressTurnOrder).toEqual([]);
+    expect(deleted.progressReplayPending).toBe(false);
   });
 });
