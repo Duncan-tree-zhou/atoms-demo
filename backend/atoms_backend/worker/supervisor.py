@@ -21,6 +21,7 @@ from atoms_backend.services.activity_sanitize import (
     valid_step,
 )
 from atoms_backend.services.engine import ALLOWED_ENGINE_ERROR_CODES
+from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
     WorkspaceError,
@@ -66,6 +67,16 @@ _CHILD_BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
     "from atoms_backend.worker.harness_child import main; main()"
 )
+
+
+async def _planning_guard_unavailable_stream() -> AsyncIterator[dict[str, Any]]:
+    """Yield the fail-closed planning guard result without touching the workspace."""
+    yield {
+        "type": "result",
+        "outcome": "error",
+        "code": "planning_guard_unavailable",
+        "message": PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+    }
 
 
 class WorkerTurnError(Exception):
@@ -149,7 +160,7 @@ class TurnSupervisor:
             return self._turn_timeout_seconds
         return settings.turn_timeout_seconds
 
-    async def start_turn(
+    async def start_turn(  # noqa: C901
         self,
         session_id: str,
         turn_id: str,
@@ -203,18 +214,31 @@ class TurnSupervisor:
                     ErrorCode.WORKER_BUSY.value,
                     "The worker concurrency limit is reached.",
                 )
-            active = await self._spawn_turn(
-                parsed_session,
-                canonical_session,
-                canonical_turn,
-                prompt.strip(),
-                turn_kind=turn_kind,
-            )
+            guard_patch_path: Path | None = None
+            if turn_kind == "planning":
+                guard_patch_path, _guard_reason = create_planning_guard_patch(
+                    workspace_path=workspace,
+                )
+                if guard_patch_path is None:
+                    return _planning_guard_unavailable_stream()
+            try:
+                active = await self._spawn_turn(
+                    parsed_session,
+                    canonical_session,
+                    canonical_turn,
+                    prompt.strip(),
+                    turn_kind=turn_kind,
+                    planning_guard_patch_path=guard_patch_path,
+                )
+            except BaseException:
+                if guard_patch_path is not None:
+                    cleanup_planning_guard_patch(guard_patch_path)
+                raise
             self._active[canonical_turn] = active
             self._session_active[canonical_session] = canonical_turn
         return self._stream_turn(active)
 
-    async def _spawn_turn(  # noqa: C901
+    async def _spawn_turn(
         self,
         parsed_session: uuid.UUID,
         session_id: str,
@@ -222,6 +246,7 @@ class TurnSupervisor:
         prompt: str,
         *,
         turn_kind: str = "execution",
+        planning_guard_patch_path: Path | None = None,
     ) -> ActiveWorkerTurn:
         """Prepare confinement and spawn the Harness child process."""
         try:
@@ -230,6 +255,7 @@ class TurnSupervisor:
                 self._workspace_service,
                 session_id,
                 ensure_app_writable=True,
+                ensure_dsh_home=(turn_kind != "planning"),
             )
         except WorkspaceError as exc:
             raise WorkerTurnError(
@@ -249,11 +275,7 @@ class TurnSupervisor:
         plan_patch_path, _plan_reason = create_plan_patch(
             workspace_path=context.workspace_path,
         )
-        guard_patch_path: Path | None = None
-        if turn_kind == "planning":
-            guard_patch_path, _guard_reason = create_planning_guard_patch(
-                workspace_path=context.workspace_path,
-            )
+        guard_patch_path = planning_guard_patch_path
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,

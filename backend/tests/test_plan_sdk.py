@@ -186,6 +186,8 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
         ("write", {"file_path": "should_not_exist.txt", "content": "pwned"}),
         ("bash", {"command": "touch should_not_exist_bash"}),
         ("subagent", {}),
+        ("read ", {"file_path": "requirements.md"}),
+        (" read", {"file_path": "requirements.md"}),
         ("glob", {"pattern": "*"}),
         ("read", {"file_path": "requirements.md"}),
         ("grep", {"pattern": "tea", "path": "requirements.md"}),
@@ -361,26 +363,27 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
     )
     assert "progress" in report_tool["description"]
 
-    for index in (1, 2, 3):
+    for index in (1, 2, 3, 4, 5):
         blocked = _collect_latest_tool_result(requests[index])
         assert blocked.get("is_error") is True
         blocked_text = _tool_result_text(blocked)
+        assert "not allowed in planning mode" in blocked_text
         assert "propose_plan" in blocked_text
         assert "wait" in blocked_text or "approval" in blocked_text
-    glob_result = _collect_latest_tool_result(requests[4])
-    read_result = _collect_latest_tool_result(requests[5])
-    grep_result = _collect_latest_tool_result(requests[6])
-    image_result = _collect_latest_tool_result(requests[7])
+    glob_result = _collect_latest_tool_result(requests[6])
+    read_result = _collect_latest_tool_result(requests[7])
+    grep_result = _collect_latest_tool_result(requests[8])
+    image_result = _collect_latest_tool_result(requests[9])
     for result in (glob_result, read_result, grep_result, image_result):
         assert result.get("is_error") is False, _tool_result_text(result)
         assert "not allowed in planning mode" not in _tool_result_text(result)
     assert "requirements.md" in _tool_result_text(glob_result)
     assert "Build a tea shop" in _tool_result_text(read_result)
     assert "tea" in _tool_result_text(grep_result)
-    progress_result = _collect_latest_tool_result(requests[8])
+    progress_result = _collect_latest_tool_result(requests[10])
     assert progress_result.get("is_error") is False
     assert _tool_result_text(progress_result) == '{"ok":true}'
-    plan_result = _collect_latest_tool_result(requests[9])
+    plan_result = _collect_latest_tool_result(requests[11])
     assert plan_result.get("is_error") is False
     assert _tool_result_text(plan_result) == '{"ok":true}'
 

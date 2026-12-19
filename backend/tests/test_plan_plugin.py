@@ -527,6 +527,53 @@ def test_mapper_suppresses_propose_plan_and_planning_blocked_tools() -> None:
             )
             == []
         )
+    padded_names = (
+        "read ",
+        " read",
+        "\tread",
+        "read\n",
+        "glob ",
+        "grep\t",
+        "read_image ",
+        "report_progress ",
+        "propose_plan ",
+        "write ",
+        "",
+    )
+    for index, name in enumerate(padded_names):
+        call_id = f"call_padded_{index}"
+        assert (
+            mapper.lines_for(
+                "session.event",
+                _tool_event(
+                    "tool/call",
+                    {
+                        "step": 1,
+                        "callId": call_id,
+                        "name": name,
+                        "arguments": "{}",
+                    },
+                ),
+            )
+            == []
+        )
+        assert (
+            mapper.lines_for(
+                "session.event",
+                _tool_event(
+                    "tool/result",
+                    {
+                        "step": 1,
+                        "message": {
+                            "toolCallId": call_id,
+                            "content": [{"type": "text", "text": "denied"}],
+                            "isError": True,
+                        },
+                    },
+                ),
+            )
+            == []
+        )
     for name in ("read", "glob", "grep", "read_image"):
         call_id = f"call_{name}"
         call_lines = mapper.lines_for(

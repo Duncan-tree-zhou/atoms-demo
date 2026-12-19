@@ -22,6 +22,7 @@ from tests.ws_helpers import (
     prepare_test_database,
     recv_status,
     recv_until,
+    seed_pending_plan,
     start_pending_execution,
 )
 
@@ -801,6 +802,8 @@ def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
     app, _fake = make_ws_app()
     with TestClient(app) as client:
         session = create_ws_session(client)
+        # Seed before patching db_pass so helper connections keep real credentials.
+        plan_id = seed_pending_plan(session["id"], "activity-secret")
         frames: list[dict[str, Any]] = []
         with monkeypatch.context() as patch:
             patch.setattr(settings, "deepseek_api_key", ACTIVITY_BACKEND_SECRETS[0])
@@ -810,7 +813,10 @@ def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
             patch.setattr(settings, "redis_pass", ACTIVITY_BACKEND_SECRETS[4])
             with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
                 ws.receive_json()
-                start_pending_execution(client, session["id"], "activity-secret")
+                approve = client.post(
+                    f"/api/sessions/{session['id']}/plans/{plan_id}/approve",
+                )
+                assert approve.status_code == 202
                 frames = recv_status(ws, "idle")
         turn_id = _user_turn_id(frames)
 

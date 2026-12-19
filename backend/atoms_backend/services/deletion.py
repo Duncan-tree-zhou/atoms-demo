@@ -207,7 +207,6 @@ class DeletionCoordinator:
         self._turn_coordinator = turn_coordinator
         self._get_session_factory = get_session_factory
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._pending_plan_frames: dict[str, dict[str, Any]] = {}
         self._admitting = 0
         self._admit_idle = asyncio.Event()
         self._admit_idle.set()
@@ -237,8 +236,9 @@ class DeletionCoordinator:
         try:
             async with self._turn_coordinator.session_order_lock(session_id):
                 async with self._hub.locked(session_id) as scope:
-                    session_json = await self._admit_delete_locked(session_id)
-                    plan_frame = self._pending_plan_frames.pop(session_id, None)
+                    session_json, plan_frame = await self._admit_delete_locked(
+                        session_id,
+                    )
                     if plan_frame is not None:
                         await scope.broadcast(plan_frame)
                 await self._broadcast_delete_start(session_id, session_json)
@@ -285,12 +285,13 @@ class DeletionCoordinator:
         session.last_error = None
         session.updated_at = next_after(session.updated_at, utc_now())
 
-    async def _admit_delete_locked(  # noqa: C901
+    async def _admit_delete_locked(
         self,
         session_id: str,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Validate state, persist deleting atomically, and heal orphan rows."""
         ambiguous = False
+        initial_plan_frame: dict[str, Any] | None = None
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
@@ -329,23 +330,27 @@ class DeletionCoordinator:
                             "turn_id": str(pending_plan.turn_id),
                             "plan": serialize_plan(pending_plan),
                         }
+                        initial_plan_frame = plan_frame
                     self._apply_deleting_state(session)
-                if plan_frame is not None:
-                    self._pending_plan_frames[session_id] = plan_frame
                 try:
                     await db.commit()
                 except Exception as exc:
                     ambiguous = True
                     raise _AdmissionCommitError from exc
-                return serialize_session(session)
+                return serialize_session(session), plan_frame
         except _AdmissionCommitError:
-            return await self._recover_ambiguous_admission(session_id)
+            return await self._recover_ambiguous_admission(
+                session_id,
+                initial_plan_frame,
+            )
         except ApiError:
             raise
         except Exception as exc:
             if ambiguous:
-                return await self._recover_ambiguous_admission(session_id)
-            self._pending_plan_frames.pop(session_id, None)
+                return await self._recover_ambiguous_admission(
+                    session_id,
+                    initial_plan_frame,
+                )
             logger.error("Failed to start session deletion")
             raise ApiError(
                 500,
@@ -353,7 +358,11 @@ class DeletionCoordinator:
                 "The deletion could not be started.",
             ) from exc
 
-    async def _recover_ambiguous_admission(self, session_id: str) -> dict[str, Any]:
+    async def _recover_ambiguous_admission(
+        self,
+        session_id: str,
+        plan_frame: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Continue admission if a failed commit actually landed as deleting."""
         try:
             async with self._db() as db:
@@ -367,7 +376,7 @@ class DeletionCoordinator:
                         not self._has_live_task(session_id)
                         and session.last_error is None
                     ):
-                        return serialize_session(session)
+                        return serialize_session(session), plan_frame
                     raise ApiError(
                         409,
                         ErrorCode.DELETE_IN_PROGRESS,

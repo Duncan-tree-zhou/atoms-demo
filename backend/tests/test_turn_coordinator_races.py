@@ -2,20 +2,32 @@
 
 import asyncio
 import contextlib
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from atoms_backend.db.models.session_model import SessionStatus
+from atoms_backend.errors import ApiError
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
 from tests.fakes import FakeEngine
-from tests.ws_helpers import get_session_row_async, prepare_test_database_async
+from tests.ws_helpers import (
+    get_session_row_async,
+    prepare_test_database_async,
+    seed_pending_plan_async,
+)
 
 
 async def _build_coordinator() -> tuple[
@@ -341,6 +353,166 @@ async def test_shutdown_during_inflight_accept_waits_then_fails_session(
     finally:
         release_gate.set()
         for task in (accept_task, shutdown_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def _assert_approval_shutdown_clean(
+    app: Any,
+    hub: SessionHub,
+    coordinator: TurnCoordinator,
+    session_id: str,
+    plan_id: str,
+) -> None:
+    """Assert a shutdown-drained approval left awaiting_plan and no execution."""
+    row = await get_session_row_async(session_id)
+    assert row["status"] == "awaiting_plan"
+    assert row["last_error"] is None
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        turns_response = await client.get(f"/api/sessions/{session_id}/turns")
+        assert turns_response.status_code == 200
+        turns = turns_response.json()["turns"]
+        messages_response = await client.get(f"/api/sessions/{session_id}/messages")
+        assert messages_response.status_code == 200
+        messages = messages_response.json()["messages"]
+    assert [(turn["kind"], turn["status"]) for turn in turns] == [
+        ("planning", "completed"),
+    ]
+    assert turns[0]["plan"]["plan_id"] == plan_id
+    assert turns[0]["plan"]["status"] == "pending"
+    assert messages == []
+    assert coordinator._active == {}  # noqa: SLF001
+    assert coordinator._queue == deque()  # noqa: SLF001
+    assert coordinator._generating_count == 0  # noqa: SLF001
+    assert all(task.done() for task in coordinator._tasks)  # noqa: SLF001
+    assert coordinator._session_locks == {}  # noqa: SLF001
+    assert hub._session_locks == {}  # noqa: SLF001
+    assert hub._progress_snapshots == {}  # noqa: SLF001
+    assert hub._activity_snapshots == {}  # noqa: SLF001
+    assert hub._active_turn_ids == {}  # noqa: SLF001
+
+
+async def test_shutdown_waits_for_inflight_approval_and_fails_before_commit(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown drains an approval admitted before its commit; no turn starts."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    release_gate = asyncio.Event()
+    entered_gate = asyncio.Event()
+    approval_task: asyncio.Task[dict[str, object]] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        session = (await _create_sessions(app, 1))[0]
+        session_id = session["id"]
+        plan_id = await seed_pending_plan_async(session_id, "gate-run")
+        original = coordinator._approve_plan_locked  # noqa: SLF001
+
+        async def gated_approve(*args: Any, **kwargs: Any) -> Any:
+            entered_gate.set()
+            await release_gate.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "_approve_plan_locked", gated_approve)
+        approval_task = asyncio.create_task(
+            coordinator.approve_plan(session_id, plan_id),
+        )
+        await asyncio.wait_for(entered_gate.wait(), timeout=5.0)
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert coordinator._accepting == 1  # noqa: SLF001
+
+        release_gate.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_task, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert "shutting down" in exc_info.value.message
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+        await _assert_approval_shutdown_clean(
+            app,
+            hub,
+            coordinator,
+            session_id,
+            plan_id,
+        )
+        assert fake.run_requests == []
+    finally:
+        release_gate.set()
+        for task in (approval_task, shutdown_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_shutdown_during_gated_approval_commit_rolls_back_and_drains(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Shutdown during a gated commit compensates and leaves no running turn."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    commit_entered = asyncio.Event()
+    commit_release = asyncio.Event()
+    approval_task: asyncio.Task[dict[str, object]] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+        session = (await _create_sessions(app, 1))[0]
+        session_id = session["id"]
+        plan_id = await seed_pending_plan_async(session_id, "gate-run")
+        original_commit = AsyncSession.commit
+        armed = True
+
+        async def gated_commit(self: AsyncSession) -> None:
+            nonlocal armed
+            if armed:
+                armed = False
+                commit_entered.set()
+                await commit_release.wait()
+            await original_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", gated_commit)
+        approval_task = asyncio.create_task(
+            coordinator.approve_plan(session_id, plan_id),
+        )
+        await asyncio.wait_for(commit_entered.wait(), timeout=5.0)
+        shutdown_task = asyncio.create_task(coordinator.shutdown())
+        await _wait_until(
+            lambda: coordinator._shutting_down,  # noqa: SLF001
+            timeout=2.0,
+        )
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert coordinator._accepting == 1  # noqa: SLF001
+
+        commit_release.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_task, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert "shutting down" in exc_info.value.message
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+        await _assert_approval_shutdown_clean(
+            app,
+            hub,
+            coordinator,
+            session_id,
+            plan_id,
+        )
+        assert fake.run_requests == []
+    finally:
+        commit_release.set()
+        for task in (approval_task, shutdown_task):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

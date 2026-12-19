@@ -167,6 +167,7 @@ class ActiveTurn:
     final_progress_done: bool = False
     control_call_ids: set[str] = field(default_factory=set)
     suppressed_call_ids: set[str] = field(default_factory=set)
+    tool_call_names: dict[str, str] = field(default_factory=dict)
     pending_plan: dict[str, object] | None = None
     activity_items: list[dict[str, object]] = field(default_factory=list)
     activity_truncated: bool = False
@@ -262,6 +263,57 @@ class TurnCoordinator:
                 self._session_lock_users.pop(session_id, None)
             else:
                 self._session_lock_users[session_id] = remaining
+
+    @contextlib.asynccontextmanager
+    async def _admission(self) -> AsyncIterator[bool]:
+        """Track an approval admission so shutdown waits before reconciling."""
+        async with self._sched_lock:
+            if self._shutting_down:
+                yield False
+                return
+            self._accepting += 1
+            self._accept_idle.clear()
+        try:
+            yield True
+        finally:
+            async with self._sched_lock:
+                self._accepting = max(0, self._accepting - 1)
+                if self._accepting == 0:
+                    self._accept_idle.set()
+
+    async def _shutdown_requested(self) -> bool:
+        """Read the shutdown flag under the scheduler lock."""
+        async with self._sched_lock:
+            return self._shutting_down
+
+    async def _rollback_committed_approval(
+        self,
+        session_id: str,
+        execution_turn_id: uuid.UUID,
+        plan_id: uuid.UUID,
+        approval_message_id: uuid.UUID,
+    ) -> None:
+        """Compensate an approval committed just as shutdown began."""
+        try:
+            async with self._db() as db:
+                await db.execute(
+                    sa_delete(Message).where(Message.id == approval_message_id),
+                )
+                await db.execute(
+                    sa_delete(Turn).where(Turn.turn_id == execution_turn_id),
+                )
+                plan = await db.get(Plan, plan_id)
+                if plan is not None and plan.status == PlanStatus.APPROVED:
+                    plan.status = PlanStatus.PENDING
+                    plan.decided_at = None
+                session = await db.get(Session, uuid.UUID(session_id))
+                if session is not None:
+                    session.status = SessionStatus.AWAITING_PLAN
+                    session.last_error = None
+                    session.updated_at = next_after(session.updated_at, utc_now())
+                await db.commit()
+        except Exception:
+            logger.error("Failed to roll back a plan approval during shutdown")
 
     @contextlib.asynccontextmanager
     async def session_order_lock(
@@ -617,20 +669,27 @@ class TurnCoordinator:
         try:
             async with (
                 self._session_lock_guard(session_id),
-                self._hub.locked(session_id) as scope,
+                self._admission() as admitted,
             ):
-                session_json, start_task = await self._approve_plan_locked(
-                    session_id,
-                    plan_id,
-                    scope,
-                )
+                if not admitted:
+                    raise ApiError(
+                        500,
+                        ErrorCode.INTERNAL_ERROR,
+                        "The server is shutting down.",
+                    )
+                async with self._hub.locked(session_id) as scope:
+                    session_json, start_task = await self._approve_plan_locked(
+                        session_id,
+                        plan_id,
+                        scope,
+                    )
+                if start_task is not None and start_task.state == "generating":
+                    await self._start_task(start_task)
         finally:
             self._evict_session_lock_if_idle(session_id)
-        if start_task is not None and start_task.state == "generating":
-            await self._start_task(start_task)
         return session_json
 
-    async def _approve_plan_locked(  # noqa: C901, PLR0915
+    async def _approve_plan_locked(  # noqa: C901, PLR0912, PLR0915
         self,
         session_id: str,
         plan_id: str,
@@ -792,12 +851,29 @@ class TurnCoordinator:
                         turn.state = "queued"
                         session.status = SessionStatus.QUEUED
                 session.updated_at = next_after(session.updated_at, now)
+                async with self._sched_lock:
+                    if self._shutting_down:
+                        raise ApiError(
+                            500,
+                            ErrorCode.INTERNAL_ERROR,
+                            "The server is shutting down.",
+                        )
                 await db.commit()
                 session_json = serialize_session(session)
                 message_json = serialize_message(approval_message)
-            async with self._sched_lock:
-                turn.pending = False
-                self._active[session_id] = turn
+                approval_message_id = approval_message.id
+            if await self._shutdown_requested():
+                await self._rollback_committed_approval(
+                    session_id,
+                    exec_turn_uuid,
+                    parsed_plan_id,
+                    approval_message_id,
+                )
+                raise ApiError(
+                    500,
+                    ErrorCode.INTERNAL_ERROR,
+                    "The server is shutting down.",
+                )
             await scope.broadcast(
                 {
                     "type": "plan",
@@ -833,6 +909,26 @@ class TurnCoordinator:
                     progress=turn_progress,
                 ),
             )
+            async with self._sched_lock:
+                shutdown_during_broadcast = self._shutting_down
+                if not shutdown_during_broadcast:
+                    turn.pending = False
+                    self._active[session_id] = turn
+            if shutdown_during_broadcast:
+                scope.clear_progress()
+                scope.clear_activity()
+                scope.clear_active_turn()
+                await self._rollback_committed_approval(
+                    session_id,
+                    exec_turn_uuid,
+                    parsed_plan_id,
+                    approval_message_id,
+                )
+                raise ApiError(
+                    500,
+                    ErrorCode.INTERNAL_ERROR,
+                    "The server is shutting down.",
+                )
             return session_json, turn
         except ApiError:
             await self._release_accept_reservation(
@@ -951,8 +1047,8 @@ class TurnCoordinator:
         """Quiesce admission/scheduling, cancel tasks, and reconcile statuses."""
         async with self._sched_lock:
             self._shutting_down = True
-        # Drain in-flight accepts (including their broadcasts/start attempts)
-        # before taking the task snapshot used for cancellation.
+        # Drain in-flight admissions (accepts and plan approvals, including
+        # their broadcasts/start attempts) before taking the task snapshot.
         while True:
             async with self._sched_lock:
                 if self._accepting == 0:
@@ -1784,12 +1880,21 @@ class TurnCoordinator:
             call_id = sanitizer.call_id(event.call_id)
             if not call_id:
                 return
-            if event.name in CONTROL_TOOL_NAMES:
+            normalized_name = sanitizer.tool_name(event.name) or "unknown"
+            if (
+                event.name in CONTROL_TOOL_NAMES
+                or normalized_name in CONTROL_TOOL_NAMES
+            ):
                 turn.control_call_ids.add(call_id)
                 return
-            if turn.kind == "planning" and event.name not in PLANNING_TOOL_ALLOWLIST:
+            if turn.kind == "planning" and (
+                event.name not in PLANNING_TOOL_ALLOWLIST
+                or normalized_name != event.name
+                or event.name.strip() != event.name
+            ):
                 turn.suppressed_call_ids.add(call_id)
                 return
+            turn.tool_call_names[call_id] = event.name
             await self._persist_and_broadcast_tool_call(
                 turn,
                 event,
@@ -1813,14 +1918,29 @@ class TurnCoordinator:
             call_id = sanitizer.call_id(event.call_id)
             if not call_id:
                 return
-            if event.name in CONTROL_TOOL_NAMES or (call_id in turn.control_call_ids):
+            normalized_name = sanitizer.tool_name(event.name) or "unknown"
+            if (
+                event.name in CONTROL_TOOL_NAMES
+                or normalized_name in CONTROL_TOOL_NAMES
+                or call_id in turn.control_call_ids
+            ):
                 turn.control_call_ids.discard(call_id)
+                turn.tool_call_names.pop(call_id, None)
                 return
             if call_id in turn.suppressed_call_ids:
                 turn.suppressed_call_ids.discard(call_id)
+                turn.tool_call_names.pop(call_id, None)
                 return
-            if turn.kind == "planning" and event.name not in PLANNING_TOOL_ALLOWLIST:
+            correlated_name = turn.tool_call_names.get(call_id)
+            if correlated_name is not None and correlated_name != event.name:
                 return
+            if turn.kind == "planning" and (
+                event.name not in PLANNING_TOOL_ALLOWLIST
+                or normalized_name != event.name
+                or event.name.strip() != event.name
+            ):
+                return
+            turn.tool_call_names.pop(call_id, None)
             await self._persist_and_broadcast_tool_result(
                 turn,
                 event,

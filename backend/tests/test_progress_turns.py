@@ -18,6 +18,7 @@ from tests.ws_helpers import (
     prepare_test_database,
     recv_status,
     recv_until,
+    seed_pending_plan,
     start_pending_execution,
 )
 
@@ -465,27 +466,34 @@ def test_model_progress_sanitizes_secrets_and_known_paths(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Progress frames redact known secrets and replace server paths."""
-    for name, value in zip(
-        (
-            "deepseek_api_key",
-            "worker_token",
-            "internal_token",
-            "db_pass",
-            "redis_pass",
-        ),
-        ACTIVITY_BACKEND_SECRETS,
-        strict=True,
-    ):
-        monkeypatch.setattr(settings, name, value)
     prepare_test_database()
     app, _fake = make_ws_app()
     with TestClient(app) as client:
         session = create_ws_session(client)
-        with client.websocket_connect(
-            f"/api/sessions/{session['id']}/ws",
-        ) as ws:
+        plan_id = seed_pending_plan(session["id"], "progress-model-sensitive")
+        with (
+            monkeypatch.context() as patch,
+            client.websocket_connect(
+                f"/api/sessions/{session['id']}/ws",
+            ) as ws,
+        ):
+            for name, value in zip(
+                (
+                    "deepseek_api_key",
+                    "worker_token",
+                    "internal_token",
+                    "db_pass",
+                    "redis_pass",
+                ),
+                ACTIVITY_BACKEND_SECRETS,
+                strict=True,
+            ):
+                patch.setattr(settings, name, value)
             ws.receive_json()
-            start_pending_execution(client, session["id"], "progress-model-sensitive")
+            approve = client.post(
+                f"/api/sessions/{session['id']}/plans/{plan_id}/approve",
+            )
+            assert approve.status_code == 202
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             model_frames = [

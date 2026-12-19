@@ -4,11 +4,11 @@ import asyncio
 import json
 import time
 import uuid
-from typing import Any
+from typing import Any, cast
 
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
-from sqlalchemy import select
+from sqlalchemy import Table, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from atoms_backend.db.models.session_model import (
@@ -207,6 +207,34 @@ def test_planning_blocked_tools_and_control_tools_excluded_and_no_derived_stage(
             item["name"] not in {"report_progress", "propose_plan"}
             for item in activity2
         )
+
+
+def test_planning_padded_tool_names_never_become_public_or_persisted() -> None:
+    """Whitespace-padded blocked names leak to no frames, stages, or activity."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        sid, frames = _plan_session(client, "planning-padded-tools")
+        assert not any(
+            frame["type"] in {"tool_call", "tool_result"} for frame in frames
+        )
+        stages = {
+            frame["progress"]["stage"]
+            for frame in frames
+            if frame["type"] == "progress"
+        }
+        assert stages.isdisjoint({"planning", "building", "checking"})
+        turns = _get_turns(client, sid)
+        assert turns[0]["status"] == "completed"
+        assert turns[0]["activity"] == []
+        assert turns[0]["truncated"] is False
+
+
+def test_message_model_declares_turn_id_index() -> None:
+    """ORM metadata matches migration ix_messages_turn_id to avoid drift."""
+    table = cast(Table, Message.__table__)
+    index_names = {index.name for index in table.indexes}
+    assert "ix_messages_turn_id" in index_names
 
 
 def test_activity_and_plan_sanitization_persisted(

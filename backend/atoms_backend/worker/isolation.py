@@ -358,11 +358,12 @@ def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
     context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
 
 
-def prepare_session_isolation(  # noqa: C901
+def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915
     workspace_service: WorkspaceService,
     session_id: str,
     *,
     ensure_app_writable: bool = False,
+    ensure_dsh_home: bool = True,
 ) -> IsolationContext:
     """Prepare per-session workspace/staging ownership and return the context.
 
@@ -392,7 +393,8 @@ def prepare_session_isolation(  # noqa: C901
             "ATOMS_BACKEND_ENVIRONMENT is %r.",
             settings.environment,
         )
-        workspace_service.ensure_dsh_home(parsed)
+        if ensure_dsh_home:
+            workspace_service.ensure_dsh_home(parsed)
         if ensure_app_writable:
             try:
                 ensure_app_tree_writable(workspace / APP_DIRNAME)
@@ -410,7 +412,10 @@ def prepare_session_isolation(  # noqa: C901
             mode=ISOLATION_MODE_DEV_FALLBACK,
         )
         _ensure_staging_dirs(context, workspace_service)
-        _ensure_workspace_dsh_dirs(context)
+        if ensure_dsh_home:
+            _ensure_workspace_dsh_dirs(context)
+        else:
+            context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
         return context
 
     supervisor_uid = os.geteuid()
@@ -435,8 +440,11 @@ def prepare_session_isolation(  # noqa: C901
         owner_gid=supervisor_gid,
     )
     if owner == supervisor_uid:
-        workspace_service.ensure_dsh_home(parsed)
-        _ensure_workspace_dsh_dirs(context)
+        if ensure_dsh_home:
+            workspace_service.ensure_dsh_home(parsed)
+            _ensure_workspace_dsh_dirs(context)
+        else:
+            context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
         try:
             ensure_app_tree_writable(workspace / APP_DIRNAME)
         except OSError as exc:

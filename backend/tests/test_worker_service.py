@@ -13,6 +13,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 
+from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
 from atoms_backend.worker import __main__ as worker_main_module
@@ -93,6 +94,21 @@ def _supervisor(
         child_command=[sys.executable, str(FAKE_CHILD)],
         **kwargs,
     )
+
+
+def _workspace_snapshot(workspace: Path) -> list[tuple[str, int, bytes]]:
+    """Return relative tree paths, modes, and bytes for mutation assertions."""
+    snapshot: list[tuple[str, int, bytes]] = []
+    for path in sorted(workspace.rglob("*")):
+        relative = str(path.relative_to(workspace))
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        if path.is_symlink():
+            snapshot.append((relative, mode, b"symlink"))
+        elif path.is_dir():
+            snapshot.append((relative, mode, b""))
+        else:
+            snapshot.append((relative, mode, path.read_bytes()))
+    return snapshot
 
 
 def _read_meta(workspace: Path) -> dict[str, Any]:
@@ -261,6 +277,105 @@ async def test_supervisor_normalizes_read_only_app_before_turn(
             path.chmod(0o755)
         for path in files:
             path.chmod(0o644)
+
+
+async def test_supervisor_planning_guard_precheck_leaves_workspace_untouched(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Guard precheck failure returns before isolation and mutates nothing."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "create_planning_guard_patch",
+        lambda **_kwargs: (None, "hash_mismatch"),
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, "-c", "raise SystemExit('must not spawn')"],
+    )
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        )
+    ]
+    assert frames == [
+        {
+            "type": "result",
+            "outcome": "error",
+            "code": "planning_guard_unavailable",
+            "message": PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+        },
+    ]
+    assert not (workspace / ".dsh-home").exists()
+    assert _workspace_snapshot(workspace) == before
+    assert supervisor._active == {}  # noqa: SLF001
+    assert supervisor._session_active == {}  # noqa: SLF001
+    assert not service.staging_path(session_id).exists()
+
+
+async def test_supervisor_planning_guard_readiness_failure_leaves_workspace_untouched(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """Real supervisor+child readiness failure removes the created .dsh-home."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    backend_root = str(Path(__file__).resolve().parents[1])
+    marker = tmp_path / "readiness_check_called"
+    wrapper = tmp_path / "readiness_fail_child.py"
+    wrapper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {backend_root!r})\n"
+        "from atoms_backend.worker import harness_child\n"
+        "def _fail_ready(*_args, **_kwargs):\n"
+        f"    Path({str(marker)!r}).write_text('called', encoding='utf-8')\n"
+        "    return False\n"
+        "harness_child._wait_for_guard_ready = _fail_ready\n"
+        "harness_child.main()\n",
+        encoding="utf-8",
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, str(wrapper)],
+    )
+    try:
+        frames = [
+            frame
+            async for frame in await supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "plan it",
+                turn_kind="planning",
+            )
+        ]
+        assert frames == [
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "planning_guard_unavailable",
+                "message": PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+            },
+        ]
+        assert marker.read_text(encoding="utf-8") == "called"
+        assert not (workspace / ".dsh-home").exists()
+        assert _workspace_snapshot(workspace) == before
+        assert supervisor._active == {}  # noqa: SLF001
+        assert supervisor._session_active == {}  # noqa: SLF001
+    finally:
+        await supervisor.shutdown()
 
 
 async def test_supervisor_cancels_running_child(

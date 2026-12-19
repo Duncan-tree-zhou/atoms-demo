@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -365,7 +366,7 @@ class HarnessActivityMapper:
             lines.append({"type": "delta", "text": text})
         return lines
 
-    def _tool_call_lines(  # noqa: PLR0911
+    def _tool_call_lines(  # noqa: C901, PLR0911, PLR0912
         self, data: dict[str, Any]
     ) -> list[dict[str, object]]:
         """Map a tool/call event, recording call_id -> name for tool/result."""
@@ -384,17 +385,31 @@ class HarnessActivityMapper:
         if not call_id:
             return []
         raw_name = data.get("name")
-        if isinstance(raw_name, str) and raw_name.strip() in CONTROL_TOOL_NAMES:
-            self._tool_names[call_id] = raw_name.strip()
-            return []
-        if isinstance(raw_name, str) and raw_name.strip():
-            name = self._sanitizer.tool_name(raw_name.strip()) or "unknown"
+        if self._planning_mode:
+            if isinstance(raw_name, str) and raw_name in CONTROL_TOOL_NAMES:
+                self._tool_names[call_id] = raw_name
+                return []
+            if not isinstance(raw_name, str) or raw_name not in PLANNING_TOOL_ALLOWLIST:
+                self._tool_names[call_id] = (
+                    raw_name if isinstance(raw_name, str) and raw_name else "unknown"
+                )
+                self._suppressed_call_ids.add(call_id)
+                return []
+            sanitized_name = self._sanitizer.tool_name(raw_name)
+            if sanitized_name != raw_name:
+                self._tool_names[call_id] = raw_name
+                self._suppressed_call_ids.add(call_id)
+                return []
+            name = sanitized_name
         else:
-            name = "unknown"
+            if isinstance(raw_name, str) and raw_name.strip() in CONTROL_TOOL_NAMES:
+                self._tool_names[call_id] = raw_name.strip()
+                return []
+            if isinstance(raw_name, str) and raw_name.strip():
+                name = self._sanitizer.tool_name(raw_name.strip()) or "unknown"
+            else:
+                name = "unknown"
         self._tool_names[call_id] = name
-        if self._planning_mode and name not in PLANNING_TOOL_ALLOWLIST:
-            self._suppressed_call_ids.add(call_id)
-            return []
         return [
             {
                 "type": "tool_call",
@@ -430,7 +445,10 @@ class HarnessActivityMapper:
         name = self._tool_names.get(call_id, "unknown")
         if name in CONTROL_TOOL_NAMES:
             return []
-        if self._planning_mode and name not in PLANNING_TOOL_ALLOWLIST:
+        if self._planning_mode and (
+            name not in PLANNING_TOOL_ALLOWLIST
+            or self._sanitizer.tool_name(name) != name
+        ):
             return []
         is_error = message.get("isError") is True or bool(data.get("error"))
         text_parts: list[str] = []
@@ -778,6 +796,69 @@ class _HarnessCloser:
             self._closed = True
         with contextlib.suppress(Exception):
             harness.close()
+
+
+def _snapshot_workspace_home(workspace: Path) -> tuple[bool, set[Path]]:
+    """Record whether ``.dsh-home`` exists and its relative paths before setup."""
+    dsh_home = workspace / ".dsh-home"
+    if not dsh_home.is_dir() or dsh_home.is_symlink():
+        return False, set()
+    existing: set[Path] = set()
+    for root, dir_names, file_names in os.walk(
+        dsh_home,
+        topdown=True,
+        followlinks=False,
+    ):
+        root_path = Path(root)
+        dir_names[:] = [
+            name for name in dir_names if not (root_path / name).is_symlink()
+        ]
+        for name in dir_names:
+            existing.add((root_path / name).relative_to(dsh_home))
+        for name in file_names:
+            existing.add((root_path / name).relative_to(dsh_home))
+    return True, existing
+
+
+def _cleanup_planning_workspace_home(
+    workspace: Path,
+    home_existed: bool,
+    existing_paths: set[Path],
+) -> None:
+    """Remove workspace Harness-home artifacts created before guard readiness failed."""
+    dsh_home = workspace / ".dsh-home"
+    if dsh_home.is_symlink() or not dsh_home.is_dir():
+        return
+    if not home_existed:
+        shutil.rmtree(dsh_home, ignore_errors=True)
+        return
+    current: list[Path] = []
+    for root, dir_names, file_names in os.walk(
+        dsh_home,
+        topdown=True,
+        followlinks=False,
+    ):
+        root_path = Path(root)
+        dir_names[:] = [
+            name for name in dir_names if not (root_path / name).is_symlink()
+        ]
+        for name in dir_names:
+            current.append((root_path / name).relative_to(dsh_home))
+        for name in file_names:
+            current.append((root_path / name).relative_to(dsh_home))
+    for relative in sorted(
+        (path for path in current if path not in existing_paths),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        target = dsh_home / relative
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _prepare_workspace(workspace: Path) -> Path | None:
@@ -1142,6 +1223,7 @@ def _run_child(config: ChildConfig) -> int:
         if resolved_progress is not None:
             progress_patch, owns_progress = resolved_progress
 
+        home_existed, existing_home_paths = _snapshot_workspace_home(workspace)
         dsh_home = _prepare_workspace(workspace)
         if dsh_home is None:
             return 0
@@ -1191,6 +1273,15 @@ def _run_child(config: ChildConfig) -> int:
             owns_guard_patch=owns_guard,
             guard_nonce=config.guard_nonce,
         )
+        if (
+            turn_kind == "planning"
+            and final_line.get("code") == "planning_guard_unavailable"
+        ):
+            _cleanup_planning_workspace_home(
+                workspace,
+                home_existed,
+                existing_home_paths,
+            )
         # Close the Harness runtime before emitting the terminal line so the
         # child exits immediately after result handoff and the supervisor never
         # has to retain active tracking on normal completion.

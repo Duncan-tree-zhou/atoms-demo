@@ -147,6 +147,7 @@ class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
         sa.Index("ix_messages_session_id_created_at", "session_id", "created_at"),
+        sa.Index("ix_messages_turn_id", "turn_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

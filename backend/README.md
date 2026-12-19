@@ -1097,13 +1097,23 @@ dispatch with no execution and returned to the model as a normal tool error
 (`isError: true`) instructing it to call `propose_plan` and wait for approval;
 the child mapper also suppresses those blocked tool events from public
 activity/frames so they never trigger derived `building`/`checking` stages or
-persist in `Turn.activity`.
+persist in `Turn.activity`. Planning allowlist suppression uses the **exact raw
+event tool name** (never stripped/normalized before the decision) in both the
+child mapper and the coordinator's defense-in-depth check, correlates
+call-id→raw-name for results, and rejects when the sanitized name differs from
+raw: whitespace-padded/control variants such as `"read "` / `" read"` are
+denied by the guard and excluded from frames, `Turn.activity`/Technical details,
+and derived triggers while exact allowlisted names still work normally.
 
-Fail-closed behavior: if the guard asset/patch cannot be resolved or verified
-before workspace/model work, the child emits
-`planning_guard_unavailable` (`"Planning mode is unavailable. Please try
-again."`) with no model/tool execution; if runtime startup/readiness
-verification fails, the turn also fails with that code before `session.run()`.
+Fail-closed behavior: the supervisor resolves/prechecks the guard patch
+**before** `prepare_session_isolation` for planning turns and returns the
+fail-closed result without workspace/staging mutation when precheck fails;
+planning isolation skips `.dsh-home` pre-creation, and the child snapshots any
+workspace home before startup and removes artifacts it created if runtime
+startup/readiness verification fails. Thus both precheck and readiness failures
+leave a fresh workspace tree unchanged with no `.dsh-home` and no model/tool
+execution; the child emits `planning_guard_unavailable` (`"Planning mode is
+unavailable. Please try again."`) before `session.run()`.
 `TurnCoordinator` then emits final progress `status:"error"` → `turn_finished`
 (`finish_reason:"error"`, `turn_kind:"planning"`, error code
 `planning_guard_unavailable`) → `session`/`status` `failed` with matching
@@ -1184,7 +1194,12 @@ superseded frame), and never changes the tool's `{ok:true}` result.
   persistence failure, normal finish without plan, `planning_guard_unavailable`)
   supersede any pending plan (`decided_at` persisted) and broadcast a `plan`
   superseded frame (when live) before final progress/turn_finished/session
-  status; queued cancel before a plan emits no plan frame. Startup
+  status; queued cancel before a plan emits no plan frame. Deletion admission
+  returns its current `plan` superseded frame directly to the same
+  `request_delete` call (no cross-request frame cache): a rolled-back/failed
+  admission broadcasts nothing, a landed ambiguous admission broadcasts only
+  its own superseded frame once, and later approvals/deletes never replay a
+  stale superseded plan frame. Startup
   reconciliation marks interrupted running turns `error`, sets persisted
   progress `status:"error"` with a friendly title, and supersedes pending plans
   from interrupted/non-`awaiting_plan` turns with no broadcast.
@@ -1196,9 +1211,16 @@ superseded frame), and never changes the tool's `{ok:true}` result.
   creates an `execution` turn (queued/generating under global max-3 FIFO),
   clears `last_error`, bumps `updated_at`, and broadcasts in order: `plan`
   approved → `user_message` (`turn_kind:"execution"`) → `session` → `status`
-  queued|generating → initial derived progress. Execution turns complete to
-  `idle`/`failed`/`cancelled` with `turn_kind:"execution"` and normal tools;
-  `propose_plan` returns `plan_not_allowed_in_execution`.
+  queued|generating → initial derived progress. Approvals share the coordinator
+  admission counter with message accepts: graceful shutdown waits for
+  in-flight approvals before cancellation/reconcile, re-checks shutdown before
+  commit, and if shutdown begins during commit/broadcast returns `500
+  internal_error` after compensating the committed approval (deleting the
+  execution turn/approval message, restoring the plan to pending and the
+  session to `awaiting_plan`, clearing hub snapshots), so no execution turn or
+  task is left queued/generating/running after shutdown. Execution turns
+  complete to `idle`/`failed`/`cancelled` with `turn_kind:"execution"` and
+  normal tools; `propose_plan` returns `plan_not_allowed_in_execution`.
 - Task context is composed by the backend (`services/task_context.py`) and
   passed as one prompt string to the worker (no DB/chat access in the worker).
   Static instructions/framing are separate from a JSON data block delimited by
@@ -1480,7 +1502,15 @@ best-effort activity/progress persistence failures, legacy empty turns/null
 message turn_id, 404 after final delete, mid-turn connect snapshot ordering
 (progress → pending plan → activity_snapshot) with no duplicate/gap, and
 existing progress/snapshot/queue/cancel regression suites migrated to the new
-planning/execution flow.
+planning/execution flow. Review-fix regressions cover exact raw-name
+suppression for whitespace-padded/control planning tools (real-SDK fake-SSE,
+mapper unit, coordinator integration with no frames/activity/derived stage),
+supervisor precheck and real supervisor+child readiness-failure workspace
+preservation (unchanged tree, no `.dsh-home`), deletion admission
+failed-rollback/landed-ambiguous pending-plan frame scoping (no stale frame on
+later approval/delete), approval shutdown admission drain with pre-commit and
+gated-commit compensation, ORM `ix_messages_turn_id`, and full-suite execution
+under scram-sha-256 password-authenticated PostgreSQL.
 
 ## Migrations
 

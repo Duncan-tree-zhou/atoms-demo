@@ -802,6 +802,7 @@ class FakeEngine:
                 cancel_event,
             ),
             "planning-blocked-tools": self._script_planning_blocked_tools,
+            "planning-padded-tools": self._script_planning_padded_tools,
             "think-long": self._script_think_long,
             "args-long": self._script_args_long,
             "orphan-cap": self._script_orphan_cap,
@@ -1027,6 +1028,25 @@ class FakeEngine:
             steps=[{"id": "read", "title": "Read requirements", "detail": None}],
         )
         yield EngineCompleted("Blocked tools final")
+
+    async def _script_planning_padded_tools(self) -> AsyncIterator[EngineEvent]:
+        """Emit blocked whitespace-padded names that must never leak publicly."""
+        padded = (
+            ("padded_r1", "read "),
+            ("padded_r2", " read"),
+            ("padded_r3", "\tread"),
+            ("padded_r4", "report_progress "),
+            ("padded_r5", "propose_plan "),
+        )
+        for call_id, name in padded:
+            yield EngineToolCall(1, call_id, name, '{"file_path":"requirements.md"}')
+            yield EngineToolResult(1, call_id, name, False, "should stay hidden")
+        yield EnginePlan(
+            title="Padded tools plan",
+            summary="Padded blocked names are hidden.",
+            steps=[{"id": "read", "title": "Read requirements", "detail": None}],
+        )
+        yield EngineCompleted("Padded tools final")
 
     async def _script_think_long(self) -> AsyncIterator[EngineEvent]:
         """Emit thinking chunks that exceed the persisted 8000 code point cap."""

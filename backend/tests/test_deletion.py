@@ -58,6 +58,7 @@ from tests.ws_helpers import (
     prepare_test_database_async,
     recv_status,
     recv_until,
+    seed_pending_plan,
     start_pending_execution,
 )
 
@@ -2824,3 +2825,82 @@ async def test_hub_broadcast_and_close_drops_later_frames_while_finalizing() -> 
         assert hub._session_locks == {}  # noqa: SLF001
     finally:
         pass
+
+
+def test_failed_deletion_admission_does_not_broadcast_stale_plan_frame(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A rolled-back deletion admission never replays an old superseded plan."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        plan_id = seed_pending_plan(sid, "Keep this plan pending until approved")
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            assert ws.receive_json()["type"] == "ready"
+
+            async def fail_commit(_self: AsyncSession) -> None:
+                raise RuntimeError("deletion admission commit failed before landing")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", fail_commit)
+                failed = client.post(f"/api/sessions/{sid}/delete")
+            assert failed.status_code == 500
+            assert failed.json()["error"]["code"] == "internal_error"
+            assert get_session(client, sid)["status"] == "awaiting_plan"
+
+            approve = client.post(f"/api/sessions/{sid}/plans/{plan_id}/approve")
+            assert approve.status_code == 202
+            frames = recv_status(ws, "idle")
+            plan_frames = [frame for frame in frames if frame["type"] == "plan"]
+            assert [frame["plan"]["status"] for frame in plan_frames] == [
+                "pending",
+                "approved",
+            ]
+            assert all(frame["plan"]["plan_id"] == plan_id for frame in plan_frames)
+
+            deleted = client.post(f"/api/sessions/{sid}/delete")
+            assert deleted.status_code == 202
+            delete_frames = _deletion_frames_until_status(ws, "delete_ready")
+            assert delete_frames[0]["type"] == "delete_progress"
+            assert not any(frame["type"] == "plan" for frame in delete_frames)
+            final = client.delete(f"/api/sessions/{sid}")
+            assert final.status_code == 204
+
+
+def test_ambiguous_deletion_landed_broadcasts_current_superseded_plan_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A landed-but-unacknowledged admission broadcasts its own plan frame once."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        original_commit = AsyncSession.commit
+        armed = True
+
+        async def commit_then_raise(self: AsyncSession) -> None:
+            nonlocal armed
+            await original_commit(self)
+            if armed:
+                armed = False
+                raise RuntimeError("lost admission commit acknowledgement")
+
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            plan_id = seed_pending_plan(sid, "Plan superseded by landed delete")
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", commit_then_raise)
+                deleted = client.post(f"/api/sessions/{sid}/delete")
+            assert deleted.status_code == 202
+            assert deleted.json()["status"] == "deleting"
+            frames = _deletion_frames_until_status(ws, "delete_ready")
+            plan_frames = [frame for frame in frames if frame["type"] == "plan"]
+            assert len(plan_frames) == 1
+            assert plan_frames[0]["plan"]["plan_id"] == plan_id
+            assert plan_frames[0]["plan"]["status"] == "superseded"
+            assert frames[0]["type"] == "plan"
+            final = client.delete(f"/api/sessions/{sid}")
+            assert final.status_code == 204
