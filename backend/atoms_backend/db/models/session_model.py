@@ -3,8 +3,10 @@
 import enum
 import uuid
 from datetime import datetime
+from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped, mapped_column
 
 from atoms_backend.constants import DEFAULT_SESSION_TITLE
@@ -23,6 +25,7 @@ class SessionStatus(enum.StrEnum):
     DELETING = "deleting"
     DELETE_READY = "delete_ready"
     DELETE_FAILED = "delete_failed"
+    AWAITING_PLAN = "awaiting_plan"
 
 
 class MessageRole(enum.StrEnum):
@@ -30,6 +33,30 @@ class MessageRole(enum.StrEnum):
 
     USER = "user"
     ASSISTANT = "assistant"
+
+
+class TurnKind(enum.StrEnum):
+    """Whether a turn plans work for approval or executes an approved plan."""
+
+    PLANNING = "planning"
+    EXECUTION = "execution"
+
+
+class TurnStatus(enum.StrEnum):
+    """Lifecycle status of a persisted turn record."""
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    ERROR = "error"
+
+
+class PlanStatus(enum.StrEnum):
+    """Decision status of a proposed plan."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    SUPERSEDED = "superseded"
 
 
 class TitleSource(enum.StrEnum):
@@ -43,6 +70,14 @@ class TitleSource(enum.StrEnum):
 def _enum_values(enum_cls: type[enum.StrEnum]) -> list[str]:
     """Return the string values stored in PostgreSQL enums."""
     return [member.value for member in enum_cls]
+
+
+def _json_type() -> sa.types.TypeEngine[Any]:
+    """Return a JSON column type using JSONB on PostgreSQL."""
+    return sa.JSON().with_variant(
+        postgresql.JSONB(astext_type=sa.Text()),
+        "postgresql",
+    )
 
 
 class Session(Base):
@@ -112,6 +147,7 @@ class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
         sa.Index("ix_messages_session_id_created_at", "session_id", "created_at"),
+        sa.Index("ix_messages_turn_id", "turn_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -135,9 +171,187 @@ class Message(Base):
         nullable=False,
     )
     content: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    turn_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True),
         nullable=False,
         default=utc_now,
         server_default=sa.func.now(),
     )
+
+
+class Turn(Base):
+    """A persisted planning or execution turn in a session."""
+
+    __tablename__ = "turns"
+    __table_args__ = (
+        sa.Index("ix_turns_session_id_created_at", "session_id", "created_at"),
+    )
+
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[TurnKind] = mapped_column(
+        sa.Enum(
+            TurnKind,
+            name="turn_kind",
+            values_callable=_enum_values,
+            native_enum=True,
+            create_constraint=False,
+        ),
+        nullable=False,
+    )
+    status: Mapped[TurnStatus] = mapped_column(
+        sa.Enum(
+            TurnStatus,
+            name="turn_status",
+            values_callable=_enum_values,
+            native_enum=True,
+            create_constraint=False,
+        ),
+        nullable=False,
+        default=TurnStatus.RUNNING,
+        server_default=sa.text("'running'"),
+    )
+    requirement_history: Mapped[Any] = mapped_column(
+        _json_type(),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+    activity_truncated: Mapped[bool] = mapped_column(
+        sa.Boolean(),
+        nullable=False,
+        default=False,
+        server_default=sa.text("false"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=True,
+    )
+
+
+class Plan(Base):
+    """A plan proposed by a planning turn and approved or superseded later."""
+
+    __tablename__ = "plans"
+    __table_args__ = (
+        sa.Index("ix_plans_turn_id", "turn_id"),
+        sa.Index("ix_plans_session_id_status", "session_id", "status"),
+        sa.Index(
+            "uq_plans_pending_session",
+            "session_id",
+            unique=True,
+            postgresql_where=sa.text("status = 'pending'"),
+        ),
+    )
+
+    plan_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("turns.turn_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    title: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    summary: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    steps: Mapped[Any] = mapped_column(_json_type(), nullable=False)
+    status: Mapped[PlanStatus] = mapped_column(
+        sa.Enum(
+            PlanStatus,
+            name="plan_status",
+            values_callable=_enum_values,
+            native_enum=True,
+            create_constraint=False,
+        ),
+        nullable=False,
+        default=PlanStatus.PENDING,
+        server_default=sa.text("'pending'"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=True,
+    )
+
+
+class TurnProgress(Base):
+    """Latest or final persisted progress snapshot for one turn."""
+
+    __tablename__ = "turn_progress"
+
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("turns.turn_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    progress: Mapped[Any] = mapped_column(_json_type(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+
+
+class TurnActivity(Base):
+    """One bounded, sanitized persisted activity item in arrival order."""
+
+    __tablename__ = "turn_activity"
+    __table_args__ = (
+        sa.PrimaryKeyConstraint("turn_id", "position"),
+        sa.CheckConstraint(
+            "kind IN ('thinking', 'tool_call', 'tool_result')",
+            name="ck_turn_activity_kind",
+        ),
+    )
+
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("turns.turn_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    position: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    kind: Mapped[str] = mapped_column(sa.String(length=16), nullable=False)
+    step: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    call_id: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    name: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    text: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    arguments: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    is_error: Mapped[bool | None] = mapped_column(sa.Boolean(), nullable=True)
+    summary: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)

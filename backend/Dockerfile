@@ -43,9 +43,14 @@ RUN --mount=from=uv,source=/usr/local/bin/uv,target=/bin/uv \
 # or adapt the Ops build context/layout (issue #19).
 COPY . .
 
-# Trusted worker progress plugin asset: root-owned, read-only, outside session
-# workspaces, and never writable by per-session uids.
-RUN chmod 0444 /app/src/atoms_backend/worker/assets/report_progress/plugin.mjs
+# Trusted worker static plugin/guard assets: root-owned, read-only, outside
+# session workspaces, and never writable by per-session uids. The planning guard
+# is mandatory for every planning turn; report_progress/propose_plan are
+# optional control tools with retry-without-patch fallback.
+RUN chmod 0444 \
+  /app/src/atoms_backend/worker/assets/report_progress/plugin.mjs \
+  /app/src/atoms_backend/worker/assets/propose_plan/plugin.mjs \
+  /app/src/atoms_backend/worker/assets/planning_guard/plugin.mjs
 
 RUN --mount=from=uv,source=/usr/local/bin/uv,target=/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \

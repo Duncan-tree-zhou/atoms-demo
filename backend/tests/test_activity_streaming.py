@@ -1,5 +1,6 @@
 """Unit tests for activity sanitization and Harness activity extraction."""
 
+import contextlib
 import json
 import random
 import time
@@ -104,6 +105,41 @@ def _tool_result_payload(
     }
 
 
+class _RecordingScope:
+    """Locked scope double exposing the coordinator scope API."""
+
+    def __init__(self, hub: "_RecordingHub", session_id: str) -> None:
+        self._hub = hub
+        self._session_id = session_id
+
+    async def broadcast(self, frame: dict[str, Any]) -> None:
+        """Record one broadcast frame."""
+        self._hub.frames.append((self._session_id, frame))
+
+    async def publish_progress(self, frame: dict[str, Any]) -> None:
+        """Record a progress frame."""
+        await self.broadcast(frame)
+
+    async def finalize_progress(self, frame: dict[str, Any]) -> None:
+        """Record a final progress frame."""
+        await self.broadcast(frame)
+
+    def clear_progress(self) -> None:
+        """No-op progress cleanup."""
+
+    def clear_activity(self) -> None:
+        """No-op activity cleanup."""
+
+    def clear_active_turn(self) -> None:
+        """No-op active turn cleanup."""
+
+    def set_activity(self, _snapshot: dict[str, Any]) -> None:
+        """Ignore activity snapshot updates."""
+
+    def begin_turn(self, _turn_id: str) -> None:
+        """Ignore active turn begin."""
+
+
 class _RecordingHub:
     """Minimal hub double recording coordinator broadcasts in order."""
 
@@ -113,6 +149,11 @@ class _RecordingHub:
     async def broadcast(self, session_id: str, frame: dict[str, Any]) -> None:
         """Record one broadcast frame."""
         self.frames.append((session_id, frame))
+
+    @contextlib.asynccontextmanager
+    async def locked(self, session_id: str) -> Any:
+        """Yield a scope exposing the coordinator locked-session API."""
+        yield _RecordingScope(self, session_id)
 
 
 def test_redaction_patterns_and_idempotence() -> None:
@@ -1317,6 +1358,7 @@ async def test_activity_two_pass_child_supervisor_engine_coordinator_pipeline(
         turn_id=str(uuid.uuid4()),
         prompt="pipeline",
         state="generating",
+        kind="execution",
     )
     sanitizer = coordinator._activity_sanitizer(turn)  # noqa: SLF001
     await coordinator._handle_activity_event(  # noqa: SLF001

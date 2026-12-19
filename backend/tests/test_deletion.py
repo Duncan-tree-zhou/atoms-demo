@@ -58,6 +58,8 @@ from tests.ws_helpers import (
     prepare_test_database_async,
     recv_status,
     recv_until,
+    seed_pending_plan,
+    start_pending_execution,
 )
 
 LEAK_PATH = "/srv/atoms-secret-dir/private/session"
@@ -279,6 +281,7 @@ def test_session_status_enum_and_deletion_status_serialization() -> None:
         "idle",
         "queued",
         "generating",
+        "awaiting_plan",
         "publishing",
         "failed",
         "deleting",
@@ -478,7 +481,7 @@ def test_alembic_migration_upgrade_downgrade_smoke() -> None:  # noqa: PLR0915
     published_at = datetime(2026, 12, 19, 8, 0, 0, tzinfo=UTC)
     published_url = f"https://atoms.treezh.com/p/{deleting_id}/"
     try:
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", "c3d5e7f9a1b2")
         assert upgrade.returncode == 0, upgrade.stderr
         labels = asyncio.run(_enum_labels(url))
         assert labels == [
@@ -493,7 +496,7 @@ def test_alembic_migration_upgrade_downgrade_smoke() -> None:  # noqa: PLR0915
         ]
         current = _run_alembic(db_name, "current")
         assert current.returncode == 0
-        assert "c3d5e7f9a1b2 (head)" in current.stdout
+        assert "c3d5e7f9a1b2" in current.stdout
 
         rows: list[dict[str, Any]] = [
             {
@@ -551,12 +554,12 @@ def test_alembic_migration_upgrade_downgrade_smoke() -> None:  # noqa: PLR0915
         assert after[idle_control_id]["status"] == "idle"
         assert after[idle_control_id]["last_error"] is None
 
-        reupgrade = _run_alembic(db_name, "upgrade", "head")
+        reupgrade = _run_alembic(db_name, "upgrade", "c3d5e7f9a1b2")
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert "delete_ready" in asyncio.run(_enum_labels(url))
         current_after = _run_alembic(db_name, "current")
         assert current_after.returncode == 0
-        assert "c3d5e7f9a1b2 (head)" in current_after.stdout
+        assert "c3d5e7f9a1b2" in current_after.stdout
         after_reupgrade = asyncio.run(_read_migration_rows(url, ids))
         assert after_reupgrade[ready_id]["status"] == "failed"
         assert after_reupgrade[ready_id]["last_error"] == "existing ready error"
@@ -622,7 +625,7 @@ def test_alembic_upgrade_preserves_rows_from_b7e4c2d91f03() -> None:
         before = asyncio.run(_read_migration_rows(url, row_ids))
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
-        assert "c3d5e7f9a1b2 (head)" in _run_alembic(db_name, "current").stdout
+        assert "d7f1a3c5e9b2 (head)" in _run_alembic(db_name, "current").stdout
         assert asyncio.run(_enum_labels(url)) == [
             "idle",
             "queued",
@@ -632,6 +635,7 @@ def test_alembic_upgrade_preserves_rows_from_b7e4c2d91f03() -> None:
             "deleting",
             "delete_ready",
             "delete_failed",
+            "awaiting_plan",
         ]
         after = asyncio.run(_read_migration_rows(url, row_ids))
         assert after == before
@@ -746,7 +750,7 @@ def test_staged_deletion_success_frames_files_and_retained_messages(  # noqa: PL
         sid = session["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, sid, "hello")
             recv_status(ws, "idle")
         messages_before = get_messages(client, sid)
         assert [message["role"] for message in messages_before] == ["user", "assistant"]
@@ -854,7 +858,7 @@ def test_staged_deletion_success_frames_files_and_retained_messages(  # noqa: PL
             assert not any(sid in entry.name for entry in backups.iterdir())
             assert app.state.deletion_coordinator._tasks == {}  # noqa: SLF001
 
-            ws_other.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, other_id, "hello")
             other_frames = recv_status(ws_other, "idle")
             assert all(frame["type"] != "session_deleted" for frame in other_frames)
             assert get_session(client, other_id)["status"] == "idle"
@@ -1919,7 +1923,7 @@ def test_final_delete_204_broadcast_flush_close_and_other_session(
             assert exc_info.value.status_code == 404
             assert exc_info.value.json()["error"]["code"] == "session_not_found"
 
-            ws_other.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, other_id, "hello")
             other_frames = recv_status(ws_other, "idle")
             assert all(frame["type"] != "session_deleted" for frame in other_frames)
             assert get_session(client, other_id)["status"] == "idle"
@@ -2358,7 +2362,7 @@ async def test_async_turn_and_delete_admission_race(
         assert conflict.status_code == 409
         assert conflict.json()["error"]["code"] == "turn_in_progress"
         fake_engine.release("gate-race")
-        await _wait_status(client, sid_a, "idle")
+        await _wait_status(client, sid_a, "awaiting_plan")
 
         delete_first = (await client.post("/api/sessions", json={})).json()
         sid_b = delete_first["id"]
@@ -2821,3 +2825,82 @@ async def test_hub_broadcast_and_close_drops_later_frames_while_finalizing() -> 
         assert hub._session_locks == {}  # noqa: SLF001
     finally:
         pass
+
+
+def test_failed_deletion_admission_does_not_broadcast_stale_plan_frame(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A rolled-back deletion admission never replays an old superseded plan."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        plan_id = seed_pending_plan(sid, "Keep this plan pending until approved")
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            assert ws.receive_json()["type"] == "ready"
+
+            async def fail_commit(_self: AsyncSession) -> None:
+                raise RuntimeError("deletion admission commit failed before landing")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", fail_commit)
+                failed = client.post(f"/api/sessions/{sid}/delete")
+            assert failed.status_code == 500
+            assert failed.json()["error"]["code"] == "internal_error"
+            assert get_session(client, sid)["status"] == "awaiting_plan"
+
+            approve = client.post(f"/api/sessions/{sid}/plans/{plan_id}/approve")
+            assert approve.status_code == 202
+            frames = recv_status(ws, "idle")
+            plan_frames = [frame for frame in frames if frame["type"] == "plan"]
+            assert [frame["plan"]["status"] for frame in plan_frames] == [
+                "pending",
+                "approved",
+            ]
+            assert all(frame["plan"]["plan_id"] == plan_id for frame in plan_frames)
+
+            deleted = client.post(f"/api/sessions/{sid}/delete")
+            assert deleted.status_code == 202
+            delete_frames = _deletion_frames_until_status(ws, "delete_ready")
+            assert delete_frames[0]["type"] == "delete_progress"
+            assert not any(frame["type"] == "plan" for frame in delete_frames)
+            final = client.delete(f"/api/sessions/{sid}")
+            assert final.status_code == 204
+
+
+def test_ambiguous_deletion_landed_broadcasts_current_superseded_plan_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A landed-but-unacknowledged admission broadcasts its own plan frame once."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        original_commit = AsyncSession.commit
+        armed = True
+
+        async def commit_then_raise(self: AsyncSession) -> None:
+            nonlocal armed
+            await original_commit(self)
+            if armed:
+                armed = False
+                raise RuntimeError("lost admission commit acknowledgement")
+
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            plan_id = seed_pending_plan(sid, "Plan superseded by landed delete")
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", commit_then_raise)
+                deleted = client.post(f"/api/sessions/{sid}/delete")
+            assert deleted.status_code == 202
+            assert deleted.json()["status"] == "deleting"
+            frames = _deletion_frames_until_status(ws, "delete_ready")
+            plan_frames = [frame for frame in frames if frame["type"] == "plan"]
+            assert len(plan_frames) == 1
+            assert plan_frames[0]["plan"]["plan_id"] == plan_id
+            assert plan_frames[0]["plan"]["status"] == "superseded"
+            assert frames[0]["type"] == "plan"
+            final = client.delete(f"/api/sessions/{sid}")
+            assert final.status_code == 204

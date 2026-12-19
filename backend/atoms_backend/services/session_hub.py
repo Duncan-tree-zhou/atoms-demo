@@ -56,6 +56,29 @@ class _LockedSession:
         """Remove the active progress snapshot for this session."""
         self.hub._progress_snapshots.pop(self.session_id, None)  # noqa: SLF001
 
+    def begin_turn(self, turn_id: str) -> None:
+        """Register an active turn and its initial empty activity snapshot."""
+        self.hub._active_turn_ids[self.session_id] = turn_id  # noqa: SLF001
+        self.hub._activity_snapshots[self.session_id] = {  # noqa: SLF001
+            "type": "activity_snapshot",
+            "session_id": self.session_id,
+            "turn_id": turn_id,
+            "activity": [],
+            "truncated": False,
+        }
+
+    def set_activity(self, snapshot: dict[str, Any]) -> None:
+        """Store the active turn's retained activity snapshot."""
+        self.hub._activity_snapshots[self.session_id] = snapshot  # noqa: SLF001
+
+    def clear_activity(self) -> None:
+        """Remove the active turn's activity snapshot."""
+        self.hub._activity_snapshots.pop(self.session_id, None)  # noqa: SLF001
+
+    def clear_active_turn(self) -> None:
+        """Remove the active turn identifier for this session."""
+        self.hub._active_turn_ids.pop(self.session_id, None)  # noqa: SLF001
+
 
 @dataclass(slots=True)
 class HubConnection:
@@ -105,6 +128,8 @@ class SessionHub:
         self._connect_idle = asyncio.Event()
         self._connect_idle.set()
         self._progress_snapshots: dict[str, dict[str, Any]] = {}
+        self._activity_snapshots: dict[str, dict[str, Any]] = {}
+        self._active_turn_ids: dict[str, str] = {}
         self._lock_owners: dict[str, asyncio.Task[Any]] = {}
         self._lock_depths: dict[str, int] = {}
         self._shutting_down = False
@@ -189,13 +214,16 @@ class SessionHub:
         for connection in dead:
             await self._remove_connection(connection)
 
-    async def connect(  # noqa: PLR0912
+    async def connect(  # noqa: C901, PLR0912, PLR0915
         self,
         session_id: str,
         websocket: WebSocket,
         ready_frame: dict[str, Any] | None = None,
         *,
         ready_provider: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        snapshot_provider: (
+            Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]]]] | None
+        ) = None,
     ) -> None:
         """Register a connection and enqueue its ``ready`` frame first.
 
@@ -224,7 +252,19 @@ class SessionHub:
                     ready = ready_frame
                 else:
                     raise ValueError("connect requires ready_frame or ready_provider")
-                snapshot = self._snapshot_for_ready(session_id, ready)
+                snapshots: list[dict[str, Any]] = []
+                progress_snapshot = self._snapshot_for_ready(session_id, ready)
+                if progress_snapshot is not None:
+                    snapshots.append(progress_snapshot)
+                if snapshot_provider is not None:
+                    snapshots.extend(await snapshot_provider(ready))
+                activity_snapshot = self._activity_snapshot_for_ready(
+                    session_id,
+                    ready,
+                    progress_snapshot,
+                )
+                if activity_snapshot is not None:
+                    snapshots.append(activity_snapshot)
                 connection = HubConnection(
                     session_id=session_id,
                     websocket=websocket,
@@ -236,7 +276,7 @@ class SessionHub:
                     self._connections.setdefault(session_id, []).append(connection)
                     self._by_websocket[websocket] = connection
                     connection.queue.put_nowait(encode_frame(ready))
-                    if snapshot is not None:
+                    for snapshot in snapshots:
                         connection.queue.put_nowait(encode_frame(snapshot))
                     connection.sender_task = asyncio.create_task(
                         self._sender_loop(connection),
@@ -257,10 +297,16 @@ class SessionHub:
                     self._connect_idle.set()
 
     async def clear_all_progress_snapshots(self) -> None:
-        """Drop every active progress snapshot during shutdown/reconciliation."""
-        for session_id in list(self._progress_snapshots):
+        """Drop every active snapshot during shutdown/reconciliation."""
+        for session_id in (
+            list(self._progress_snapshots)
+            + list(self._activity_snapshots)
+            + list(self._active_turn_ids)
+        ):
             async with self._session_lock_guard(session_id):
                 self._progress_snapshots.pop(session_id, None)
+                self._activity_snapshots.pop(session_id, None)
+                self._active_turn_ids.pop(session_id, None)
             self._evict_session_lock_if_idle(session_id)
 
     def _snapshot_for_ready(
@@ -283,6 +329,38 @@ class SessionHub:
         if not isinstance(progress, dict) or progress.get("status") != "running":
             return None
         return snapshot
+
+    def _activity_snapshot_for_ready(
+        self,
+        session_id: str,
+        ready: object,
+        progress_snapshot: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Return one connection-only activity snapshot for an active turn."""
+        if not isinstance(ready, dict) or ready.get("type") != "ready":
+            return None
+        session = ready.get("session")
+        if not isinstance(session, dict):
+            return None
+        if session.get("status") not in {"queued", "generating"}:
+            return None
+        stored = self._activity_snapshots.get(session_id)
+        if isinstance(stored, dict):
+            return stored
+        turn_id = self._active_turn_ids.get(session_id)
+        if turn_id is None and isinstance(progress_snapshot, dict):
+            raw_turn_id = progress_snapshot.get("turn_id")
+            if isinstance(raw_turn_id, str):
+                turn_id = raw_turn_id
+        if turn_id is None:
+            return None
+        return {
+            "type": "activity_snapshot",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "activity": [],
+            "truncated": False,
+        }
 
     async def disconnect(self, session_id: str, websocket: WebSocket) -> None:
         """Remove a disconnected connection, stop its sender, and close it."""
@@ -377,6 +455,8 @@ class SessionHub:
                 marked.append(connection)
                 waiters.append(future)
             self._progress_snapshots.pop(session_id, None)
+            self._activity_snapshots.pop(session_id, None)
+            self._active_turn_ids.pop(session_id, None)
         try:
             for connection in dead:
                 await self._remove_connection(connection)
@@ -505,6 +585,8 @@ class SessionHub:
             self._connections.clear()
             self._by_websocket.clear()
             self._progress_snapshots.clear()
+            self._activity_snapshots.clear()
+            self._active_turn_ids.clear()
             self._lock_owners.clear()
             self._lock_depths.clear()
             for session_id, lock in list(self._session_locks.items()):

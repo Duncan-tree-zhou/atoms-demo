@@ -1,10 +1,14 @@
 """Tests for the worker supervisor and its internal HTTP API."""
 
 import asyncio
+import contextlib
 import json
 import os
+import shutil
 import stat
 import sys
+import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -13,11 +17,16 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 
+from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
 from atoms_backend.worker import __main__ as worker_main_module
 from atoms_backend.worker import supervisor as supervisor_module
 from atoms_backend.worker.application import get_app as get_worker_app
+from atoms_backend.worker.isolation import (
+    ISOLATION_MODE_ROOT_UID,
+    IsolationContext,
+)
 from atoms_backend.worker.supervisor import TurnSupervisor, WorkerTurnError
 
 FAKE_CHILD = Path(__file__).with_name("fake_harness_child.py")
@@ -93,6 +102,41 @@ def _supervisor(
         child_command=[sys.executable, str(FAKE_CHILD)],
         **kwargs,
     )
+
+
+def _planning_guard_dirs() -> set[Path]:
+    """Return temporary guard patch directories currently under TMPDIR."""
+    return set(Path(tempfile.gettempdir()).glob("atoms-planning-guard-*"))
+
+
+def _workspace_snapshot(workspace: Path) -> list[tuple[str, int, int, int, bytes]]:
+    """Return relative paths, modes, owners, and bytes for mutation assertions."""
+    snapshot: list[tuple[str, int, int, int, bytes]] = []
+    entries = [workspace, *sorted(workspace.rglob("*"))]
+    for path in entries:
+        relative = str(path.relative_to(workspace)) if path != workspace else "."
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if path.is_symlink():
+            snapshot.append((relative, mode, info.st_uid, info.st_gid, b"symlink"))
+        elif path.is_dir():
+            snapshot.append((relative, mode, info.st_uid, info.st_gid, b"dir"))
+        else:
+            snapshot.append(
+                (relative, mode, info.st_uid, info.st_gid, path.read_bytes()),
+            )
+    return snapshot
+
+
+def _make_read_only_app(workspace: Path) -> None:
+    """Set legacy read-only directory/file modes on a workspace app/ tree."""
+    app_dir = workspace / "app"
+    files = [path for path in app_dir.rglob("*") if path.is_file()]
+    directories = [path for path in app_dir.rglob("*") if path.is_dir()]
+    for path in files:
+        path.chmod(0o444)
+    for path in [*directories, app_dir]:
+        path.chmod(0o555)
 
 
 def _read_meta(workspace: Path) -> dict[str, Any]:
@@ -261,6 +305,691 @@ async def test_supervisor_normalizes_read_only_app_before_turn(
             path.chmod(0o755)
         for path in files:
             path.chmod(0o644)
+
+
+async def test_supervisor_planning_guard_precheck_leaves_workspace_untouched(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Guard precheck failure returns before isolation and mutates nothing."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+
+    prepare_calls: list[object] = []
+
+    def fail_prepare(*args: Any, **kwargs: Any) -> Any:
+        prepare_calls.append((args, kwargs))
+        raise AssertionError("planning isolation must not run before guard precheck")
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "create_planning_guard_patch",
+        lambda **_kwargs: (None, "hash_mismatch"),
+    )
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        fail_prepare,
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, "-c", "raise SystemExit('must not spawn')"],
+    )
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        )
+    ]
+    assert frames == [
+        {
+            "type": "result",
+            "outcome": "error",
+            "code": "planning_guard_unavailable",
+            "message": PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+        },
+    ]
+    assert not (workspace / ".dsh-home").exists()
+    assert _workspace_snapshot(workspace) == before
+    assert prepare_calls == []
+    assert supervisor._active == {}  # noqa: SLF001
+    assert supervisor._session_active == {}  # noqa: SLF001
+    assert not service.staging_path(session_id).exists()
+    assert not service.staging_root().exists()
+
+
+async def test_supervisor_planning_guard_readiness_failure_leaves_workspace_untouched(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Real supervisor+child readiness failure uses a cleaned external temp home."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    _make_read_only_app(workspace)
+    before = _workspace_snapshot(workspace)
+    backend_root = str(Path(__file__).resolve().parents[1])
+    marker = tmp_path / "readiness_check_called"
+    wrapper = tmp_path / "readiness_fail_child.py"
+    wrapper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {backend_root!r})\n"
+        "from atoms_backend.worker import harness_child\n"
+        "def _fail_ready(*_args, **_kwargs):\n"
+        f"    Path({str(marker)!r}).write_text('called', encoding='utf-8')\n"
+        "    return False\n"
+        "harness_child._wait_for_guard_ready = _fail_ready\n"
+        "harness_child.main()\n",
+        encoding="utf-8",
+    )
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, str(wrapper)],
+    )
+    try:
+        frames = [
+            frame
+            async for frame in await supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "plan it",
+                turn_kind="planning",
+            )
+        ]
+        assert frames == [
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "planning_guard_unavailable",
+                "message": PLANNING_GUARD_UNAVAILABLE_MESSAGE,
+            },
+        ]
+        assert marker.read_text(encoding="utf-8") == "called"
+        assert cleanup_paths and not cleanup_paths[0].exists()
+        assert not (workspace / ".dsh-home").exists()
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+        assert not service.staging_root().exists()
+        assert supervisor._active == {}  # noqa: SLF001
+        assert supervisor._session_active == {}  # noqa: SLF001
+    finally:
+        await supervisor.shutdown()
+
+
+async def test_supervisor_successful_planning_turn_leaves_workspace_untouched(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A completed real planning turn uses a temp home, not a workspace mutation."""
+    from atoms_backend.services.task_context import build_planning_task_context
+    from tests.test_plan_sdk import (
+        _clear_proxy_env,
+        _FakeToolSSEServer,
+    )
+
+    _clear_proxy_env(monkeypatch)
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    _make_read_only_app(workspace)
+    before = _workspace_snapshot(workspace)
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
+    )
+    plan_args = {
+        "title": "Tea shop plan",
+        "summary": "Build a simple tea shop landing page.",
+        "steps": [
+            {"id": "inspect", "title": "Review starter", "detail": None},
+            {"id": "build", "title": "Build page", "detail": None},
+        ],
+    }
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("read", {"file_path": "requirements.md"}),
+        ("propose_plan", plan_args),
+    ]
+    with _FakeToolSSEServer(calls, "Planning done") as server:
+        origin = server.url.removesuffix("/internal/llm/v1")
+        monkeypatch.setattr(settings, "internal_api_base_url", origin)
+        supervisor = TurnSupervisor(service)
+        try:
+            frames = [
+                frame
+                async for frame in await supervisor.start_turn(
+                    str(session_id),
+                    str(uuid.uuid4()),
+                    build_planning_task_context(["Build a tea shop"]),
+                    turn_kind="planning",
+                )
+            ]
+        finally:
+            await supervisor.shutdown()
+    assert frames[-1] == {
+        "type": "result",
+        "outcome": "completed",
+        "final_text": "Planning done",
+    }
+    assert any(frame.get("type") == "plan" for frame in frames)
+    assert cleanup_paths
+    assert cleanup_paths[0] != workspace
+    assert workspace not in cleanup_paths[0].parents
+    assert not cleanup_paths[0].exists()
+    assert not (workspace / ".dsh-home").exists()
+    assert _workspace_snapshot(workspace) == before
+    assert not service.staging_path(session_id).exists()
+    assert not service.staging_root().exists()
+
+
+async def test_planning_spawn_cwd_is_workspaces_root_and_cleans_on_error(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Planning child spawn uses the root-traversable workspaces root cwd."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
+    )
+    captured: dict[str, Any] = {}
+
+    async def failing_spawn(*args: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        raise OSError("simulated spawn failure")
+
+    monkeypatch.setattr(
+        supervisor_module.asyncio,
+        "create_subprocess_exec",
+        failing_spawn,
+    )
+    supervisor = TurnSupervisor(service)
+    try:
+        with pytest.raises(WorkerTurnError) as exc_info:
+            await supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "plan it",
+                turn_kind="planning",
+            )
+    finally:
+        await supervisor.shutdown()
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.code == "internal_error"
+    spawn_cwd = Path(captured["cwd"])
+    assert spawn_cwd == service.workspaces_root()
+    assert spawn_cwd != workspace
+    assert workspace not in spawn_cwd.parents
+    assert os.access(spawn_cwd, os.X_OK | os.R_OK)
+    assert cleanup_paths and not cleanup_paths[0].exists()
+    assert _workspace_snapshot(workspace) == before
+    assert not service.staging_path(session_id).exists()
+    assert not service.staging_root().exists()
+
+
+async def test_planning_root_branch_spawn_cwd_is_not_session_owned_workspace(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A root-branch planning spawn never chdirs into the session-owned 0700 dir."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    temp_home = Path(
+        tempfile.mkdtemp(prefix=f"atoms-planning-home-{session_id}-"),
+    )
+    temp_home.chmod(0o700)
+    context = IsolationContext(
+        session_id=str(session_id),
+        workspace_path=workspace,
+        staging_path=service.staging_path(session_id),
+        dsh_home=temp_home,
+        uid=34567,
+        gid=34567,
+        mode=ISOLATION_MODE_ROOT_UID,
+        planning_cleanup_path=temp_home,
+    )
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        lambda *_args, **_kwargs: context,
+    )
+    captured: dict[str, Any] = {}
+
+    async def failing_spawn(*args: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        raise OSError("simulated root spawn failure")
+
+    monkeypatch.setattr(
+        supervisor_module.asyncio,
+        "create_subprocess_exec",
+        failing_spawn,
+    )
+    supervisor = TurnSupervisor(service)
+    try:
+        with pytest.raises(WorkerTurnError):
+            await supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "plan it",
+                turn_kind="planning",
+            )
+    finally:
+        await supervisor.shutdown()
+        shutil.rmtree(temp_home, ignore_errors=True)
+    spawn_cwd = Path(captured["cwd"])
+    assert spawn_cwd == service.workspaces_root()
+    assert spawn_cwd != workspace
+    assert spawn_cwd != temp_home
+    assert temp_home not in spawn_cwd.parents
+    assert os.access(spawn_cwd, os.X_OK | os.R_OK)
+    assert captured["user"] == 34567
+    assert captured["group"] == 34567
+    assert not temp_home.exists()
+    assert _workspace_snapshot(workspace) == before
+    assert not service.staging_path(session_id).exists()
+
+
+async def test_planning_cancel_at_spawn_cleans_temp_home(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancelling while awaiting child spawn removes the planning temp home."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
+    )
+    gate = asyncio.Event()
+    original_spawn = asyncio.create_subprocess_exec
+
+    async def slow_spawn(*args: Any, **kwargs: Any) -> Any:
+        gate.set()
+        await asyncio.sleep(30)
+        return await original_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(
+        supervisor_module.asyncio,
+        "create_subprocess_exec",
+        slow_spawn,
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, "-c", "print('never')"],
+    )
+    task = asyncio.create_task(
+        supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        ),
+    )
+    try:
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
+        assert cleanup_paths and cleanup_paths[0].exists()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert cleanup_paths and not cleanup_paths[0].exists()
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await supervisor.shutdown()
+
+
+async def test_planning_cancel_during_prepare_cleans_temp_home(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Event-gated cancellation during prepare cleans temp and guard dirs."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    guard_before = _planning_guard_dirs()
+    entered = threading.Event()
+    release = threading.Event()
+    created_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def gated_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        created_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        gated_prepare,
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, "-c", "print('never')"],
+    )
+    task = asyncio.create_task(
+        supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        ),
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert created_paths
+        assert not created_paths[0].exists()
+        assert _planning_guard_dirs() == guard_before
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await supervisor.shutdown()
+
+
+async def test_planning_prepare_inner_task_cancel_releases_and_cleans(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancelling all peer tasks while preparing cannot spin or leak temp/guard."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    guard_before = _planning_guard_dirs()
+    materialized = threading.Event()
+    release = threading.Event()
+    created_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def gated_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        created_paths.append(context.planning_cleanup_path)
+        materialized.set()
+        assert release.wait(timeout=5.0)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        gated_prepare,
+    )
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[sys.executable, "-c", "print('never')"],
+    )
+    outer = asyncio.create_task(
+        supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        ),
+    )
+    try:
+        assert await asyncio.to_thread(materialized.wait, 5.0)
+        assert created_paths and created_paths[0].exists()
+        outer.cancel()
+        await asyncio.sleep(0)
+        current = asyncio.current_task()
+        peers = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not current
+            and task is not outer
+            and getattr(task.get_coro(), "__qualname__", "") == "to_thread"
+        ]
+        # Preparation uses an executor future, not a cancellable asyncio Task.
+        assert peers == []
+        for peer in peers:
+            peer.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(outer, timeout=5.0)
+        assert outer.cancelled()
+        assert not created_paths[0].exists()
+        assert _planning_guard_dirs() == guard_before
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        release.set()
+        if not outer.done():
+            outer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await outer
+        await supervisor.shutdown()
+
+
+def test_planning_prepare_asyncio_run_teardown_cleans_temp_and_guard(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Real event-loop teardown during prepare returns promptly and cleans up."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    guard_before = _planning_guard_dirs()
+    entered = threading.Event()
+    release = threading.Event()
+    created_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def gated_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        created_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        gated_prepare,
+    )
+
+    async def scenario() -> TurnSupervisor:
+        supervisor = TurnSupervisor(
+            service,
+            child_command=[sys.executable, "-c", "print('never')"],
+        )
+        outer = asyncio.create_task(
+            supervisor.start_turn(
+                str(session_id),
+                str(uuid.uuid4()),
+                "plan it",
+                turn_kind="planning",
+            ),
+        )
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        outer.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        return supervisor
+
+    try:
+        supervisor = asyncio.run(scenario())
+        asyncio.run(supervisor.shutdown())
+        assert created_paths
+        assert not created_paths[0].exists()
+        assert _planning_guard_dirs() == guard_before
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        release.set()
+
+
+async def test_planning_cancel_during_stdin_start_cleans_temp_home(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancelling during the start write terminates the child and cleans temp."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    before = _workspace_snapshot(workspace)
+    cleanup_paths: list[Path] = []
+    original_prepare = supervisor_module.prepare_planning_isolation
+
+    def capture_prepare(workspace_service: WorkspaceService, sid: str) -> Any:
+        context = original_prepare(workspace_service, sid)
+        assert context.planning_cleanup_path is not None
+        cleanup_paths.append(context.planning_cleanup_path)
+        return context
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "prepare_planning_isolation",
+        capture_prepare,
+    )
+    gate = asyncio.Event()
+    supervisor = TurnSupervisor(
+        service,
+        child_command=[
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+        ],
+    )
+
+    async def slow_write(*_args: Any, **_kwargs: Any) -> None:
+        gate.set()
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(supervisor, "_write_stdin", slow_write)
+    task = asyncio.create_task(
+        supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "plan it",
+            turn_kind="planning",
+        ),
+    )
+    try:
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
+        assert cleanup_paths and cleanup_paths[0].exists()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert cleanup_paths and not cleanup_paths[0].exists()
+        assert supervisor.active_count() == 0
+        assert not list(
+            Path(tempfile.gettempdir()).glob(
+                f"atoms-planning-home-{session_id}-*",
+            ),
+        )
+        assert _workspace_snapshot(workspace) == before
+        assert not service.staging_path(session_id).exists()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await supervisor.shutdown()
 
 
 async def test_supervisor_cancels_running_child(

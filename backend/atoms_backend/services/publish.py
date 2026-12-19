@@ -581,6 +581,12 @@ class PublishCoordinator:
                 ErrorCode.SESSION_DELETING,
                 "This session is being deleted and cannot be published.",
             )
+        if session.status == SessionStatus.AWAITING_PLAN:
+            raise ApiError(
+                409,
+                ErrorCode.PLAN_PENDING,
+                "Approve or revise the pending plan before publishing.",
+            )
 
     async def _broadcast_start(
         self,

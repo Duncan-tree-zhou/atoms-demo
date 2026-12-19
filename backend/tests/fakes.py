@@ -13,6 +13,7 @@ from atoms_backend.services.engine import (
     EngineDelta,
     EngineError,
     EngineEvent,
+    EnginePlan,
     EngineProgress,
     EngineThinkingDelta,
     EngineThinkingEnd,
@@ -20,6 +21,7 @@ from atoms_backend.services.engine import (
     EngineToolResult,
     TurnRequest,
 )
+from atoms_backend.services.task_context import TASK_DATA_END, TASK_DATA_FENCE
 from atoms_backend.settings import settings
 
 ACTIVITY_BACKEND_SECRETS = (
@@ -50,6 +52,30 @@ class FakeEngine:
         """Return all turn requests received by this engine."""
         with self._lock:
             return list(self._run_requests)
+
+    @staticmethod
+    def prompt_key(prompt: str) -> str:
+        """Extract the last requirement text from a task-context prompt."""
+        if TASK_DATA_FENCE in prompt and TASK_DATA_END in prompt:
+            start = prompt.index(TASK_DATA_FENCE) + len(TASK_DATA_FENCE)
+            end = prompt.index(TASK_DATA_END, start)
+            raw = prompt[start:end].strip()
+            try:
+                data = json.loads(raw)
+            except (ValueError, TypeError):
+                return prompt
+            if isinstance(data, dict):
+                history = data.get("requirement_history")
+                if isinstance(history, list) and history:
+                    last = history[-1]
+                    if isinstance(last, dict) and isinstance(last.get("text"), str):
+                        return last["text"]
+        return prompt
+
+    @property
+    def run_keys(self) -> list[str]:
+        """Return the prompt keys of executed turns in order."""
+        return [self.prompt_key(request.prompt) for request in self.run_requests]
 
     @property
     def cancel_calls(self) -> list[str]:
@@ -110,10 +136,11 @@ class FakeEngine:
             self._loops[request.turn_id] = asyncio.get_running_loop()
             self._release_events[request.turn_id] = release_event
             self._cancel_events[request.turn_id] = cancel_event
-            self._prompt_turns.setdefault(request.prompt, []).append(request.turn_id)
+            key = self.prompt_key(request.prompt)
+            self._prompt_turns.setdefault(key, []).append(request.turn_id)
             if request.turn_id in self._cancelled:
                 cancel_event.set()
-            return self._started.setdefault(request.prompt, threading.Event())
+            return self._started.setdefault(key, threading.Event())
 
     def _select_script(  # noqa: PLR0911
         self,
@@ -122,7 +149,14 @@ class FakeEngine:
         cancel_event: asyncio.Event,
     ) -> AsyncIterator[EngineEvent]:
         """Select the script generator for a prompt."""
-        prompt = request.prompt
+        prompt = self.prompt_key(request.prompt)
+        if request.turn_kind == "planning":
+            return self._select_planning_script(
+                prompt,
+                request,
+                release_event,
+                cancel_event,
+            )
         exact: dict[str, Callable[[], AsyncIterator[EngineEvent]]] = {
             "hello": self._script_hello,
             "final-only": lambda: self._script_completed("Authoritative final"),
@@ -163,6 +197,8 @@ class FakeEngine:
                 release_event,
                 cancel_event,
             )
+        if prompt == "exec-gate":
+            return self._script_gate(prompt, release_event, cancel_event)
         if prompt == "progress-model-sensitive":
             return self._script_progress_model_sensitive(request)
         if prompt == "progress-model-expansion":
@@ -733,6 +769,440 @@ class FakeEngine:
         else:
             yield EngineDelta("done")
             yield EngineCompleted("Released: progress-gate")
+
+    def _select_planning_script(
+        self,
+        prompt: str,
+        request: TurnRequest,
+        release_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+    ) -> AsyncIterator[EngineEvent]:
+        """Select the script generator for a planning turn."""
+        planning_exact: dict[str, Callable[[], AsyncIterator[EngineEvent]]] = {
+            "plan-happy": self._script_plan_happy,
+            "plan-two": self._script_plan_two,
+            "plan-revised": self._script_plan_revised,
+            "plan-then-cancel": lambda: self._script_plan_then_gate(
+                release_event,
+                cancel_event,
+                "plan-then-cancel",
+            ),
+            "plan-then-timeout": self._script_plan_then_timeout,
+            "plan-then-error": self._script_plan_then_error,
+            "plan-guard-unavailable": self._script_plan_guard_unavailable,
+            "plan-invalid": self._script_plan_invalid,
+            "plan-missing": lambda: self._script_completed("No plan final"),
+            "plan-gate": lambda: self._script_plan_then_gate(
+                release_event,
+                cancel_event,
+                "plan-gate",
+            ),
+            "plan-mid-gate": lambda: self._script_plan_mid_gate(
+                release_event,
+                cancel_event,
+            ),
+            "planning-blocked-tools": self._script_planning_blocked_tools,
+            "planning-padded-tools": self._script_planning_padded_tools,
+            "think-long": self._script_think_long,
+            "args-long": self._script_args_long,
+            "orphan-cap": self._script_orphan_cap,
+            "activity-plan": self._script_activity_plan,
+            "activity-control": self._script_activity_control,
+            "activity-sanitize": lambda: self._script_activity_sanitize(
+                request,
+            ),
+        }
+        if prompt in planning_exact:
+            return planning_exact[prompt]()
+        if prompt.startswith("error:"):
+            return self._script_error(prompt)
+        if prompt.startswith("gate-"):
+            return self._script_planning_gate(prompt, release_event, cancel_event)
+        return self._script_planning_default(prompt)
+
+    async def _script_plan_happy(self) -> AsyncIterator[EngineEvent]:
+        """Emit one valid accepted plan then a short completed answer."""
+        yield EnginePlan(
+            title="Cozy tea shop landing page",
+            summary="A single responsive page with hero, menu, hours, and story.",
+            steps=[
+                {"id": "inspect", "title": "Review starter", "detail": None},
+                {"id": "build", "title": "Build the page", "detail": None},
+            ],
+        )
+        yield EngineCompleted("Plan ready")
+
+    async def _script_plan_two(self) -> AsyncIterator[EngineEvent]:
+        """Emit two accepted plans; the latest replaces the earlier one."""
+        yield EnginePlan(
+            title="First plan",
+            summary="The first proposal.",
+            steps=[{"id": "one", "title": "First step", "detail": None}],
+        )
+        yield EnginePlan(
+            title="Second plan",
+            summary="The revised proposal.",
+            steps=[{"id": "two", "title": "Second step", "detail": "Detail"}],
+        )
+        yield EngineCompleted("Two plans")
+
+    async def _script_plan_revised(self) -> AsyncIterator[EngineEvent]:
+        """Emit a revised plan for revision-flow tests."""
+        yield EnginePlan(
+            title="Revised bright blue plan",
+            summary="A revised plan matching the requested change.",
+            steps=[
+                {"id": "hero", "title": "Make the hero bright blue", "detail": None},
+            ],
+        )
+        yield EngineCompleted("Revised plan ready")
+
+    async def _script_plan_then_gate(
+        self,
+        release_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+        _name: str,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit an accepted plan then block until released or cancelled."""
+        yield EnginePlan(
+            title="Gated plan",
+            summary="Plan proposed before the turn is cancelled.",
+            steps=[{"id": "step", "title": "Step one", "detail": None}],
+        )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+            return
+        release_task = asyncio.create_task(release_event.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            await asyncio.wait(
+                {release_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (release_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                release_task,
+                cancel_task,
+                return_exceptions=True,
+            )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+        else:
+            yield EngineCompleted("Gated plan done")
+
+    async def _script_plan_then_timeout(self) -> AsyncIterator[EngineEvent]:
+        """Emit an accepted plan then exceed the turn timeout."""
+        yield EnginePlan(
+            title="Timed out plan",
+            summary="Plan before timing out.",
+            steps=[{"id": "step", "title": "Step one", "detail": None}],
+        )
+        await asyncio.sleep(30)
+        yield EngineCompleted("late")
+
+    async def _script_plan_then_error(self) -> AsyncIterator[EngineEvent]:
+        """Emit an accepted plan then fail the planning turn."""
+        yield EnginePlan(
+            title="Failed plan",
+            summary="Plan before failure.",
+            steps=[{"id": "step", "title": "Step one", "detail": None}],
+        )
+        yield EngineError("model_error", "Planning failed after plan.")
+
+    async def _script_plan_guard_unavailable(self) -> AsyncIterator[EngineEvent]:
+        """Fail with the planning guard unavailable error code."""
+        yield EngineError(
+            "planning_guard_unavailable",
+            "Planning mode is unavailable. Please try again.",
+        )
+
+    async def _script_plan_invalid(self) -> AsyncIterator[EngineEvent]:
+        """Emit malformed plan events that the server must ignore safely."""
+        yield EnginePlan(title="", summary="  ", steps=[])
+        yield EnginePlan(
+            title="bad" + chr(0xD800) + "title",
+            summary="surrogate",
+            steps=[{"id": "a", "title": "A", "detail": None}],
+        )
+        yield EnginePlan(
+            title="x" * 121,
+            summary="too long",
+            steps=[{"id": "a", "title": "A", "detail": None}],
+        )
+        yield EngineCompleted("Invalid plans only")
+
+    async def _script_planning_gate(
+        self,
+        prompt: str,
+        release_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit an accepted plan when a queued planning gate is released."""
+        yield EnginePlan(
+            title=f"Plan for {prompt}",
+            summary="Queued planning turn plan.",
+            steps=[{"id": "step", "title": "Step one", "detail": None}],
+        )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+            return
+        release_task = asyncio.create_task(release_event.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            await asyncio.wait(
+                {release_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (release_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                release_task,
+                cancel_task,
+                return_exceptions=True,
+            )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+        else:
+            yield EngineDelta("done")
+            yield EngineCompleted(f"Released: {prompt}")
+
+    async def _script_plan_mid_gate(
+        self,
+        release_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit activity and a plan, wait, then emit more activity."""
+        yield EngineThinkingDelta(1, "first ")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(1, "mid_1", "read", '{"file_path":"a"}')
+        yield EngineToolResult(1, "mid_1", "read", False, "a")
+        yield EnginePlan(
+            title="Mid gate plan",
+            summary="Plan accepted before reconnect.",
+            steps=[{"id": "mid", "title": "Mid step", "detail": None}],
+        )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+            return
+        release_task = asyncio.create_task(release_event.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            await asyncio.wait(
+                {release_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (release_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                release_task,
+                cancel_task,
+                return_exceptions=True,
+            )
+        if cancel_event.is_set():
+            yield EngineCancelled()
+        else:
+            yield EngineThinkingDelta(1, "second")
+            yield EngineThinkingEnd(1)
+            yield EngineToolCall(2, "mid_2", "glob", '{"pattern":"*"}')
+            yield EngineToolResult(2, "mid_2", "glob", False, "files")
+            yield EngineCompleted("Mid final")
+
+    async def _script_planning_blocked_tools(self) -> AsyncIterator[EngineEvent]:
+        """Emit blocked write/bash events plus an allowed read and a plan."""
+        yield EngineToolCall(1, "blocked_w", "write", '{"file_path":"x"}')
+        yield EngineToolResult(1, "blocked_w", "write", True, "blocked")
+        yield EngineToolCall(1, "blocked_b", "bash", '{"command":"pnpm build"}')
+        yield EngineToolResult(1, "blocked_b", "bash", True, "blocked")
+        yield EngineToolCall(2, "allowed_r", "read", '{"file_path":"requirements.md"}')
+        yield EngineToolResult(2, "allowed_r", "read", False, "requirements text")
+        yield EnginePlan(
+            title="Plan with read only",
+            summary="Only read is visible publicly.",
+            steps=[{"id": "read", "title": "Read requirements", "detail": None}],
+        )
+        yield EngineCompleted("Blocked tools final")
+
+    async def _script_planning_padded_tools(self) -> AsyncIterator[EngineEvent]:
+        """Emit blocked whitespace-padded names that must never leak publicly."""
+        padded = (
+            ("padded_r1", "read "),
+            ("padded_r2", " read"),
+            ("padded_r3", "\tread"),
+            ("padded_r4", "report_progress "),
+            ("padded_r5", "propose_plan "),
+        )
+        for call_id, name in padded:
+            yield EngineToolCall(1, call_id, name, '{"file_path":"requirements.md"}')
+            yield EngineToolResult(1, call_id, name, False, "should stay hidden")
+        yield EnginePlan(
+            title="Padded tools plan",
+            summary="Padded blocked names are hidden.",
+            steps=[{"id": "read", "title": "Read requirements", "detail": None}],
+        )
+        yield EngineCompleted("Padded tools final")
+
+    async def _script_think_long(self) -> AsyncIterator[EngineEvent]:
+        """Emit thinking chunks that exceed the persisted 8000 code point cap."""
+        yield EngineThinkingDelta(1, "A" * 5000)
+        yield EngineThinkingDelta(1, "B" * 4000)
+        yield EngineThinkingDelta(2, "short thought")
+        yield EnginePlan(
+            title="Long thinking plan",
+            summary="Tests thinking bounds.",
+            steps=[{"id": "think", "title": "Think long", "detail": None}],
+        )
+        yield EngineCompleted("Thinking final")
+
+    async def _script_args_long(self) -> AsyncIterator[EngineEvent]:
+        """Emit over-limit tool arguments and summary; markers only, not truncated."""
+        yield EngineToolCall(
+            1,
+            "long_args",
+            "read",
+            '{"file_path":"' + ("P" * 5000) + '"}',
+        )
+        yield EngineToolResult(
+            1,
+            "long_args",
+            "read",
+            False,
+            "S" * 2000,
+        )
+        yield EnginePlan(
+            title="Long args plan",
+            summary="Tests tool bounds.",
+            steps=[{"id": "args", "title": "Long args", "detail": None}],
+        )
+        yield EngineCompleted("Args final")
+
+    async def _script_orphan_cap(self) -> AsyncIterator[EngineEvent]:
+        """Fill 199 items then leave the 200th tool_call unmatched."""
+        yield EngineThinkingDelta(1, "one thinking item")
+        for index in range(99):
+            call_id = f"cap_{index}"
+            yield EngineToolCall(1, call_id, "read", '{"file_path":"a"}')
+            yield EngineToolResult(1, call_id, "read", False, "ok")
+        yield EngineToolCall(1, "orbit_orphan", "read", '{"file_path":"b"}')
+        yield EngineToolResult(1, "orbit_orphan", "read", False, "dropped")
+        yield EnginePlan(
+            title="Cap plan",
+            summary="Tests 200-item cap and orphan call.",
+            steps=[{"id": "cap", "title": "Cap", "detail": None}],
+        )
+        yield EngineCompleted("Cap final")
+
+    async def _script_activity_plan(self) -> AsyncIterator[EngineEvent]:
+        """Emit thinking/tool activity followed by a valid plan."""
+        yield EngineThinkingDelta(1, "planning thought")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(1, "act_r", "read", '{"file_path":"requirements.md"}')
+        yield EngineToolResult(1, "act_r", "read", False, "requirements")
+        yield EngineToolCall(2, "act_g", "glob", '{"pattern":"*"}')
+        yield EngineToolResult(2, "act_g", "glob", False, "files")
+        yield EnginePlan(
+            title="Activity plan",
+            summary="Plan with persisted activity.",
+            steps=[{"id": "act", "title": "Activity", "detail": None}],
+        )
+        yield EngineCompleted("Activity final")
+
+    async def _script_activity_control(self) -> AsyncIterator[EngineEvent]:
+        """Emit report_progress/propose_plan tool frames that must stay private."""
+        yield EngineToolCall(
+            1,
+            "ctrl_progress",
+            "report_progress",
+            '{"stage":"planning","title":"Private"}',
+        )
+        yield EngineToolResult(
+            1,
+            "ctrl_progress",
+            "report_progress",
+            False,
+            '{"ok":true}',
+        )
+        yield EngineToolCall(
+            1,
+            "ctrl_plan",
+            "propose_plan",
+            '{"title":"Private plan"}',
+        )
+        yield EngineToolResult(
+            1,
+            "ctrl_plan",
+            "propose_plan",
+            False,
+            '{"ok":true}',
+        )
+        yield EngineToolCall(2, "visible_r", "read", '{"file_path":"a"}')
+        yield EngineToolResult(2, "visible_r", "read", False, "visible")
+        yield EnginePlan(
+            title="Control plan",
+            summary="Control tools stay private.",
+            steps=[{"id": "ctrl", "title": "Control", "detail": None}],
+        )
+        yield EngineCompleted("Control final")
+
+    async def _script_activity_sanitize(
+        self, request: TurnRequest
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit activity with secrets and server paths for persistence checks."""
+        workspace_path = settings.data_dir / "workspaces" / request.session_id
+        secret = ACTIVITY_BACKEND_SECRETS[0]
+        yield EngineThinkingDelta(
+            1,
+            f"thinking {secret} at {workspace_path}/app",
+        )
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(
+            1,
+            "sanitize_r",
+            "read",
+            json.dumps(
+                {
+                    "file_path": f"{workspace_path}/app/src/App.tsx",
+                    "api_key": secret,
+                },
+            ),
+        )
+        yield EngineToolResult(
+            1,
+            "sanitize_r",
+            "read",
+            False,
+            f"summary {secret} /opt/atoms-demo/data/workspaces/x",
+        )
+        yield EnginePlan(
+            title=f"Sanitized {secret}",
+            summary=f"Plan at {workspace_path}",
+            steps=[
+                {
+                    "id": "sanitize",
+                    "title": f"Read {secret}",
+                    "detail": None,
+                },
+            ],
+        )
+        yield EngineCompleted("Sanitize final")
+
+    async def _script_planning_default(self, prompt: str) -> AsyncIterator[EngineEvent]:
+        """Default planning script: emit a valid plan then complete."""
+        yield EnginePlan(
+            title=f"Plan for {prompt}",
+            summary="A concise default plan for this request.",
+            steps=[
+                {"id": "inspect", "title": "Inspect requirements", "detail": None},
+                {"id": "build", "title": "Build the result", "detail": None},
+            ],
+        )
+        yield EngineCompleted(f"Planned: {prompt}")
 
     async def _script_default(self, prompt: str) -> AsyncIterator[EngineEvent]:
         """Echo the prompt in a completed outcome."""

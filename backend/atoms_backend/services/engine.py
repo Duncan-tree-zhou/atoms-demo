@@ -15,7 +15,14 @@ from atoms_backend.services.activity_sanitize import (
 from atoms_backend.settings import settings
 
 ALLOWED_ENGINE_ERROR_CODES = frozenset(
-    {"agent_error", "model_error", "timeout", "internal_error"},
+    {
+        "agent_error",
+        "model_error",
+        "timeout",
+        "internal_error",
+        "plan_missing",
+        "planning_guard_unavailable",
+    },
 )
 
 
@@ -26,6 +33,7 @@ class TurnRequest:
     session_id: str
     turn_id: str
     prompt: str
+    turn_kind: str = "planning"
 
 
 @dataclass(slots=True)
@@ -82,6 +90,15 @@ class EngineProgress:
 
 
 @dataclass(slots=True)
+class EnginePlan:
+    """A raw plan proposal reported by the worker control tool."""
+
+    title: str
+    summary: str
+    steps: list[dict[str, object]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class EngineCompleted:
     """The turn completed with authoritative final assistant text."""
 
@@ -108,6 +125,7 @@ EngineEvent = (
     EngineDelta
     | EngineActivity
     | EngineProgress
+    | EnginePlan
     | EngineCompleted
     | EngineCancelled
     | EngineError
@@ -184,6 +202,7 @@ class WorkerTurnEngine:
             "session_id": request.session_id,
             "turn_id": request.turn_id,
             "prompt": request.prompt,
+            "turn_kind": request.turn_kind,
         }
         try:
             async with client.stream(
@@ -279,6 +298,7 @@ class WorkerTurnEngine:
             "tool_call": WorkerTurnEngine._parse_tool_call,
             "tool_result": WorkerTurnEngine._parse_tool_result,
             "progress": WorkerTurnEngine._parse_progress,
+            "plan": WorkerTurnEngine._parse_plan,
         }
         parser = (
             activity_parsers.get(frame_type) if isinstance(frame_type, str) else None
@@ -415,6 +435,44 @@ class WorkerTurnEngine:
             detail=detail,
             plan=plan,
         )
+
+    @staticmethod
+    def _parse_plan(data: dict[str, object]) -> EnginePlan | _SkippedLine:
+        """Parse one plan line strictly, skipping malformed lines."""
+        title = data.get("title")
+        summary = data.get("summary")
+        raw_steps = data.get("steps")
+        if (
+            not isinstance(title, str)
+            or not isinstance(summary, str)
+            or not isinstance(raw_steps, list)
+        ):
+            return _SKIPPED_LINE
+        if has_unpaired_surrogate(title) or has_unpaired_surrogate(summary):
+            return _SKIPPED_LINE
+        steps: list[dict[str, object]] = []
+        for entry in raw_steps:
+            if not isinstance(entry, dict):
+                return _SKIPPED_LINE
+            step_id = entry.get("id")
+            step_title = entry.get("title")
+            detail = entry.get("detail")
+            if (
+                not isinstance(step_id, str)
+                or not isinstance(step_title, str)
+                or (detail is not None and not isinstance(detail, str))
+            ):
+                return _SKIPPED_LINE
+            if (
+                has_unpaired_surrogate(step_id)
+                or has_unpaired_surrogate(step_title)
+                or (isinstance(detail, str) and has_unpaired_surrogate(detail))
+            ):
+                return _SKIPPED_LINE
+            steps.append(
+                {"id": step_id, "title": step_title, "detail": detail},
+            )
+        return EnginePlan(title=title, summary=summary, steps=steps)
 
     @staticmethod
     def _parse_result(data: dict[str, object]) -> EngineEvent | None:

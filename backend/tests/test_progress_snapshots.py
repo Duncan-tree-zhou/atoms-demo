@@ -29,6 +29,8 @@ from tests.ws_helpers import (
     prepare_test_database_async,
     recv_status,
     recv_until,
+    seed_pending_plan_async,
+    start_pending_execution,
 )
 
 ACTIVE_STATUSES = {"queued", "generating"}
@@ -125,7 +127,7 @@ def test_ws_snapshot_replay_mid_turn_and_no_replay_after_finish() -> None:
         ws_url = f"/api/sessions/{session['id']}/ws"
         with client.websocket_connect(ws_url) as ws_a:
             ws_a.receive_json()
-            ws_a.send_json({"type": "user_message", "text": "progress-gate"})
+            start_pending_execution(client, session["id"], "progress-gate")
             a_progress = recv_until(
                 ws_a,
                 lambda frame: (
@@ -145,6 +147,10 @@ def test_ws_snapshot_replay_mid_turn_and_no_replay_after_finish() -> None:
                 assert snapshot["seq"] == 2
                 assert snapshot["progress"]["source"] == "model"
                 assert snapshot["progress"]["plan"][0]["id"] == "analyze"
+                activity_snapshot = ws_b.receive_json()
+                assert activity_snapshot["type"] == "activity_snapshot"
+                assert activity_snapshot["activity"] == []
+                assert activity_snapshot["truncated"] is False
                 fake.release("progress-gate")
                 a_done = recv_status(ws_a, "idle")
                 b_done = recv_status(ws_b, "idle")
@@ -198,7 +204,7 @@ def test_ws_derived_snapshot_replay_and_no_duplicate_seq() -> None:
         ws_url = f"/api/sessions/{session['id']}/ws"
         with client.websocket_connect(ws_url) as ws_a:
             ws_a.receive_json()
-            ws_a.send_json({"type": "user_message", "text": "gate-activity"})
+            start_pending_execution(client, session["id"], "gate-activity")
             a_progress = recv_until(
                 ws_a,
                 lambda frame: frame.get("type") == "progress" and frame["seq"] == 2,
@@ -210,6 +216,13 @@ def test_ws_derived_snapshot_replay_and_no_duplicate_seq() -> None:
                 assert ws_b.receive_json()["session"]["status"] == "generating"
                 snapshot = ws_b.receive_json()
                 assert snapshot == a_progress[-1]
+                activity_snapshot = ws_b.receive_json()
+                assert activity_snapshot["type"] == "activity_snapshot"
+                assert [item["kind"] for item in activity_snapshot["activity"]] == [
+                    "thinking",
+                    "tool_call",
+                    "tool_result",
+                ]
                 fake.release("gate-activity")
                 a_done = recv_status(ws_a, "idle")
                 b_done = recv_status(ws_b, "idle")
@@ -245,13 +258,13 @@ def test_ws_queued_snapshot_replay_and_cancel_clear() -> None:
             ws.receive_json()
         for index in range(3):
             prompt = f"gate-qs{index + 1}"
-            opened[index].send_json({"type": "user_message", "text": prompt})
+            start_pending_execution(client, sessions[index]["id"], prompt)
             recv_until(
                 opened[index],
                 lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
             )
             assert fake.wait_started(prompt)
-        opened[3].send_json({"type": "user_message", "text": "gate-qs4"})
+        start_pending_execution(client, sessions[3]["id"], "gate-qs4")
         recv_until(
             opened[3],
             lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
@@ -267,6 +280,10 @@ def test_ws_queued_snapshot_replay_and_cancel_clear() -> None:
             assert snapshot["progress"]["source"] == "derived"
             assert snapshot["progress"]["stage"] == "analyzing"
             assert "Waiting" in snapshot["progress"]["title"]
+            queued_activity_snapshot = replay_ws.receive_json()
+            assert queued_activity_snapshot["type"] == "activity_snapshot"
+            assert queued_activity_snapshot["activity"] == []
+            assert queued_activity_snapshot["truncated"] is False
             opened[3].send_json({"type": "cancel"})
             replay_frames = recv_status(replay_ws, "idle")
             original_frames = recv_status(opened[3], "idle")
@@ -302,7 +319,7 @@ def test_no_progress_replay_after_api_restart() -> None:
         session_id = session["id"]
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-gate"})
+            start_pending_execution(client, session_id, "progress-gate")
             recv_until(
                 ws,
                 lambda frame: (
@@ -386,20 +403,31 @@ async def test_hub_snapshot_broadcast_and_connect_serialization() -> None:
         release.set()
         await publisher
         await connector
-        await _wait_until(lambda: len(socket_a.sent) == 2)
+        await _wait_until(lambda: len(socket_a.sent) == 3)
         assert socket_a.frames() == [
             {
                 "type": "ready",
                 "session": {"id": "session-atomic", "status": "generating"},
             },
             frame1,
+            {
+                "type": "activity_snapshot",
+                "session_id": "session-atomic",
+                "turn_id": "turn-1",
+                "activity": [],
+                "truncated": False,
+            },
         ]
 
         async with hub.locked("session-atomic") as scope:
             await scope.publish_progress(frame2)
-        await _wait_until(lambda: len(socket_a.sent) == 3)
+        await _wait_until(lambda: len(socket_a.sent) == 4)
         assert socket_a.frames()[-1] == frame2
-        assert [frame.get("seq") for frame in socket_a.frames()[1:]] == [1, 2]
+        assert [
+            frame.get("seq")
+            for frame in socket_a.frames()[1:]
+            if frame.get("type") == "progress"
+        ] == [1, 2]
 
         # A connection whose ready status is not active never gets the snapshot.
         await hub.connect(
@@ -420,7 +448,7 @@ async def test_hub_snapshot_broadcast_and_connect_serialization() -> None:
 
         async with hub.locked("session-atomic") as scope:
             await scope.finalize_progress(frame3)
-        await _wait_until(lambda: len(socket_a.sent) == 4)
+        await _wait_until(lambda: len(socket_a.sent) == 5)
         assert socket_a.frames()[-1] == frame3
         assert "session-atomic" not in hub._progress_snapshots  # noqa: SLF001
     finally:
@@ -555,14 +583,8 @@ async def test_finalize_connect_race_blocks_and_replays_no_snapshot(  # noqa: PL
                 factory,
             ),
         )
-        assert (
-            await coordinator.handle_user_message(
-                session_id,
-                "progress-gate",
-                None,
-            )
-            is None
-        )
+        plan_id = await seed_pending_plan_async(session_id, "progress-gate")
+        await coordinator.approve_plan(session_id, plan_id)
         await _wait_until(
             lambda: any(
                 frame.get("type") == "progress"
@@ -670,14 +692,15 @@ async def test_many_reconnects_during_turn_never_duplicate_seq(  # noqa: C901, P
                 ready_provider=_ready_provider(parsed, factory),
             )
 
+        plan_id = await seed_pending_plan_async(session_id, "progress-repeat")
         accept = asyncio.create_task(
-            coordinator.handle_user_message(session_id, "progress-repeat", None),
+            coordinator.approve_plan(session_id, plan_id),
         )
         connector_tasks = [
             asyncio.create_task(connect_later(delay))
             for delay in (0.0, 0.0, 0.001, 0.002, 0.003, 0.004)
         ]
-        assert await asyncio.wait_for(accept, timeout=3.0) is None
+        await asyncio.wait_for(accept, timeout=3.0)
         await asyncio.gather(*connector_tasks)
         await _wait_until(
             lambda: any(

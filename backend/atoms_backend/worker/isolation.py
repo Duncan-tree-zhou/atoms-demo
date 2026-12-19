@@ -1,8 +1,11 @@
 """Per-session worker confinement and minimal Harness subprocess environment."""
 
+import contextlib
 import logging
 import os
+import shutil
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,10 +45,7 @@ PUBLISH_ENV_PASSTHROUGH_KEYS = (
 
 logger = logging.getLogger(__name__)
 
-AGENT_INSTRUCTION_PREFIX = (
-    "You are building a website for this Atoms session inside the current "
-    "workspace directory.\n"
-    "Non-negotiable rules:\n"
+PROGRESS_REPORT_RULE = (
     "- FIRST, before inspecting files, using any other tool, or writing any "
     "user-facing answer, you MUST call the `report_progress` tool once with a "
     "short user-facing title and a 3-5 step plan tailored to this request. "
@@ -55,12 +55,21 @@ AGENT_INSTRUCTION_PREFIX = (
     "do not include commands, file paths, raw chain-of-thought, internal "
     "errors, or secrets, and never claim a build or publish is done before it "
     "is actually complete (publishing is user-triggered).\n"
+)
+PROGRESS_REPORT_EXAMPLE = (
     "- Example first call: "
     'report_progress({"stage":"planning","title":"Planning the tea shop site",'
     '"plan":[{"id":"understand","label":"Understand the request","status":'
     '"in_progress"},{"id":"build","label":"Build the site","status":"pending"},'
     '{"id":"check","label":"Check the result","status":"pending"}]})\n'
-    "- Work only inside the `app/` directory and the workspace-root "
+)
+AGENT_INSTRUCTION_PREFIX = (
+    "You are building a website for this Atoms session inside the current "
+    "workspace directory.\n"
+    "Non-negotiable rules:\n"
+    + PROGRESS_REPORT_RULE
+    + PROGRESS_REPORT_EXAMPLE
+    + "- Work only inside the `app/` directory and the workspace-root "
     "`requirements.md` file. Never modify or read `.dsh-home/`, `logs/`, or "
     "paths outside the workspace.\n"
     "- `app/` is a Vite + React project copied from the site starter. Keep it "
@@ -78,6 +87,42 @@ AGENT_INSTRUCTION_PREFIX = (
     "\n"
     "User request:\n"
 )
+PLANNING_INSTRUCTION_PREFIX = (
+    "You are in read-only planning mode for an Atoms website session.\n"
+    "Non-negotiable rules:\n"
+    + PROGRESS_REPORT_RULE
+    + PROGRESS_REPORT_EXAMPLE
+    + "- This planning turn is READ-ONLY. The only available tools are `read`, "
+    "`glob`, `grep`, `read_image`, `propose_plan`, and `report_progress`; every "
+    "other tool (write, edit, apply_patch, bash, pwsh, shell/exec, background "
+    "jobs, subagents, MCP/network, and any other tool) is blocked and must not "
+    "be used. Never try to implement, write files, update requirements.md, or "
+    "run commands before the user approves a plan.\n"
+    "- Inspect the requirements and starter template briefly using read-only "
+    "tools, then before attempting any implementation you MUST call "
+    "`propose_plan` with a concise overall plan tailored to the user's request: "
+    "a short title (1-120 characters), a 1-2 sentence summary (1-400 "
+    "characters), and 3-8 concrete steps with unique ids, short titles, and "
+    "optional details. Write in the user's language as plain non-technical "
+    "text; never include commands, file paths, internal errors, raw "
+    "chain-of-thought, or secrets, and never claim implementation is done.\n"
+    "- You MAY inspect the existing workspace/template read-only, and you MUST "
+    "call `propose_plan` before any implementation. If the user asked to revise "
+    "an existing plan, propose a revised plan only (do not implement it).\n"
+    "- After proposing a plan, end your turn briefly and wait for the user to "
+    "approve it or request changes; do not continue into implementation. A "
+    "second accepted `propose_plan` call in the same planning turn replaces the "
+    "earlier plan.\n"
+    "- Example plan proposal: "
+    'propose_plan({"title":"Cozy tea shop landing page",'
+    '"summary":"A single responsive page with a hero, tea menu, hours, and a '
+    'simple story section.","steps":[{"id":"inspect","title":"Review the '
+    'starter and requirements","detail":null},{"id":"design","title":"Design '
+    'the page structure and visual direction","detail":"Warm palette, hero, '
+    'menu, hours."},{"id":"build","title":"Build the page","detail":null}]})\n'
+    "\n"
+    "Task context:\n"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +136,7 @@ class IsolationContext:
     uid: int | None
     gid: int | None
     mode: str
+    planning_cleanup_path: Path | None = None
 
     @property
     def is_root_uid_isolation(self) -> bool:
@@ -205,8 +251,14 @@ def build_publish_env(build_home: Path) -> dict[str, str]:
     return env
 
 
-def build_harness_prompt(user_text: str) -> str:
-    """Prefix a user request with the stable Atoms site-building instructions."""
+def build_harness_prompt(
+    user_text: str,
+    *,
+    turn_kind: str = "execution",
+) -> str:
+    """Prefix a task context with the stable turn-kind worker instructions."""
+    if turn_kind == "planning":
+        return f"{PLANNING_INSTRUCTION_PREFIX}{user_text}"
     return f"{AGENT_INSTRUCTION_PREFIX}{user_text}"
 
 
@@ -310,11 +362,193 @@ def _ensure_workspace_dsh_dirs(context: IsolationContext) -> None:
     context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
 
 
-def prepare_session_isolation(  # noqa: C901
+PLANNING_COPY_PREFIX = "atoms-planning-copy-"
+PLANNING_HOME_PREFIX = "atoms-planning-home-"
+PLANNING_TEMP_PREFIX = "atoms-planning-"
+PLANNING_COPY_IGNORED_NAMES = frozenset({".dsh-home", "node_modules"})
+
+
+def _ignore_planning_copy_entries(
+    _directory: str,
+    names: list[str],
+) -> set[str]:
+    """Exclude runtime home and dependency trees from the planning snapshot."""
+    return {name for name in names if name in PLANNING_COPY_IGNORED_NAMES}
+
+
+def _create_planning_workspace_copy(workspace: Path) -> Path:
+    """Copy the readable workspace into a disposable supervisor-owned temp dir."""
+    session_name = workspace.name
+    copy_root = Path(
+        tempfile.mkdtemp(prefix=f"{PLANNING_COPY_PREFIX}{session_name}-"),
+    )
+    try:
+        shutil.copytree(
+            workspace,
+            copy_root,
+            dirs_exist_ok=True,
+            symlinks=True,
+            ignore=_ignore_planning_copy_entries,
+        )
+        # Keep the copy root 0700 regardless of the source root mode so the
+        # child can create its temporary `.dsh-home` outside the real workspace.
+        copy_root.chmod(SESSION_WORKSPACE_MODE)
+    except (OSError, shutil.Error) as exc:
+        shutil.rmtree(copy_root, ignore_errors=True)
+        raise WorkspaceError(
+            "Could not prepare the read-only planning workspace.",
+        ) from exc
+    return copy_root
+
+
+def _create_planning_temp_home(session_id: str) -> Path:
+    """Create a disposable Harness home outside the real session workspace."""
+    home = Path(
+        tempfile.mkdtemp(prefix=f"{PLANNING_HOME_PREFIX}{session_id}-"),
+    )
+    home.chmod(SESSION_WORKSPACE_MODE)
+    return home
+
+
+def cleanup_planning_workspace_copy(path: Path) -> None:
+    """Remove a disposable planning workspace copy or temp home."""
+    if not path.name.startswith(PLANNING_TEMP_PREFIX):
+        return
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return
+    if is_privileged_supervisor():
+        try:
+            if path.lstat().st_uid != os.geteuid():
+                _reclaim_tree(path, os.geteuid(), os.getegid())
+        except OSError:
+            pass
+    # A planning copy can contain read-only app/ directories (0555) preserved
+    # from the real workspace; make directories owner-writable before unlinking
+    # their children. Symlinks are never followed.
+    for root, dir_names, file_names in os.walk(
+        path,
+        topdown=True,
+        followlinks=False,
+    ):
+        root_path = Path(root)
+        with contextlib.suppress(OSError):
+            root_path.chmod(0o700)
+        dir_names[:] = [
+            name for name in dir_names if not (root_path / name).is_symlink()
+        ]
+        for name in file_names:
+            target = root_path / name
+            if target.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                target.chmod(0o600)
+    with contextlib.suppress(OSError):
+        path.chmod(0o700)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def prepare_planning_isolation(
+    workspace_service: WorkspaceService,
+    session_id: str,
+) -> IsolationContext:
+    """Prepare a read-only planning turn without mutating the real workspace.
+
+    On the non-root dev fallback and when a root-owned workspace is already
+    confined to its session uid, the child reads the real workspace directly
+    with a disposable Harness home under the system temp directory (so no
+    ``.dsh-home`` is written into the workspace). For a fresh supervisor-owned
+    workspace on the root branch, the child runs against a disposable copy
+    owned by the session uid because the capability-restricted root supervisor
+    cannot change the real workspace ownership before guard verification. In
+    every branch the real workspace modes, ownership, tree, and staging dir are
+    never created or modified; the guard patch is prechecked by the supervisor
+    before this call.
+    """
+    parsed = parse_session_id(session_id)
+    workspace = workspace_service.workspace_path(parsed)
+    if not workspace.is_dir() or workspace.is_symlink():
+        raise WorkspaceError("The session workspace does not exist.")
+    staging_path = workspace_service.staging_path(parsed)
+
+    if not is_privileged_supervisor():
+        if not _dev_fallback_allowed():
+            raise WorkspaceError(
+                "The non-root worker fallback is disabled outside development "
+                "environments; run the worker as root for per-session isolation.",
+            )
+        logger.warning(
+            "Worker running as non-root: per-session uid isolation and staging "
+            "protection are DISABLED; using the development fallback because "
+            "ATOMS_BACKEND_ENVIRONMENT is %r.",
+            settings.environment,
+        )
+        temp_home = _create_planning_temp_home(str(parsed))
+        return IsolationContext(
+            session_id=str(parsed),
+            workspace_path=workspace,
+            staging_path=staging_path,
+            dsh_home=temp_home,
+            uid=None,
+            gid=None,
+            mode=ISOLATION_MODE_DEV_FALLBACK,
+            planning_cleanup_path=temp_home,
+        )
+
+    supervisor_uid = os.geteuid()
+    workspaces_root = workspace_service.workspaces_root()
+    uid = allocate_session_uid(str(parsed), workspace, workspaces_root)
+    owner = workspace.stat().st_uid
+    if owner == supervisor_uid:
+        copy_root = _create_planning_workspace_copy(workspace)
+        try:
+            _chown_tree(copy_root, uid, uid)
+        except OSError as exc:
+            shutil.rmtree(copy_root, ignore_errors=True)
+            raise WorkspaceError(
+                "Could not prepare the read-only planning workspace.",
+            ) from exc
+        return IsolationContext(
+            session_id=str(parsed),
+            workspace_path=copy_root,
+            staging_path=staging_path,
+            dsh_home=copy_root / ".dsh-home",
+            uid=uid,
+            gid=uid,
+            mode=ISOLATION_MODE_ROOT_UID,
+            planning_cleanup_path=copy_root,
+        )
+    if owner == uid:
+        temp_home = _create_planning_temp_home(str(parsed))
+        try:
+            os.chown(temp_home, uid, uid, follow_symlinks=False)
+        except OSError as exc:
+            shutil.rmtree(temp_home, ignore_errors=True)
+            raise WorkspaceError(
+                "Could not prepare the read-only planning Harness home.",
+            ) from exc
+        return IsolationContext(
+            session_id=str(parsed),
+            workspace_path=workspace,
+            staging_path=staging_path,
+            dsh_home=temp_home,
+            uid=uid,
+            gid=uid,
+            mode=ISOLATION_MODE_ROOT_UID,
+            planning_cleanup_path=temp_home,
+        )
+    raise WorkspaceError("The session workspace is not supervisor-managed.")
+
+
+def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915
     workspace_service: WorkspaceService,
     session_id: str,
     *,
     ensure_app_writable: bool = False,
+    ensure_dsh_home: bool = True,
 ) -> IsolationContext:
     """Prepare per-session workspace/staging ownership and return the context.
 
@@ -344,7 +578,8 @@ def prepare_session_isolation(  # noqa: C901
             "ATOMS_BACKEND_ENVIRONMENT is %r.",
             settings.environment,
         )
-        workspace_service.ensure_dsh_home(parsed)
+        if ensure_dsh_home:
+            workspace_service.ensure_dsh_home(parsed)
         if ensure_app_writable:
             try:
                 ensure_app_tree_writable(workspace / APP_DIRNAME)
@@ -362,7 +597,10 @@ def prepare_session_isolation(  # noqa: C901
             mode=ISOLATION_MODE_DEV_FALLBACK,
         )
         _ensure_staging_dirs(context, workspace_service)
-        _ensure_workspace_dsh_dirs(context)
+        if ensure_dsh_home:
+            _ensure_workspace_dsh_dirs(context)
+        else:
+            context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
         return context
 
     supervisor_uid = os.geteuid()
@@ -387,8 +625,11 @@ def prepare_session_isolation(  # noqa: C901
         owner_gid=supervisor_gid,
     )
     if owner == supervisor_uid:
-        workspace_service.ensure_dsh_home(parsed)
-        _ensure_workspace_dsh_dirs(context)
+        if ensure_dsh_home:
+            workspace_service.ensure_dsh_home(parsed)
+            _ensure_workspace_dsh_dirs(context)
+        else:
+            context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
         try:
             ensure_app_tree_writable(workspace / APP_DIRNAME)
         except OSError as exc:

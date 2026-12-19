@@ -27,7 +27,33 @@ from tests.ws_helpers import (
     recv_status,
     recv_until,
     set_session_status,
+    start_pending_execution,
 )
+
+
+def _user_turn_id(frames: list[dict[str, Any]]) -> str:
+    """Return the execution turn id from the approval user_message frame."""
+    frame = next(frame for frame in frames if frame.get("type") == "user_message")
+    value = frame["turn_id"]
+    assert isinstance(value, str)
+    return value
+
+
+def _user_turn_frame(frames: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the approval user_message frame."""
+    return next(frame for frame in frames if frame.get("type") == "user_message")
+
+
+def _session_frame(
+    frames: list[dict[str, Any]], status: str | None = None
+) -> dict[str, Any]:
+    """Return the first (or status-matching) session frame."""
+    for frame in frames:
+        if frame.get("type") != "session":
+            continue
+        if status is None or frame["session"]["status"] == status:
+            return frame
+    raise AssertionError("session frame not found")
 
 
 def _parse_ts(value: str) -> datetime:
@@ -156,8 +182,8 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
                     "client_message_id": "cid-1",
                 },
             )
-            frames_a = recv_status(ws_a, "idle")
-            frames_b = recv_status(ws_b, "idle")
+            frames_a = recv_status(ws_a, "awaiting_plan")
+            frames_b = recv_status(ws_b, "awaiting_plan")
 
             assert frames_a == frames_b
             assert [frame["type"] for frame in frames_a] == [
@@ -165,8 +191,7 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
                 "session",
                 "status",
                 "progress",
-                "assistant_delta",
-                "assistant_delta",
+                "plan",
                 "progress",
                 "assistant_message",
                 "progress",
@@ -179,18 +204,18 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
                 session_gen,
                 status_gen,
                 initial_progress,
-                delta_1,
-                delta_2,
+                plan_frame,
                 wrapping_progress,
                 assistant,
                 final_progress,
                 finished,
-                session_idle,
-                status_idle,
+                session_awaiting,
+                status_awaiting,
             ) = frames_a
             assert initial_progress["seq"] == 1
             assert initial_progress["progress"]["status"] == "running"
             assert initial_progress["progress"]["source"] == "derived"
+            assert plan_frame["plan"]["status"] == "pending"
             assert wrapping_progress["seq"] == 2
             assert wrapping_progress["progress"]["stage"] == "wrapping_up"
             assert final_progress["seq"] == 3
@@ -198,6 +223,7 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
             assert final_progress["progress"]["stage"] == "wrapping_up"
             turn_id = ack["turn_id"]
             uuid.UUID(turn_id)
+            assert ack["turn_kind"] == "planning"
             assert ack["client_message_id"] == "cid-1"
             assert ack["message"]["role"] == "user"
             assert ack["message"]["content"] == "hello"
@@ -217,37 +243,28 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
                 "status": "generating",
             }
 
-            assert delta_1 == {
-                "type": "assistant_delta",
-                "turn_id": turn_id,
-                "text": "Hello",
-            }
-            assert delta_2 == {
-                "type": "assistant_delta",
-                "turn_id": turn_id,
-                "text": " world",
-            }
             assistant_message = assistant["message"]
             assert assistant["turn_id"] == turn_id
             assert assistant_message["role"] == "assistant"
-            assert assistant_message["content"] == "Hello world"
+            assert assistant_message["content"] == "Planned: hello"
             assert finished == {
                 "type": "turn_finished",
                 "turn_id": turn_id,
+                "turn_kind": "planning",
                 "finish_reason": "completed",
             }
 
-            final_session = session_idle["session"]
-            assert final_session["status"] == "idle"
+            final_session = session_awaiting["session"]
+            assert final_session["status"] == "awaiting_plan"
             assert final_session["last_error"] is None
             assert final_session["title"] == "hello"
             assert _parse_ts(final_session["updated_at"]) > _parse_ts(
                 session_gen["session"]["updated_at"],
             )
-            assert status_idle == {
+            assert status_awaiting == {
                 "type": "status",
                 "session_id": first["id"],
-                "status": "idle",
+                "status": "awaiting_plan",
             }
 
             messages = get_messages(client, first["id"])
@@ -255,7 +272,7 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
             assert messages[0]["id"] == ack["message"]["id"]
             assert messages[0]["content"] == "hello"
             assert messages[1]["id"] == assistant_message["id"]
-            assert messages[1]["content"] == "Hello world"
+            assert messages[1]["content"] == "Planned: hello"
             assert _parse_ts(messages[0]["created_at"]) < _parse_ts(
                 messages[1]["created_at"],
             )
@@ -265,13 +282,14 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
             assert len(requests) == 1
             assert requests[0].session_id == first["id"]
             assert requests[0].turn_id == turn_id
-            assert requests[0].prompt == "hello"
+            assert requests[0].turn_kind == "planning"
+            assert fake.run_keys == ["hello"]
 
             workspace = isolated_data_dir / "workspaces" / first["id"]
-            assert (workspace / ".dsh-home").is_dir()
+            assert workspace.is_dir()
 
             ws_other.send_json({"type": "user_message", "text": "hello"})
-            other_frames = recv_status(ws_other, "idle")
+            other_frames = recv_status(ws_other, "awaiting_plan")
             assert other_frames[0]["type"] == "user_message"
             assert other_frames[0]["turn_id"] != turn_id
             assert all(
@@ -294,15 +312,15 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
             message_text = "  " + "A" * 30 + "\n" + "B" * 40 + "  "
             expected_title = ("A" * 30 + " " + "B" * 40)[:60]
             ws.send_json({"type": "user_message", "text": message_text})
-            frames = recv_status(ws, "idle")
+            frames = recv_status(ws, "awaiting_plan")
             assert frames[0]["message"]["content"] == message_text.strip()
-            assert frames[1]["session"]["title"] == expected_title
+            assert _session_frame(frames)["session"]["title"] == expected_title
             assert get_session(client, default_session["id"])["title"] == expected_title
             assert get_session_row(default_session["id"])["title_source"] == "auto"
 
             ws.send_json({"type": "user_message", "text": "hello"})
-            frames = recv_status(ws, "idle")
-            assert frames[1]["session"]["title"] == expected_title
+            frames = recv_status(ws, "awaiting_plan")
+            assert _session_frame(frames)["session"]["title"] == expected_title
             assert get_session(client, default_session["id"])["title"] == expected_title
 
         titled_session = create_ws_session(client, title="Caller Title")
@@ -312,8 +330,8 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
             ready = ws.receive_json()
             assert ready["session"]["title"] == "Caller Title"
             ws.send_json({"type": "user_message", "text": "hello"})
-            frames = recv_status(ws, "idle")
-            assert frames[1]["session"]["title"] == "Caller Title"
+            frames = recv_status(ws, "awaiting_plan")
+            assert _session_frame(frames)["session"]["title"] == "Caller Title"
             assert get_session(client, titled_session["id"])["title"] == "Caller Title"
             assert get_session_row(titled_session["id"])["title_source"] == "caller"
 
@@ -326,8 +344,8 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
             ws.receive_json()
             for message in ("hello", "another message"):
                 ws.send_json({"type": "user_message", "text": message})
-                frames = recv_status(ws, "idle")
-                assert frames[1]["session"]["title"] == "New session"
+                frames = recv_status(ws, "awaiting_plan")
+                assert _session_frame(frames)["session"]["title"] == "New session"
                 assert get_session(client, literal_caller["id"])["title"] == (
                     "New session"
                 )
@@ -341,11 +359,11 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
         ) as ws:
             ws.receive_json()
             ws.send_json({"type": "user_message", "text": "New session"})
-            frames = recv_status(ws, "idle")
-            assert frames[1]["session"]["title"] == "New session"
+            frames = recv_status(ws, "awaiting_plan")
+            assert _session_frame(frames)["session"]["title"] == "New session"
             ws.send_json({"type": "user_message", "text": "hello later"})
-            frames = recv_status(ws, "idle")
-            assert frames[1]["session"]["title"] == "New session"
+            frames = recv_status(ws, "awaiting_plan")
+            assert _session_frame(frames)["session"]["title"] == "New session"
             assert get_session(client, default_literal["id"])["title"] == (
                 "New session"
             )
@@ -360,10 +378,12 @@ def test_ws_completed_empty_has_no_assistant_message() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "empty"})
+            start_pending_execution(client, session["id"], "empty")
             frames = recv_status(ws, "idle")
-            assert "client_message_id" not in frames[0]
+            ack = _user_turn_frame(frames)
+            assert "client_message_id" not in ack
             assert [frame["type"] for frame in frames] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -375,18 +395,20 @@ def test_ws_completed_empty_has_no_assistant_message() -> None:
                 "session",
                 "status",
             ]
-            assert frames[7] == {
+            assert frames[8] == {
                 "type": "turn_finished",
-                "turn_id": frames[0]["turn_id"],
+                "turn_id": ack["turn_id"],
+                "turn_kind": "execution",
                 "finish_reason": "completed",
             }
-            assert frames[8]["session"]["status"] == "idle"
-            assert frames[8]["session"]["last_error"] is None
+            assert frames[9]["session"]["status"] == "idle"
+            assert frames[9]["session"]["last_error"] is None
 
-            ws.send_json({"type": "user_message", "text": "whitespace"})
+            start_pending_execution(client, session["id"], "whitespace")
             frames = recv_status(ws, "idle")
             assert "assistant_message" not in [frame["type"] for frame in frames]
             assert [frame["type"] for frame in frames] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -400,8 +422,8 @@ def test_ws_completed_empty_has_no_assistant_message() -> None:
             messages = get_messages(client, session["id"])
             assert [message["role"] for message in messages] == ["user", "user"]
             assert [message["content"] for message in messages] == [
-                "empty",
-                "whitespace",
+                "Approve plan: Plan for empty",
+                "Approve plan: Plan for whitespace",
             ]
 
 
@@ -419,7 +441,7 @@ def test_ws_error_outcomes_and_clearing_failed_state() -> None:
                 ("error:bogus:Unknown failure.", "internal_error"),
             ]
             for prompt, expected_code in cases:
-                ws.send_json({"type": "user_message", "text": prompt})
+                start_pending_execution(client, session["id"], prompt)
                 frames = recv_status(ws, "failed")
                 assert "assistant_message" not in [frame["type"] for frame in frames]
                 finished = next(
@@ -444,9 +466,9 @@ def test_ws_error_outcomes_and_clearing_failed_state() -> None:
             messages = get_messages(client, session["id"])
             assert [message["role"] for message in messages] == ["user"] * 3
 
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
             frames = recv_status(ws, "idle")
-            generating_snapshot = frames[1]["session"]
+            generating_snapshot = _session_frame(frames, "generating")["session"]
             assert generating_snapshot["status"] == "generating"
             assert generating_snapshot["last_error"] is None
             final_session = frames[-2]["session"]
@@ -471,9 +493,9 @@ def test_ws_running_cancel_and_cancel_noop() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "gate-run"})
+            start_pending_execution(client, session["id"], "gate-run")
             initial = recv_status(ws, "generating")
-            turn_id = initial[0]["turn_id"]
+            turn_id = _user_turn_id(initial)
             assert fake.wait_started("gate-run")
 
             ws.send_json({"type": "cancel"})
@@ -494,11 +516,13 @@ def test_ws_running_cancel_and_cancel_noop() -> None:
             assert get_session(client, session["id"])["status"] == "idle"
 
             ws.send_json({"type": "cancel"})
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
             frames = recv_status(ws, "idle")
-            assert frames[0]["type"] == "user_message"
-            assert frames[0]["message"]["content"] == "hello"
+            assert _user_turn_frame(frames)["message"]["content"] == (
+                "Approve plan: Plan for hello"
+            )
             assert [frame["type"] for frame in frames] == [
+                "plan",
                 "user_message",
                 "session",
                 "status",
@@ -536,12 +560,12 @@ def test_ws_queued_cancel_before_start() -> None:
             ws.receive_json()
         for index in range(3):
             prompt = f"gate-q{index + 1}"
-            opened[index].send_json({"type": "user_message", "text": prompt})
+            start_pending_execution(client, sessions[index]["id"], prompt)
             frames = recv_status(opened[index], "generating")
             assert frames[-1]["status"] == "generating"
             assert fake.wait_started(prompt)
 
-        opened[3].send_json({"type": "user_message", "text": "gate-q4"})
+        start_pending_execution(client, sessions[3]["id"], "gate-q4")
         frames = recv_until(
             opened[3],
             lambda frame: (
@@ -549,14 +573,15 @@ def test_ws_queued_cancel_before_start() -> None:
             ),
         )
         assert [frame["type"] for frame in frames] == [
+            "plan",
             "user_message",
             "session",
             "status",
         ]
-        assert frames[1]["session"]["status"] == "queued"
-        queued_turn_id = frames[0]["turn_id"]
+        assert frames[2]["session"]["status"] == "queued"
+        queued_turn_id = frames[1]["turn_id"]
         assert not fake.wait_started("gate-q4", timeout=0.2)
-        assert "gate-q4" not in [request.prompt for request in fake.run_requests]
+        assert "gate-q4" not in fake.run_keys
 
         opened[3].send_json({"type": "cancel"})
         cancelled_frames = recv_status(opened[3], "idle")
@@ -574,13 +599,14 @@ def test_ws_queued_cancel_before_start() -> None:
         assert cancelled_frames[2] == {
             "type": "turn_finished",
             "turn_id": queued_turn_id,
+            "turn_kind": "execution",
             "finish_reason": "cancelled",
         }
         assert cancelled_frames[3]["session"]["status"] == "idle"
         assert [m["role"] for m in get_messages(client, sessions[3]["id"])] == [
             "user",
         ]
-        assert "gate-q4" not in [request.prompt for request in fake.run_requests]
+        assert "gate-q4" not in fake.run_keys
 
         for index in range(3):
             fake.release(f"gate-q{index + 1}")
@@ -608,25 +634,21 @@ def test_ws_global_max_three_fifo_queue() -> None:
         for ws in websockets:
             ws.receive_json()
         for index in range(3):
-            websockets[index].send_json(
-                {"type": "user_message", "text": f"gate-f{index + 1}"},
-            )
+            start_pending_execution(client, sessions[index]["id"], f"gate-f{index + 1}")
             frames = recv_status(websockets[index], "generating")
-            assert frames[1]["session"]["status"] == "generating"
+            assert _session_frame(frames)["session"]["status"] == "generating"
             assert fake.wait_started(f"gate-f{index + 1}")
         for index in range(3, 5):
-            websockets[index].send_json(
-                {"type": "user_message", "text": f"gate-f{index + 1}"},
-            )
+            start_pending_execution(client, sessions[index]["id"], f"gate-f{index + 1}")
             frames = recv_until(
                 websockets[index],
                 lambda frame: (
                     frame.get("type") == "status" and frame.get("status") == "queued"
                 ),
             )
-            assert frames[1]["session"]["status"] == "queued"
+            assert _session_frame(frames)["session"]["status"] == "queued"
             assert not fake.wait_started(f"gate-f{index + 1}", timeout=0.2)
-        assert [request.prompt for request in fake.run_requests] == [
+        assert fake.run_keys == [
             "gate-f1",
             "gate-f2",
             "gate-f3",
@@ -674,7 +696,7 @@ def test_ws_global_max_three_fifo_queue() -> None:
                 and frame.get("finish_reason") == "completed"
                 for frame in done
             )
-        assert [request.prompt for request in fake.run_requests] == [
+        assert fake.run_keys == [
             "gate-f1",
             "gate-f2",
             "gate-f3",
@@ -718,7 +740,7 @@ def test_ws_invalid_frames_turn_in_progress_and_publish_in_progress() -> None:
             assert binary_error["type"] == "error"
             assert binary_error["code"] == "invalid_request"
 
-            ws.send_json({"type": "user_message", "text": "gate-active"})
+            start_pending_execution(client, session["id"], "gate-active")
             recv_status(ws, "generating")
             assert fake.wait_started("gate-active")
             ws.send_json({"type": "user_message", "text": "second"})
@@ -736,7 +758,7 @@ def test_ws_invalid_frames_turn_in_progress_and_publish_in_progress() -> None:
                 for frame in conflict_frames[:-1]
             )
             assert [m["content"] for m in get_messages(client, session["id"])] == [
-                "gate-active",
+                "Approve plan: Plan for gate-active",
             ]
 
             fake.release("gate-active")
@@ -779,9 +801,9 @@ def test_ws_disconnect_turn_continues_and_reconnect_recovers() -> None:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "gate-disconnect"})
+            start_pending_execution(client, session["id"], "gate-disconnect")
             initial = recv_status(ws, "generating")
-            old_turn_id = initial[0]["turn_id"]
+            old_turn_id = _user_turn_id(initial)
             assert fake.wait_started("gate-disconnect")
 
         fake.release("gate-disconnect")
@@ -789,7 +811,7 @@ def test_ws_disconnect_turn_continues_and_reconnect_recovers() -> None:
             lambda: get_messages(client, session["id"]),
             lambda rows: len(rows) == 2 and rows[-1]["role"] == "assistant",
         )
-        assert messages[0]["content"] == "gate-disconnect"
+        assert messages[0]["content"] == "Approve plan: Plan for gate-disconnect"
         assert messages[1]["content"] == "Released: gate-disconnect"
         session_state = poll_until(
             lambda: get_session(client, session["id"]),
@@ -802,7 +824,9 @@ def test_ws_disconnect_turn_continues_and_reconnect_recovers() -> None:
             assert ready["type"] == "ready"
             assert ready["session"]["id"] == session["id"]
             assert ready["session"]["status"] == "idle"
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
+            plan_frame = ws.receive_json()
+            assert plan_frame["type"] == "plan"
             first_frame = ws.receive_json()
             assert first_frame["type"] == "user_message"
             assert first_frame["turn_id"] != old_turn_id
@@ -814,9 +838,9 @@ def test_ws_disconnect_turn_continues_and_reconnect_recovers() -> None:
             )
             messages = get_messages(client, session["id"])
             assert [m["content"] for m in messages] == [
-                "gate-disconnect",
+                "Approve plan: Plan for gate-disconnect",
                 "Released: gate-disconnect",
-                "hello",
+                "Approve plan: Plan for hello",
                 "Hello world",
             ]
 
@@ -832,7 +856,7 @@ def test_ws_timeout_outcome(
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "slow"})
+            start_pending_execution(client, session["id"], "slow")
             frames = recv_status(ws, "failed")
             finished = next(
                 frame for frame in frames if frame["type"] == "turn_finished"

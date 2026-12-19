@@ -54,6 +54,7 @@ from tests.ws_helpers import (
     recv_status,
     recv_until,
     set_session_status,
+    start_pending_execution,
 )
 
 VERSION_RE = re.compile(r"^\d{8}T\d{6}Z$")
@@ -551,7 +552,7 @@ def test_publish_success_202_frames_db_files_and_ws_order(  # noqa: PLR0915
                 if entry.name.startswith(".")
             ]
 
-            ws_other.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, other["id"], "hello")
             other_frames = recv_status(ws_other, "idle")
             assert all(frame.get("type") != "published" for frame in other_frames)
             assert all(
@@ -562,7 +563,7 @@ def test_publish_success_202_frames_db_files_and_ws_order(  # noqa: PLR0915
                 for frame in other_frames
             )
 
-            ws_a.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
             turn_frames = recv_status(ws_a, "idle")
             assert any(
                 frame.get("type") == "turn_finished"
@@ -2344,10 +2345,10 @@ async def test_simultaneous_turn_then_publish_rejects_publish(
             fake_engine.release("gate-race")
             for _ in range(200):
                 row = await get_session_row_async(sid)
-                if row["status"] == "idle":
+                if row["status"] == "awaiting_plan":
                     break
                 await asyncio.sleep(0.02)
-            assert row["status"] == "idle"
+            assert row["status"] == "awaiting_plan"
 
 
 async def test_simultaneous_publish_then_turn_rejects_turn(

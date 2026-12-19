@@ -40,6 +40,7 @@ class TurnRequestPayload(BaseModel):
     session_id: str
     turn_id: str
     prompt: str
+    turn_kind: str = "execution"
 
 
 class PublishMetadataPayload(BaseModel):
@@ -133,6 +134,7 @@ async def start_worker_turn(
             payload.session_id,
             payload.turn_id,
             payload.prompt,
+            turn_kind=payload.turn_kind,
         )
     except WorkerTurnError as exc:
         raise ApiError(exc.status_code, exc.code, exc.message) from exc

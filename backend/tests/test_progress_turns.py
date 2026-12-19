@@ -18,9 +18,19 @@ from tests.ws_helpers import (
     prepare_test_database,
     recv_status,
     recv_until,
+    seed_pending_plan,
+    start_pending_execution,
 )
 
 TERMINAL_PROGRESS_STATUSES = {"done", "cancelled", "error"}
+
+
+def _user_turn_id(frames: list[dict[str, Any]]) -> str:
+    """Return the execution turn id from the approval user_message frame."""
+    frame = next(frame for frame in frames if frame.get("type") == "user_message")
+    value = frame["turn_id"]
+    assert isinstance(value, str)
+    return value
 
 
 def _progress_frames(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -112,9 +122,9 @@ def test_completed_turn_derived_stages_no_spam_and_final_ordering() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-mixed"})
+            start_pending_execution(client, session["id"], "progress-mixed")
             frames = recv_status(ws, "idle")
-            turn_id = frames[0]["turn_id"]
+            turn_id = _user_turn_id(frames)
             progress = _progress_frames(frames)
             assert [frame["seq"] for frame in progress] == [1, 2, 3, 4, 5, 6]
             assert [frame["progress"]["stage"] for frame in progress] == [
@@ -167,7 +177,7 @@ def test_derived_repeat_calls_do_not_spam() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-repeat"})
+            start_pending_execution(client, session["id"], "progress-repeat")
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             assert [frame["progress"]["stage"] for frame in progress] == [
@@ -193,7 +203,7 @@ def test_derived_text_before_tool_call_does_not_promote_wrapping_up() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-text-write"})
+            start_pending_execution(client, session["id"], "progress-text-write")
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             assert [frame["progress"]["stage"] for frame in progress] == [
@@ -222,7 +232,7 @@ def test_derived_text_with_tool_call_after_building_reaches_checking() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-text-check"})
+            start_pending_execution(client, session["id"], "progress-text-check")
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             assert [frame["progress"]["stage"] for frame in progress] == [
@@ -266,7 +276,7 @@ def test_surrogate_model_progress_and_text_never_fail_turn() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-surrogate"})
+            start_pending_execution(client, session["id"], "progress-surrogate")
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             assert all(frame["progress"]["source"] == "derived" for frame in progress)
@@ -277,7 +287,7 @@ def test_surrogate_model_progress_and_text_never_fail_turn() -> None:
             assert "bad" not in serialized
             _assert_ordering(frames)
 
-            ws.send_json({"type": "user_message", "text": "surrogate-text"})
+            start_pending_execution(client, session["id"], "surrogate-text")
             frames = recv_status(ws, "idle")
             delta = next(
                 frame for frame in frames if frame.get("type") == "assistant_delta"
@@ -307,7 +317,7 @@ def test_surrogate_activity_frames_never_fail_turn() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "surrogate-activity"})
+            start_pending_execution(client, session["id"], "surrogate-activity")
             frames = recv_status(ws, "idle")
             assert any(frame.get("type") == "tool_call" for frame in frames)
             assert any(frame.get("type") == "tool_result" for frame in frames)
@@ -333,7 +343,7 @@ def test_malformed_coordinator_activity_events_ignored_safely() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "malformed-control-events"})
+            start_pending_execution(client, session["id"], "malformed-control-events")
             frames = recv_status(ws, "idle")
             assert all(
                 frame.get("type") not in {"tool_call", "tool_result"}
@@ -367,9 +377,9 @@ def test_model_progress_is_authoritative_and_invalid_events_ignored() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-model"})
+            start_pending_execution(client, session["id"], "progress-model")
             frames = recv_status(ws, "idle")
-            turn_id = frames[0]["turn_id"]
+            turn_id = _user_turn_id(frames)
             progress = _progress_frames(frames)
             assert [frame["seq"] for frame in progress] == [1, 2, 3, 4, 5]
             assert [frame["progress"]["source"] for frame in progress] == [
@@ -438,7 +448,7 @@ def test_invalid_model_progress_only_turn_still_completes_derived() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "progress-invalid"})
+            start_pending_execution(client, session["id"], "progress-invalid")
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             assert all(frame["progress"]["source"] == "derived" for frame in progress)
@@ -456,29 +466,34 @@ def test_model_progress_sanitizes_secrets_and_known_paths(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Progress frames redact known secrets and replace server paths."""
-    for name, value in zip(
-        (
-            "deepseek_api_key",
-            "worker_token",
-            "internal_token",
-            "db_pass",
-            "redis_pass",
-        ),
-        ACTIVITY_BACKEND_SECRETS,
-        strict=True,
-    ):
-        monkeypatch.setattr(settings, name, value)
     prepare_test_database()
     app, _fake = make_ws_app()
     with TestClient(app) as client:
         session = create_ws_session(client)
-        with client.websocket_connect(
-            f"/api/sessions/{session['id']}/ws",
-        ) as ws:
+        plan_id = seed_pending_plan(session["id"], "progress-model-sensitive")
+        with (
+            monkeypatch.context() as patch,
+            client.websocket_connect(
+                f"/api/sessions/{session['id']}/ws",
+            ) as ws,
+        ):
+            for name, value in zip(
+                (
+                    "deepseek_api_key",
+                    "worker_token",
+                    "internal_token",
+                    "db_pass",
+                    "redis_pass",
+                ),
+                ACTIVITY_BACKEND_SECRETS,
+                strict=True,
+            ):
+                patch.setattr(settings, name, value)
             ws.receive_json()
-            ws.send_json(
-                {"type": "user_message", "text": "progress-model-sensitive"},
+            approve = client.post(
+                f"/api/sessions/{session['id']}/plans/{plan_id}/approve",
             )
+            assert approve.status_code == 202
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             model_frames = [
@@ -498,7 +513,7 @@ def test_model_progress_sanitizes_secrets_and_known_paths(
                 _assert_progress_frame_shape(
                     frame,
                     session_id=session["id"],
-                    turn_id=frames[0]["turn_id"],
+                    turn_id=_user_turn_id(frames),
                 )
             final = model_frames[-1]["progress"]
             assert final["status"] == "done"
@@ -519,9 +534,7 @@ def test_model_progress_redaction_expansion_truncates_with_marker(
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json(
-                {"type": "user_message", "text": "progress-model-expansion"},
-            )
+            start_pending_execution(client, session["id"], "progress-model-expansion")
             frames = recv_status(ws, "idle")
             progress = _progress_frames(frames)
             model_frames = [
@@ -555,9 +568,7 @@ def test_control_tool_frames_suppressed_from_public_activity_and_messages() -> N
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json(
-                {"type": "user_message", "text": "progress-control-tool"},
-            )
+            start_pending_execution(client, session["id"], "progress-control-tool")
             frames = recv_status(ws, "idle")
             assert all(
                 frame.get("type") not in {"tool_call", "tool_result"}
@@ -590,9 +601,9 @@ def test_running_cancel_final_progress_before_turn_finished() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "gate-run"})
+            start_pending_execution(client, session["id"], "gate-run")
             initial = recv_status(ws, "generating")
-            turn_id = initial[0]["turn_id"]
+            turn_id = _user_turn_id(initial)
             _ = recv_until(
                 ws,
                 lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
@@ -635,25 +646,26 @@ def test_queued_cancel_initial_queued_progress_and_final_order() -> None:
             ws.receive_json()
         for index in range(3):
             prompt = f"gate-q{index + 1}"
-            opened[index].send_json({"type": "user_message", "text": prompt})
+            start_pending_execution(client, sessions[index]["id"], prompt)
             recv_until(
                 opened[index],
                 lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
             )
             assert fake.wait_started(prompt)
-        opened[3].send_json({"type": "user_message", "text": "gate-q4"})
+        start_pending_execution(client, sessions[3]["id"], "gate-q4")
         queued_frames = recv_until(
             opened[3],
             lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
         )
         assert [frame["type"] for frame in queued_frames] == [
+            "plan",
             "user_message",
             "session",
             "status",
             "progress",
         ]
         initial_progress = queued_frames[-1]
-        queued_turn_id = queued_frames[0]["turn_id"]
+        queued_turn_id = _user_turn_id(queued_frames)
         assert initial_progress["progress"]["status"] == "running"
         assert initial_progress["progress"]["source"] == "derived"
         assert initial_progress["progress"]["stage"] == "analyzing"
@@ -682,6 +694,7 @@ def test_queued_cancel_initial_queued_progress_and_final_order() -> None:
         assert cancelled_frames[1] == {
             "type": "turn_finished",
             "turn_id": queued_turn_id,
+            "turn_kind": "execution",
             "finish_reason": "cancelled",
         }
         assert cancelled_frames[2]["session"]["status"] == "idle"
@@ -714,29 +727,30 @@ def test_queued_start_failure_final_progress_after_initial_queued(
             ws.receive_json()
         for index in range(3):
             prompt = f"gate-f{index + 1}"
-            opened[index].send_json({"type": "user_message", "text": prompt})
+            start_pending_execution(client, sessions[index]["id"], prompt)
             recv_until(
                 opened[index],
                 lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
             )
             assert fake.wait_started(prompt)
         target_session_id = sessions[3]["id"]
-        opened[3].send_json({"type": "user_message", "text": "gate-target"})
+        start_pending_execution(client, sessions[3]["id"], "gate-target")
         queued_frames = recv_until(
             opened[3],
             lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
         )
         assert [frame["type"] for frame in queued_frames] == [
+            "plan",
             "user_message",
             "session",
             "status",
             "progress",
         ]
-        assert queued_frames[1]["session"]["status"] == "queued"
-        assert queued_frames[2]["status"] == "queued"
-        assert queued_frames[3]["progress"]["status"] == "running"
-        assert queued_frames[3]["progress"]["source"] == "derived"
-        assert "Waiting" in queued_frames[3]["progress"]["title"]
+        assert queued_frames[2]["session"]["status"] == "queued"
+        assert queued_frames[3]["status"] == "queued"
+        assert queued_frames[4]["progress"]["status"] == "running"
+        assert queued_frames[4]["progress"]["source"] == "derived"
+        assert "Waiting" in queued_frames[4]["progress"]["title"]
         coordinator = app.state.turn_coordinator
         original_update = coordinator._update_session_status  # noqa: SLF001
         failures = {"remaining": 1}
@@ -815,14 +829,14 @@ def test_queued_start_failure_after_working_progress(
             ws.receive_json()
         for index in range(3):
             prompt = f"gate-w{index + 1}"
-            opened[index].send_json({"type": "user_message", "text": prompt})
+            start_pending_execution(client, sessions[index]["id"], prompt)
             recv_until(
                 opened[index],
                 lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
             )
             assert fake.wait_started(prompt)
         target_session_id = sessions[3]["id"]
-        opened[3].send_json({"type": "user_message", "text": "gate-w4"})
+        start_pending_execution(client, sessions[3]["id"], "gate-w4")
         recv_until(
             opened[3],
             lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
@@ -893,7 +907,7 @@ def test_error_turn_final_progress_before_turn_finished() -> None:
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "error:model_error:Boom"})
+            start_pending_execution(client, session["id"], "error:model_error:Boom")
             frames = recv_status(ws, "failed")
             progress = _progress_frames(frames)
             assert progress[-1]["progress"]["status"] == "error"
@@ -924,7 +938,7 @@ def test_persistence_failure_final_progress_before_turn_finished(
             f"/api/sessions/{session['id']}/ws",
         ) as ws:
             ws.receive_json()
-            ws.send_json({"type": "user_message", "text": "hello"})
+            start_pending_execution(client, session["id"], "hello")
             frames = recv_status(ws, "failed")
             progress = _progress_frames(frames)
             assert progress[-1]["progress"]["status"] == "error"
@@ -961,13 +975,13 @@ def test_queued_to_generating_working_progress_and_model_progress() -> None:
             ws.receive_json()
         for index in range(3):
             prompt = f"gate-s{index + 1}"
-            opened[index].send_json({"type": "user_message", "text": prompt})
+            start_pending_execution(client, sessions[index]["id"], prompt)
             recv_until(
                 opened[index],
                 lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
             )
             assert fake.wait_started(prompt)
-        opened[3].send_json({"type": "user_message", "text": "progress-gate"})
+        start_pending_execution(client, sessions[3]["id"], "progress-gate")
         queued_frames = recv_until(
             opened[3],
             lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,

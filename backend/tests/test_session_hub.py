@@ -269,7 +269,7 @@ async def test_stalled_client_does_not_block_other_session_turns() -> None:
             def b_turn_finished() -> bool:
                 return any(
                     json.loads(raw).get("type") == "status"
-                    and json.loads(raw).get("status") == "idle"
+                    and json.loads(raw).get("status") == "awaiting_plan"
                     for raw in fast.sent
                 )
 
@@ -279,7 +279,7 @@ async def test_stalled_client_does_not_block_other_session_turns() -> None:
             assert "assistant_message" in frame_types
             assert "turn_finished" in frame_types
             stored = (await client.get(f"/api/sessions/{session_b['id']}")).json()
-            assert stored["status"] == "idle"
+            assert stored["status"] == "awaiting_plan"
             messages = (
                 await client.get(f"/api/sessions/{session_b['id']}/messages")
             ).json()["messages"]

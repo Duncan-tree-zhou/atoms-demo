@@ -278,6 +278,7 @@ async def test_worker_engine_streams_completed_turn_and_auth_header() -> None:
             "session_id": "s1",
             "turn_id": "t1",
             "prompt": "completed",
+            "turn_kind": "planning",
         }
 
         cancelled = await _collect(
