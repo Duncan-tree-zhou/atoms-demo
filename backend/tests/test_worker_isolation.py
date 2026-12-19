@@ -982,8 +982,6 @@ def test_settings_defaults_for_publish_and_verified_model(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Defaults align with Ops-verified deepseek-flash and publish settings."""
-    import os
-
     from atoms_backend.settings import Settings
 
     for key in list(os.environ):
@@ -992,7 +990,8 @@ def test_settings_defaults_for_publish_and_verified_model(
     monkeypatch.chdir(tmp_path)
     defaults = Settings()
     assert defaults.deepseek_model == "deepseek-flash"
-    assert defaults.publish_timeout_seconds == 300.0
+    assert defaults.publish_timeout_seconds == 600.0
+    assert defaults.publish_npm_registry == "https://registry.npmmirror.com"
     assert defaults.public_origin == "https://atoms.treezh.com"
     assert defaults.published_url_for("abc") == "https://atoms.treezh.com/p/abc/"
 
@@ -1177,3 +1176,102 @@ def test_prepare_session_isolation_root_supervisor_nested_mode_000_dsh_home(
     assert calls and calls[-1][0] == str(workspace)
     assert calls[-1][1] == context.uid
     assert calls[-1][2] == context.gid
+
+
+@pytest.mark.parametrize("value", ["30", "600", "3600"])
+def test_publish_timeout_env_override_within_bounds(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    value: str,
+) -> None:
+    """Publish timeout accepts env overrides within the bounded range."""
+    from atoms_backend.settings import Settings
+
+    for key in list(os.environ):
+        if key.startswith("ATOMS_BACKEND_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS", value)
+    assert Settings().publish_timeout_seconds == float(value)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "29.9", "3601", "not-a-number"])
+def test_publish_timeout_rejects_out_of_bounds_or_invalid(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    value: str,
+) -> None:
+    """Publish timeout fails validation outside 30..3600 seconds."""
+    from pydantic import ValidationError
+
+    from atoms_backend.settings import Settings
+
+    for key in list(os.environ):
+        if key.startswith("ATOMS_BACKEND_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_publish_npm_registry_env_override(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Publish registry mirror is configurable via ATOMS_BACKEND env."""
+    from atoms_backend.settings import Settings
+
+    for key in list(os.environ):
+        if key.startswith("ATOMS_BACKEND_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "ATOMS_BACKEND_PUBLISH_NPM_REGISTRY",
+        "https://mirror.example/npm/",
+    )
+    assert Settings().publish_npm_registry == "https://mirror.example/npm/"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "registry.example",
+        "ftp://registry.example",
+        "https://registry.example/?token=secret",
+        "https://registry.example/#fragment",
+        "https://user:secret@registry.example",
+        "https://",
+        "https://registry.example/bad path",
+    ],
+)
+def test_publish_npm_registry_rejects_unsafe_urls(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    value: str,
+) -> None:
+    """Publish registry rejects non-http(s), credentialed, or malformed URLs."""
+    from pydantic import ValidationError
+
+    from atoms_backend.settings import Settings
+
+    for key in list(os.environ):
+        if key.startswith("ATOMS_BACKEND_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ATOMS_BACKEND_PUBLISH_NPM_REGISTRY", value)
+    with pytest.raises(ValidationError) as exc_info:
+        Settings()
+    assert "secret" not in str(exc_info.value)
+
+
+def test_publish_client_timeout_uses_publish_setting(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """API publish client uses the configured publish timeout by default."""
+    from atoms_backend.services.publish import WorkerPublishClient
+
+    monkeypatch.setattr(settings, "publish_timeout_seconds", 600.0)
+    assert WorkerPublishClient().timeout_seconds() == 600.0
+    assert WorkerPublishClient(timeout_seconds=45.0).timeout_seconds() == 45.0

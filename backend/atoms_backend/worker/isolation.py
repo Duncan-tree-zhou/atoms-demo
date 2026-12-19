@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from atoms_backend.services.workspace import (
     ensure_app_tree_writable,
     parse_session_id,
 )
-from atoms_backend.settings import settings
+from atoms_backend.settings import settings, validate_publish_registry_url
 
 SUPERVISOR_ONLY_MODE = 0o700
 SESSION_WORKSPACE_MODE = 0o700
@@ -28,19 +29,6 @@ ISOLATION_MODE_ROOT_UID = "linux-root-uid"
 ISOLATION_MODE_DEV_FALLBACK = "non-root-dev-fallback"
 DEV_ENVIRONMENT_NAMES = frozenset(
     {"dev", "development", "local", "test", "pytest", "testing"},
-)
-PUBLISH_ENV_PASSTHROUGH_KEYS = (
-    "PNPM_HOME",
-    "PNPM_STORE_DIR",
-    "PNPM_REGISTRY",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "npm_config_store_dir",
-    "npm_config_cache",
-    "npm_config_registry",
-    "NPM_CONFIG_STORE_DIR",
-    "NPM_CONFIG_CACHE",
-    "NPM_CONFIG_REGISTRY",
 )
 
 logger = logging.getLogger(__name__)
@@ -278,27 +266,58 @@ def build_harness_env(
     }
 
 
-def build_publish_env(build_home: Path) -> dict[str, str]:
+def session_pnpm_store_dir(dsh_home: Path) -> Path:
+    """Return the pnpm 12 store dir used by the session Harness bash env.
+
+    The Harness child runs with ``HOME=<workspace>/.dsh-home`` and no explicit
+    pnpm store override. pnpm 12 resolves the default store under that HOME:
+    ``Library/pnpm/store`` on macOS and ``.local/share/pnpm/store`` elsewhere
+    (or under XDG_DATA_HOME, which the Harness env does not set). Publish
+    builds reuse this exact per-session store so existing agent-installed
+    packages are not re-downloaded and ``node_modules`` is not recreated.
+    """
+    if sys.platform == "darwin":
+        return dsh_home / "Library" / "pnpm" / "store"
+    return dsh_home / ".local" / "share" / "pnpm" / "store"
+
+
+def session_pnpm_cache_dir(dsh_home: Path) -> Path:
+    """Return the pnpm 12 cache dir matching the Harness XDG_CACHE_HOME."""
+    return dsh_home / ".cache" / "pnpm"
+
+
+def build_publish_env(
+    build_home: Path,
+    *,
+    dsh_home: Path | None = None,
+    registry: str | None = None,
+) -> dict[str, str]:
     """Build the minimal allowlisted environment for a site build process.
 
     Only PATH (to find the Node 26/pnpm 12 toolchain), a per-session writable
-    home/cache, CI, locale, and explicitly supported pnpm/npm store/cache
-    settings are passed through. Database, Redis, DeepSeek, internal, and
-    worker tokens from the worker process are never included.
+    home/tmp, CI, locale, the publish-only registry mirror, and the session
+    pnpm store/cache dirs are included. The pnpm 12 config env names
+    (``pnpm_config_*``) are set explicitly so project/worker env cannot make
+    publish silently fall back to npmjs or a different store. Database, Redis,
+    DeepSeek, internal, and worker tokens from the worker process are never
+    included, and the worker/agent process env is never mutated.
     """
-    env = {
+    session_home = dsh_home if dsh_home is not None else build_home.parent / ".dsh-home"
+    registry_url = validate_publish_registry_url(
+        registry if registry is not None else settings.publish_npm_registry,
+    )
+    return {
         "PATH": os.environ.get("PATH") or MINIMAL_PATH,
         "HOME": str(build_home),
         "TMPDIR": str(build_home / "tmp"),
         "CI": "true",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
+        "pnpm_config_registry": registry_url,
+        "npm_config_registry": registry_url,
+        "pnpm_config_store_dir": str(session_pnpm_store_dir(session_home)),
+        "pnpm_config_cache_dir": str(session_pnpm_cache_dir(session_home)),
     }
-    for key in PUBLISH_ENV_PASSTHROUGH_KEYS:
-        value = os.environ.get(key)
-        if value:
-            env[key] = value
-    return env
 
 
 def build_harness_prompt(

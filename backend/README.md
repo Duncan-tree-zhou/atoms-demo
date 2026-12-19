@@ -111,7 +111,9 @@ The internal API is intentionally not part of the public frontend contract.
     `X-Internal-Token` internal-token gate and `401` fail-closed behavior:
     - `POST /internal/worker/publish` with JSON
       `{"session_id":"<uuid>","published_url":"<url>","published_at":"<ISO UTC Z>","version":"<YYYYMMDDTHHMMSSZ>"}`.
-      Runs `pnpm install --frozen-lockfile && pnpm build` as the per-session uid
+      Runs the frozen-lockfile `pnpm install` (publish-only npmmirror registry +
+      session store/cache reuse, see build job notes below) and `pnpm build` as
+      the per-session uid
       in `workspaces/<id>/app/`, writes a secret-free timestamped log under
       `workspaces/<id>/logs/`, validates `app/dist/index.html`, and copies
       `dist/` to supervisor-only `staging/<id>/`. Returns `200` JSON:
@@ -426,15 +428,34 @@ and migration details).
   broadcasts.
 - **Worker build job:** runs in `workspaces/<id>/app/` as the per-session uid
   (root supervisor in production, current user in the documented non-root
-  dev fallback): `pnpm install --frozen-lockfile && pnpm build` with `CI=true`,
-  bounded by `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` (default 300), and kills
-  the whole build process group on timeout or cancel. The build subprocess gets
-  a scrubbed minimal env (inherited `PATH` for Node 26/pnpm 12, per-session
+  dev fallback): default
+  `pnpm install --frozen-lockfile --prefer-offline --registry "$2" --store-dir "$3"`
+  then `pnpm build` with `CI=true`, bounded by
+  `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` (default `600`, bounds `30..3600`;
+  env override; set the same value on API and worker), and kills the whole
+  build process group on timeout or cancel. The build subprocess gets a
+  scrubbed minimal env (inherited `PATH` for Node 26/pnpm 12, per-session
   writable `HOME` = `workspaces/<id>/.publish-home`, `TMPDIR`, `CI`, locale,
-  and optional pnpm/npm store/cache/registry settings; never DB/Redis/DeepSeek
-  or internal/worker tokens). Logs go to
+  publish-only registry mirror, and session-aligned pnpm store/cache; never
+  DB/Redis/DeepSeek or internal/worker tokens, and never mutates the worker or
+  agent env). `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` (default
+  `https://registry.npmmirror.com`, validated http(s) URL without credentials/
+  query/fragment) is applied only to the publish subprocess via
+  `pnpm_config_registry`/`npm_config_registry` and CLI `--registry`; the
+  session pnpm store/cache are explicitly aligned to the Harness agent paths
+  (`workspaces/<id>/.dsh-home/.local/share/pnpm/store` on Linux or
+  `Library/pnpm/store` on macOS, and `.dsh-home/.cache/pnpm`) via
+  `pnpm_config_store_dir`/`pnpm_config_cache_dir` and `--store-dir`. This
+  fixes the split-store `"Unexpected store location"` recreate/re-download
+  path and reuses cached packages; fresh workspaces without cache/node_modules
+  still auto-install with frozen lockfile through the configured mirror.
+  Logs go to
   `workspaces/<id>/logs/publish-<UTC-timestamp>-<hex>.log` (header/footer +
-  captured build stdout/stderr, capped at 10 MiB; no env dump, no secrets). The
+  safe `publish config`/`publish timing` stage lines + captured build stdout/
+  stderr, capped at 10 MiB; no env dump, no secrets). Timing/slow/failure logs
+  include `stage` (install/build/spawn on failure), `total_ms`/`install_ms`/
+  `build_ms`, `registry_host` (hostname only), `store_source`/`store_status`
+  (`reuse`/`mismatch`/`cached`/`empty`/`unknown`), and `timeout_seconds`. The
   supervisor temporarily reclaims workspace ownership with `CHOWN` (top-down)
   to open the log, write `publish.json`, and copy `dist/` to staging, then
   hands it back to the session uid (bottom-up) before spawning/canceling/
@@ -1068,7 +1089,8 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_WORKER_HOST` | `127.0.0.1` | Worker | Worker uvicorn bind host (`0.0.0.0` in containers) |
 | `ATOMS_BACKEND_WORKER_PORT` | `8001` | Worker | Worker uvicorn port |
 | `ATOMS_BACKEND_PUBLIC_ORIGIN` | `https://atoms.treezh.com` | API | Published URL origin: `<origin>/p/<session-id>/` (trailing slashes stripped) |
-| `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` | `300` | API/worker | Bounded publish build timeout in seconds; worker kills the build process group on timeout; set the same value on API and worker |
+| `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS` | `600` | API/worker | Bounded publish build timeout in seconds (`30..3600`); default 600 gives slow-network install margin; env override; worker kills the build process group on timeout; set the same value on API and worker |
+| `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` | `https://registry.npmmirror.com` | Worker (publish subprocess only) | Publish-only npm registry mirror; validated http(s) URL without credentials/query/fragment; passed only to publish builds (preserves worker/agent env); no Ops env change required for the default |
 | `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` | unset/empty (production `172.30.0.2/32`) | API | Comma-separated IPv4/IPv6 CIDRs allowed to supply `X-Real-IP`; empty means peer IP only; production Ops #63 sets `172.30.0.2/32` on `api-proxy` `172.30.0.0/24`; malformed entries are ignored/never trusted (fail-closed) with a generic warning (no raw values/IPs) |
 | `ATOMS_BACKEND_DATA_RATE_LIMIT_PER_MINUTE` | `60` | API | Fixed-window website-data submissions per (client IP, session) per contract |
 | `ATOMS_BACKEND_DATA_GLOBAL_RATE_LIMIT_PER_MINUTE` | `300` | API | Global per-IP fixed-window website-data cap bounding random-session UUID/key-cardinality abuse |
@@ -1116,13 +1138,14 @@ export ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://127.0.0.1:8000
 export ATOMS_BACKEND_INTERNAL_TOKEN='<same internal token as API>'
 export ATOMS_BACKEND_WORKER_TOKEN='<same worker token as API>'
 export ATOMS_BACKEND_DEEPSEEK_MODEL=deepseek-flash
-export ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=300
-# Local publish builds use the real Node 26 + pnpm 12 toolchain on PATH and a
-# writable pnpm store/cache (production images already provide Node/pnpm):
+export ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=600
+# Local publish builds use the real Node 26 + pnpm 12 toolchain on PATH
+# (production images already provide Node/pnpm). Publish builds reuse the
+# per-session Harness pnpm store/cache under workspaces/<id>/.dsh-home
+# automatically, so no PNPM_STORE_DIR/XDG_* override is needed; override the
+# publish-only mirror with ATOMS_BACKEND_PUBLISH_NPM_REGISTRY if required:
 #   export PATH=/tmp/atoms-tools/node/bin:/tmp/atoms-tools/pnpm/bin:$PATH
-#   export PNPM_STORE_DIR=/tmp/atoms-publish-pnpm-store
-#   export XDG_CACHE_HOME=/tmp/atoms-publish-pnpm-cache
-#   export XDG_DATA_HOME=/tmp/atoms-publish-pnpm-data
+#   export ATOMS_BACKEND_PUBLISH_NPM_REGISTRY=https://registry.npmmirror.com
 uv run python -m atoms_backend.worker
 ```
 
@@ -2158,8 +2181,13 @@ docker compose down
   history or workspace files. Coordinate the deploy after #93/#31; #94 does not
   block that deploy.
 - The API and worker both receive `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS`
-  (default `300`); the worker enforces the timeout and kills the build process
-  group. The API defaults `ATOMS_BACKEND_PUBLIC_ORIGIN` to
+  (backend default `600`, bounds `30..3600`; Ops compose/server `.env` should
+  pass `600` rather than the old explicit `300` default so the worker gets the
+  intended margin); the worker enforces the timeout and kills the build process
+  group. Publish builds default to the `https://registry.npmmirror.com` mirror
+  through `ATOMS_BACKEND_PUBLISH_NPM_REGISTRY` and reuse the session
+  `.dsh-home` pnpm store/cache with no Ops env change needed for the registry.
+  The API defaults `ATOMS_BACKEND_PUBLIC_ORIGIN` to
   `https://atoms.treezh.com`. Ops #19/#23 must keep `/internal/worker/*`
   forwarded by the internal gateway and ensure Node 26 + pnpm 12 are on the
   worker image `PATH` (the `Dockerfile` copies them from `node:26-trixie-slim`
