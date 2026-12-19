@@ -21,6 +21,7 @@ import {
   asDataObject,
   collectDataColumns,
   DATA_LONG_VALUE_THRESHOLD,
+  DATA_TABLE_VALUE_PREVIEW_LENGTH,
   DATA_VISIBLE_RECORD_COLUMNS,
   formatBytes,
   formatDataPrimitive,
@@ -87,24 +88,69 @@ function useMediaQuery(query: string): boolean {
 function DataValue({
   value,
   fieldLabel,
+  variant = 'card',
 }: {
   value: JsonValue;
   fieldLabel: string;
+  variant?: 'card' | 'table';
 }) {
   const [expanded, setExpanded] = useState(false);
   const text = formatDataPrimitive(value);
   const characters = Array.from(text);
-  const isLong = characters.length > DATA_LONG_VALUE_THRESHOLD;
+  const structured = isStructuredValue(value);
+  const threshold =
+    variant === 'table'
+      ? DATA_TABLE_VALUE_PREVIEW_LENGTH
+      : DATA_LONG_VALUE_THRESHOLD;
+  const isLong = characters.length > threshold;
+  const truncated = `${characters.slice(0, threshold - 1).join('')}…`;
+
+  if (variant === 'table') {
+    if (structured) {
+      return (
+        <span className="block w-40 truncate font-mono text-xs" title={text}>
+          {text}
+        </span>
+      );
+    }
+    if (!isLong) {
+      return (
+        <span className="block w-40 truncate" title={text}>
+          {text}
+        </span>
+      );
+    }
+    return (
+      <span className="flex max-w-44 min-w-0 flex-col items-start gap-1">
+        <span
+          className={cn(
+            'block w-40',
+            expanded ? 'wrap-break-word whitespace-pre-wrap' : 'truncate',
+          )}
+          title={text}
+        >
+          {expanded ? text : truncated}
+        </span>
+        <button
+          aria-expanded={expanded}
+          aria-label={`${expanded ? 'Show less' : 'Show full value'} for ${fieldLabel}`}
+          className="rounded-sm text-xs font-medium whitespace-nowrap text-primary underline underline-offset-2 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/50"
+          onClick={() => setExpanded((current) => !current)}
+          type="button"
+        >
+          {expanded ? 'Show less' : 'Show full value'}
+        </button>
+      </span>
+    );
+  }
+
   const valueClassName = cn(
     'max-w-full min-w-0 wrap-anywhere whitespace-pre-wrap',
-    isStructuredValue(value) && 'font-mono text-xs',
+    structured && 'font-mono text-xs',
   );
   if (!isLong) {
     return <span className={valueClassName}>{text}</span>;
   }
-  const truncated = `${characters
-    .slice(0, DATA_LONG_VALUE_THRESHOLD - 1)
-    .join('')}…`;
   return (
     <span className="flex max-w-full min-w-0 flex-col items-start gap-1">
       <span className={valueClassName} title={expanded ? undefined : text}>
@@ -125,7 +171,7 @@ function DataValue({
 
 function CollectionBadge({ collection }: { collection: string }) {
   return (
-    <span className="inline-flex max-w-full items-center rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-xs break-all text-foreground">
+    <span className="inline-flex max-w-full items-center rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-xs whitespace-nowrap text-foreground">
       {collection}
     </span>
   );
@@ -171,33 +217,44 @@ function DataTable({
     columns.length + 1 + (showCollection ? 1 : 0) + (anyExpandable ? 1 : 0);
 
   return (
-    <div className="max-w-full overflow-x-auto rounded-lg border border-border">
-      <table className="w-full border-collapse text-left text-sm">
+    <div
+      className="max-w-full overflow-x-auto overscroll-x-contain rounded-lg border border-border"
+      data-data-table-scroll="true"
+    >
+      <table className="w-max min-w-full border-collapse text-left text-sm">
         <thead>
           <tr className="border-b border-border bg-muted/40">
             {columns.map((column) => (
               <th
-                className="px-3 py-2 font-medium wrap-anywhere text-foreground"
+                className="min-w-48 px-3 py-2 font-medium whitespace-nowrap text-foreground"
                 key={column}
                 scope="col"
               >
-                {column}
+                <span className="block max-w-40 truncate" title={column}>
+                  {column}
+                </span>
               </th>
             ))}
             <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
+              className="min-w-44 px-3 py-2 font-medium whitespace-nowrap text-foreground"
               scope="col"
               title="submitted_at"
             >
               Submitted
             </th>
             {showCollection && (
-              <th className="px-3 py-2 font-medium text-foreground" scope="col">
+              <th
+                className="min-w-32 px-3 py-2 font-medium whitespace-nowrap text-foreground"
+                scope="col"
+              >
                 Collection
               </th>
             )}
             {anyExpandable && (
-              <th className="px-3 py-2 font-medium text-foreground" scope="col">
+              <th
+                className="min-w-24 px-3 py-2 font-medium whitespace-nowrap text-foreground"
+                scope="col"
+              >
                 Details
               </th>
             )}
@@ -217,18 +274,22 @@ function DataTable({
                     const value = object ? object[column] : undefined;
                     return (
                       <td
-                        className="max-w-72 px-3 py-2 align-top wrap-anywhere"
+                        className="min-w-48 px-3 py-2 align-top whitespace-nowrap"
                         key={column}
                       >
                         {value === undefined ? (
                           <span className="text-muted-foreground">—</span>
                         ) : (
-                          <DataValue fieldLabel={column} value={value} />
+                          <DataValue
+                            fieldLabel={column}
+                            value={value}
+                            variant="table"
+                          />
                         )}
                       </td>
                     );
                   })}
-                  <td className="px-3 py-2 align-top whitespace-nowrap">
+                  <td className="min-w-44 px-3 py-2 align-top whitespace-nowrap">
                     <time
                       className="text-xs text-muted-foreground"
                       dateTime={record.submitted_at}
@@ -238,18 +299,18 @@ function DataTable({
                     </time>
                   </td>
                   {showCollection && (
-                    <td className="px-3 py-2 align-top">
+                    <td className="min-w-32 px-3 py-2 align-top whitespace-nowrap">
                       <CollectionBadge collection={record.collection} />
                     </td>
                   )}
                   {anyExpandable && (
-                    <td className="px-3 py-2 align-top">
+                    <td className="min-w-24 px-3 py-2 align-top whitespace-nowrap">
                       {expandable && (
                         <button
                           aria-controls={detailId}
                           aria-expanded={isExpanded}
                           aria-label={`${isExpanded ? 'Hide' : 'Show'} JSON details for ${record.collection} record ${record.id}`}
-                          className="rounded-sm text-xs font-medium text-primary underline underline-offset-2 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/50"
+                          className="rounded-sm text-xs font-medium whitespace-nowrap text-primary underline underline-offset-2 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/50"
                           onClick={() => onToggleRecord(key)}
                           type="button"
                         >
@@ -262,12 +323,14 @@ function DataTable({
                 {isExpanded && (
                   <tr className="border-b border-border bg-muted/20 last:border-b-0">
                     <td className="px-3 py-3" colSpan={columnCount}>
-                      <pre
-                        className="max-w-full overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap"
-                        id={detailId}
-                      >
-                        {prettyDataJson(record.data)}
-                      </pre>
+                      <div className="sticky left-3 w-[calc(100vw-24rem)] max-w-3xl">
+                        <pre
+                          className="max-w-full overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs leading-relaxed wrap-break-word whitespace-pre-wrap"
+                          id={detailId}
+                        >
+                          {prettyDataJson(record.data)}
+                        </pre>
+                      </div>
                     </td>
                   </tr>
                 )}

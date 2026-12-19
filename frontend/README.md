@@ -252,9 +252,13 @@ the client.
   order, a Submitted column, a collection badge/column when multiple collections are
   shown, and an expandable Details row for nested objects/arrays or keys beyond the 8
   columns; narrow/mobile screens (`< 768px` via `matchMedia`) render stacked cards with
-  all fields. Values are plain text only (no HTML/Markdown injection), long values are
-  ellipsized with an accessible Show full/less toggle, nested/extra JSON is pretty-printed
-  plain text in an accessible disclosure, and raw filesystem paths are never shown. States
+  all fields. The desktop table lives in its own horizontal-scroll container with
+  minimum column widths, nowrap headers/collection chips, single-line ellipsized value
+  previews (full value via `title`/Show full), and sticky expanded JSON so page layout
+  never overflows. Values are plain text only (no HTML/Markdown injection), long values
+  are ellipsized with an accessible Show full/less toggle, nested/extra JSON is
+  pretty-printed plain text in an accessible disclosure, and raw filesystem paths are
+  never shown. States
   include loading skeleton, `No data yet` empty state with a hint about published-site
   form submissions, error with Retry (last good data preserved during refresh), and a
   read-only view with no record edit/delete controls. Mock `GET /data` support lives in

@@ -506,13 +506,24 @@ describe('Data panel', () => {
     const { container } = renderPanel({ api: mockApi(getSessionData) });
 
     const panel = await screen.findByRole('region', { name: 'Website data' });
-    expect(within(panel).getByText(xss)).toBeInTheDocument();
+    const preview = within(panel).getByText(
+      /^<img src=x onerror="alert\(1\)">/,
+    );
+    expect(preview).toBeInTheDocument();
+    expect(preview).toHaveAttribute('title', xss);
     expect(panel.querySelector('img')).toBeNull();
     expect(panel.querySelector('b')).toBeNull();
     expect(panel.querySelector('script')).toBeNull();
     expect(container.querySelector('img')).toBeNull();
 
-    await userEvent.setup().click(
+    const user = userEvent.setup();
+    await user.click(
+      within(panel).getByRole('button', { name: 'Show full value for name' }),
+    );
+    expect(within(panel).getByText(xss)).toBeInTheDocument();
+    expect(panel.querySelector('img')).toBeNull();
+    expect(panel.querySelector('script')).toBeNull();
+    await user.click(
       within(panel).getByRole('button', {
         name: /Show JSON details for submissions record xss-record/i,
       }),
@@ -546,13 +557,24 @@ describe('Data panel', () => {
 
     await screen.findByRole('table');
     expect(screen.queryByText(longValue)).not.toBeInTheDocument();
-    expect(screen.getByText(/^L{71}…$/)).toBeInTheDocument();
+    const preview = screen.getByText(/^L{31}…$/);
+    expect(preview).toBeInTheDocument();
+    const previewStyle = getComputedStyle(preview);
+    expect(previewStyle.whiteSpace).toBe('nowrap');
+    expect(previewStyle.overflow).toBe('hidden');
+    expect(previewStyle.textOverflow).toBe('ellipsis');
+    expect(previewStyle.overflowWrap).not.toBe('anywhere');
+    expect(previewStyle.wordBreak).not.toBe('break-all');
     const expand = screen.getByRole('button', {
       name: 'Show full value for notes',
     });
     expect(expand).toHaveAttribute('aria-expanded', 'false');
     await user.click(expand);
-    expect(screen.getByText(longValue)).toBeInTheDocument();
+    const full = screen.getByText(longValue);
+    expect(full).toBeInTheDocument();
+    const fullStyle = getComputedStyle(full);
+    expect(fullStyle.whiteSpace).toBe('pre-wrap');
+    expect(fullStyle.overflowWrap).not.toBe('anywhere');
     expect(expand).toHaveAttribute('aria-expanded', 'true');
     expect(expand).toHaveAccessibleName('Show less for notes');
     await user.click(expand);
@@ -665,6 +687,72 @@ describe('Data panel', () => {
     renderPanel({ api: mockApi(getSessionData) });
     await screen.findByText('Ada');
     expect(screen.getByRole('table')).toBeInTheDocument();
+  });
+
+  test('Should keep the desktop table readable with a horizontal scroll container, nowrap headers and single-line value previews without page overflow', async () => {
+    const user = userEvent.setup();
+    const getSessionData = vi
+      .fn<ConsoleApi['getSessionData']>()
+      .mockResolvedValue(sampleData);
+    render(
+      <div style={{ display: 'flex', height: '800px', width: '100%' }}>
+        <DataPanel api={mockApi(getSessionData)} sessionId={SESSION_ID} />
+      </div>,
+    );
+
+    const table = await screen.findByRole('table');
+    const scroller = table.parentElement as HTMLElement;
+    expect(scroller).toHaveAttribute('data-data-table-scroll', 'true');
+    const scrollerStyle = getComputedStyle(scroller);
+    expect(scrollerStyle.overflowX).toBe('auto');
+    expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth);
+    expect(table.scrollWidth).toBeGreaterThan(scroller.clientWidth);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+
+    const headers = within(table).getAllByRole('columnheader');
+    for (const header of headers) {
+      const style = getComputedStyle(header);
+      expect(style.whiteSpace).toBe('nowrap');
+      expect(style.overflowWrap).not.toBe('anywhere');
+      expect(style.wordBreak).not.toBe('break-all');
+    }
+    for (const element of table.querySelectorAll('th, tbody td, tbody td *')) {
+      const style = getComputedStyle(element);
+      expect(style.overflowWrap).not.toBe('anywhere');
+      expect(style.wordBreak).not.toBe('break-all');
+    }
+
+    const rows = within(table).getAllByRole('row');
+    const adaRow = rows[1] as HTMLElement;
+    for (const text of ['ada@example.com', 'landing', 'EU']) {
+      const value = within(adaRow).getByText(text);
+      const style = getComputedStyle(value);
+      expect(style.whiteSpace).toBe('nowrap');
+      expect(style.overflow).toBe('hidden');
+      expect(style.textOverflow).toBe('ellipsis');
+      expect(style.overflowWrap).not.toBe('anywhere');
+      expect(value).toHaveAttribute('title', text);
+    }
+    const collectionBadge = within(adaRow).getByText('submissions');
+    expect(getComputedStyle(collectionBadge).whiteSpace).toBe('nowrap');
+    expect(getComputedStyle(collectionBadge).wordBreak).not.toBe('break-all');
+
+    scroller.scrollLeft = scroller.scrollWidth;
+    expect(scroller.scrollLeft).toBeGreaterThan(0);
+
+    const detailsButton = within(table).getByRole('button', {
+      name: 'Show JSON details for submissions record record-home',
+    });
+    await user.click(detailsButton);
+    const pre = table.querySelector('pre');
+    expect(pre).not.toBeNull();
+    expect(getComputedStyle(pre as HTMLElement).overflowWrap).not.toBe(
+      'anywhere',
+    );
+    expect(pre?.textContent).toContain('"profile": {');
+    expect(pre?.textContent).toContain('"extra9": "ninth key"');
   });
 
   test('Should show the empty state with guidance when there is no data', async () => {
