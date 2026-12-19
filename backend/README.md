@@ -2210,7 +2210,7 @@ durable Harness state stay bounded.
 
 The guard is a static trusted asset at
 `atoms_backend/worker/assets/context_guard/plugin.mjs` (pin
-`75d83270ea0fc9b559ac0bb02101ac79f8618404192aa0e39d67cf911f355c52`, SDK
+`52e2e4b777dbafa38e9d9bc0ebad245bdd05292dcdd5a237408567478c6b89e2`, SDK
 `deepseek-harness-sdk==0.3.0rc2`, root-owned `0444` in the image), with the same
 precheck/patch/hash/read-only lifecycle as the other assets
 (`worker/context_guard_plugin.py`, patch `id: atoms-context-guard`). The
@@ -2225,18 +2225,22 @@ exclusions then depend on the plugin being available). The plugin:
   `read`/`read_image`/`write`/`edit`/`apply_patch` access to internal/cache
   paths (`.dsh-home`, `node_modules`, `.git`, build/dist/cache, package
   caches/stores, root `logs/`) and explicit `glob`/`grep` paths/patterns/
-  include filters targeting them. Paths are lexically normalized and resolved
-  through symlink components (`realpath` + nearest-existing-ancestor for new
-  files/dangling links): canonical targets containing excluded components or
-  escaping the workspace are refused for read/read_image/write/edit/apply_patch
-  and explicit glob/grep paths; reads of the session's own
-  `.dsh-home/tmp/dsh-spill-*` recovery files remain allowed only when the
-  raw path has no `..` traversal and the canonical target stays inside the
-  exact `.dsh-home/tmp/dsh-spill-*` tree (and are capped). `apply_patch` target
-  extraction mirrors the SDK parser: every `Add`/`Update`/`Delete File` and
-  `Move to` header is normalized across LF/CRLF/mixed line endings and
-  leading/trailing whitespace, all files in a multi-file patch are checked,
-  and any excluded/outside target refuses the whole patch before execution;
+  include filters targeting them. Any raw tool/apply_patch path containing a
+  `..` component is refused outright (glob/grep patterns/includes and explicit
+  paths included), and all other paths are resolved component-by-component
+  with symlink-expansion-before-`..` semantics (`lstat`/`readlink` per
+  component, absolute/relative symlink targets, nearest-existing-ancestor
+  canonicalization for new/dangling targets); canonical targets containing
+  excluded components, escaping the workspace, or hitting symlink loops are
+  refused for read/read_image/write/edit/apply_patch and explicit glob/grep
+  paths. Reads of the session's own `.dsh-home/tmp/dsh-spill-*` recovery files
+  remain allowed only when the raw path has no `..` traversal and the canonical
+  target stays inside the exact `.dsh-home/tmp/dsh-spill-*` tree (and are
+  capped). `apply_patch` target extraction mirrors the SDK parser: every
+  `Add`/`Update`/`Delete File` and `Move to` header is normalized across
+  LF/CRLF/mixed line endings and leading/trailing whitespace, all files in a
+  multi-file patch are checked, and any excluded/outside/traversal target
+  refuses the whole patch before execution;
 - registers a prepended `tools/post-execute` handler that reads canonical
   `result.value` and transforms model-visible content with concise summaries:
   `glob` keeps at most 100 paths / 12,000 bytes, `grep` at most 80 matches /
@@ -2245,7 +2249,10 @@ exclusions then depend on the plugin being available). The plugin:
   paths are filtered from listings/matches with counts, and normal scoped
   source glob/grep/read semantics are preserved when under the caps. Handling
   `glob`/`grep` before downstream spill policies also prevents oversized
-  listing spill files from being created;
+  listing spill files from being created. Glob/grep result paths are also
+  canonicalized/realpath-checked for exclusion filtering (not just lexical
+  segment checks), so symlink result paths pointing at excluded/outside files
+  are filtered and counted;
 - rejects giant inline `write` (>65,536 bytes), `apply_patch` (>65,536 bytes),
   and `edit` (total `old_string` + `new_string` >32,768 UTF-8 bytes) payloads
   with incremental-write guidance. Refusal prevents tool dispatch and result
@@ -2300,13 +2307,25 @@ touches:
   but no `CAP_DAC_OVERRIDE`/`CAP_FOWNER`: pre-turn/post-exit/sweep maintenance
   therefore temporarily reclaims the workspace root ownership first (granting
   owner rwx only if a damaged mode hides traversal), then reclaims the
-  `.dsh-home` subtree top-down, and restores the original modes and
-  ownership last (`.dsh-home` tree before the workspace root). The non-root
-  dev fallback temporarily grants/restores owner rwx for an owner mode-000
-  workspace. Active-turn workspaces are excluded from sweeps. The child's
-  soft-reset warning is also parsed/forwarded as a safe structured event by
-  `TurnSupervisor._drain_stderr` so root-branch worker logs surface it while
-  arbitrary child stderr is still dropped.
+  `.dsh-home` subtree top-down, granting owner rwx to every nested directory
+  before recursing (so nested mode-000 directories are traversable and
+  reset/cleaned instead of failing or hiding state), and restores original
+  modes/ownership bottom-up last (`.dsh-home` tree before the workspace root).
+  Reclamation is marked started before nested chown, partial failures restore
+  the whole `.dsh-home` subtree, and each restore step is isolated so workspace
+  ownership/modes are always restored. The non-root dev fallback temporarily
+  grants/restores owner rwx recursively for owner mode-000 workspace/`.dsh-home`
+  directories. `prepare_session_isolation` also normalizes mode-000 workspace
+  and `.dsh-home` roots (dev fallback and both root branches) before setup.
+  Durable-state scanning counts unreadable directories instead of silently
+  returning zero: a direct scan reports `unreadable_directories`, and
+  `maybe_soft_reset_harness_state` logs `event=harness_state_unreadable` and
+  fails safe into a soft reset when unreadable state is detected. Active-turn
+  workspaces are excluded from sweeps. The child's soft-reset and unreadable-dir
+  warnings are parsed and forwarded by `TurnSupervisor._drain_stderr` only when
+  `session_id`/`turn_id` match strict UUID (or `unknown` without an active
+  expectation) forms and match the active turn's expected ids; arbitrary
+  tokens, control bytes, secrets, or extra fields are dropped.
 - **Durable transcript/subagent bound**: before an execution turn
   (supervisor pre-turn maintenance over `.dsh-home` under the scoped ownership
   handoff above, plus the child's own pre-attempt check for direct worker runs),
@@ -2337,25 +2356,33 @@ Deterministic coverage: `tests/test_context_guard.py` (asset precheck/patch/hash
 and Dockerfile `0444`, prompt guidance, settings/env bounds, spill cleanup with
 symlink/bounds/durable preservation, transcript+subagent soft reset and
 under-bound resume, ownership handoffs, no-traversal mode-000 cleanup/reset/
-sweeps and simulated privileged root-branch reclaim ordering, durable state
+sweeps and simulated privileged root-branch reclaim ordering, partial-reclaim
+failure restoration and restore-error isolation, nested mode-000
+workspace/`.dsh-home` scan/unreadable/soft-reset behavior, durable state
 skipping symlinked `sessions`/`storages`/`session_projcache` without outside
 deletion, child config, optional-patch fallback keeping the planning guard),
 `tests/test_context_guard_sdk.py` (real-SDK fake-SSE model-visible
 exclusions/caps/truncation summaries for glob/grep/read, scoped source
 semantics, refused internal paths, CRLF/leading-whitespace/multi-file/delete/
 move apply_patch bypass refusals, spill `..` traversal and symlink
-read/write/edit/apply_patch escape refusals, edit old_string+new_string UTF-8
-byte limits, giant inline payload rejection, guard-unavailable fallback still
-bounded and spill-cleaned, oversized transcript/subagent soft reset preserving
-workspace and next-turn success, under-bound resume, configured threshold
-override, and a real-SDK planning turn with both planning guard and context
-guard loaded), and `tests/test_worker_service.py` (completed/error/cancel spill
-cleanup, active-turn spill retention, pre-turn/sweep cleanup, supervisor
-oversized-state soft reset with safe log, and safe child stderr soft-reset
-event forwarding that drops arbitrary stderr). Existing
-#57/#53/#62/#91/#93/harness-plugin/guard tests are updated with new
-prompt-guidance captures and stay green. No new dependency or migration is
-added; diff stays within `backend/**`.
+read/write/edit/apply_patch escape refusals including symlink-component-before-
+`..` paths across read/read_image/write/edit/apply_patch Add/Update/Delete/Move
+and explicit glob/grep paths plus canonical result filtering, edit
+old_string+new_string UTF-8 byte limits, giant inline payload rejection,
+guard-unavailable fallback still bounded and spill-cleaned, oversized
+transcript/subagent soft reset preserving workspace and next-turn success,
+under-bound resume, configured threshold override, and a real-SDK planning turn
+with both planning guard and context guard loaded),
+`tests/test_worker_isolation.py` (mode-000 workspace/`.dsh-home`
+`prepare_session_isolation` in dev fallback and both root branches), and
+`tests/test_worker_service.py` (completed/error/cancel spill cleanup,
+active-turn spill retention, pre-turn/sweep cleanup, supervisor oversized-state
+soft reset with safe log, and safe child stderr soft-reset event forwarding
+using strict UUID/unknown + expected active-id matching that drops crafted
+secret/control/extra-field stderr lines). Existing #57/#53/#62/#91/#93/
+harness-plugin/guard tests are updated with new prompt-guidance captures and
+stay green. No new dependency or migration is added; diff stays within
+`backend/**`.
 
 ## Quality checks
 

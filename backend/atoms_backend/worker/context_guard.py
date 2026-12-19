@@ -69,6 +69,7 @@ class DurableStateReport:
 
     total_bytes: int = 0
     file_count: int = 0
+    unreadable_directories: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,22 +100,34 @@ def _is_real_dir(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
 
 
-def _tree_stats(path: Path) -> tuple[int, int]:
-    """Return ``(file_count, total_bytes)`` below a path without following links."""
+def _tree_stats(path: Path) -> tuple[int, int, int]:  # noqa: C901
+    """Return ``(file_count, total_bytes, unreadable_dirs)`` without following links.
+
+    Unreadable directories are counted rather than treated as empty so durable
+    state inspection can surface/warn and fail safe instead of silently
+    reporting zero bytes.
+    """
     try:
         info = os.lstat(path)
+    except FileNotFoundError:
+        return 0, 0, 0
     except OSError:
-        return 0, 0
+        return 0, 0, 1
     if stat.S_ISLNK(info.st_mode):
-        return 0, 0
+        return 0, 0, 0
     if stat.S_ISDIR(info.st_mode):
         files = 0
         total = 0
+        unreadable = [0]
+
+        def _on_error(_error: OSError) -> None:
+            unreadable[0] += 1
+
         for root, dir_names, file_names in os.walk(
             path,
             topdown=True,
             followlinks=False,
-            onerror=lambda _error: None,
+            onerror=_on_error,
         ):
             root_path = Path(root)
             dir_names[:] = [
@@ -125,14 +138,15 @@ def _tree_stats(path: Path) -> tuple[int, int]:
                 try:
                     child_info = os.lstat(child)
                 except OSError:
+                    unreadable[0] += 1
                     continue
                 if stat.S_ISREG(child_info.st_mode):
                     files += 1
                     total += child_info.st_size
-        return files, total
+        return files, total, unreadable[0]
     if stat.S_ISREG(info.st_mode):
-        return 1, info.st_size
-    return 0, 0
+        return 1, info.st_size, 0
+    return 0, 0, 0
 
 
 def _make_tree_writable(path: Path) -> None:
@@ -160,7 +174,7 @@ def _remove_entry(path: Path) -> tuple[int, int]:
 
     Returns ``(files_removed, bytes_removed)`` counted before removal.
     """
-    files, size = _tree_stats(path)
+    files, size, _unreadable = _tree_stats(path)
     try:
         info = os.lstat(path)
     except OSError:
@@ -245,7 +259,7 @@ def cleanup_harness_tmp(  # noqa: C901
     total = 0
     sizes: dict[Path, int] = {}
     for _, path in remaining:
-        _, size = _tree_stats(path)
+        _, size, _unreadable = _tree_stats(path)
         sizes[path] = size
         total += size
     for _, path in remaining:
@@ -256,7 +270,7 @@ def cleanup_harness_tmp(  # noqa: C901
             removed += 1
             bytes_removed += size
             total = max(0, total - sizes.get(path, 0))
-    _, remaining_bytes = _tree_stats(tmp_dir)
+    _, remaining_bytes, _unreadable = _tree_stats(tmp_dir)
     return TmpCleanupReport(
         spill_entries_removed=spill_removed,
         entries_removed=removed,
@@ -299,11 +313,17 @@ def scan_durable_harness_state(dsh_home: Path) -> DurableStateReport:
     """Measure durable Harness transcript/subagent state without following links."""
     total_files = 0
     total_bytes = 0
+    unreadable = 0
     for root in _durable_state_roots(dsh_home):
-        files, size = _tree_stats(root)
+        files, size, missing = _tree_stats(root)
         total_files += files
         total_bytes += size
-    return DurableStateReport(total_bytes=total_bytes, file_count=total_files)
+        unreadable += missing
+    return DurableStateReport(
+        total_bytes=total_bytes,
+        file_count=total_files,
+        unreadable_directories=unreadable,
+    )
 
 
 def _clear_children(directory: Path) -> tuple[int, int]:
@@ -366,7 +386,18 @@ def maybe_soft_reset_harness_state(
         settings.harness_durable_state_max_bytes if max_bytes is None else max_bytes,
     )
     report = scan_durable_harness_state(dsh_home)
-    if report.total_bytes <= limit:
+    if report.unreadable_directories > 0:
+        active_logger = log if log is not None else logger
+        active_logger.warning(
+            "Harness durable state inspection incomplete: "
+            "event=harness_state_unreadable session_id=%s turn_id=%s "
+            "unreadable_dirs=%d threshold_bytes=%d",
+            session_id or "unknown",
+            turn_id or "unknown",
+            report.unreadable_directories,
+            limit,
+        )
+    if report.total_bytes <= limit and report.unreadable_directories == 0:
         return SoftResetReport(
             reset=False,
             durable_bytes=report.total_bytes,

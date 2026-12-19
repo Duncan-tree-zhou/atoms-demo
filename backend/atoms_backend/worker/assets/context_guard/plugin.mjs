@@ -113,42 +113,55 @@ function isExcludedPath(raw) {
 }
 
 function canonicalPath(absPath) {
-  let current = resolvePath(absPath);
-  const tail = [];
-  for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops += 1) {
+  let currentParts;
+  let pending;
+  if (isAbsolute(absPath)) {
+    currentParts = [];
+    pending = absPath.split('/');
+  } else {
+    currentParts = WORKSPACE_ROOT.split('/').filter((part) => part.length > 0);
+    pending = absPath.split('/');
+  }
+  let hops = 0;
+  while (pending.length > 0) {
+    const part = pending.shift();
+    if (part === undefined || part === '' || part === '.') continue;
+    if (part === '..') {
+      if (currentParts.length > 0) currentParts.pop();
+      continue;
+    }
+    const candidateParts = [...currentParts, part];
+    const candidate = `/${candidateParts.join('/')}`;
     let info = null;
     try {
-      info = lstatSync(current);
+      info = lstatSync(candidate);
     } catch {
       info = null;
     }
     if (info === null) {
-      const parent = dirname(current);
-      if (parent === current) return resolvePath(absPath);
-      tail.unshift(basename(current));
-      current = parent;
+      currentParts.push(part);
       continue;
     }
     if (info.isSymbolicLink()) {
-      let target;
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) return null;
+      let link;
       try {
-        const link = readlinkSync(current);
-        target = isAbsolute(link) ? link : resolvePath(dirname(current), link);
+        link = readlinkSync(candidate);
       } catch {
-        return resolvePath(absPath);
+        return null;
       }
-      current = tail.length > 0 ? resolvePath(target, ...tail) : target;
-      if (tail.length > 0) tail.length = 0;
+      const linkParts = link.split('/');
+      if (isAbsolute(link)) {
+        currentParts = [];
+      }
+      pending = [...linkParts, ...pending];
       continue;
     }
-    try {
-      const real = realpathSync(current);
-      return tail.length > 0 ? resolvePath(real, ...tail) : real;
-    } catch {
-      return tail.length > 0 ? resolvePath(current, ...tail) : current;
-    }
+    currentParts.push(part);
   }
-  return resolvePath(absPath);
+  const joined = currentParts.join('/');
+  return joined.length > 0 ? `/${joined}` : '/';
 }
 
 function isSpillCanonical(canonical) {
@@ -168,19 +181,31 @@ function assessToolPath(raw, { allowSpill = false } = {}) {
   if (typeof raw !== 'string' || raw.length === 0) {
     return { ok: true, canonical: null, rel: null, spill: false };
   }
-  const absolute = isAbsolute(raw) ? resolvePath(raw) : resolvePath(WORKSPACE_ROOT, raw);
+  if (hasParentTraversal(raw)) {
+    return { ok: false, reason: 'traversal', canonical: null, rel: null };
+  }
+  const absolute = isAbsolute(raw) ? raw : `${WORKSPACE_ROOT}/${raw}`;
   const canonical = canonicalPath(absolute);
+  if (canonical === null) {
+    return { ok: false, reason: 'unresolved', canonical: null, rel: null };
+  }
   const rel = relativeToWorkspace(canonical);
   if (rel === null) {
     return { ok: false, reason: 'outside', canonical, rel };
   }
-  if (allowSpill && isSpillCanonical(canonical) && !hasParentTraversal(raw)) {
+  if (allowSpill && isSpillCanonical(canonical)) {
     return { ok: true, canonical, rel, spill: true };
   }
   if (isExcludedRelative(rel)) {
     return { ok: false, reason: 'excluded', canonical, rel };
   }
   return { ok: true, canonical, rel, spill: false };
+}
+
+function isResultPathExcluded(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return true;
+  if (hasParentTraversal(raw) || isExcludedPath(raw)) return true;
+  return !assessToolPath(raw).ok;
 }
 
 function patternTouchesExcluded(raw) {
@@ -200,6 +225,16 @@ function refusal(message) {
 }
 
 function assessFailure(raw, assessment, label) {
+  if (assessment.reason === 'traversal') {
+    return refusal(
+      `Refused: ${label} "${shortPath(raw)}" contains a ".." path traversal component. Use paths under app/ and requirements.md instead.`,
+    );
+  }
+  if (assessment.reason === 'unresolved') {
+    return refusal(
+      `Refused: ${label} "${shortPath(raw)}" could not be resolved safely (symlink loop or unreadable path). Use paths under app/ and requirements.md.`,
+    );
+  }
   if (assessment.reason === 'outside') {
     return refusal(
       `Refused: ${label} "${shortPath(raw)}" resolves outside the session workspace. Keep tool paths under app/ and requirements.md.`,
@@ -401,7 +436,7 @@ function handleGlobResult(result) {
   const kept = [];
   let excluded = 0;
   for (const item of all) {
-    if (isExcludedPath(item)) excluded += 1;
+    if (isResultPathExcluded(item)) excluded += 1;
     else kept.push(item);
   }
   const originalText = kept.join('\n');
@@ -456,7 +491,7 @@ function handleGrepResult(result) {
   let excluded = 0;
   for (const match of value.matches) {
     if (!match || typeof match.path !== 'string') continue;
-    if (isExcludedPath(match.path)) excluded += 1;
+    if (isResultPathExcluded(match.path)) excluded += 1;
     else kept.push(match);
   }
   const groups = new Map();

@@ -1775,28 +1775,85 @@ async def test_supervisor_soft_resets_oversized_state_before_turn(
 async def test_supervisor_forwards_only_safe_child_soft_reset_stderr_events(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Child soft-reset warning is surfaced safely; arbitrary stderr is dropped."""
+    """Only UUID/unknown, expected-id child soft-reset lines are forwarded safely."""
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.supervisor")
+    session_id = "11111111-1111-4111-8111-111111111111"
+    turn_id = "22222222-2222-4222-8222-222222222222"
     safe_event = (
-        b"WARNING:atoms_backend.worker.context_guard:"
-        b"Harness durable state soft reset: event=harness_state_soft_reset "
-        b"session_id=11111111-1111-4111-8111-111111111111 "
-        b"turn_id=22222222-2222-4222-8222-222222222222 "
-        b"durable_bytes=3000 threshold_bytes=1048576 removed_files=2\n"
-    )
+        "WARNING:atoms_backend.worker.context_guard:"
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        f"session_id={session_id} turn_id={turn_id} "
+        "durable_bytes=3000 threshold_bytes=1048576 removed_files=2\n"
+    ).encode()
+    safe_unreadable = (
+        "WARNING:atoms_backend.worker.context_guard:"
+        "Harness durable state inspection incomplete: "
+        "event=harness_state_unreadable "
+        f"session_id={session_id} turn_id={turn_id} "
+        "unreadable_dirs=2 threshold_bytes=1048576\n"
+    ).encode()
+    crafted_lines = [
+        safe_event,
+        safe_unreadable,
+        b"WARNING: raw secret prompt SECRET_PROMPT_DO_NOT_LOG\n",
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset session_id=SECRET_PROMPT_TOKEN"
+            b"\x1b[31m turn_id=x durable_bytes=1 threshold_bytes=1 "
+            b"removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset "
+            b"session_id=33333333-3333-4333-8333-333333333333 "
+            b"turn_id=44444444-4444-4444-8444-444444444444 "
+            b"durable_bytes=1 threshold_bytes=1 removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=55555555-5555-4555-8555-555555555555 "
+            b"durable_bytes=1 threshold_bytes=1 removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset session_id=unknown "
+            b"turn_id=unknown durable_bytes=1 threshold_bytes=1 "
+            b"removed_files=1\n"
+        ),
+        (
+            b"Harness durable state soft reset: "
+            b"event=harness_state_soft_reset "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=22222222-2222-4222-8222-222222222222 "
+            b"durable_bytes=1 threshold_bytes=1 removed_files=1 EXTRA_SECRET\n"
+        ),
+        (
+            b"Harness durable state inspection incomplete: "
+            b"event=harness_state_unreadable session_id=SECRET_UNREADABLE_TOKEN"
+            b"\x1b[31m turn_id=unknown unreadable_dirs=1 "
+            b"threshold_bytes=1\n"
+        ),
+        (
+            b"Harness durable state inspection incomplete: "
+            b"event=harness_state_unreadable "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=99999999-9999-4999-8999-999999999999 "
+            b"unreadable_dirs=1 threshold_bytes=1\n"
+        ),
+        (
+            b"Harness durable state inspection incomplete: "
+            b"event=harness_state_unreadable "
+            b"session_id=11111111-1111-4111-8111-111111111111 "
+            b"turn_id=22222222-2222-4222-8222-222222222222 "
+            b"unreadable_dirs=1 threshold_bytes=1 EXTRA_SECRET\n"
+        ),
+    ]
 
     class FakeStderr:
         def __init__(self) -> None:
-            self._lines = [
-                safe_event,
-                b"WARNING: raw secret prompt SECRET_PROMPT_DO_NOT_LOG\n",
-                (
-                    b"Harness durable state soft reset: "
-                    b"event=harness_state_soft_reset session_id=bad "
-                    b"turn_id=bad durable_bytes=3000 threshold_bytes=1 "
-                    b"removed_files=2 EXTRA_SECRET\n"
-                ),
-            ]
+            self._lines = list(crafted_lines)
 
         async def readline(self) -> bytes:
             return self._lines.pop(0) if self._lines else b""
@@ -1805,17 +1862,57 @@ async def test_supervisor_forwards_only_safe_child_soft_reset_stderr_events(
         stderr = FakeStderr()
 
     fake_process: Any = FakeProcess()
-    await TurnSupervisor._drain_stderr(fake_process)  # noqa: SLF001
+    await TurnSupervisor._drain_stderr(  # noqa: SLF001
+        fake_process,
+        expected_session_id=session_id,
+        expected_turn_id=turn_id,
+    )
     messages = [record.getMessage() for record in caplog.records]
     reset_messages = [
         message for message in messages if "event=harness_state_soft_reset" in message
     ]
+    unreadable_messages = [
+        message for message in messages if "event=harness_state_unreadable" in message
+    ]
     assert len(reset_messages) == 1
+    assert len(unreadable_messages) == 1
+    assert "unreadable_dirs=2" in unreadable_messages[0]
+    assert "threshold_bytes=1048576" in unreadable_messages[0]
     reset_message = reset_messages[0]
-    assert "session_id=11111111-1111-4111-8111-111111111111" in reset_message
-    assert "turn_id=22222222-2222-4222-8222-222222222222" in reset_message
+    assert f"session_id={session_id}" in reset_message
+    assert f"turn_id={turn_id}" in reset_message
     assert "durable_bytes=3000" in reset_message
     assert "threshold_bytes=1048576" in reset_message
     assert "removed_files=2" in reset_message
-    assert "SECRET_PROMPT_DO_NOT_LOG" not in caplog.text
-    assert "EXTRA_SECRET" not in caplog.text
+    for leaked in (
+        "SECRET_PROMPT_DO_NOT_LOG",
+        "SECRET_PROMPT_TOKEN",
+        "EXTRA_SECRET",
+        "33333333-3333-4333-8333-333333333333",
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555",
+        "99999999-9999-4999-8999-999999999999",
+        "SECRET_UNREADABLE_TOKEN",
+        "unknown",
+        "\x1b",
+    ):
+        assert leaked not in caplog.text
+
+    # Without expected ids, UUID and literal unknown forms are forwarded, but
+    # arbitrary/control/secret tokens are still rejected.
+    caplog.clear()
+    supervisor_module._forward_child_stderr_line(  # noqa: SLF001
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        "session_id=unknown turn_id=unknown durable_bytes=1 "
+        "threshold_bytes=1 removed_files=1",
+    )
+    supervisor_module._forward_child_stderr_line(  # noqa: SLF001
+        "Harness durable state soft reset: event=harness_state_soft_reset "
+        "session_id=SECRET_TOKEN\x1b[31m turn_id=unknown durable_bytes=1 "
+        "threshold_bytes=1 removed_files=1",
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert "session_id=unknown turn_id=unknown" in messages[0]
+    assert "SECRET_TOKEN" not in caplog.text
+    assert "\x1b" not in caplog.text

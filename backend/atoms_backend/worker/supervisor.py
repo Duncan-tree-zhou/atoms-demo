@@ -73,37 +73,106 @@ logger = logging.getLogger(__name__)
 _CHILD_SOFT_RESET_PREFIX = (
     "Harness durable state soft reset: event=harness_state_soft_reset "
 )
+_CHILD_UNREADABLE_PREFIX = (
+    "Harness durable state inspection incomplete: event=harness_state_unreadable "
+)
+_SAFE_ID_PATTERN = (
+    r"(?:unknown|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
 _CHILD_SOFT_RESET_RE = re.compile(
     r"Harness durable state soft reset: event=harness_state_soft_reset "
-    r"session_id=(\S+) turn_id=(\S+) durable_bytes=(\d+) "
-    r"threshold_bytes=(\d+) removed_files=(\d+)",
+    rf"session_id=({_SAFE_ID_PATTERN}) turn_id=({_SAFE_ID_PATTERN}) "
+    r"durable_bytes=([0-9]+) threshold_bytes=([0-9]+) removed_files=([0-9]+)",
+)
+_CHILD_UNREADABLE_RE = re.compile(
+    r"Harness durable state inspection incomplete: "
+    r"event=harness_state_unreadable "
+    rf"session_id=({_SAFE_ID_PATTERN}) turn_id=({_SAFE_ID_PATTERN}) "
+    r"unreadable_dirs=([0-9]+) threshold_bytes=([0-9]+)",
 )
 
 
-def _forward_child_stderr_line(line: str) -> None:
-    """Log only the child's known-safe structured soft-reset event line.
+def _expected_child_ids_match(
+    session_id: str,
+    turn_id: str,
+    expected_session_id: str | None,
+    expected_turn_id: str | None,
+) -> bool:
+    """Return whether allowlisted child ids match the active turn when known."""
+    if expected_session_id is not None and (
+        session_id.lower() != expected_session_id.lower()
+    ):
+        return False
+    return not (
+        expected_turn_id is not None and turn_id.lower() != expected_turn_id.lower()
+    )
+
+
+def _forward_child_stderr_line(
+    line: str,
+    *,
+    expected_session_id: str | None = None,
+    expected_turn_id: str | None = None,
+) -> None:
+    """Log only the child's known-safe structured durable-state events.
 
     Arbitrary child stderr is intentionally dropped by the supervisor so raw
     runtime diagnostics/prompts/secrets can never enter worker logs. The
-    context-guard soft-reset warning is the single allowlisted structured event
-    forwarded for root-branch visibility.
+    context-guard soft-reset and unreadable-dir warnings are the only
+    allowlisted structured events forwarded for root-branch visibility; their
+    ``session_id``/``turn_id`` fields must be strict UUID (or literal
+    ``unknown``) forms and, when available, match the active session/turn
+    exactly (no arbitrary tokens or control characters).
     """
     index = line.find(_CHILD_SOFT_RESET_PREFIX)
-    if index < 0:
+    if index >= 0:
+        match = _CHILD_SOFT_RESET_RE.fullmatch(line[index:].strip())
+        if match is None:
+            return
+        session_id, turn_id, durable_bytes, threshold_bytes, removed_files = (
+            match.groups()
+        )
+        if not _expected_child_ids_match(
+            session_id,
+            turn_id,
+            expected_session_id,
+            expected_turn_id,
+        ):
+            return
+        logger.warning(
+            "Harness durable state soft reset: event=harness_state_soft_reset "
+            "session_id=%s turn_id=%s durable_bytes=%s threshold_bytes=%s "
+            "removed_files=%s",
+            session_id,
+            turn_id,
+            durable_bytes,
+            threshold_bytes,
+            removed_files,
+        )
         return
-    match = _CHILD_SOFT_RESET_RE.fullmatch(line[index:].strip())
+    unreadable_index = line.find(_CHILD_UNREADABLE_PREFIX)
+    if unreadable_index < 0:
+        return
+    match = _CHILD_UNREADABLE_RE.fullmatch(line[unreadable_index:].strip())
     if match is None:
         return
-    session_id, turn_id, durable_bytes, threshold_bytes, removed_files = match.groups()
-    logger.warning(
-        "Harness durable state soft reset: event=harness_state_soft_reset "
-        "session_id=%s turn_id=%s durable_bytes=%s threshold_bytes=%s "
-        "removed_files=%s",
+    session_id, turn_id, unreadable_dirs, threshold_bytes = match.groups()
+    if not _expected_child_ids_match(
         session_id,
         turn_id,
-        durable_bytes,
+        expected_session_id,
+        expected_turn_id,
+    ):
+        return
+    logger.warning(
+        "Harness durable state inspection incomplete: "
+        "event=harness_state_unreadable session_id=%s turn_id=%s "
+        "unreadable_dirs=%s threshold_bytes=%s",
+        session_id,
+        turn_id,
+        unreadable_dirs,
         threshold_bytes,
-        removed_files,
     )
 
 
@@ -528,7 +597,13 @@ class TurnSupervisor:
             planning_cleanup_path=planning_cleanup_path,
             turn_kind=turn_kind,
         )
-        active.stderr_task = asyncio.create_task(self._drain_stderr(process))
+        active.stderr_task = asyncio.create_task(
+            self._drain_stderr(
+                process,
+                expected_session_id=active.session_id,
+                expected_turn_id=active.turn_id,
+            ),
+        )
         start_message: dict[str, object] = {
             "type": "start",
             "session_id": str(parsed_session),
@@ -571,8 +646,13 @@ class TurnSupervisor:
         return active
 
     @staticmethod
-    async def _drain_stderr(process: asyncio.subprocess.Process) -> None:
-        """Drain child stderr so it cannot block the child process."""
+    async def _drain_stderr(
+        process: asyncio.subprocess.Process,
+        *,
+        expected_session_id: str | None = None,
+        expected_turn_id: str | None = None,
+    ) -> None:
+        """Drain child stderr and forward only safe expected-id soft-reset events."""
         if process.stderr is None:
             return
         try:
@@ -584,7 +664,11 @@ class TurnSupervisor:
                     text = raw_line.decode("utf-8", errors="replace")
                 else:
                     text = str(raw_line)
-                _forward_child_stderr_line(text)
+                _forward_child_stderr_line(
+                    text,
+                    expected_session_id=expected_session_id,
+                    expected_turn_id=expected_turn_id,
+                )
         except (asyncio.CancelledError, ValueError):
             pass
 

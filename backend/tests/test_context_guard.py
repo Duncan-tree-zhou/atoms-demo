@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import pytest
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from atoms_backend.services.workspace import WorkspaceService
@@ -864,7 +865,7 @@ def test_privileged_root_branch_reclaims_workspace_before_dsh_home_maintenance( 
     chown_calls: list[tuple[str, int, int, bool]] = []
 
     def fake_chown(
-        path: object,
+        path: Any,
         uid: int,
         gid: int,
         *,
@@ -930,3 +931,294 @@ def test_privileged_root_branch_reclaims_workspace_before_dsh_home_maintenance( 
     ) == "durable"
     assert second_ws.joinpath("app").is_dir()
     assert chown_calls
+
+
+def test_partial_dsh_home_reclaim_failure_restores_ownership_and_modes(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A failure part-way through .dsh-home reclaim restores session ownership."""
+    from atoms_backend.worker import isolation as isolation_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    (dsh_home / "tmp").mkdir(parents=True)
+    (dsh_home / "sessions" / "p" / "s").mkdir(parents=True)
+    (dsh_home / "sessions" / "p" / "s" / "session.v4.jsonl.zstd").write_text(
+        "durable",
+        encoding="utf-8",
+    )
+    blocked = dsh_home / "blocked"
+    blocked.mkdir()
+    (blocked / "keep.txt").write_text("keep", encoding="utf-8")
+    dsh_home.chmod(0o700)
+    workspace.chmod(0o700)
+    blocked.chmod(0o000)
+    original_uid = os.geteuid()
+    original_gid = os.getegid()
+    all_paths = [workspace, *sorted(dsh_home.rglob("*"))]
+    owners = dict.fromkeys(all_paths, (original_uid, original_gid))
+    chown_calls: list[tuple[Path, int, int, bool]] = []
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        target = Path(path)
+        owners[target] = (uid, gid)
+        chown_calls.append((target, uid, gid, follow_symlinks))
+
+    def partial_reclaim(
+        path: Path,
+        uid: int,
+        gid: int,
+        changed_modes: dict[Path, int],
+    ) -> None:
+        fake_chown(path, uid, gid, follow_symlinks=False)
+        fake_chown(dsh_home / "tmp", uid, gid, follow_symlinks=False)
+        fake_chown(dsh_home / "sessions", uid, gid, follow_symlinks=False)
+        fake_chown(blocked, uid, gid, follow_symlinks=False)
+        del changed_modes
+        raise PermissionError(13, "simulated partial reclaim failure", str(blocked))
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_START", 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_END", 1_000_000)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    monkeypatch.setattr(isolation_module, "_reclaim_dsh_directory", partial_reclaim)
+
+    with pytest.raises(PermissionError):
+        isolation_module.reclaim_dsh_home_for_supervisor(workspace)
+
+    assert owners[workspace] == (original_uid, original_gid)
+    for path in all_paths:
+        assert owners[path] == (original_uid, original_gid), path
+    assert stat.S_IMODE(workspace.stat().st_mode) == 0o700
+    assert stat.S_IMODE(dsh_home.stat().st_mode) == 0o700
+    assert stat.S_IMODE(blocked.stat().st_mode) == 0o000
+    assert chown_calls[0][0] == workspace
+    assert chown_calls[-1][0] == workspace
+    assert chown_calls[-1][1] == original_uid
+
+
+def test_partial_reclaim_restore_failure_still_restores_workspace(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Even a failing .dsh-home restore step cannot skip workspace ownership restore."""
+    from atoms_backend.worker import isolation as isolation_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    (dsh_home / "tmp").mkdir(parents=True)
+    workspace.chmod(0o000)
+    original_uid = os.geteuid()
+    original_gid = os.getegid()
+    owners = {workspace: (original_uid, original_gid)}
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        owners[Path(path)] = (uid, gid)
+
+    def partial_reclaim(
+        path: Path,
+        uid: int,
+        gid: int,
+        changed_modes: dict[Path, int],
+    ) -> None:
+        fake_chown(path, uid, gid, follow_symlinks=False)
+        del changed_modes
+        raise PermissionError(13, "simulated partial reclaim failure", str(path))
+
+    def failing_restore(
+        path: Path,
+        target_uid: int,
+        target_gid: int,
+        changed_modes: dict[Path, int],
+    ) -> None:
+        del path, target_uid, target_gid, changed_modes
+        raise OSError("simulated restore failure")
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_START", 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_END", 1_000_000)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    monkeypatch.setattr(isolation_module, "_reclaim_dsh_directory", partial_reclaim)
+    monkeypatch.setattr(isolation_module, "_restore_dsh_tree", failing_restore)
+
+    try:
+        with pytest.raises(PermissionError):
+            isolation_module.reclaim_dsh_home_for_supervisor(workspace)
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o000
+        assert owners[workspace] == (original_uid, original_gid)
+    finally:
+        workspace.chmod(0o700)
+
+
+def test_nested_mode_000_dsh_dirs_reclaim_scan_and_soft_reset(  # noqa: PLR0915
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+) -> None:
+    """Nested mode-000 .dsh-home dirs don't hide oversized state or fail reset."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (dsh_home / "tmp").chmod(0o700)
+    (dsh_home / ".cache").chmod(0o700)
+    spill = dsh_home / "tmp" / "dsh-spill-nested"
+    spill.mkdir()
+    (spill / "out.txt").write_text("spill", encoding="utf-8")
+    sessions = dsh_home / "sessions"
+    session_file = sessions / "p" / "s1" / "session.v4.jsonl.zstd"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("D" * 3000, encoding="utf-8")
+    blocked = dsh_home / "blocked"
+    blocked.mkdir()
+    (blocked / "keep.txt").write_text("keep", encoding="utf-8")
+    app_file = workspace / "app" / "src" / "App.jsx"
+    app_file.parent.mkdir(parents=True)
+    app_file.write_text("app source\n", encoding="utf-8")
+    sessions.chmod(0o000)
+    blocked.chmod(0o000)
+    log = logging.getLogger("test.context.guard.nested")
+    try:
+        scan = context_guard.scan_durable_harness_state(dsh_home)
+        assert scan.unreadable_directories >= 1
+        assert scan.total_bytes == 0
+        caplog.set_level(logging.WARNING, logger="atoms_backend.worker.context_guard")
+        report = context_guard.prepare_execution_turn_state(
+            workspace,
+            session_id="11111111-1111-4111-8111-111111111111",
+            turn_id="22222222-2222-4222-8222-222222222222",
+            max_durable_state_bytes=100,
+            max_tmp_bytes=1024,
+            log=log,
+        )
+        assert report.tmp.spill_entries_removed == 1
+        assert report.reset.reset is True
+        assert report.reset.durable_bytes == 3000
+        assert not spill.exists()
+        assert stat.S_IMODE(sessions.stat().st_mode) == 0o000
+        assert stat.S_IMODE(blocked.stat().st_mode) == 0o000
+        assert "event=harness_state_soft_reset" in caplog.text
+    finally:
+        sessions.chmod(0o700)
+        blocked.chmod(0o700)
+    assert list(sessions.iterdir()) == []
+    assert (blocked / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert app_file.read_text(encoding="utf-8") == "app source\n"
+
+    # Direct scan/reset also surfaces unreadable directories instead of
+    # silently returning zero and never triggering the bound.
+    sessions.chmod(0o000)
+    try:
+        scan_two = context_guard.scan_durable_harness_state(dsh_home)
+        assert scan_two.unreadable_directories >= 1
+        caplog.clear()
+        reset_two = context_guard.maybe_soft_reset_harness_state(
+            dsh_home,
+            max_bytes=100,
+            session_id="11111111-1111-4111-8111-111111111111",
+            turn_id="22222222-2222-4222-8222-222222222222",
+            log=log,
+        )
+        assert reset_two.reset is True
+        assert "event=harness_state_unreadable" in caplog.text
+        assert "event=harness_state_soft_reset" in caplog.text
+    finally:
+        sessions.chmod(0o700)
+
+
+def test_privileged_nested_mode_000_reclaim_restores_modes_and_resets(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    """Root-branch reclaim grants nested modes, resets, then restores them."""
+    from atoms_backend.worker import isolation as isolation_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    dsh_home = workspace / ".dsh-home"
+    for path in (dsh_home, dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (dsh_home / "tmp").chmod(0o700)
+    (dsh_home / ".cache").chmod(0o700)
+    spill = dsh_home / "tmp" / "dsh-spill-nested-root"
+    spill.mkdir()
+    (spill / "out.txt").write_text("spill", encoding="utf-8")
+    sessions = dsh_home / "sessions"
+    session_file = sessions / "p" / "s1" / "session.v4.jsonl.zstd"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("R" * 3000, encoding="utf-8")
+    blocked = dsh_home / "blocked"
+    blocked.mkdir()
+    (blocked / "keep.txt").write_text("keep", encoding="utf-8")
+    sessions.chmod(0o000)
+    blocked.chmod(0o000)
+    original_uid = os.geteuid()
+    original_gid = os.getegid()
+    all_paths = [workspace, *sorted(dsh_home.rglob("*"))]
+    owners = dict.fromkeys(all_paths, (original_uid, original_gid))
+    chown_calls: list[tuple[Path, int, int, bool]] = []
+
+    def fake_chown(
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        target = Path(path)
+        owners[target] = (uid, gid)
+        chown_calls.append((target, uid, gid, follow_symlinks))
+
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_START", 0)
+    monkeypatch.setattr(isolation_module, "UID_RANGE_END", 1_000_000)
+    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.context_guard")
+    try:
+        report = context_guard.prepare_execution_turn_state(
+            workspace,
+            session_id="11111111-1111-4111-8111-111111111111",
+            turn_id="22222222-2222-4222-8222-222222222222",
+            max_durable_state_bytes=100,
+            max_tmp_bytes=1024,
+        )
+    finally:
+        sessions.chmod(0o700)
+        blocked.chmod(0o700)
+    assert report.tmp.spill_entries_removed == 1
+    assert report.reset.reset is True
+    assert report.reset.durable_bytes == 3000
+    assert not spill.exists()
+    assert list(sessions.iterdir()) == []
+    assert (blocked / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert "event=harness_state_soft_reset" in caplog.text
+    assert chown_calls
+    # Fake ownership map is restored to the session owner for remaining paths.
+    for path, owner in owners.items():
+        if os.path.lexists(path):
+            assert owner == (original_uid, original_gid), path
+    assert chown_calls[0][0] == workspace
+    assert chown_calls[-1][0] == workspace
+    assert chown_calls[-1][1] == original_uid

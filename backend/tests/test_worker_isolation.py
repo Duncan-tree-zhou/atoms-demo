@@ -995,3 +995,125 @@ def test_settings_defaults_for_publish_and_verified_model(
     assert defaults.publish_timeout_seconds == 300.0
     assert defaults.public_origin == "https://atoms.treezh.com"
     assert defaults.published_url_for("abc") == "https://atoms.treezh.com/p/abc/"
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="non-root dev fallback is unavailable when running as root",
+)
+def test_prepare_session_isolation_handles_mode_000_workspace_and_dsh_home(
+    tmp_path: Path,
+) -> None:
+    """Dev fallback recovers a mode-000 workspace and .dsh-home root."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    (dsh_home / "tmp").mkdir(parents=True)
+    (dsh_home / "sessions").mkdir()
+    (workspace / "app" / "src" / "App.jsx").write_text("app\n", encoding="utf-8")
+    dsh_home.chmod(0o000)
+    workspace.chmod(0o000)
+    try:
+        context = prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+        assert context.mode == ISOLATION_MODE_DEV_FALLBACK
+        assert file_mode(workspace) == 0o700
+        assert file_mode(context.dsh_home) == 0o700
+        assert file_mode(context.dsh_home / "tmp") == 0o700
+        assert file_mode(context.dsh_home / ".cache") == 0o700
+        assert (workspace / "app" / "src" / "App.jsx").read_text(
+            encoding="utf-8",
+        ) == "app\n"
+    finally:
+        workspace.chmod(0o700)
+        dsh_home.chmod(0o700)
+
+
+def test_prepare_session_isolation_root_branch_handles_mode_000_workspace(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Forced root branch normalizes a mode-000 workspace before setup."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    (workspace / "app" / "src" / "App.jsx").write_text("app\n", encoding="utf-8")
+    workspace.chmod(0o000)
+    supervisor_uid = os.geteuid()
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=supervisor_uid),
+    )
+    try:
+        context = prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+        assert context.mode == ISOLATION_MODE_ROOT_UID
+        assert file_mode(workspace) == 0o700
+        assert file_mode(context.dsh_home) == 0o700
+        assert file_mode(context.dsh_home / "tmp") == 0o700
+        assert (workspace / "app" / "src" / "App.jsx").read_text(
+            encoding="utf-8",
+        ) == "app\n"
+        assert calls and calls[-1][0] == str(workspace)
+    finally:
+        workspace.chmod(0o700)
+
+
+def test_prepare_session_isolation_root_owner_uid_handles_mode_000_workspace(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Root owner==session-uid branch reclaims a mode-000 workspace safely."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    dsh_home = workspace / ".dsh-home"
+    (dsh_home / "tmp").mkdir(parents=True)
+    (dsh_home / ".cache").mkdir()
+    dsh_home.chmod(0o700)
+    (dsh_home / "tmp").chmod(0o700)
+    (dsh_home / ".cache").chmod(0o700)
+    (workspace / "app" / "src" / "App.jsx").write_text("app\n", encoding="utf-8")
+    workspace.chmod(0o000)
+    owner_uid = os.geteuid()
+    calls: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    monkeypatch.setattr(isolation_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_module.os, "getegid", lambda: 0)
+    monkeypatch.setattr(
+        isolation_module,
+        "allocate_session_uid",
+        lambda *_args, **_kwargs: owner_uid,
+    )
+    monkeypatch.setattr(
+        isolation_module.os,
+        "chown",
+        _permission_aware_chown(calls, supervisor_uid=0),
+    )
+    try:
+        context = prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+        assert context.mode == ISOLATION_MODE_ROOT_UID
+        assert context.uid == owner_uid and context.gid == owner_uid
+        assert file_mode(workspace) == 0o700
+        assert file_mode(context.dsh_home) == 0o700
+        assert file_mode(context.dsh_home / "tmp") == 0o700
+        assert (workspace / "app" / "src" / "App.jsx").read_text(
+            encoding="utf-8",
+        ) == "app\n"
+        assert calls and calls[-1][0] == str(workspace)
+    finally:
+        workspace.chmod(0o700)

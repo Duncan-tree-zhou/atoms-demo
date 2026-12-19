@@ -1,5 +1,6 @@
 """Keyless real-SDK fake-SSE tests for context guard and harness hygiene."""
 
+import base64
 import json
 import shutil
 import subprocess
@@ -109,6 +110,57 @@ def _run_child_turn(  # noqa: C901
         process.stdin.close()
     stderr_reader.join(timeout=5)
     return result_holder.get("result", {}), lines, "".join(stderr_text)
+
+
+def _run_direct_guard_calls(
+    workspace: Path,
+    dsh_home: Path,
+    monkeypatch: MonkeyPatch,
+    calls: list[tuple[str, dict[str, Any]]],
+    final_text: str,
+    *,
+    session_id: str = "direct-guard-session",
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Run a direct real-SDK turn with the context guard patch and return requests."""
+    from deepseek_harness import DeepSeekHarness
+
+    _clear_proxy_env(monkeypatch)
+    patch, reason = context_guard_plugin.create_context_guard_patch(
+        workspace_path=workspace,
+    )
+    assert reason is None and patch is not None
+    for path in (dsh_home / "tmp", dsh_home / ".cache"):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env = {
+        "DSH_HOME": str(dsh_home),
+        "HOME": str(dsh_home),
+        "TMPDIR": str(dsh_home / "tmp"),
+        "XDG_CACHE_HOME": str(dsh_home / ".cache"),
+        "DSH_TELEMETRY_DISABLED": "1",
+        "DSH_PERMISSION_MODE": "danger-full-access",
+        "DEEPSEEK_BASE_URL": "",
+        "DEEPSEEK_API_KEY": FAKE_TOKEN,
+        "ATOMS_TURN_MODE": "execution",
+    }
+    try:
+        with _FakeToolSSEServer(calls, final_text) as server:
+            env["DEEPSEEK_BASE_URL"] = server.url
+            with DeepSeekHarness(
+                provider="deepseek-official",
+                model=FAKE_MODEL,
+                cwd=str(workspace),
+                dsh_home=str(dsh_home),
+                patches=(str(patch),),
+                env=env,
+                api_key=FAKE_TOKEN,
+                base_url=server.url,
+                request_timeout_seconds=60,
+            ) as harness:
+                result = harness.run("Build a tea shop", session_id=session_id)
+            requests = server.requests
+    finally:
+        context_guard_plugin.cleanup_context_guard_patch(patch)
+    return result, requests
 
 
 def _all_tool_results(body: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1101,3 +1153,221 @@ def test_real_sdk_planning_turn_with_context_guard_keeps_guard_semantics(
     )
     assert "MUST call `propose_plan`" in first_body
     assert not list((dsh_home / "tmp").glob("dsh-spill-*"))
+
+
+def test_real_sdk_context_guard_blocks_symlink_plus_dotdot_all_tools(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Symlink component before `..` cannot bypass any guarded tool path."""
+    workspace, dsh_home = _seed_workspace(tmp_path)
+    transcript = (
+        dsh_home / "sessions" / "project" / "session-1" / "session.v4.jsonl.zstd"
+    )
+    transcript_original = transcript.read_text(encoding="utf-8")
+    cache_file = dsh_home / "storages" / "session_projcache" / "sessions" / "cache.json"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text(
+        f"SECRET_PROJECTION_CACHE {SECRET_TRANSCRIPT_MARKER}\n",
+        encoding="utf-8",
+    )
+    cache_original = cache_file.read_text(encoding="utf-8")
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        "+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    )
+    secret_png = dsh_home / "secret.png"
+    secret_png.write_bytes(png_bytes)
+    delete_me = dsh_home / "delete-me.txt"
+    delete_me.write_text("delete me originally\n", encoding="utf-8")
+    move_me = dsh_home / "move-me.txt"
+    move_me.write_text("move me originally\n", encoding="utf-8")
+    git_config = workspace / ".git" / "config"
+    git_config_original = git_config.read_text(encoding="utf-8")
+    hooks_dir = workspace / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    outside = tmp_path / "outside-dotdot"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "secret.txt").write_text(
+        "OUTSIDE_DOTDOT_SECRET\n",
+        encoding="utf-8",
+    )
+    (outside / "sub" / "file.txt").write_text(
+        "OUTSIDE_SUB_SECRET\n",
+        encoding="utf-8",
+    )
+    src = workspace / "app" / "src"
+    (src / "tolink").symlink_to("../../.dsh-home/tmp")
+    (src / "outsub").symlink_to(outside / "sub")
+    (src / "togit").symlink_to("../../.git/hooks")
+    (src / "chained").symlink_to("./tolink/../sessions/project/session-1")
+    (src / "imgchained").symlink_to("./tolink/../secret.png")
+    (src / "session-link.zst").symlink_to(
+        "../../.dsh-home/sessions/project/session-1/session.v4.jsonl.zstd",
+    )
+    calls: list[tuple[str, dict[str, Any]]] = [
+        (
+            "read",
+            {
+                "file_path": (
+                    "app/src/tolink/../sessions/project/session-1/session.v4.jsonl.zstd"
+                ),
+            },
+        ),
+        ("read", {"file_path": "app/src/chained/session.v4.jsonl.zstd"}),
+        (
+            "read",
+            {
+                "file_path": (
+                    "app/src/tolink/../storages/session_projcache/sessions/cache.json"
+                ),
+            },
+        ),
+        ("read", {"file_path": "app/src/outsub/../secret.txt"}),
+        ("read", {"file_path": "app/src/outsub/file.txt"}),
+        ("read_image", {"file_path": "app/src/tolink/../secret.png"}),
+        ("read_image", {"file_path": "app/src/imgchained"}),
+        (
+            "write",
+            {
+                "file_path": "app/src/tolink/../evil-written.txt",
+                "content": "PWN_WRITE_VIA_LINK_DOTDOT\n",
+            },
+        ),
+        (
+            "edit",
+            {
+                "file_path": (
+                    "app/src/tolink/../sessions/project/session-1/session.v4.jsonl.zstd"
+                ),
+                "old_string": SECRET_TRANSCRIPT_MARKER,
+                "new_string": "PWN_EDIT_VIA_LINK_DOTDOT",
+            },
+        ),
+        (
+            "edit",
+            {
+                "file_path": "app/src/togit/../config",
+                "old_string": "needle git config",
+                "new_string": "PWN_EDIT_GIT",
+            },
+        ),
+        (
+            "write",
+            {
+                "file_path": "app/src/togit/../pre-commit",
+                "content": "PWN_GIT_HOOK\n",
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Update File: "
+                    "app/src/tolink/../sessions/project/session-1/"
+                    "session.v4.jsonl.zstd\n@@\n-"
+                    f"{SECRET_TRANSCRIPT_MARKER} needle transcript\n"
+                    "+PWN_PATCH_UPDATE\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Add File: "
+                    "app/src/tolink/../patch-add.txt\n+OWNED\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Delete File: "
+                    "app/src/tolink/../delete-me.txt\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "apply_patch",
+            {
+                "input": (
+                    "*** Begin Patch\n*** Update File: "
+                    "app/src/tolink/../move-me.txt\n*** Move to: "
+                    "app/src/tolink/../moved.txt\n@@\n-move me originally\n"
+                    "+moved content\n*** End Patch\n"
+                ),
+            },
+        ),
+        (
+            "grep",
+            {
+                "pattern": "TRANSCRIPT_SECRET",
+                "path": (
+                    "app/src/tolink/../sessions/project/session-1/session.v4.jsonl.zstd"
+                ),
+            },
+        ),
+        (
+            "glob",
+            {
+                "pattern": "*",
+                "path": "app/src/tolink/../sessions/project/session-1",
+            },
+        ),
+        ("glob", {"pattern": "*", "path": "app/src/outsub/.."}),
+        (
+            "grep",
+            {"pattern": "OUTSIDE_DOTDOT_SECRET", "path": "app/src/outsub/.."},
+        ),
+        ("glob", {"pattern": "*"}),
+        ("grep", {"pattern": "TRANSCRIPT_SECRET"}),
+    ]
+    result, requests = _run_direct_guard_calls(
+        workspace,
+        dsh_home,
+        monkeypatch,
+        calls,
+        "Symlink dotdot captured",
+        session_id="symlink-dotdot-session",
+    )
+    assert result.finish_reason == "completed"
+    assert result.final_response == "Symlink dotdot captured"
+    results = _all_tool_results(requests[-1])
+    assert len(results) == len(calls)
+    # All guarded traversal/symlink calls (everything except the final glob/grep)
+    # are refused, including read_image before filesystem/model capability work.
+    for index, refused in enumerate(results[:-2]):
+        assert refused.get("is_error") is True, index
+        text = _tool_result_text(refused)
+        assert "Refused:" in text, (index, text)
+    result_texts = "\n".join(_tool_result_text(block) for block in results)
+    assert SECRET_TRANSCRIPT_MARKER not in result_texts
+    assert "SECRET_PROJECTION_CACHE" not in result_texts
+    assert "OUTSIDE_DOTDOT_SECRET" not in result_texts
+    assert "OUTSIDE_SUB_SECRET" not in result_texts
+    # Result filtering also canonicalizes symlink result paths.
+    final_glob = _tool_result_text(results[-2])
+    final_grep = _tool_result_text(results[-1])
+    assert "session-link.zst" not in final_glob
+    assert "session-link.zst" not in final_grep
+    assert SECRET_TRANSCRIPT_MARKER not in final_glob
+    assert SECRET_TRANSCRIPT_MARKER not in final_grep
+
+    assert transcript.read_text(encoding="utf-8") == transcript_original
+    assert cache_file.read_text(encoding="utf-8") == cache_original
+    assert git_config.read_text(encoding="utf-8") == git_config_original
+    assert not (dsh_home / "evil-written.txt").exists()
+    assert not (dsh_home / "patch-add.txt").exists()
+    assert delete_me.read_text(encoding="utf-8") == "delete me originally\n"
+    assert move_me.read_text(encoding="utf-8") == "move me originally\n"
+    assert not (dsh_home / "moved.txt").exists()
+    assert not (workspace / ".git" / "pre-commit").exists()
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == (
+        "OUTSIDE_DOTDOT_SECRET\n"
+    )
+    assert (outside / "sub" / "file.txt").read_text(encoding="utf-8") == (
+        "OUTSIDE_SUB_SECRET\n"
+    )
+    assert not (dsh_home / "evil-written.txt").exists()
