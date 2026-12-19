@@ -710,23 +710,58 @@ def prepare_session_isolation(  # noqa: C901, PLR0912, PLR0915
         owner_gid=supervisor_gid,
     )
     if owner == supervisor_uid:
-        _ensure_owner_traversal(workspace)
-        _ensure_owner_traversal(dsh_home)
-        if ensure_dsh_home:
-            workspace_service.ensure_dsh_home(parsed)
-            _ensure_workspace_dsh_dirs(context)
-        else:
-            context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
-        nested_modes: dict[Path, int] = {}
-        _grant_workspace_traversal_modes(workspace, nested_modes)
+        snapshot: dict[Path, tuple[int, int, int]] = {}
+        created_dirs: list[Path] = []
+        _record_tree_identity(workspace, snapshot)
+        phase = "prepare"
         try:
+            _ensure_owner_traversal(workspace)
+            dsh_home_present = _record_tree_identity(dsh_home, snapshot)
+            _ensure_owner_traversal(dsh_home)
+            if ensure_dsh_home:
+                if not dsh_home_present and _path_is_absent(dsh_home):
+                    created_dirs.extend(
+                        (dsh_home / "tmp", dsh_home / ".cache", dsh_home),
+                    )
+                elif dsh_home_present:
+                    dsh_info = dsh_home.lstat()
+                    if not stat.S_ISLNK(dsh_info.st_mode) and stat.S_ISDIR(
+                        dsh_info.st_mode,
+                    ):
+                        for child in (dsh_home / "tmp", dsh_home / ".cache"):
+                            if _path_is_absent(child):
+                                created_dirs.append(child)
+                            else:
+                                _record_tree_identity(child, snapshot)
+                workspace_service.ensure_dsh_home(parsed)
+                _ensure_workspace_dsh_dirs(context)
+            else:
+                context.workspace_path.chmod(SESSION_WORKSPACE_MODE)
+            nested_modes: dict[Path, int] = {}
+            phase = "normalize"
+            _grant_workspace_traversal_modes(
+                workspace,
+                nested_modes,
+                snapshot=snapshot,
+            )
             ensure_app_tree_writable(workspace / APP_DIRNAME)
-        except OSError as exc:
-            raise WorkspaceError(
-                "Could not normalize the session workspace.",
-            ) from exc
-        # Leaves first, directories deepest-first, workspace root last.
-        _chown_tree(workspace, uid, uid, restore_modes=nested_modes)
+            phase = "handoff"
+            # Leaves first, directories deepest-first, workspace root last.
+            _chown_tree(workspace, uid, uid, restore_modes=nested_modes)
+        except BaseException as exc:
+            _rollback_workspace_preparation(
+                workspace,
+                snapshot,
+                tuple(created_dirs),
+            )
+            if isinstance(exc, OSError):
+                message = (
+                    "Could not normalize the session workspace."
+                    if phase == "normalize"
+                    else "Could not prepare the session workspace."
+                )
+                raise WorkspaceError(message) from exc
+            raise
     elif owner == uid:
         # Already confined to its session uid; the supervisor normally must
         # not enter it. For turns, briefly reclaim to normalize a legacy
@@ -764,15 +799,21 @@ def _ensure_owner_traversal(path: Path) -> None:
 def _grant_workspace_traversal_modes(
     workspace: Path,
     changed_modes: dict[Path, int],
+    *,
+    snapshot: dict[Path, tuple[int, int, int]] | None = None,
 ) -> None:
     """Grant owner rwx recursively so supervisor-owned workspace can be walked.
 
     Nested mode-000 directories anywhere in a supervisor-owned workspace would
-    otherwise make `_collect_tree_paths` raise. The workspace root, `.dsh-home`
-    root/tmp/cache and the `app/` subtree are normalized by setup (workspace/
-    `.dsh-home` to 0700, `app/` to 0755), so their original modes are not
-    restored; every other nested directory's original mode is recorded and
-    restored before ownership handoff by `_chown_tree`.
+    otherwise make ``_collect_tree_paths`` or ``ensure_app_tree_writable`` fail.
+    Directories under ``app/`` are temporarily granted owner rwx so setup can
+    descend and normalize them (dirs 0755, files 0644/0755); their original
+    modes are not restored on success because the app contract normalizes them.
+    Every other nested directory's original mode is recorded and restored
+    before ownership handoff by ``_chown_tree``. When ``snapshot`` is supplied,
+    every visited path's original owner/group/mode is recorded so a failed
+    preparation can roll the workspace back transactionally. Symlinks are never
+    followed.
     """
     app_root = workspace / APP_DIRNAME
     dsh_home = workspace / DSH_HOME_DIRNAME
@@ -788,24 +829,200 @@ def _grant_workspace_traversal_modes(
             info = os.lstat(path)
         except OSError:
             return
+        if snapshot is not None:
+            snapshot.setdefault(
+                path,
+                (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+            )
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             return
-        under_app = path == app_root or app_root in path.parents
-        if path not in normalized_by_setup and not under_app:
-            mode = stat.S_IMODE(info.st_mode)
-            if (mode & 0o700) != 0o700 and info.st_uid == os.geteuid():
-                with contextlib.suppress(OSError):
-                    path.chmod(mode | 0o700)
-                    changed_modes.setdefault(path, mode)
+        mode = stat.S_IMODE(info.st_mode)
+        if (
+            path not in normalized_by_setup
+            and (mode & 0o700) != 0o700
+            and info.st_uid == os.geteuid()
+        ):
+            path.chmod(mode | 0o700)
+            under_app = path == app_root or app_root in path.parents
+            if not under_app:
+                changed_modes.setdefault(path, mode)
         try:
             with os.scandir(path) as entries:
                 children = [Path(entry.path) for entry in entries]
         except OSError:
             return
-        for child in children:
+        for child in sorted(children):
             _visit(child)
 
     _visit(workspace)
+
+
+def _record_tree_identity(
+    path: Path,
+    identities: dict[Path, tuple[int, int, int]],
+) -> bool:
+    """Capture a path's owner/group/mode on first sight; return if it exists."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    identities.setdefault(
+        path,
+        (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+    )
+    return True
+
+
+def _path_is_absent(path: Path) -> bool:
+    """Return whether ``path`` is confirmed missing without following links."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _restore_workspace_snapshot(  # noqa: C901, PLR0915
+    workspace: Path,
+    snapshot: dict[Path, tuple[int, int, int]],
+    *,
+    created_dirs: frozenset[Path] = frozenset(),
+) -> list[OSError]:
+    """Best-effort capability-safe restore of captured workspace identities.
+
+    Restores ownership and modes top-down. Directories are temporarily owned by
+    the supervisor and granted owner rwx before descending so a partially
+    handed-off tree can be recovered without CAP_FOWNER/CAP_DAC_OVERRIDE. Every
+    failing operation is collected and the remaining paths are still restored.
+    Directories that setup created are removed instead of restored, while their
+    parents are still temporarily traversable. Symlinks are never followed and
+    are only lchowned back to their original owner.
+    """
+    errors: list[OSError] = []
+    children: dict[Path, list[Path]] = {path: [] for path in snapshot}
+    for path in snapshot:
+        if path != workspace and path.parent in children:
+            children[path.parent].append(path)
+    for child_paths in children.values():
+        child_paths.sort()
+    supervisor_uid = os.geteuid()
+    supervisor_gid = os.getegid()
+
+    def _chown_supervisor(path: Path) -> None:
+        try:
+            os.chown(
+                path,
+                supervisor_uid,
+                supervisor_gid,
+                follow_symlinks=False,
+            )
+        except OSError as exc:
+            errors.append(exc)
+
+    def _chmod(path: Path, mode: int) -> None:
+        try:
+            path.chmod(mode)
+        except OSError as exc:
+            errors.append(exc)
+
+    def _restore(path: Path) -> None:  # noqa: C901, PLR0912
+        target = snapshot.get(path)
+        if target is None:
+            return
+        target_uid, target_gid, target_mode = target
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            errors.append(exc)
+            return
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                os.chown(path, target_uid, target_gid, follow_symlinks=False)
+            except OSError as exc:
+                errors.append(exc)
+            return
+        _chown_supervisor(path)
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            errors.append(exc)
+            return
+        if stat.S_ISDIR(info.st_mode):
+            child_paths = children.get(path, [])
+            current_mode = stat.S_IMODE(info.st_mode)
+            if (child_paths or path in created_dirs) and (
+                current_mode & 0o700
+            ) != 0o700:
+                current_mode |= 0o700
+                _chmod(path, current_mode)
+            for child in child_paths:
+                _restore(child)
+            if path in created_dirs:
+                try:
+                    path.rmdir()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    errors.append(exc)
+                else:
+                    return
+            if current_mode != target_mode:
+                _chmod(path, target_mode)
+        elif stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) != target_mode:
+            _chmod(path, target_mode)
+        if (target_uid, target_gid) != (supervisor_uid, supervisor_gid):
+            try:
+                os.chown(path, target_uid, target_gid, follow_symlinks=False)
+            except OSError as exc:
+                errors.append(exc)
+
+    _restore(workspace)
+    workspace_target = snapshot.get(workspace)
+    if workspace_target is not None:
+        try:
+            os.chown(
+                workspace,
+                workspace_target[0],
+                workspace_target[1],
+                follow_symlinks=False,
+            )
+        except OSError as exc:
+            errors.append(exc)
+    return errors
+
+
+def _rollback_workspace_preparation(
+    workspace: Path,
+    snapshot: dict[Path, tuple[int, int, int]],
+    created_dirs: tuple[Path, ...],
+) -> None:
+    """Restore workspace identities and remove dirs created during setup."""
+    created_paths = set(created_dirs)
+    for path in created_paths:
+        if path in snapshot:
+            continue
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        snapshot.setdefault(
+            path,
+            (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+        )
+    errors = _restore_workspace_snapshot(
+        workspace,
+        snapshot,
+        created_dirs=frozenset(created_paths),
+    )
+    if errors:
+        logger.warning(
+            "Session workspace rollback restore incomplete: "
+            "event=session_workspace_rollback_failed",
+        )
 
 
 def _reclaim_tree(

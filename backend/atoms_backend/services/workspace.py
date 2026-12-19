@@ -29,16 +29,19 @@ APP_TREE_FILE_MODE = 0o644
 APP_TREE_EXECUTABLE_FILE_MODE = 0o755
 
 
-def ensure_app_tree_writable(app_dir: Path) -> None:
+def ensure_app_tree_writable(app_dir: Path) -> None:  # noqa: C901
     """Normalize an app/ tree so its session owner can read and write it.
 
-    The copied template or a legacy workspace may contain read-only modes
-    (0555/0444); the per-session Harness/build child owns the tree but needs
-    owner-writable directories/files to work and build. Directories become
-    0755, regular non-executable files 0644, and executable files keep their
-    owner-executable bit (0755). Symlinks and special files are not followed
-    or modified. Missing or non-directory app/ paths are a no-op so callers
-    can preserve the publish validation contract.
+    The copied template or a legacy workspace may contain read-only or
+    unreadable modes (including 000 directories under app/); the per-session
+    Harness/build child owns the tree but needs owner-writable directories and
+    files to work and build. Directories are normalized top-down to 0755 so a
+    damaged mode cannot hide nested entries, regular non-executable files
+    become 0644, and executable files keep their owner-executable bit (0755).
+    Symlinks and special files are not followed or modified. Missing or
+    non-directory app/ paths are a no-op so callers can preserve the publish
+    validation contract. Unreadable directories or files are surfaced as
+    ``OSError`` instead of silently skipped.
     """
     try:
         root_info = app_dir.lstat()
@@ -46,34 +49,38 @@ def ensure_app_tree_writable(app_dir: Path) -> None:
         return
     if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
         return
-    for root, dir_names, file_names in os.walk(
-        app_dir,
-        topdown=True,
-        followlinks=False,
-    ):
-        root_path = Path(root)
-        root_mode = stat.S_IMODE(root_path.lstat().st_mode)
-        if root_mode != APP_TREE_DIR_MODE:
-            root_path.chmod(APP_TREE_DIR_MODE)
-        dir_names[:] = [
-            name for name in dir_names if not (root_path / name).is_symlink()
-        ]
-        for name in file_names:
-            path = root_path / name
+    pending = [app_dir]
+    while pending:
+        current = pending.pop()
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            continue
+        current_mode = stat.S_IMODE(info.st_mode)
+        if current_mode != APP_TREE_DIR_MODE:
+            current.chmod(APP_TREE_DIR_MODE)
+        with os.scandir(current) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            child = current / name
             try:
-                info = path.lstat()
-            except OSError:
+                child_info = child.lstat()
+            except FileNotFoundError:
                 continue
-            if not stat.S_ISREG(info.st_mode):
+            if stat.S_ISLNK(child_info.st_mode):
                 continue
-            current_mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISDIR(child_info.st_mode):
+                pending.append(child)
+                continue
+            if not stat.S_ISREG(child_info.st_mode):
+                continue
+            child_mode = stat.S_IMODE(child_info.st_mode)
             target_mode = (
                 APP_TREE_EXECUTABLE_FILE_MODE
-                if current_mode & 0o111
+                if child_mode & 0o111
                 else APP_TREE_FILE_MODE
             )
-            if current_mode != target_mode:
-                path.chmod(target_mode)
+            if child_mode != target_mode:
+                child.chmod(target_mode)
 
 
 class InvalidSessionIdError(ValueError):
