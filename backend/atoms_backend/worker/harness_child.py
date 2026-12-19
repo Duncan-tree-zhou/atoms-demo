@@ -26,6 +26,12 @@ from atoms_backend.services.activity_sanitize import (
     sanitize_text_encoding,
     valid_step,
 )
+from atoms_backend.services.model_errors import (
+    MODEL_REQUEST_TOO_LARGE_CODE,
+    MODEL_REQUEST_TOO_LARGE_MESSAGE,
+    exception_is_model_too_large,
+    is_model_request_too_large,
+)
 from atoms_backend.services.plan import (
     CONTROL_TOOL_NAMES,
     PLANNING_GUARD_UNAVAILABLE_MESSAGE,
@@ -493,7 +499,11 @@ def _extract_turn_end_error(
         raw_status = error.get("status")
         code = raw_code if isinstance(raw_code, str) else None
         message = raw_message if isinstance(raw_message, str) else None
-        status = raw_status if isinstance(raw_status, int) else None
+        status: int | None = None
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            status = raw_status
+        elif isinstance(raw_status, str) and raw_status.strip().isdigit():
+            status = int(raw_status.strip())
         return code, message, status
     return None, None, None
 
@@ -515,6 +525,12 @@ def _classify_failure(
 ) -> str:
     """Map a Harness turn failure to the contract error code enum."""
     combined = f"{error_code or ''} {error_message or ''}".lower()
+    if is_model_request_too_large(
+        code=error_code,
+        message=error_message,
+        status=error_status,
+    ):
+        return MODEL_REQUEST_TOO_LARGE_CODE
     if "timeout" in combined:
         return "timeout"
     if (
@@ -576,10 +592,20 @@ def result_from_run(
 
     error_code, error_message, error_status = _extract_turn_end_error(events)
     code = _classify_failure(error_code, error_message, error_status)
-    message = sanitize_child_message(
-        error_message or error_code or "The agent turn failed.",
-        secrets=secrets,
-    )
+    if is_model_request_too_large(
+        code=error_code,
+        message=error_message,
+        status=error_status,
+    ):
+        # Raw gateway/provider 413 text reads like the user's chat was too
+        # long; map it to a clear, sanitized user-facing message (#93).
+        code = MODEL_REQUEST_TOO_LARGE_CODE
+        message = MODEL_REQUEST_TOO_LARGE_MESSAGE
+    else:
+        message = sanitize_child_message(
+            error_message or error_code or "The agent turn failed.",
+            secrets=secrets,
+        )
     return {
         "type": "result",
         "outcome": "error",
@@ -588,7 +614,7 @@ def result_from_run(
     }
 
 
-def _classify_exception(
+def _classify_exception(  # noqa: PLR0911
     exc: BaseException, secrets: tuple[str, ...]
 ) -> tuple[str, str]:
     """Return a contract error code and safe message for an exception."""
@@ -603,6 +629,8 @@ def _classify_exception(
     generic = runtime_messages.get(class_name)
     if generic is not None:
         return "internal_error", generic
+    if exception_is_model_too_large(exc):
+        return MODEL_REQUEST_TOO_LARGE_CODE, MODEL_REQUEST_TOO_LARGE_MESSAGE
     if class_name == "JsonRpcError":
         lowered = raw_message.lower()
         if any(

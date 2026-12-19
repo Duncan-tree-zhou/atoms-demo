@@ -89,6 +89,7 @@ _SESSION_ID_PATTERN = re.compile(r"^/api/sessions/[^/]+/data$")
 _PUBLIC_DATA_PATTERN = re.compile(
     r"^/api/public/sessions/[^/]+/data/[^/]+$",
 )
+_INTERNAL_LLM_PREFIX = "/internal/llm"
 
 
 def _normalized_request_path(path: str) -> str:
@@ -108,6 +109,18 @@ def is_data_endpoint_path(path: str) -> bool:
 def is_public_data_submit_path(path: str) -> bool:
     """Return whether a path is the public website-data submit endpoint."""
     return bool(_PUBLIC_DATA_PATTERN.match(_normalized_request_path(path)))
+
+
+def is_internal_llm_path(path: str) -> bool:
+    """Return whether a path targets the trusted internal model gateway.
+
+    Matches exact ``/internal/llm`` and the canonical ``/internal/llm/`` prefix
+    only; lookalikes such as ``/internal/llm-evil`` stay on the public limit.
+    """
+    normalized = _normalized_request_path(path)
+    return normalized == _INTERNAL_LLM_PREFIX or normalized.startswith(
+        f"{_INTERNAL_LLM_PREFIX}/",
+    )
 
 
 def data_endpoint_headers(

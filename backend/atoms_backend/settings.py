@@ -78,6 +78,15 @@ class Settings(BaseSettings):
     # Generation turn limits
     max_concurrent_turns: int = Field(default=3, ge=1)
     max_request_body_bytes: int = Field(default=1_048_576, ge=1)
+    # Dedicated trusted internal model gateway limit (issue #93): applies only
+    # to /internal/llm/* (worker-token authenticated, private-network only).
+    # Bounded to 64 MiB; default 16 MiB works with no env change. Public API
+    # keeps max_request_body_bytes (1 MiB) and public data POST keeps 16 KiB.
+    max_llm_request_body_bytes: int = Field(
+        default=16_777_216,
+        ge=1,
+        le=67_108_864,
+    )
     harness_idle_ttl_seconds: int = Field(default=300, ge=0)
     turn_timeout_seconds: float = Field(default=900.0, gt=0)
 

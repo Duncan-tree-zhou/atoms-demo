@@ -161,6 +161,71 @@ The internal API is intentionally not part of the public frontend contract.
   `503 service_unavailable` (not used for `GET /api/health`, which keeps
   `{"status":"ok"}` / `{"status":"error"}`).
 
+### Internal LLM gateway body limit, friendly 413 errors, and safe rejection logging (issue #93)
+
+- **Dedicated bounded limit:** `POST /internal/llm/v1/messages`,
+  `POST /internal/llm/v1/chat/completions`, `GET /internal/llm/v1/models`, and
+  any `/internal/llm` or canonical `/internal/llm/` path use
+  `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES` (default `16777216` = 16 MiB,
+  validated `ge=1, le=67108864`). Path matching is canonical: exact
+  `/internal/llm` and prefix `/internal/llm/` only; `/internal/llm-evil` and
+  other lookalikes keep the public 1 MiB limit. Public `/api/*`,
+  `/internal/worker/*`, and all other paths keep
+  `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES` (1 MiB); public data POST keeps its
+  exact 16 KiB bounded-streaming limit and storage keeps 5 MiB. No env change is
+  required because the default works out of the box; Ops may optionally
+  override the new env var. `/internal/llm/*` remains internal/private-network
+  only (never routed by the public proxy, which must return 404 for
+  `/internal/*`); there is no public route for it.
+- **Bounded rejection and auth ordering:** for `/internal/llm` paths the
+  middleware validates the worker token (`x-api-key`, `x-internal-token`, or
+  `Authorization: Bearer`, constant-time compare) before buffering any body
+  bytes, so unauthenticated callers fail closed `401 unauthorized` without
+  triggering the larger buffer; the route dependency still validates the token
+  again (defense in depth). With a valid worker token, a declared
+  `Content-Length` above the limit is rejected `413 payload_too_large`
+  immediately without reading the body; chunked/unknown-length bodies are read
+  in a bounded loop that stops and returns 413 as soon as the observed bytes
+  exceed the limit (no unbounded read/buffer, remaining chunks are not
+  consumed). Rejection happens in middleware before the gateway route runs, so
+  an oversized model request is never forwarded to DeepSeek/upstream. At most
+  the 3 concurrent turns (and per-request limit) bound memory; the buffered
+  body is delivered as one chunk to avoid extra reassembly copies. Public API
+  and public data POST behavior is unchanged.
+- **Friendly user-facing 413 mapping:** raw gateway/provider 413 failures
+  (HTTP 413, `payload_too_large`, or `"The request body is too large."`) are
+  mapped to the sanitized contract error
+  `{"code":"model_error","message":"The model request grew too large to process. Please retry or start a new session."}`
+  in the Harness child result/exception path (`worker/harness_child.py`) with
+  defense-in-depth mapping in the worker supervisor
+  (`worker/supervisor.py`) and turn coordinator
+  (`services/turn_coordinator.py`). DB `session.last_error`, `turn_finished`
+  error message, WebSocket `session`/`status` frames, and the UI therefore
+  never show `"The request body is too large."` for an oversized model request;
+  upstream/provider 413s through the same gateway path map identically. Public
+  API 413 envelopes remain exactly `payload_too_large` + `"The request body is
+  too large."`; public data storage errors are unchanged. Existing timeout
+  behavior remains `timeout` + `"The generation timed out."` (coordinator) /
+  `"The model request timed out."` (model call timeout), and #57/#62/#75/#81
+  error codes/messages are preserved. Issue #94 context/tool-output guards are
+  intentionally not implemented here.
+- **Structured safe logging:** body-limit rejections log one structured
+  key-value warning through `atoms_backend.web.middleware` with
+  `event=request_body_rejected status=413 method path scope limit content_length
+  observed_bytes size reason` (no body/prompt/tool content/PII/secrets/tokens/
+  cookies/headers). The ASGI middleware has no turn/session/request id in
+  scope for worker SDK gateway requests, so it logs the available fields only
+  and never logs headers; mapping logs at supervisor/coordinator include
+  `event=model_error_mapped status=413 session_id turn_id error_code
+  original_code` and no raw message, prompt, PII, or secrets. Existing
+  no-secret/no-PII log tests remain green.
+- **Ops/deploy notes:** #31 worker sandbox in `ops/**` is Ops-owned and not
+  touched by #93. Deploying #93 needs only a backend image rebuild of the
+  merged commit; no `ops/`/Caddy/migration/env change is required because the
+  default limit works without an env change (optional override
+  `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES`). Deploy in the Ops batch after
+  merge and coordinate recovery of session `16912c04`; #94 is queued next.
+
 ### Session lifecycle and workspace
 
 - `POST /api/sessions` accepts an absent/empty body, `{}` or `{"title":"..."}`
@@ -977,7 +1042,8 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API | OpenAI-compatible upstream base |
 | `ATOMS_BACKEND_DEEPSEEK_ANTHROPIC_BASE_URL` | unset (derives `<base>/anthropic`) | API | Anthropic-compatible Messages upstream base |
 | `ATOMS_BACKEND_MAX_CONCURRENT_TURNS` | `3` | API/worker | Global max `generating` turns; extra accepted turns stay `queued` FIFO |
-| `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | API | Request body limit (`413 payload_too_large`) |
+| `ATOMS_BACKEND_MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | API | Request body limit (`413 payload_too_large`) for public `/api/*`, `/internal/worker/*`, and other paths; `/internal/llm/*` uses the separate limit below |
+| `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES` | `16777216` (16 MiB) | API | Dedicated trusted internal model gateway body limit (`413 payload_too_large`) for `/internal/llm` and `/internal/llm/*` only; bounded `1..67108864` (64 MiB); default works with no env change; public API 1 MiB / public data POST 16 KiB / storage 5 MiB caps unchanged |
 | `ATOMS_BACKEND_HARNESS_IDLE_TTL_SECONDS` | `300` | API/worker | Reserved idle-runtime TTL setting; current per-turn lifecycle exits the runtime immediately, so no idle runtimes accumulate |
 | `ATOMS_BACKEND_TURN_TIMEOUT_SECONDS` | `900` | API/worker | Per-turn timeout (`timeout` error outcome) |
 | `ATOMS_BACKEND_INTERNAL_TOKEN` | unset/empty (local placeholder in compose) | API/worker | Shared backend↔worker internal API token; internal endpoints fail closed when empty |
