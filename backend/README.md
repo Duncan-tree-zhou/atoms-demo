@@ -762,9 +762,13 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   `truncated` is true when more matching records exist than returned (limit or
   read cap/unread budget data). Unknown session/UUID → `404 session_not_found`;
   storage path-safety/internal errors → safe `500 internal_error`; responses
-  carry `Cache-Control: no-store`. Read API is unauthenticated under the
-  existing session-UUID capability model (data is not creator-private; the
-  public helper never embeds/displays a read URL; no values are logged).
+  carry `Cache-Control: no-store`. Under the frozen #79/#81 login contract the
+  console data read API (`GET /api/sessions/{id}/data`) requires a logged-in
+  `atoms_session` cookie; the public write endpoint
+  `POST /api/public/sessions/{id}/data/{collection}` and published `/p/<id>/`
+  sites remain unauthenticated (shared console workspace, not per-account
+  private; the public helper never embeds/displays a read URL; no values are
+  logged).
 - Data is read-only in console v1 (no edit/delete record API). Frontend #64 Data
   tab consumes this endpoint; backend tests verify filtered totals, all-
   collections summary, ordering, line numbers, malformed/torn skipping, limit/
@@ -817,6 +821,129 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   prompt-capture tests assert the guidance reaches planning and execution
   prompts; unit tests assert prefix content/order and template/legacy docs.
 
+## Simple login gate (issue #81)
+
+The frozen contract ([`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md)
+Authentication section) requires a simple login for the console and every
+non-public `/api/*` HTTP/WebSocket route. Backend implementation:
+
+- **Users file:** `backend/auth_users.json` (exact JSON shape
+  `{"users": [{"username": "<name>", "password_hash": "<hash>"}]}`). The
+  committed seeded file contains exactly one user, username `tester`, with its
+  password hash only; no plaintext password or `username/password` pair is
+  committed, logged, echoed, or documented anywhere. `username` must be a
+  non-empty UTF-8 string ≤128 chars and unique; each `password_hash` must be
+  the exact format `pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>`
+  (PBKDF2-HMAC-SHA256, decimal iterations ≥600000, random salt ≥16 bytes,
+  derived key ≥32 bytes, standard canonical base64). An empty `users` list is
+  valid (nobody can log in). A missing/unreadable file, invalid JSON/shape,
+  duplicate username, or unsupported hash parameters is a configuration error
+  mapped to `503 service_unavailable` on login with one safe log reason code
+  (`Authentication configuration error (...)`); file contents, usernames,
+  hashes, passwords, and submitted values are never logged or returned. The
+  file is read and validated on **every login**, so edits take effect
+  immediately; it is never served by static/API routes.
+- **Path/env:** `ATOMS_BACKEND_AUTH_USERS_FILE` overrides the users file. The
+  default is `backend/auth_users.json` (resolved from the backend package
+  directory, equivalent to repo-root `backend/auth_users.json`; in the
+  production release/image layout `/app/backend/auth_users.json`, and in
+  `backend/Dockerfile`'s `/app/src` layout `/app/src/auth_users.json`). An
+  absolute override is used as-is; a relative override resolves against the
+  repository root (`REPO_ROOT`). No new third-party dependency, `uv.lock` /
+  `pyproject.toml` change, or DB migration is needed.
+- **Hash helper / adding accounts out of band:** use the pure stdlib helper
+  `atoms_backend.services.auth.hash_password(password)` (defaults: 600000
+  iterations, random 16-byte salt, 32-byte derived key, standard base64). For
+  example, run from `backend/` and paste only the printed hash into a new
+  `users` entry (never commit or shell-echo the plaintext):
+  ```bash
+  cd backend
+  uv run python -c 'import getpass; from atoms_backend.services.auth import hash_password; print(hash_password(getpass.getpass("Password: ")))'
+  ```
+  Verification uses `hashlib.pbkdf2_hmac` + `hmac.compare_digest`; unknown user
+  and wrong password return the identical `401 invalid_credentials` envelope
+  (`Invalid username or password.`) with no cookie.
+- **Endpoints:** `POST /api/auth/login` validates the JSON body first (`400
+  invalid_request` for malformed/non-object/required non-empty strings/username
+  >128/password >256; extra fields ignored; values never echoed), then applies
+  the per-client-IP Redis fixed-window rate limit (max 20 body-valid attempts
+  per IP per 60 s, key `ratelimit:auth:login:<ip>:<window>`, TTL 120 s ≈2
+  windows, using the same trusted-proxy `X-Real-IP` rule and ignoring
+  `X-Forwarded-For`; over budget → `429 rate_limited` + `Retry-After` with no
+  password check; Redis unavailable → fail-closed `503`), then loads/validates
+  the users file (`503` on config error) and verifies the password. Success
+  generates a random ≥256-bit opaque token (`secrets.token_urlsafe(32)`), stores
+  Redis `auth:session:<sha256hex(token)> = username` with `EX 604800` (7 days,
+  fixed TTL, no sliding refresh), sets `Set-Cookie: atoms_session=<token>;
+  Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` plus `; Secure` exactly when
+  `ATOMS_BACKEND_ENVIRONMENT=production` (omitted in local/dev/test), and
+  returns `200 {"user":{"username":"<name>"}}` with `Cache-Control: no-store`.
+  `POST /api/auth/logout` requires no auth; if an `atoms_session` cookie token
+  is present it deletes its hashed Redis key (Redis unavailable → `503` and the
+  cookie is **not** cleared), otherwise/on success returns `204` clearing the
+  cookie (`atoms_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`, plus
+  `Secure` in production), idempotent for missing/invalid/logged-out cookies.
+  `GET /api/auth/me` returns `200 {"user":{"username":"..."}}` for a valid
+  Redis session and `401 not_authenticated` (`Authentication required.`) for
+  missing/invalid/expired/logged-out cookies without touching Redis when no
+  cookie is present; Redis errors return fail-closed `503 service_unavailable`.
+  All `/api/auth/*` responses (success/error/404/405/503) carry
+  `Cache-Control: no-store`; login/logout/me never log passwords, hashes,
+  cookies, or tokens. Session usernames are trusted from the Redis session
+  value (accounts are not isolated per user; valid cookie Redis session → user).
+- **Fail-closed middleware (HTTP + WebSocket):** `AuthMiddleware` is the
+  outermost ASGI middleware scoped only to `/api/*` (non-API routes `/p/<id>/`,
+  `/internal/*`, console shell/assets are untouched). Every `/api/*` HTTP
+  request (any method) and every `/api/*` WebSocket upgrade requires a valid
+  `atoms_session` Redis session. Unauthenticated/invalid/expired requests get
+  `401 not_authenticated` (`{"error":{"code":"not_authenticated","message":
+  "Authentication required."}}`) with `Cache-Control: no-store` **before**
+  route matching, handlers, body reads, DB access, or worker side effects; Redis
+  errors fail closed as `503 service_unavailable`. The exact public allowlist is
+  `GET /api/health`, `POST /api/auth/login`, `POST /api/auth/logout`,
+  `GET /api/auth/me`, and `POST /api/public/sessions/{id}/data/{collection}`
+  matching canonical `^/api/public/sessions/[^/]+/data/[^/]+$` (POST only).
+  Allowlist matching requires the canonical request path: duplicate slashes,
+  dot segments, trailing slashes (except the allowed canonical paths),
+  percent-encoded tricks, backslashes, and non-canonical/ambiguous paths are
+  never allowlisted and instead require authentication, so `/api//sessions`,
+  `/api/health/../sessions`, `/api/public/../sessions`, `/api/auth/login/`,
+  encoded `%2e`/`%2f` variants, and method variants (`HEAD`/`OPTIONS`/etc.)
+  cannot bypass the gate or obtain route data. Unauthenticated WebSocket
+  upgrades are denied before `accept()` with HTTP `401` + the same JSON
+  envelope via the `websocket.http.response` denial extension (close code
+  `1008` fallback when the denial response cannot be sent), and never receive
+  frames/snapshots; authenticated WS behavior is unchanged. Protected REST
+  endpoints and WebSocket behave unchanged when authenticated; public
+  `GET /api/health` and public data POST keep their existing behavior (rate
+  limits, validation, storage, no-store) without a cookie.
+- **Tests/secret handling:** `tests/conftest.py` enables auth with a temp users
+  file generated at runtime with a random test password and seeds a synthetic
+  Redis session token for existing tests via test-only helpers; production
+  middleware/routes stay enabled and fail-closed. New tests cover seeded-file
+  format (hash only), hash helper round-trip/compare_digest, users-file
+  validation/config 503 safe logs, login/rate-limit/trusted-proxy/Redis-down,
+  cookies (dev vs production `Secure`), logout revocation/idempotency/Redis-down,
+  `/me` states, protected REST, canonical-path/method/encoded bypass matrix,
+  unauthenticated WebSocket denial before accept + fallback `1008`, authenticated
+  WS, unchanged public health/data POST, `/internal/*`, and no secrets in
+  logs/errors/responses. Unit/API tests never hardcode the seeded password.
+- **Ops deploy notes:** no DB migration/backup is required and no default
+  compose/proxy/Caddyfile change is needed. The release image must contain the
+  packaged `backend/auth_users.json` at `/app/backend/auth_users.json` (the Ops
+  release tree copies `backend/` to `/app/backend`; verify it is present after
+  build/deploy); `ATOMS_BACKEND_AUTH_USERS_FILE` can override the path if Ops
+  prefers a different file location. Set `ATOMS_BACKEND_ENVIRONMENT=production`
+  in production so session cookies carry `Secure` over HTTPS (Caddy TLS); keep
+  the existing `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS=172.30.0.2/32` so login rate
+  limits key on the visitor IP from overwritten `X-Real-IP`. Public proxy must
+  keep routing `/api/*` (including `/api/auth/*` and WebSocket upgrades) to the
+  backend, leave `/p/<id>/` and console assets public, and keep `/internal/*`
+  private/404. After deploy verify login → cookie → `GET /api/sessions` `200`,
+  no-cookie protected `401`, logout `204` → old cookie `401`, `/api/auth/me`,
+  redirect/login page flow, and that the public site/`POST /api/public/...`
+  still work without login.
+
 ## Environment variables
 
 All settings are defined in `atoms_backend/settings.py` and read with the
@@ -829,7 +956,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_PORT` | `8000` | API | Uvicorn port |
 | `ATOMS_BACKEND_WORKERS_COUNT` | `1` | API | Uvicorn worker count (in-memory turn coordinator expects one process) |
 | `ATOMS_BACKEND_RELOAD` | `false` | API | Uvicorn auto-reload |
-| `ATOMS_BACKEND_ENVIRONMENT` | `dev` | API/worker | Environment name (`pytest` under tests); non-root worker fallback is refused outside dev/local/test values |
+| `ATOMS_BACKEND_ENVIRONMENT` | `dev` | API/worker | Environment name (`pytest` under tests); non-root worker fallback is refused outside dev/local/test values; `production` also adds `Secure` to the `atoms_session` cookie |
 | `ATOMS_BACKEND_LOG_LEVEL` | `INFO` | API/worker | Log level |
 | `ATOMS_BACKEND_DB_HOST` | `127.0.0.1` | API | PostgreSQL host |
 | `ATOMS_BACKEND_DB_PORT` | `5432` | API | PostgreSQL port |
@@ -844,6 +971,7 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_REDIS_BASE` | unset | API | Optional Redis logical database index |
 | `ATOMS_BACKEND_DATA_DIR` | `/opt/atoms-demo/data` | API/worker | Persistent data root (`workspaces/`, `staging/`, `published/`, backend-only `session-storage/`) |
 | `ATOMS_BACKEND_TEMPLATE_DIR` | repo `templates/site-starter/` | API | Site starter template copied on session creation (container example: `/app/templates/site-starter`) |
+| `ATOMS_BACKEND_AUTH_USERS_FILE` | repo `backend/auth_users.json` (image `/app/backend/auth_users.json`) | API | Login-gate users file (hash-only JSON; read on every login); relative override resolves against repo root; no plaintext passwords committed |
 | `ATOMS_BACKEND_DEEPSEEK_API_KEY` | unset/empty | API only | Real DeepSeek API key; never passed to worker or logs; no default secret |
 | `ATOMS_BACKEND_DEEPSEEK_MODEL` | `deepseek-flash` | API/worker | Harness model id (verified against DeepSeek `GET /models` on 2026-12-18: `deepseek-flash`, `deepseek-v4-pro`; Ops compose uses `deepseek-flash`) |
 | `ATOMS_BACKEND_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API | OpenAI-compatible upstream base |
@@ -1998,6 +2126,22 @@ locally; the limiter relies on standard INCR/TTL/EXPIRE/EVAL Lua support). No
 schema migration was added. Docker image/compose changes (`backend/docker-compose.yml`
 session-storage volume) remain statically reviewed locally and need Linux Ops
 verification in the batch deploy alongside #63/#64/#57/#58/#59.
+
+For issue #81 verification, focused auth tests are:
+
+```bash
+cd backend
+uv run pytest -q tests/test_auth_unit.py tests/test_auth_api.py
+```
+
+They cover the seeded file format, users-file validation/reload/config errors,
+hash helper, login/logout/me/cookie/session/rate-limit/proxy/Redis-down, bypass
+paths/methods, WebSocket denial and authenticated WS, public health/data POST,
+and `/internal/*`. No new dependency or migration was added; local runs used
+real loopback PostgreSQL 16.16 (scram-sha-256) and Redis 7.2.5 (the limiter
+uses standard INCR/TTL/EXPIRE/EVAL). Ops must
+verify the Linux x64 image includes `/app/backend/auth_users.json` and that
+production `Secure` cookies/login/logout work over HTTPS.
 
 ## Template origin
 

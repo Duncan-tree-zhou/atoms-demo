@@ -1,0 +1,246 @@
+"""Auth endpoints: POST /api/auth/login, POST /api/auth/logout, GET /api/auth/me."""
+
+import json
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
+from redis.asyncio import ConnectionPool
+
+from atoms_backend.errors import ApiError, ErrorCode, error_payload
+from atoms_backend.services.auth import (
+    MAX_PASSWORD_LENGTH,
+    MAX_USERNAME_LENGTH,
+    AuthConfigError,
+    AuthStoreUnavailableError,
+    authenticate_user,
+    check_auth_login_rate_limit,
+    clear_session_cookie_header,
+    create_auth_session,
+    delete_auth_session,
+    extract_session_tokens,
+    get_auth_session_username,
+    load_users_file,
+    resolve_auth_users_file,
+    session_cookie_header,
+)
+from atoms_backend.services.redis.dependency import get_redis_pool
+from atoms_backend.services.trusted_proxy import resolve_client_ip
+from atoms_backend.settings import settings
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+_INVALID_REQUEST_MESSAGE = "The request is invalid."
+_UNAVAILABLE_MESSAGE = "The service is temporarily unavailable."
+_INVALID_CREDENTIALS_MESSAGE = "Invalid username or password."
+_NOT_AUTHENTICATED_MESSAGE = "Authentication required."
+_RATE_LIMITED_MESSAGE = "Too many login attempts. Please try again later."
+
+
+def _raise_auth_error(
+    status_code: int,
+    code: ErrorCode,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> None:
+    """Raise an auth error that always carries Cache-Control: no-store."""
+    merged: dict[str, str] = {"Cache-Control": "no-store"}
+    if headers:
+        merged.update(headers)
+    raise ApiError(status_code, code, message, headers=merged)
+
+
+async def _parse_login_body(request: Request) -> tuple[str, str]:
+    """Validate the login body without echoing submitted values."""
+    raw_body = await request.body()
+    try:
+        payload: Any = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            _INVALID_REQUEST_MESSAGE,
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    if not isinstance(payload, dict):
+        _raise_auth_error(400, ErrorCode.INVALID_REQUEST, _INVALID_REQUEST_MESSAGE)
+    username = payload.get("username")
+    password = payload.get("password")
+    if (
+        not isinstance(username, str)
+        or not username
+        or len(username) > MAX_USERNAME_LENGTH
+    ):
+        _raise_auth_error(400, ErrorCode.INVALID_REQUEST, _INVALID_REQUEST_MESSAGE)
+    if (
+        not isinstance(password, str)
+        or not password
+        or len(password) > MAX_PASSWORD_LENGTH
+    ):
+        _raise_auth_error(400, ErrorCode.INVALID_REQUEST, _INVALID_REQUEST_MESSAGE)
+    try:
+        username.encode("utf-8")
+        password.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            _INVALID_REQUEST_MESSAGE,
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    return username, password
+
+
+def _client_ip(request: Request) -> str:
+    """Resolve the client IP with the contract trusted-proxy rule."""
+    peer_host = request.client.host if request.client is not None else None
+    return resolve_client_ip(
+        peer_host=peer_host,
+        x_real_ip_values=request.headers.getlist("x-real-ip"),
+        trusted_proxy_cidrs=settings.trusted_proxy_cidrs,
+    )
+
+
+@router.post("/login")
+async def login(
+    request: Request,
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Validate credentials against the users file and start a session."""
+    username, password = await _parse_login_body(request)
+
+    try:
+        decision = await check_auth_login_rate_limit(
+            redis_pool,
+            client_ip=_client_ip(request),
+        )
+    except AuthStoreUnavailableError as exc:
+        logger.error("Login rate limiter unavailable")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    if not decision.allowed:
+        return JSONResponse(
+            status_code=429,
+            content=error_payload(
+                ErrorCode.RATE_LIMITED,
+                _RATE_LIMITED_MESSAGE,
+            ),
+            headers={
+                "Retry-After": str(decision.retry_after),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    users_path = resolve_auth_users_file(settings.auth_users_file)
+    try:
+        users = load_users_file(users_path)
+    except AuthConfigError as exc:
+        logger.error("Authentication configuration error (%s)", exc.reason)
+        _raise_auth_error(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+        )
+
+    if not authenticate_user(users, username, password):
+        _raise_auth_error(
+            401,
+            ErrorCode.INVALID_CREDENTIALS,
+            _INVALID_CREDENTIALS_MESSAGE,
+        )
+
+    try:
+        token = await create_auth_session(redis_pool, username)
+    except AuthStoreUnavailableError as exc:
+        logger.error("Authentication session store unavailable on login")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+
+    return JSONResponse(
+        status_code=200,
+        content={"user": {"username": username}},
+        headers={
+            "Set-Cookie": session_cookie_header(
+                token,
+                secure=settings.is_production,
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/logout", status_code=204)
+async def logout(
+    request: Request,
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> Response:
+    """Revoke any present session token and clear the atoms_session cookie."""
+    tokens = list(
+        dict.fromkeys(extract_session_tokens(request.headers.getlist("cookie"))),
+    )
+    if tokens:
+        try:
+            for token in tokens:
+                await delete_auth_session(redis_pool, token)
+        except AuthStoreUnavailableError as exc:
+            logger.error("Authentication session store unavailable on logout")
+            raise ApiError(
+                503,
+                ErrorCode.SERVICE_UNAVAILABLE,
+                _UNAVAILABLE_MESSAGE,
+                headers={"Cache-Control": "no-store"},
+            ) from exc
+    return Response(
+        status_code=204,
+        headers={
+            "Set-Cookie": clear_session_cookie_header(secure=settings.is_production),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/me")
+async def me(
+    request: Request,
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Return the signed-in username for a valid session cookie."""
+    tokens = extract_session_tokens(request.headers.getlist("cookie"))
+    if len(tokens) != 1:
+        _raise_auth_error(
+            401,
+            ErrorCode.NOT_AUTHENTICATED,
+            _NOT_AUTHENTICATED_MESSAGE,
+        )
+    try:
+        username = await get_auth_session_username(redis_pool, tokens[0])
+    except AuthStoreUnavailableError as exc:
+        logger.error("Authentication session store unavailable on /me")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    if username is None:
+        _raise_auth_error(
+            401,
+            ErrorCode.NOT_AUTHENTICATED,
+            _NOT_AUTHENTICATED_MESSAGE,
+        )
+    return JSONResponse(
+        status_code=200,
+        content={"user": {"username": username}},
+        headers={"Cache-Control": "no-store"},
+    )

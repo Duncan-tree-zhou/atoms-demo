@@ -1,0 +1,8 @@
+{
+  "users": [
+    {
+      "username": "tester",
+      "password_hash": "pbkdf2_sha256$600000$7apnfLNz/Drk1IGyXXAL8w==$NQCMJ98ZiWKrhiDM6z6+4ApjY2cjkh9tCVbxVOAADHM="
+    }
+  ]
+}

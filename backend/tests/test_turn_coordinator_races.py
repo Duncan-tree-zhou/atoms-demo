@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from pytest import MonkeyPatch
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -23,6 +23,7 @@ from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
+from tests.auth_helpers import authenticated_async_client
 from tests.fakes import FakeEngine
 from tests.ws_helpers import (
     get_session_row_async,
@@ -59,7 +60,9 @@ async def _create_sessions(app: Any, count: int) -> list[dict[str, Any]]:
     """Create sessions over the real REST endpoint."""
     sessions: list[dict[str, Any]] = []
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_async_client(
+        transport=transport, base_url="http://test"
+    ) as client:
         for _ in range(count):
             response = await client.post("/api/sessions", json={})
             assert response.status_code == 201
@@ -374,7 +377,9 @@ async def _assert_approval_shutdown_clean(
     assert row["status"] == "awaiting_plan"
     assert row["last_error"] is None
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_async_client(
+        transport=transport, base_url="http://test"
+    ) as client:
         turns_response = await client.get(f"/api/sessions/{session_id}/turns")
         assert turns_response.status_code == 200
         turns = turns_response.json()["turns"]

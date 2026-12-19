@@ -9,13 +9,13 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.testclient import WebSocketDenialResponse
 
 from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.settings import settings
+from tests.auth_helpers import authenticated_test_client, session_cookie_header_value
 from tests.ws_helpers import (
     create_ws_session,
     get_messages,
@@ -99,7 +99,9 @@ async def _run_raw_handshake(
         "path": path,
         "raw_path": path.encode(),
         "query_string": b"",
-        "headers": [],
+        "headers": [
+            (b"cookie", session_cookie_header_value().encode("ascii")),
+        ],
         "subprotocols": [],
         "state": {},
         "extensions": {"websocket.http.response": {}},
@@ -141,7 +143,7 @@ def test_ws_unknown_session_denial_via_testclient() -> None:
     """WebSocket clients observe HTTP 404 with the JSON error envelope."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         with (
             pytest.raises(WebSocketDenialResponse) as exc_info,
             client.websocket_connect(f"/api/sessions/{uuid.uuid4()}/ws") as ws,
@@ -158,7 +160,7 @@ def test_ws_complete_turn_frames_persistence_and_broadcast(  # noqa: PLR0915
     """A completed turn broadcasts exact ordered frames once per connection."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         first = create_ws_session(client)
         other_session = create_ws_session(client)
         with (
@@ -303,7 +305,7 @@ def test_ws_auto_title_rules_and_caller_title() -> None:
     """Auto-title applies only to the default title and never overrides caller."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         default_session = create_ws_session(client)
         with client.websocket_connect(
             f"/api/sessions/{default_session['id']}/ws",
@@ -374,7 +376,7 @@ def test_ws_completed_empty_has_no_assistant_message() -> None:
     """Empty or whitespace-only final text persists no assistant row."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -431,7 +433,7 @@ def test_ws_error_outcomes_and_clearing_failed_state() -> None:
     """Error outcomes fail the session, persist only user rows, and clear next."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -489,7 +491,7 @@ def test_ws_running_cancel_and_cancel_noop() -> None:
     """Cancelling a running turn emits cancelled outcome; idle cancel is a no-op."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -548,7 +550,7 @@ def test_ws_queued_cancel_before_start() -> None:
     """Cancelling a queued turn removes it before start and emits cancelled."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -623,7 +625,7 @@ def test_ws_global_max_three_fifo_queue() -> None:
     """Only three turns generate concurrently; queued turns start FIFO."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client, contextlib.ExitStack() as stack:
+    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
         sessions = [create_ws_session(client) for _ in range(5)]
         websockets = [
             stack.enter_context(
@@ -709,7 +711,7 @@ def test_ws_invalid_frames_turn_in_progress_and_publish_in_progress() -> None:
     """Invalid frames and conflict errors keep the connection open."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -797,7 +799,7 @@ def test_ws_disconnect_turn_continues_and_reconnect_recovers() -> None:
     """Accepted turns continue after disconnect; reconnect gets current state."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -852,7 +854,7 @@ def test_ws_timeout_outcome(
     monkeypatch.setattr(settings, "turn_timeout_seconds", 0.15)
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -878,7 +880,7 @@ def test_ws_ready_frame_is_sent_before_broadcasts() -> None:
     """The first frame on a connection is always ready."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             frame = ws.receive_json()

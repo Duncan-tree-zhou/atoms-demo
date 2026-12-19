@@ -14,6 +14,8 @@ class ErrorCode(enum.StrEnum):
     """Stable API error codes from docs/API_CONTRACT.md."""
 
     INVALID_REQUEST = "invalid_request"
+    NOT_AUTHENTICATED = "not_authenticated"
+    INVALID_CREDENTIALS = "invalid_credentials"
     SESSION_NOT_FOUND = "session_not_found"
     NOT_FOUND = "not_found"
     METHOD_NOT_ALLOWED = "method_not_allowed"

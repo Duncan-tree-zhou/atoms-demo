@@ -26,6 +26,7 @@ from atoms_backend.services.workspace import WorkspaceError
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
 from atoms_backend.web.lifespan import lifespan_setup
+from tests.auth_helpers import authenticated_async_client
 from tests.ws_helpers import prepare_test_database_async
 
 LIMIT_ERROR = {
@@ -44,7 +45,7 @@ async def _app_client() -> AsyncIterator[tuple[FastAPI, AsyncClient]]:
     app = get_app()
     async with (
         lifespan_setup(app),
-        AsyncClient(
+        authenticated_async_client(
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=15.0,

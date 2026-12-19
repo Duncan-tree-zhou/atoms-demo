@@ -3,7 +3,6 @@
 import json
 from typing import Any
 
-from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 from atoms_backend.services.activity_sanitize import (
@@ -12,6 +11,7 @@ from atoms_backend.services.activity_sanitize import (
     TRUNCATION_MARKER,
 )
 from atoms_backend.settings import settings
+from tests.auth_helpers import authenticated_test_client
 from tests.fakes import ACTIVITY_BACKEND_SECRETS
 from tests.ws_helpers import (
     create_ws_session,
@@ -39,7 +39,7 @@ def test_ws_activity_frames_order_broadcast_once_and_transient() -> None:
     """Activity frames broadcast once per client in order before turn_finished."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         first = create_ws_session(client)
         other = create_ws_session(client)
         with (
@@ -203,7 +203,7 @@ def test_ws_activity_error_and_cancel_turns() -> None:
     """Error and cancelled turns broadcast activity before their terminal frames."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         errored = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{errored['id']}/ws") as ws:
             ws.receive_json()
@@ -315,7 +315,7 @@ def test_ws_activity_multi_step_ordering() -> None:
     """Multi-step/multi-chunk activity keeps exact arrival order."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -427,7 +427,7 @@ def test_ws_activity_redaction_json_headers_in_public_frames() -> None:
         "def-tail",
         "sk-live-secret123456",
     )
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -467,7 +467,7 @@ def test_ws_activity_redaction_folded_headers_in_public_frames() -> None:
         "eyJpart2",
         "eyJpart3",
     )
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -510,7 +510,7 @@ def test_ws_activity_redaction_wrapped_summary_in_public_frames() -> None:
         "Mufasa",
         "deadbeef",
     )
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -546,7 +546,7 @@ def test_ws_activity_redaction_json_nonstring_values_in_public_frames() -> None:
     """Non-string JSON Authorization values stay valid and keep later fields."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -584,7 +584,7 @@ def test_ws_activity_redaction_multiline_quoted_in_public_frames() -> None:
         "Mufasa",
         "deadbeef",
     )
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -629,7 +629,7 @@ def test_ws_activity_redaction_round5_shapes_in_public_frames() -> None:
     """Embedded quotes, qualified chains, and quoted-key Digest redact in WS."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws:
             ws.receive_json()
@@ -664,7 +664,7 @@ def test_ws_activity_reconnect_mid_turn_continues_without_replay() -> None:
     """Reconnect mid-turn misses past activity and receives future frames."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         with client.websocket_connect(f"/api/sessions/{session['id']}/ws") as ws_one:
             ws_one.receive_json()
@@ -760,7 +760,7 @@ def test_ws_activity_shutdown_during_active_turn() -> None:
     app, fake = make_ws_app()
     session_id = ""
     turn_id = ""
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         session_id = session["id"]
         with client.websocket_connect(f"/api/sessions/{session_id}/ws") as ws:
@@ -800,7 +800,7 @@ def test_ws_activity_backend_defense_in_depth_sanitization(  # noqa: PLR0915
     """Coordinator re-sanitizes/bounds activity from an untrusted engine."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         session = create_ws_session(client)
         # Seed before patching db_pass so helper connections keep real credentials.
         plan_id = seed_pending_plan(session["id"], "activity-secret")

@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from redis.asyncio import ConnectionPool
 
 from atoms_backend.errors import register_exception_handlers
 from atoms_backend.services.deletion import DeletionCoordinator
@@ -8,8 +9,10 @@ from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
+from atoms_backend.settings import settings
 from atoms_backend.web.api.internal import router as internal_router
 from atoms_backend.web.api.router import api_router
+from atoms_backend.web.auth_middleware import AuthMiddleware
 from atoms_backend.web.lifespan import lifespan_setup
 from atoms_backend.web.middleware import (
     BodySizeLimitMiddleware,
@@ -37,8 +40,13 @@ def get_app() -> FastAPI:
     register_exception_handlers(app)
     app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(DataNoStoreMiddleware)
+    # Outermost: reject unauthenticated /api/* requests before body handling,
+    # route matching, DB access, or WebSocket accept.
+    app.add_middleware(AuthMiddleware)
 
     app.state.session_hub = SessionHub()
+    # Default Redis pool for middleware (lifespan reuses it or tests override).
+    app.state.redis_pool = ConnectionPool.from_url(str(settings.redis_url))
     app.state.workspace_service = WorkspaceService()
     app.state.session_data_store = SessionDataStore(
         workspace_service=app.state.workspace_service,

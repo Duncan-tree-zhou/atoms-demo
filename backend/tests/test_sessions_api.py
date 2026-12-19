@@ -18,6 +18,7 @@ from atoms_backend.db.models.session_model import (
     SessionStatus,
 )
 from atoms_backend.settings import settings
+from tests.auth_helpers import authenticated_async_client
 
 
 def _parse_iso_utc(value: str) -> datetime:
@@ -279,7 +280,9 @@ async def test_internal_error_envelope_hides_details(
         raise RuntimeError(detail)
 
     transport = ASGITransport(fastapi_app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with authenticated_async_client(
+        transport=transport, base_url="http://test"
+    ) as ac:
         response = await ac.get("/api/_test_boom")
     assert response.status_code == 500
     body = response.json()
