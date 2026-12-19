@@ -4,13 +4,17 @@ from atoms_backend.errors import register_exception_handlers
 from atoms_backend.services.deletion import DeletionCoordinator
 from atoms_backend.services.engine import WorkerTurnEngine
 from atoms_backend.services.publish import PublishCoordinator, WorkerPublishClient
+from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.web.api.internal import router as internal_router
 from atoms_backend.web.api.router import api_router
 from atoms_backend.web.lifespan import lifespan_setup
-from atoms_backend.web.middleware import BodySizeLimitMiddleware
+from atoms_backend.web.middleware import (
+    BodySizeLimitMiddleware,
+    DataNoStoreMiddleware,
+)
 
 
 def get_app() -> FastAPI:
@@ -32,9 +36,13 @@ def get_app() -> FastAPI:
 
     register_exception_handlers(app)
     app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(DataNoStoreMiddleware)
 
     app.state.session_hub = SessionHub()
     app.state.workspace_service = WorkspaceService()
+    app.state.session_data_store = SessionDataStore(
+        workspace_service=app.state.workspace_service,
+    )
     app.state.turn_engine = WorkerTurnEngine()
     app.state.turn_coordinator = TurnCoordinator(
         hub=app.state.session_hub,
@@ -55,6 +63,7 @@ def get_app() -> FastAPI:
         workspace_service=app.state.workspace_service,
         turn_coordinator=app.state.turn_coordinator,
         get_session_factory=lambda: app.state.db_session_factory,
+        data_store=app.state.session_data_store,
     )
 
     # Public API prefix.

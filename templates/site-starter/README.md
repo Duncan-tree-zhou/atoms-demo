@@ -14,10 +14,14 @@ site-starter/
 ├── vite.config.js      # base: './' and the React plugin
 ├── .gitignore          # ignores node_modules/ and dist/
 ├── README.md           # this file
-└── src/
-    ├── main.jsx        # React entry point
-    ├── App.jsx         # starter page component
-    └── index.css       # starter styles
+├── src/
+│   ├── lib/
+│   │   └── atomsData.js  # trusted form-data submission helper
+│   ├── main.jsx        # React entry point
+│   ├── App.jsx         # starter page component
+│   └── index.css       # starter styles
+└── tests/
+    └── atomsData.test.mjs  # helper unit tests (node --test)
 ```
 
 ## Toolchain
@@ -68,10 +72,70 @@ Do not commit `dist/` or `node_modules/`.
   add deploy scripts, and do not target any external host.
 - The generated site must be a client-side static site built into `dist/`.
 
+
+## Form data submission helper
+
+`src/lib/atomsData.js` exports a trusted helper for website data storage:
+
+```js
+import { submitFormData } from './lib/atomsData.js'
+
+async function handleSubmit(event) {
+  event.preventDefault()
+  setStatus({ kind: 'loading' })
+  try {
+    await submitFormData('submissions', {
+      name: form.name,
+      email: form.email,
+      message: form.message,
+    })
+    setStatus({ kind: 'success', message: 'Thanks! Your message was sent.' })
+    event.target.reset()
+  } catch (error) {
+    // error.status / error.code / error.message match the platform API contract
+    setStatus({
+      kind: 'error',
+      message: error.message || 'Something went wrong. Please try again.',
+    })
+  }
+}
+```
+
+- Call `submitFormData(collection, data)` from a real form submit handler with a
+  stable lowercase slug (for example `submissions`, `contact`, `signup`). It is
+  the only platform API a generated site may call.
+- The helper derives the session UUID from `window.location.pathname` matching
+  `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/`. In
+  local development (`pnpm dev`, pathname `/`), set
+  `VITE_SESSION_ID=<session-id>` in the dev environment; otherwise it throws a
+  clear error instead of posting to a guessed URL.
+- It sends one root-relative `POST /api/public/sessions/<session-id>/data/<collection>`
+  with `Content-Type: application/json` and the data object as the JSON body.
+  It does not retry automatically; surface the error and let the visitor retry.
+- Always show success and error feedback in the UI; never rely on
+  `localStorage`, `mailto:`-only flows, or a custom backend.
+- Do not add storage when the requested site has no data to collect.
+- Submitted records are viewable in the console **Data** tab; mention that in
+  the final answer to the user.
+- Never write storage files directly, never include hidden server paths or
+  secrets, and never render submitted values as HTML (plain text only).
+- Legacy workspaces created before this helper existed (and workers cannot
+  read the site-starter template from the worker container) should create the
+  same helper from the prompt guidance or implement the same root-relative
+  `fetch('/api/public/sessions/<session-id>/data/<collection>', ...)` request
+  using the `/p/<uuid>/` regex or `VITE_SESSION_ID` fallback.
+
+Run the helper tests (from the template directory):
+
+```bash
+pnpm test
+```
+
 ## Constraints
 
 - No secrets or credentials in the repository, build output, or client code.
 - No analytics, trackers, or third-party scripts.
 - No external network assets (CDN fonts, scripts, or images); use system fonts
   and inline SVG/CSS.
-- Keep the starter self-contained and static; do not add backend or API calls.
+- Keep the starter self-contained and static; the only permitted runtime
+  request is the documented form data submission helper/endpoint above.

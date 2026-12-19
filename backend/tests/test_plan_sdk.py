@@ -464,6 +464,14 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "A single page with hero and menu.",
             "Build the page",
             "<<<ATOMS_TASK_DATA_JSON>>>",
+            "src/lib/atomsData.js",
+            "submitFormData(collection, data)",
+            "cannot read the site-starter template from the worker",
+            "import.meta.env.VITE_SESSION_ID",
+            "^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/",
+            "plain text only",
+            "`localStorage`-only",
+            "console Data tab",
         ):
             assert expected in revision_user
         revision_tools = [
@@ -541,6 +549,14 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "A page with a bright blue hero and menu.",
             "Make the hero bright blue",
             "<<<ATOMS_TASK_DATA_JSON>>>",
+            "src/lib/atomsData.js",
+            "submitFormData(collection, data)",
+            "cannot read the site-starter template from the worker",
+            "import.meta.env.VITE_SESSION_ID",
+            "^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/",
+            "plain text only",
+            "`localStorage`-only",
+            "console Data tab",
         ):
             assert expected in exec_user
         assert "read-only planning mode" not in exec_user

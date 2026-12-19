@@ -162,6 +162,10 @@ class WorkspaceService:
         """Return the root directory containing published static sites."""
         return self.data_dir / "published"
 
+    def session_storage_root(self) -> Path:
+        """Return the platform website-data storage root."""
+        return self.data_dir / "session-storage"
+
     def workspace_path(self, session_id: uuid.UUID) -> Path:
         """Derive the workspace path from a validated session UUID."""
         return _safe_child(self.workspaces_root(), str(session_id))
@@ -173,6 +177,10 @@ class WorkspaceService:
     def published_path(self, session_id: uuid.UUID) -> Path:
         """Derive the published path from a validated session UUID."""
         return _safe_child(self.published_root(), str(session_id))
+
+    def session_storage_path(self, session_id: uuid.UUID) -> Path:
+        """Derive the website-data storage path from a session UUID."""
+        return _safe_child(self.session_storage_root(), str(session_id))
 
     def create_session_workspace(self, session_id: uuid.UUID) -> Path:
         """Create a new session workspace initialized from the site template."""
