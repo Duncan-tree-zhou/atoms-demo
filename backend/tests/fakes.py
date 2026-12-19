@@ -140,6 +140,7 @@ class FakeEngine:
             "activity-multistep": self._script_activity_multistep,
             "progress-mixed": self._script_progress_mixed,
             "progress-text-write": self._script_progress_text_write,
+            "progress-text-check": self._script_progress_text_check,
             "progress-model": self._script_progress_model,
             "progress-invalid": self._script_progress_invalid,
             "progress-repeat": self._script_progress_repeat,
@@ -458,6 +459,26 @@ class FakeEngine:
         yield EngineToolCall(1, "toolu_w", "write", '{"file_path":"app/src/App.tsx"}')
         yield EngineToolResult(1, "toolu_w", "write", False, "written")
         yield EngineCompleted("Write final")
+
+    async def _script_progress_text_check(self) -> AsyncIterator[EngineEvent]:
+        """Emit assistant text before a bash check after building."""
+        yield EngineToolCall(
+            1,
+            "toolu_w",
+            "write",
+            '{"file_path":"app/src/App.tsx"}',
+        )
+        yield EngineToolResult(1, "toolu_w", "write", False, "written")
+        yield EngineDelta("Now checking the build")
+        yield EngineToolCall(
+            2,
+            "toolu_b",
+            "bash",
+            '{"command":"pnpm build"}',
+        )
+        yield EngineToolResult(2, "toolu_b", "bash", False, "built")
+        yield EngineDelta("Final answer text")
+        yield EngineCompleted("Text check final")
 
     async def _script_progress_model(self) -> AsyncIterator[EngineEvent]:
         """Emit valid and invalid model progress around derived-eligible tools."""

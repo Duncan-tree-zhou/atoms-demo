@@ -212,6 +212,48 @@ def test_derived_text_before_tool_call_does_not_promote_wrapping_up() -> None:
             _assert_ordering(frames)
 
 
+def test_derived_text_with_tool_call_after_building_reaches_checking() -> None:
+    """Text before a bash check stays in building until the check, then wraps up."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app) as client:
+        session = create_ws_session(client)
+        with client.websocket_connect(
+            f"/api/sessions/{session['id']}/ws",
+        ) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "progress-text-check"})
+            frames = recv_status(ws, "idle")
+            progress = _progress_frames(frames)
+            assert [frame["progress"]["stage"] for frame in progress] == [
+                "analyzing",
+                "building",
+                "checking",
+                "wrapping_up",
+                "wrapping_up",
+            ]
+            assert [frame["progress"]["status"] for frame in progress] == [
+                "running",
+                "running",
+                "running",
+                "running",
+                "done",
+            ]
+            assert [frame["seq"] for frame in progress] == [1, 2, 3, 4, 5]
+            checking_indexes = [
+                index
+                for index, frame in enumerate(progress)
+                if frame["progress"]["stage"] == "checking"
+            ]
+            wrapping_indexes = [
+                index
+                for index, frame in enumerate(progress)
+                if frame["progress"]["stage"] == "wrapping_up"
+            ]
+            assert min(wrapping_indexes) > max(checking_indexes)
+            _assert_ordering(frames)
+
+
 def test_model_progress_is_authoritative_and_invalid_events_ignored() -> None:
     """Accepted model progress wins; invalid model events are ignored safely."""
     prepare_test_database()
@@ -577,10 +619,21 @@ def test_queued_start_failure_final_progress_after_initial_queued(
             assert fake.wait_started(prompt)
         target_session_id = sessions[3]["id"]
         opened[3].send_json({"type": "user_message", "text": "gate-target"})
-        recv_until(
+        queued_frames = recv_until(
             opened[3],
             lambda frame: frame.get("type") == "progress" and frame.get("seq") == 1,
         )
+        assert [frame["type"] for frame in queued_frames] == [
+            "user_message",
+            "session",
+            "status",
+            "progress",
+        ]
+        assert queued_frames[1]["session"]["status"] == "queued"
+        assert queued_frames[2]["status"] == "queued"
+        assert queued_frames[3]["progress"]["status"] == "running"
+        assert queued_frames[3]["progress"]["source"] == "derived"
+        assert "Waiting" in queued_frames[3]["progress"]["title"]
         coordinator = app.state.turn_coordinator
         original_update = coordinator._update_session_status  # noqa: SLF001
         failures = {"remaining": 1}
@@ -614,6 +667,22 @@ def test_queued_start_failure_final_progress_after_initial_queued(
             "session",
             "status",
         ]
+        all_queue_frames = [*queued_frames, *failed_frames]
+        assert not any(
+            frame.get("type") == "progress"
+            and frame["progress"]["status"] == "running"
+            and frame["seq"] != 1
+            for frame in all_queue_frames
+        )
+        assert not any(
+            frame.get("type") == "status" and frame.get("status") == "generating"
+            for frame in all_queue_frames
+        )
+        assert not any(
+            frame.get("type") == "session"
+            and frame["session"]["status"] == "generating"
+            for frame in all_queue_frames
+        )
         finished = failed_frames[1]
         assert finished["finish_reason"] == "error"
         assert finished["error"]["message"] == ("The queued turn could not be started.")
@@ -681,6 +750,23 @@ def test_queued_start_failure_after_working_progress(
             assert (
                 progress[1]["progress"]["title"] == (progress[0]["progress"]["title"])
             )
+            session_generating_index = next(
+                index
+                for index, frame in enumerate(frames)
+                if frame.get("type") == "session"
+                and frame["session"]["status"] == "generating"
+            )
+            status_generating_index = next(
+                index
+                for index, frame in enumerate(frames)
+                if frame.get("type") == "status" and frame.get("status") == "generating"
+            )
+            working_index = next(
+                index
+                for index, frame in enumerate(frames)
+                if frame.get("type") == "progress" and frame["seq"] == 2
+            )
+            assert session_generating_index < status_generating_index < working_index
             _assert_ordering(frames)
             assert any(
                 frame.get("type") == "turn_finished"
