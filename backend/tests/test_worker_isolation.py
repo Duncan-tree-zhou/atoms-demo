@@ -476,6 +476,28 @@ def _permission_aware_chown(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="non-root dev fallback is unavailable when running as root",
 )
+def test_prepare_planning_home_chdirs_to_workspace_after_drop(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The planning child chdirs to its workspace after privilege drop."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    (workspace / "requirements.md").write_text("requirements", encoding="utf-8")
+    home = tmp_path / "planning-home"
+    home.mkdir(mode=0o700)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    result = harness_child._prepare_planning_home(home, workspace)  # noqa: SLF001
+    assert result == home
+    assert Path.cwd() == workspace
+    assert file_mode(home) == 0o700
+    assert file_mode(home / "tmp") == 0o700
+    assert file_mode(home / ".cache") == 0o700
+    assert not (workspace / ".dsh-home").exists()
+
+
 def test_prepare_session_isolation_non_root_dev_fallback(tmp_path: Path) -> None:
     """Non-root hosts get a documented dev fallback with strict dir modes."""
     service = _make_service(tmp_path)

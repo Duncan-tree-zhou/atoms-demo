@@ -1125,7 +1125,13 @@ capability-restricted supervisor cannot traverse it as the session uid), the
 child reads a disposable supervisor-owned workspace copy (excluding
 `.dsh-home`/`node_modules`) chowned to the session uid instead. Both temp paths
 are outside the real workspace/staging and are removed after the child exits
-(including readiness failure, cancellation, and retained-child reap). Thus
+(including readiness failure, cancellation, and retained-child reap); the
+supervisor also cleans the materialized temp path if `start_turn` is cancelled
+while planning isolation runs in its worker thread or while spawning the
+child/stdin start write, and spawns the child from the root-traversable
+`workspaces_root()` cwd (the child `os.chdir(workspace)` after privilege drop)
+so the Linux root supervisor never has to enter a session-uid-owned `0700`
+directory before dropping privileges. Thus
 precheck failures, readiness failures, and successful planning turns all leave
 the real workspace modes, ownership, tree, and staging state unchanged; the
 child emits `planning_guard_unavailable` (`"Planning mode is unavailable.
@@ -1238,7 +1244,12 @@ superseded frame), and never changes the tool's `{ok:true}` result.
   after the approval post-broadcast check and before `_start_task` acquires the
   scheduler lock (or `_start_task` returns `False`), `approve_plan` performs the
   same hub-snapshot cleanup, committed-approval rollback, and
-  active/queue/slot release, then raises `500 internal_error`. Execution turns
+  active/queue/slot release, then raises `500 internal_error`. Approval starts
+  the execution task directly only when the approval itself reserved the
+  generating slot; queued approvals are started exclusively by the FIFO
+  scheduler once a slot is reserved, and `_start_task` is idempotent per turn,
+  preventing duplicate execution when a concurrent slot release races the
+  approval. Execution turns
   complete to `idle`/`failed`/`cancelled` with `turn_kind:"execution"` and
   normal tools; `propose_plan` returns `plan_not_allowed_in_execution`.
 - Task context is composed by the backend (`services/task_context.py`) and
@@ -1551,7 +1562,15 @@ workspace; external temp-home-only chown for session-owned workspace with no
 workspace chown/chmod/staging), and approval shutdown with shutdown gated
 between broadcast and `_start_task` and during approval broadcast (both return
 500 and leave `awaiting_plan`/pending plan, no execution turn/approval
-message/active/queue/hub snapshots/engine runs).
+message/active/queue/hub snapshots/engine runs). Round-3 regressions cover
+root-traversable planning spawn cwd (spawn assertions with a root-branch
+synthetic session-uid-owned 0700 context; child planning-home chdir after drop),
+cancellation cleanup during isolation preparation and at child spawn (real
+supervisor with gated prepare/spawn; no leftover
+`atoms-planning-home-*`/copy paths and unchanged workspace/staging), and queued
+approval racing a freed generation slot (max-concurrent=1 sessions A/B:
+exactly one engine run per execution turn id, one generating session/status
+frame, unique progress sequences, and one `turn_finished`).
 
 ## Migrations
 

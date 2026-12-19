@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -638,5 +639,135 @@ async def test_shutdown_during_approval_broadcast_compensates_approval(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_queued_approval_slot_release_starts_execution_turn_once(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A queued approval racing a freed slot starts exactly one engine run."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    approval_b: asyncio.Task[dict[str, object]] | None = None
+    try:
+        monkeypatch.setattr(coordinator, "_max_concurrent_turns", lambda: 1)
+        broadcasts: list[dict[str, Any]] = []
+        original_broadcast = hub._broadcast_locked  # noqa: SLF001
+
+        async def record_broadcast(target_session_id: str, text: str) -> None:
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    broadcasts.append(parsed)
+            await original_broadcast(target_session_id, text)
+
+        monkeypatch.setattr(hub, "_broadcast_locked", record_broadcast)
+        sessions = await _create_sessions(app, 2)
+        session_a, session_b = (session["id"] for session in sessions)
+        plan_a = await seed_pending_plan_async(session_a, "gate-a")
+        plan_b = await seed_pending_plan_async(session_b, "gate-b")
+        await coordinator.approve_plan(session_a, plan_a)
+        assert await asyncio.to_thread(fake.wait_started, "gate-a", 5.0)
+        assert coordinator._generating_count == 1  # noqa: SLF001
+
+        entered_after = asyncio.Event()
+        release_after = asyncio.Event()
+        original_shutdown_requested = coordinator._shutdown_requested  # noqa: SLF001
+        unlocked = False
+
+        async def gated_shutdown_requested() -> bool:
+            nonlocal unlocked
+            if not unlocked and coordinator._active.get(session_b) is not None:  # noqa: SLF001
+                unlocked = True
+                entered_after.set()
+                await release_after.wait()
+            return await original_shutdown_requested()
+
+        monkeypatch.setattr(
+            coordinator,
+            "_shutdown_requested",
+            gated_shutdown_requested,
+        )
+        approval_b = asyncio.create_task(
+            coordinator.approve_plan(session_b, plan_b),
+        )
+        await asyncio.wait_for(entered_after.wait(), timeout=5.0)
+        turn_b = coordinator._active[session_b]  # noqa: SLF001
+        assert turn_b.state == "queued"
+        assert [turn.session_id for turn in coordinator._queue] == [session_b]  # noqa: SLF001
+
+        fake.release("gate-a")
+        await _wait_until(
+            lambda: (
+                turn_b.state == "generating" and len(coordinator._queue) == 0  # noqa: SLF001
+            ),
+            timeout=5.0,
+        )
+        await asyncio.sleep(0.1)
+        assert [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ] == []
+
+        release_after.set()
+        await asyncio.wait_for(approval_b, timeout=5.0)
+        assert await asyncio.to_thread(fake.wait_started, "gate-b", 5.0)
+        await asyncio.sleep(0.1)
+        runs_b = [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ]
+        assert len(runs_b) == 1
+        execution_turn_id = runs_b[0].turn_id
+        fake.release("gate-b")
+        await _wait_until(
+            lambda: session_b not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+        await asyncio.sleep(0.1)
+        assert [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ] == runs_b
+
+        generating_sessions = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "session"
+            and frame.get("session", {}).get("id") == session_b
+            and frame["session"]["status"] == "generating"
+        ]
+        status_generating = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "status"
+            and frame.get("session_id") == session_b
+            and frame.get("status") == "generating"
+        ]
+        assert len(generating_sessions) == 1
+        assert len(status_generating) == 1
+        progress_frames = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "progress"
+            and frame.get("turn_id") == execution_turn_id
+        ]
+        progress_seqs = [frame["seq"] for frame in progress_frames]
+        assert len(progress_seqs) == len(set(progress_seqs))
+        assert progress_seqs.count(1) == 1
+        assert progress_seqs.count(2) == 1
+        turn_finished = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "turn_finished"
+            and frame.get("turn_id") == execution_turn_id
+        ]
+        assert len(turn_finished) == 1
+        row = await get_session_row_async(session_b)
+        assert row["status"] == "idle"
+    finally:
+        if approval_b is not None and not approval_b.done():
+            approval_b.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await approval_b
+        fake.release("gate-a")
+        fake.release("gate-b")
         await coordinator.shutdown()
         await db_engine.dispose()

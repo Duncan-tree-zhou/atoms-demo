@@ -708,7 +708,11 @@ class TurnCoordinator:
                         "The server is shutting down.",
                     )
                 async with self._hub.locked(session_id) as scope:
-                    session_json, start_task = await self._approve_plan_locked(
+                    (
+                        session_json,
+                        start_task,
+                        reserved_generating,
+                    ) = await self._approve_plan_locked(
                         session_id,
                         plan_id,
                         scope,
@@ -719,7 +723,8 @@ class TurnCoordinator:
                         start_task,
                     )
                 if (
-                    start_task is not None
+                    reserved_generating
+                    and start_task is not None
                     and start_task.state == "generating"
                     and not await self._start_task(start_task)
                 ):
@@ -736,8 +741,13 @@ class TurnCoordinator:
         session_id: str,
         plan_id: str,
         scope: Any,
-    ) -> tuple[dict[str, object], ActiveTurn | None]:
-        """Validate, persist, and broadcast one plan approval under locks."""
+    ) -> tuple[dict[str, object], ActiveTurn, bool]:
+        """Validate, persist, and broadcast one plan approval under locks.
+
+        Returns ``(session_json, turn, reserved_generating)``; queued approvals
+        set ``reserved_generating=False`` and are started exclusively by the
+        FIFO scheduler once a generation slot is reserved.
+        """
         now = utc_now()
         exec_turn_uuid = uuid.uuid4()
         turn = ActiveTurn(
@@ -973,7 +983,7 @@ class TurnCoordinator:
                     ErrorCode.INTERNAL_ERROR,
                     "The server is shutting down.",
                 )
-            return session_json, turn
+            return session_json, turn, reserved_generating
         except ApiError:
             await self._release_accept_reservation(
                 turn,
@@ -1290,10 +1300,12 @@ class TurnCoordinator:
         )
 
     async def _start_task(self, turn: ActiveTurn) -> bool:
-        """Create a turn task unless shutdown has begun."""
+        """Create a turn task once unless shutdown has begun."""
         async with self._sched_lock:
             if self._shutting_down:
                 return False
+            if turn.task is not None:
+                return True
             task = asyncio.create_task(self._run_turn(turn))
             turn.task = task
             self._tasks.add(task)

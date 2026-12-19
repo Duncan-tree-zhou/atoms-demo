@@ -242,6 +242,54 @@ class TurnSupervisor:
             self._session_active[canonical_session] = canonical_turn
         return self._stream_turn(active)
 
+    async def _prepare_planning_isolation_safely(self, session_id: str) -> Any:
+        """Prepare planning isolation in a thread and clean it if cancelled."""
+        prepare_task = asyncio.create_task(
+            asyncio.to_thread(
+                prepare_planning_isolation,
+                self._workspace_service,
+                session_id,
+            ),
+        )
+        try:
+            return await asyncio.shield(prepare_task)
+        except asyncio.CancelledError:
+            # A worker thread cannot be interrupted; wait for its materialized
+            # context and remove the disposable home/copy before re-raising.
+            context: Any = None
+            while context is None:
+                try:
+                    context = await asyncio.shield(prepare_task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if context is not None:
+                cleanup_path = context.planning_cleanup_path
+                if cleanup_path is not None:
+                    await asyncio.to_thread(
+                        cleanup_planning_workspace_copy,
+                        cleanup_path,
+                    )
+            raise
+
+    @staticmethod
+    async def _cleanup_spawn_artifacts(
+        progress_patch_path: Path | None,
+        plan_patch_path: Path | None,
+        planning_guard_patch_path: Path | None,
+        planning_cleanup_path: Path | None,
+    ) -> None:
+        """Remove temporary patches and planning temp paths after a failed spawn."""
+        cleanup_progress_patch(progress_patch_path)
+        cleanup_plan_patch(plan_patch_path)
+        cleanup_planning_guard_patch(planning_guard_patch_path)
+        if planning_cleanup_path is not None:
+            await asyncio.to_thread(
+                cleanup_planning_workspace_copy,
+                planning_cleanup_path,
+            )
+
     async def _spawn_turn(  # noqa: C901, PLR0912, PLR0915
         self,
         parsed_session: uuid.UUID,
@@ -256,9 +304,7 @@ class TurnSupervisor:
         planning_cleanup_path: Path | None = None
         try:
             if turn_kind == "planning":
-                context = await asyncio.to_thread(
-                    prepare_planning_isolation,
-                    self._workspace_service,
+                context = await self._prepare_planning_isolation_safely(
                     session_id,
                 )
                 planning_cleanup_path = context.planning_cleanup_path
@@ -288,11 +334,11 @@ class TurnSupervisor:
             workspace_path=context.workspace_path,
         )
         guard_patch_path = planning_guard_patch_path
-        spawn_cwd = (
-            context.workspace_path
-            if turn_kind == "planning"
-            else self._workspace_service.workspaces_root()
-        )
+        # Always spawn from the workspaces root: the capability-restricted root
+        # supervisor must chdir here before dropping to the session uid, then
+        # the child chdirs into its (possibly session-uid-owned 0700) workspace
+        # after privilege drop.
+        spawn_cwd = self._workspace_service.workspaces_root()
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
@@ -308,25 +354,54 @@ class TurnSupervisor:
             spawn_kwargs["user"] = privileges.user
             spawn_kwargs["group"] = privileges.group
             spawn_kwargs["extra_groups"] = list(privileges.extra_groups or ())
-        try:
-            process = await asyncio.create_subprocess_exec(
+        spawn_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
                 *self._child_command,
                 **spawn_kwargs,
+            ),
+        )
+        process: asyncio.subprocess.Process | None = None
+        try:
+            process = await asyncio.shield(spawn_task)
+        except asyncio.CancelledError:
+            spawn_task.cancel()
+            with contextlib.suppress(BaseException):
+                process = await spawn_task
+            if process is not None:
+                _signal_process_group(process, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    process.kill()
+                await self._wait_returncode(process, self._kill_grace_seconds)
+                with contextlib.suppress(Exception):
+                    if process.stdin is not None:
+                        process.stdin.close()
+            await self._cleanup_spawn_artifacts(
+                progress_patch_path,
+                plan_patch_path,
+                guard_patch_path,
+                planning_cleanup_path,
             )
-        except OSError as exc:
-            cleanup_progress_patch(progress_patch_path)
-            cleanup_plan_patch(plan_patch_path)
-            cleanup_planning_guard_patch(guard_patch_path)
-            if planning_cleanup_path is not None:
-                await asyncio.to_thread(
-                    cleanup_planning_workspace_copy,
-                    planning_cleanup_path,
-                )
+            raise
+        except BaseException as exc:
+            await self._cleanup_spawn_artifacts(
+                progress_patch_path,
+                plan_patch_path,
+                guard_patch_path,
+                planning_cleanup_path,
+            )
+            if isinstance(exc, OSError):
+                raise WorkerTurnError(
+                    500,
+                    ErrorCode.INTERNAL_ERROR.value,
+                    "Could not start the worker Harness process.",
+                ) from exc
+            raise
+        if process is None:
             raise WorkerTurnError(
                 500,
                 ErrorCode.INTERNAL_ERROR.value,
                 "Could not start the worker Harness process.",
-            ) from exc
+            )
 
         active = ActiveWorkerTurn(
             session_id=session_id,
@@ -360,24 +435,19 @@ class TurnSupervisor:
             start_message["planning_home_path"] = str(context.dsh_home)
         try:
             await self._write_stdin(active, start_message)
-        except OSError as exc:
+        except BaseException as exc:
             exited = await self._terminate_process(active)
             if not exited:
                 self._retain_alive_child(active)
             else:
-                cleanup_progress_patch(progress_patch_path)
-                cleanup_plan_patch(plan_patch_path)
-                cleanup_planning_guard_patch(guard_patch_path)
-                if planning_cleanup_path is not None:
-                    await asyncio.to_thread(
-                        cleanup_planning_workspace_copy,
-                        planning_cleanup_path,
-                    )
-            raise WorkerTurnError(
-                500,
-                ErrorCode.INTERNAL_ERROR.value,
-                "Could not start the worker Harness process.",
-            ) from exc
+                await self._cleanup_active_artifacts(active)
+            if isinstance(exc, OSError):
+                raise WorkerTurnError(
+                    500,
+                    ErrorCode.INTERNAL_ERROR.value,
+                    "Could not start the worker Harness process.",
+                ) from exc
+            raise
         return active
 
     @staticmethod
@@ -835,13 +905,9 @@ class TurnSupervisor:
             return True
         return False
 
-    async def _unregister_active(self, active: ActiveWorkerTurn) -> None:
-        """Remove active/session tracking for a finished child."""
+    async def _cleanup_active_artifacts(self, active: ActiveWorkerTurn) -> None:
+        """Cleanup one active turn's patch/temp artifacts, serialized per turn."""
         async with active.cleanup_lock:
-            async with self._lock:
-                self._active.pop(active.turn_id, None)
-                if self._session_active.get(active.session_id) == active.turn_id:
-                    self._session_active.pop(active.session_id, None)
             cleanup_progress_patch(active.progress_patch_path)
             active.progress_patch_path = None
             cleanup_plan_patch(active.plan_patch_path)
@@ -855,6 +921,14 @@ class TurnSupervisor:
                     cleanup_planning_workspace_copy,
                     planning_cleanup_path,
                 )
+
+    async def _unregister_active(self, active: ActiveWorkerTurn) -> None:
+        """Remove active/session tracking for a finished child."""
+        async with self._lock:
+            self._active.pop(active.turn_id, None)
+            if self._session_active.get(active.session_id) == active.turn_id:
+                self._session_active.pop(active.session_id, None)
+        await self._cleanup_active_artifacts(active)
 
     async def _reap_retained_turn(self, active: ActiveWorkerTurn) -> None:
         """Wait for a retained child to exit, then release its tracking."""
