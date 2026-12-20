@@ -320,7 +320,7 @@ function ToolRow({
             <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
               Arguments
             </span>
-            <code className="mt-0.5 block max-h-32 overflow-y-auto rounded-md bg-muted/60 px-2 py-1 font-mono text-xs leading-relaxed wrap-break-word whitespace-pre-wrap text-foreground/90">
+            <code className="mt-0.5 block max-h-32 overflow-y-auto overscroll-y-contain rounded-md bg-muted/60 px-2 py-1 font-mono text-xs leading-relaxed wrap-break-word whitespace-pre-wrap text-foreground/90">
               {argumentsPreview}
             </code>
           </div>

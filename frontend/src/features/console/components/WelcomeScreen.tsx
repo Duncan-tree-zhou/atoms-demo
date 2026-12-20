@@ -26,7 +26,7 @@ export function WelcomeScreen({
 }) {
   const limitHintId = useId();
   return (
-    <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10">
+    <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-y-auto overscroll-y-contain px-6 py-10">
       <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
         <div className="flex size-14 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
           <AtomsMark className="size-8" />

@@ -226,7 +226,7 @@ function DataTable({
 
   return (
     <div
-      className="max-w-full overflow-x-auto overscroll-x-contain rounded-lg border border-border"
+      className="relative max-w-full overflow-x-auto overscroll-x-contain rounded-lg border border-border"
       data-data-table-scroll="true"
     >
       <table className="w-max min-w-full border-collapse text-left text-sm">
@@ -747,7 +747,7 @@ export function DataPanel({
           </select>
         </div>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+      <div className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-4 sm:px-6">
         <div className="flex min-w-0 flex-col gap-4">
           {deletedMessage === null && (
             <DataStatsSummary

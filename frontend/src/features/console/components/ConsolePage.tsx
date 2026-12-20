@@ -649,7 +649,7 @@ function ConsolePage() {
       : null;
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+    <div className="relative flex h-dvh w-full overflow-hidden bg-background text-foreground">
       <title>Aether console</title>
       <aside
         aria-hidden={drawerOpen ? true : undefined}

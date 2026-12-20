@@ -146,7 +146,7 @@ function ProviderBreakdown({
     return <p className="text-xs text-muted-foreground">No token usage yet</p>;
   }
   return (
-    <div className="max-w-full min-w-0 overflow-x-auto overscroll-x-contain">
+    <div className="relative max-w-full min-w-0 overflow-x-auto overscroll-x-contain">
       <table className="w-max min-w-full border-collapse text-left text-xs">
         <caption className="sr-only">
           Token usage by provider for {title}
@@ -317,7 +317,7 @@ export function UsageTable({
 
   return (
     <div
-      className="max-h-80 max-w-full min-w-0 overflow-auto overscroll-x-contain rounded-lg border border-border"
+      className="relative max-h-80 max-w-full min-w-0 overflow-auto overscroll-x-contain overscroll-y-contain rounded-lg border border-border"
       data-admin-usage-scroll="true"
     >
       <table
