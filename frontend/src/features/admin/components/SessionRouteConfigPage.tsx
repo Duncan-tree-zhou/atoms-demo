@@ -16,6 +16,7 @@ import {
 } from '@/features/console/components/Icons';
 import { SessionStatusBadge } from '@/features/console/components/StatusBadge';
 import { timing } from '@/features/console/timing';
+import { ShareKitSection } from '@/features/share/components/ShareKitSection';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { Label } from '@/UI/Base/label';
@@ -576,6 +577,19 @@ function SessionRouteConfigPage({
               ))}
             </ul>
           </section>
+
+          <ShareKitSection
+            api={api}
+            key={sessionId}
+            refreshKey={route.config.routes
+              .map((savedRoute) => `${savedRoute.name}:${savedRoute.url}`)
+              .join('|')}
+            sessionId={sessionId}
+            sessionStatus={
+              route.deletionStatus ?? route.session?.status ?? null
+            }
+            sessionTitle={route.session?.title ?? null}
+          />
         </>
       )}
     </AdminShell>

@@ -29,6 +29,8 @@ import {
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
+  makeSiteShareKit,
+  makeSiteShareUrl,
   makeThinkingDelta,
   makeThinkingEnd,
   makeToolCall,
@@ -66,6 +68,8 @@ export {
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
+  makeSiteShareKit,
+  makeSiteShareUrl,
   makeThinkingDelta,
   makeThinkingEnd,
   makeToolCall,
@@ -91,6 +95,10 @@ export const dataUrl = (id = SESSION_ID) =>
 export const usageUrl = `${env.API_URL}/usage/sessions`;
 export const configUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/config`;
+export const shareUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/share`;
+export const shareQrUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/share/qr`;
 export const approvePlanUrl = (planId: string, id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/plans/${planId}/approve`;
 export const publishUrl = (id = SESSION_ID) =>

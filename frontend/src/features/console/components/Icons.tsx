@@ -199,3 +199,45 @@ export function AlertIcon({ className }: IconProps) {
     </Icon>
   );
 }
+
+export function ShareIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <circle cx="18" cy="5" r="3" />
+      <circle cx="6" cy="12" r="3" />
+      <circle cx="18" cy="19" r="3" />
+      <path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4" />
+    </Icon>
+  );
+}
+
+export function QrIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <rect height="7" rx="1" width="7" x="3" y="3" />
+      <rect height="7" rx="1" width="7" x="14" y="3" />
+      <rect height="7" rx="1" width="7" x="3" y="14" />
+      <path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20v1" />
+    </Icon>
+  );
+}
+
+export function DownloadIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M12 3v12" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M4 20h16" />
+    </Icon>
+  );
+}
+
+export function ImageIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <rect height="16" rx="2" width="18" x="3" y="4" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="m21 16-5-5L5 20" />
+    </Icon>
+  );
+}

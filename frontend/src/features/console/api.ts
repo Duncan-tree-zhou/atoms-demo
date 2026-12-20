@@ -2,6 +2,13 @@ import {
   currentAuthEpoch,
   notifyUnauthorized,
 } from '@/features/auth/auth-session';
+import {
+  buildShareQrUrl,
+  parseSiteShareKit,
+  SHARE_QR_SIZE,
+  type ShareQrFormat,
+  type SiteShareKit,
+} from '@/features/share/share';
 import { env } from '@/shared/config/env';
 import {
   parseSessionRouteConfig,
@@ -38,6 +45,18 @@ export interface GetSessionDataOptions {
   signal?: AbortSignal;
 }
 
+export interface GetSessionShareOptions {
+  signal?: AbortSignal;
+  fallbackTitle?: string;
+}
+
+export interface GetSessionShareQrOptions {
+  route?: string | null;
+  format?: ShareQrFormat;
+  size?: number;
+  signal?: AbortSignal;
+}
+
 export interface ConsoleApi {
   listSessions: (signal?: AbortSignal) => Promise<SessionListResponse>;
   createSession: (signal?: AbortSignal) => Promise<Session>;
@@ -53,6 +72,14 @@ export interface ConsoleApi {
     id: string,
     signal?: AbortSignal,
   ) => Promise<SessionRouteConfig>;
+  getSessionShare: (
+    id: string,
+    options?: GetSessionShareOptions,
+  ) => Promise<SiteShareKit>;
+  getSessionShareQr: (
+    id: string,
+    options?: GetSessionShareQrOptions,
+  ) => Promise<Blob>;
   updateSessionConfig: (
     id: string,
     routeNames: string[],
@@ -264,6 +291,88 @@ export function createConsoleApi(
       const parsed = parseSessionRouteConfig(payload);
       if (!parsed) throw malformedResponseError();
       return parsed;
+    },
+
+    async getSessionShare(id, options = {}) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/share`,
+        {
+          signal: options.signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseSiteShareKit(payload, {
+        sessionId: id,
+        ...(options.fallbackTitle !== undefined
+          ? { fallbackTitle: options.fallbackTitle }
+          : {}),
+      });
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getSessionShareQr(id, options = {}) {
+      const requestEpoch = currentAuthEpoch();
+      const format = options.format ?? 'png';
+      const url = buildShareQrUrl(apiBase, id, {
+        route: options.route,
+        format,
+        size: options.size ?? SHARE_QR_SIZE,
+      });
+      let response: Response;
+      try {
+        response = await fetchImpl(url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            Accept: format === 'svg' ? 'image/svg+xml' : 'image/png',
+          },
+          signal: options.signal,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw networkError();
+      }
+
+      if (!response.ok) {
+        let payload: unknown = null;
+        try {
+          const text = await response.text();
+          if (text !== '') {
+            try {
+              payload = JSON.parse(text);
+            } catch {
+              payload = null;
+            }
+          }
+        } catch {
+          payload = null;
+        }
+        const error = errorFromEnvelope(payload, response.status);
+        if (response.status === 401) {
+          notifyUnauthorized(requestEpoch);
+        }
+        throw error;
+      }
+
+      const expectedContentType =
+        format === 'svg' ? 'image/svg+xml' : 'image/png';
+      const contentType = (
+        response.headers.get('Content-Type') ?? ''
+      ).toLowerCase();
+      if (!contentType.includes(expectedContentType)) {
+        throw malformedResponseError();
+      }
+      let blob: Blob;
+      try {
+        blob = await response.blob();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw malformedResponseError();
+      }
+      if (blob.size === 0) throw malformedResponseError();
+      return blob;
     },
 
     async approvePlan(sessionId, planId, signal) {

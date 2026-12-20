@@ -21,6 +21,7 @@ import {
   type SiteDataRecord,
   type TurnRecord,
 } from '@/features/console/types';
+import type { SiteShareKit } from '@/features/share/share';
 import { env } from '@/shared/config/env';
 import { requireMockAuth } from './auth';
 
@@ -44,6 +45,16 @@ export interface MockSessionUsageSeed {
   by_provider?: ProviderUsage[];
 }
 
+export interface MockShareSeed {
+  title?: string;
+  description?: string | null;
+  image_url?: string | null;
+  favicon_url?: string | null;
+  published_at?: string | null;
+  /** Override the derived published flag (deletion statuses always win). */
+  published?: boolean;
+}
+
 export interface MockSessionSeed {
   session: Session;
   messages?: Message[];
@@ -51,6 +62,7 @@ export interface MockSessionSeed {
   data?: MockSessionDataSeed;
   routeNames?: string[];
   usage?: MockSessionUsageSeed;
+  share?: MockShareSeed;
 }
 
 interface MockSessionRecord {
@@ -60,6 +72,7 @@ interface MockSessionRecord {
   data: MockSessionData;
   routeNames: string[];
   usage: SessionUsage;
+  share?: MockShareSeed;
 }
 
 export interface MockAdminConfig {
@@ -222,6 +235,7 @@ export function seedMockSession(seed: MockSessionSeed) {
     data: normalizeMockData(seed.data),
     routeNames: [...(seed.routeNames ?? [])],
     usage: normalizeMockUsage(seed.session.id, seed.usage),
+    ...(seed.share !== undefined ? { share: { ...seed.share } } : {}),
   });
 }
 
@@ -347,6 +361,98 @@ function isDeletionStatus(status: Session['status']): boolean {
     status === 'delete_ready' ||
     status === 'delete_failed'
   );
+}
+
+const MOCK_QR_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+function mockQrPngBytes(): Uint8Array<ArrayBuffer> {
+  const binary = atob(MOCK_QR_PNG_BASE64);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function safeMockFilename(name: string): string {
+  const sanitized = name.replace(/[^A-Za-z0-9._-]+/g, '-');
+  return sanitized === '' ? 'site' : sanitized;
+}
+
+function buildMockQrSvg(url: string, size: number): string {
+  const inset = Math.round(size * 0.125);
+  const width = size - inset * 2;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="QR code">
+  <title>${escapeXml(url)}</title>
+  <rect width="${size}" height="${size}" fill="#ffffff"/>
+  <rect x="${inset}" y="${inset}" width="${width}" height="${width}" fill="#000000"/>
+</svg>`;
+}
+
+function buildShareKit(record: MockSessionRecord): SiteShareKit {
+  const { session, share } = record;
+  const deletion = isDeletionStatus(session.status);
+  const derivedPublished = session.published_url !== null && !deletion;
+  const published = (share?.published ?? derivedPublished) && !deletion;
+  const title = (share?.title ?? session.title).trim() || session.id;
+  if (!published) {
+    return {
+      session_id: session.id,
+      published: false,
+      title,
+      description: null,
+      image_url: null,
+      favicon_url: null,
+      published_at: null,
+      urls: [],
+    };
+  }
+  const defaultUrl = `${mockPublicOrigin}/p/${session.id}/`;
+  const urls: SiteShareKit['urls'] = [
+    ...record.routeNames.map((name) => ({
+      name,
+      url: `${mockPublicOrigin}/p/${name}/`,
+      is_default: false,
+    })),
+    { name: session.id, url: defaultUrl, is_default: true },
+  ];
+  const description =
+    share?.description !== undefined
+      ? share.description
+      : `${title} — website built with Aether.`;
+  const imageUrl =
+    share?.image_url !== undefined
+      ? share.image_url
+      : `${defaultUrl}share-card.png`;
+  const faviconUrl =
+    share?.favicon_url !== undefined
+      ? share.favicon_url
+      : `${defaultUrl}favicon.svg`;
+  const publishedAt =
+    share?.published_at !== undefined
+      ? share.published_at
+      : (session.published_at ?? '2026-12-20T12:00:00Z');
+  return {
+    session_id: session.id,
+    published: true,
+    title,
+    description: description ?? null,
+    image_url: imageUrl ?? null,
+    favicon_url: faviconUrl ?? null,
+    published_at: publishedAt ?? null,
+    urls,
+  };
 }
 
 export const sessionsUrl = `${env.API_URL}/sessions`;
@@ -512,6 +618,86 @@ export const sessionsHandlers = [
     }
     record.routeNames = parsed.names;
     return HttpResponse.json(buildRouteConfig(record), {
+      headers: noStoreHeaders,
+    });
+  }),
+
+  http.get(`${sessionsUrl}/:id/share/qr`, ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const url = new URL(request.url);
+    const formatParam = url.searchParams.get('format');
+    const format = formatParam === null ? 'png' : formatParam;
+    if (format !== 'png' && format !== 'svg') {
+      return errorResponse(
+        400,
+        'invalid_request',
+        'format must be png or svg.',
+      );
+    }
+    const sizeParam = url.searchParams.get('size');
+    let size = 512;
+    if (sizeParam !== null) {
+      if (!/^\d+$/.test(sizeParam)) {
+        return errorResponse(
+          400,
+          'invalid_request',
+          'size must be an integer between 128 and 1024.',
+        );
+      }
+      size = Number(sizeParam);
+      if (!Number.isInteger(size) || size < 128 || size > 1024) {
+        return errorResponse(
+          400,
+          'invalid_request',
+          'size must be an integer between 128 and 1024.',
+        );
+      }
+    }
+    const kit = buildShareKit(record);
+    const shareUnavailable = () =>
+      errorResponse(
+        409,
+        'share_unavailable',
+        'The published site or selected route is not available.',
+      );
+    if (!kit.published) return shareUnavailable();
+    const routeParam = url.searchParams.get('route');
+    const selected =
+      routeParam !== null && routeParam.trim() !== ''
+        ? kit.urls.find((route) => route.name === routeParam.trim())
+        : (kit.urls.find((route) => route.is_default) ??
+          kit.urls[kit.urls.length - 1]);
+    if (!selected) return shareUnavailable();
+    const filename = `qr-${safeMockFilename(selected.name)}.${format}`;
+    if (format === 'svg') {
+      return new HttpResponse(buildMockQrSvg(selected.url, size), {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Disposition': `inline; filename="${filename}"`,
+        },
+      });
+    }
+    return new HttpResponse(mockQrPngBytes(), {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-store',
+        'Content-Disposition': `inline; filename="${filename}"`,
+      },
+    });
+  }),
+
+  http.get(`${sessionsUrl}/:id/share`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    return HttpResponse.json(buildShareKit(record), {
       headers: noStoreHeaders,
     });
   }),

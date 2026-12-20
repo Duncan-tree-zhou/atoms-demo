@@ -832,6 +832,9 @@ export function ChatView({
         {session.published_url && (
           <PublishPanel
             publishedAt={session.published_at}
+            sessionId={session.id}
+            sessionTitle={session.title}
+            status={session.status}
             url={session.published_url}
           />
         )}
