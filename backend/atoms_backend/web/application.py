@@ -4,6 +4,9 @@ from redis.asyncio import ConnectionPool
 from atoms_backend.errors import register_exception_handlers
 from atoms_backend.services.deletion import DeletionCoordinator
 from atoms_backend.services.engine import WorkerTurnEngine
+from atoms_backend.services.notification_delivery import (
+    NotificationDeliveryEngine,
+)
 from atoms_backend.services.publish import PublishCoordinator, WorkerPublishClient
 from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
@@ -50,6 +53,9 @@ def get_app() -> FastAPI:
     app.state.workspace_service = WorkspaceService()
     app.state.session_data_store = SessionDataStore(
         workspace_service=app.state.workspace_service,
+    )
+    app.state.notification_delivery = NotificationDeliveryEngine(
+        get_session_factory=lambda: app.state.db_session_factory,
     )
     app.state.turn_engine = WorkerTurnEngine()
     app.state.turn_coordinator = TurnCoordinator(

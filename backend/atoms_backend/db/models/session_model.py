@@ -420,6 +420,48 @@ class SessionUsage(Base):
     )
 
 
+class SessionNotificationSettings(Base):
+    """Per-session new-submission notification configuration."""
+
+    __tablename__ = "session_notification_settings"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    webhooks: Mapped[Any] = mapped_column(
+        _json_type(),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+    email_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(),
+        nullable=False,
+        default=False,
+        server_default=sa.text("false"),
+    )
+    email_recipients: Mapped[Any] = mapped_column(
+        _json_type(),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+    telegram_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(),
+        nullable=False,
+        default=False,
+        server_default=sa.text("false"),
+    )
+    telegram_chat_ids: Mapped[Any] = mapped_column(
+        _json_type(),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+
+
 class SessionRouteName(Base):
     """One saved custom published-site route alias for a session."""
 

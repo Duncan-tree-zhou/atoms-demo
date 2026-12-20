@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from yarl import URL
 
@@ -176,6 +176,48 @@ class Settings(BaseSettings):
     def _validate_publish_npm_registry(cls, value: str) -> str:
         """Validate the configured publish-only registry URL."""
         return validate_publish_registry_url(value)
+
+    # Optional notification delivery configuration (issue #140). These use
+    # explicit contract env names (no ATOMS_BACKEND_ prefix). Webhook delivery
+    # needs no environment configuration; email is available only when host and
+    # from are set; Telegram only when a bot token is set. Credentials/tokens
+    # are never returned by the API or logged.
+    smtp_host: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_SMTP_HOST"),
+    )
+    smtp_port: int = Field(
+        default=587,
+        ge=1,
+        le=65535,
+        validation_alias=AliasChoices("ATOMS_SMTP_PORT"),
+    )
+    smtp_username: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_SMTP_USERNAME"),
+    )
+    smtp_password: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("ATOMS_SMTP_PASSWORD"),
+    )
+    smtp_from: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_SMTP_FROM"),
+    )
+    smtp_starttls: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("ATOMS_SMTP_STARTTLS"),
+    )
+    telegram_bot_token: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("ATOMS_TELEGRAM_BOT_TOKEN"),
+    )
+    telegram_api_base: str = Field(
+        default="https://api.telegram.org",
+        validation_alias=AliasChoices("ATOMS_TELEGRAM_API_BASE"),
+    )
 
     # Public website data submission (issue #62)
     # Comma-separated IPv4/IPv6 CIDRs whose direct peer may supply X-Real-IP.

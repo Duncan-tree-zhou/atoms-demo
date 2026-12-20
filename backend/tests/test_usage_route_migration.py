@@ -18,6 +18,7 @@ from tests.test_deletion import (
 
 NEW_HEAD_REVISION = "f2b8c4e6d1a9"
 PREVIOUS_HEAD_REVISION = "d7f1a3c5e9b2"
+LATEST_HEAD_REVISION = "a3c9e5f7b2d4"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -85,10 +86,11 @@ def test_migration_heads_single_new_revision_after_d7() -> None:
     assert heads.returncode == 0, heads.stderr
     lines = [line for line in heads.stdout.splitlines() if line.strip()]
     assert len(lines) == 1
-    assert NEW_HEAD_REVISION in lines[0]
+    assert LATEST_HEAD_REVISION in lines[0]
     history = _run_alembic("atoms_unused_heads_121", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
+    assert f"{NEW_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_fresh_migration_upgrade_downgrade_constraints_and_cascade() -> None:
@@ -100,11 +102,11 @@ def test_fresh_migration_upgrade_downgrade_constraints_and_cascade() -> None:
     session_b = str(uuid.uuid4())
     now = datetime.now(UTC)
     try:
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert upgrade.returncode == 0, upgrade.stderr
         current = _run_alembic(db_name, "current")
         assert current.returncode == 0
-        assert f"{NEW_HEAD_REVISION} (head)" in current.stdout
+        assert NEW_HEAD_REVISION in current.stdout
         for table in ("session_usage", "session_route_names"):
             assert asyncio.run(_table_exists(url, table))
         for column in (
@@ -268,7 +270,7 @@ def test_fresh_migration_upgrade_downgrade_constraints_and_cascade() -> None:
             )
             == 1
         )
-        reupgrade = _run_alembic(db_name, "upgrade", "head")
+        reupgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert asyncio.run(_table_exists(url, "session_usage"))
         assert asyncio.run(_table_exists(url, "session_route_names"))
@@ -377,7 +379,7 @@ def test_migration_preserves_legacy_rows_across_upgrade_and_downgrade() -> None:
             ),
         )
 
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert upgrade.returncode == 0, upgrade.stderr
         assert asyncio.run(_table_exists(url, "session_usage"))
         assert asyncio.run(_table_exists(url, "session_route_names"))
@@ -468,7 +470,7 @@ def test_migration_preserves_legacy_rows_across_upgrade_and_downgrade() -> None:
             )
             == 1
         )
-        reupgrade = _run_alembic(db_name, "upgrade", "head")
+        reupgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert asyncio.run(_table_exists(url, "session_usage"))
         assert (

@@ -217,7 +217,7 @@ def test_plan_history_migration_upgrade_downgrade_and_legacy_rows() -> None:  # 
             == "legacy message"
         )
 
-        reupgrade = _run_alembic(db_name, "upgrade", "head")
+        reupgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert NEW_HEAD_REVISION in _run_alembic(db_name, "current").stdout
         assert "awaiting_plan" in asyncio.run(_enum_labels(url))

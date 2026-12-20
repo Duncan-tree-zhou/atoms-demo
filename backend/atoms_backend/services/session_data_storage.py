@@ -15,13 +15,14 @@ import stat
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from atoms_backend.services.data_validation import (
     COLLECTION_SLUG_PATTERN,
     StoredRecord,
+    compact_json,
     parse_stored_record_line,
     serialize_stored_line,
     validate_collection_slug,
@@ -45,6 +46,10 @@ READ_BUDGET_BYTES = SESSION_STORAGE_MAX_BYTES
 _OPEN_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE_APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+CSV_BASE_COLUMNS = ("collection", "id", "submitted_at")
+CSV_RESERVED_COLUMNS = frozenset(CSV_BASE_COLUMNS)
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+CSV_BOM = b"\xef\xbb\xbf"
 
 
 class SessionStorageError(RuntimeError):
@@ -688,3 +693,269 @@ class SessionDataStore:
                 return self._empty_response()
         finally:
             os.close(session_fd)
+
+    def _open_session_dir_for_read(self, session_name: str) -> int | None:
+        """Open a session's storage directory read-only, or None if missing."""
+        data_fd = self._open_data_dir(create=False)
+        if data_fd is None:
+            return None
+        try:
+            storage_fd = self._open_storage_root(data_fd, create=False)
+        finally:
+            os.close(data_fd)
+        if storage_fd is None:
+            return None
+        try:
+            return self._open_session_dir(storage_fd, session_name, create=False)
+        finally:
+            os.close(storage_fd)
+
+    def _scan_records(
+        self,
+        session_fd: int,
+        filter_collection: str | None,
+    ) -> tuple[list[dict[str, Any]], list[tuple[StoredRecord, int]]]:
+        """Scan collections within the read budget for stats/CSV views."""
+        entries = self._list_safe_jsonl_entries(session_fd)
+        consumed = 0
+        collections: list[dict[str, Any]] = []
+        records: list[tuple[StoredRecord, int]] = []
+        for filename, info in entries:
+            collection_name = filename[: -len(COLLECTION_SUFFIX)]
+            if not COLLECTION_SLUG_PATTERN.fullmatch(collection_name):
+                continue
+            size_bytes = int(info.st_size)
+            remaining_budget = max(0, READ_BUDGET_BYTES - consumed)
+            to_read = min(size_bytes, remaining_budget)
+            read_bytes = b""
+            if to_read > 0:
+                try:
+                    fd = self._open_collection_read(session_fd, filename)
+                except SessionStorageError:
+                    try:
+                        os.stat(
+                            filename,
+                            dir_fd=session_fd,
+                            follow_symlinks=False,
+                        )
+                    except FileNotFoundError:
+                        continue
+                    raise
+                try:
+                    read_bytes = _read_all_fd(fd, to_read)
+                finally:
+                    os.close(fd)
+                consumed += len(read_bytes)
+            collection_records: list[tuple[StoredRecord, int]] = []
+            for line_number, raw_line in enumerate(
+                _complete_lines(read_bytes),
+                start=1,
+            ):
+                record = parse_stored_record_line(raw_line, collection_name)
+                if record is None:
+                    continue
+                collection_records.append((record, line_number))
+                if filter_collection is None or filter_collection == collection_name:
+                    records.append((record, line_number))
+            collections.append(
+                {
+                    "name": collection_name,
+                    "size_bytes": size_bytes,
+                    "records": collection_records,
+                },
+            )
+        collections.sort(key=lambda item: item["name"])
+        return collections, records
+
+    async def read_session_stats(
+        self,
+        *,
+        session_id: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return compact submission statistics within the read budget."""
+        try:
+            parsed_session = parse_session_id(session_id)
+        except InvalidSessionIdError as exc:
+            raise SessionStorageError("invalid_session") from exc
+        return await asyncio.to_thread(
+            self._stats_sync,
+            str(parsed_session),
+            now,
+        )
+
+    def _stats_sync(
+        self,
+        session_name: str,
+        now: datetime | None,
+    ) -> dict[str, Any]:
+        """Compute stats from valid parsed records using server UTC windows."""
+        reference = now if now is not None else utc_now()
+        if reference.tzinfo is None:
+            reference = reference.replace(tzinfo=UTC)
+        reference = reference.astimezone(UTC)
+        cutoff_24h = reference - timedelta(hours=24)
+        cutoff_7d = reference - timedelta(days=7)
+        scanned: list[dict[str, Any]] = []
+        session_fd = self._open_session_dir_for_read(session_name)
+        if session_fd is not None:
+            try:
+                scanned, _records = self._scan_records(session_fd, None)
+            except FileNotFoundError:
+                scanned = []
+            finally:
+                os.close(session_fd)
+        collections_out: list[dict[str, Any]] = []
+        total_records = 0
+        total_last_24h = 0
+        total_last_7d = 0
+        newest_dt: datetime | None = None
+        newest_value: str | None = None
+        for entry in scanned:
+            records: list[tuple[StoredRecord, int]] = entry["records"]
+            count = len(records)
+            last_24h = sum(
+                1 for record, _line in records if record.submitted_at_dt >= cutoff_24h
+            )
+            last_7d = sum(
+                1 for record, _line in records if record.submitted_at_dt >= cutoff_7d
+            )
+            collection_newest_dt: datetime | None = None
+            collection_newest_value: str | None = None
+            for record, _line in records:
+                if collection_newest_dt is None or (
+                    record.submitted_at_dt > collection_newest_dt
+                ):
+                    collection_newest_dt = record.submitted_at_dt
+                    collection_newest_value = record.submitted_at
+                if newest_dt is None or record.submitted_at_dt > newest_dt:
+                    newest_dt = record.submitted_at_dt
+                    newest_value = record.submitted_at
+            collections_out.append(
+                {
+                    "name": entry["name"],
+                    "record_count": count,
+                    "size_bytes": entry["size_bytes"],
+                    "last_submitted_at": collection_newest_value,
+                    "last_24h": last_24h,
+                    "last_7d": last_7d,
+                },
+            )
+            total_records += count
+            total_last_24h += last_24h
+            total_last_7d += last_7d
+        collections_out.sort(key=lambda item: item["name"])
+        return {
+            "session_id": session_name,
+            "total_records": total_records,
+            "total_last_24h": total_last_24h,
+            "total_last_7d": total_last_7d,
+            "last_submitted_at": newest_value,
+            "collections": collections_out,
+        }
+
+    async def export_session_csv(
+        self,
+        *,
+        session_id: str,
+        collection: str | None,
+    ) -> bytes:
+        """Return a UTF-8 BOM/RFC 4180 CSV export for valid stored records."""
+        try:
+            parsed_session = parse_session_id(session_id)
+        except InvalidSessionIdError as exc:
+            raise SessionStorageError("invalid_session") from exc
+        if collection is not None:
+            validate_collection_slug(collection)
+        return await asyncio.to_thread(
+            self._export_csv_sync,
+            str(parsed_session),
+            collection,
+        )
+
+    def _collect_export_records(
+        self,
+        session_name: str,
+        filter_collection: str | None,
+    ) -> list[tuple[StoredRecord, int]]:
+        """Return export-scanned records (unsorted) within the read budget."""
+        records: list[tuple[StoredRecord, int]] = []
+        session_fd = self._open_session_dir_for_read(session_name)
+        if session_fd is not None:
+            try:
+                _collections, records = self._scan_records(
+                    session_fd,
+                    filter_collection,
+                )
+            except FileNotFoundError:
+                records = []
+            finally:
+                os.close(session_fd)
+        return records
+
+    def _build_csv_columns(
+        self,
+        ordered: list[tuple[StoredRecord, int]],
+    ) -> tuple[list[str], dict[str, str]]:
+        """Build base + first-seen union data columns with deterministic dedupe."""
+        columns = list(CSV_BASE_COLUMNS)
+        used = set(columns)
+        key_to_column: dict[str, str] = {}
+        for record, _line in ordered:
+            for key in record.data:
+                if key in key_to_column:
+                    continue
+                base = f"data_{key}" if key in CSV_RESERVED_COLUMNS else key
+                candidate = base
+                if candidate in used:
+                    suffix = 2
+                    while f"{base}_{suffix}" in used:
+                        suffix += 1
+                    candidate = f"{base}_{suffix}"
+                used.add(candidate)
+                key_to_column[key] = candidate
+        columns.extend(key_to_column.values())
+        return columns, key_to_column
+
+    def _export_csv_sync(
+        self,
+        session_name: str,
+        filter_collection: str | None,
+    ) -> bytes:
+        """Build the complete CSV export bytes from currently stored records."""
+        ordered = sorted(
+            self._collect_export_records(session_name, filter_collection),
+            key=lambda item: (
+                item[0].submitted_at_dt,
+                item[0].collection,
+                item[1],
+            ),
+        )
+        columns, key_to_column = self._build_csv_columns(ordered)
+        lines = [_serialize_csv_row(columns)]
+        for record, _line in ordered:
+            cells = [record.collection, record.id, record.submitted_at]
+            for key in key_to_column:
+                value = record.data.get(key)
+                if value is None:
+                    cells.append("")
+                elif isinstance(value, str):
+                    cells.append(value)
+                else:
+                    cells.append(compact_json(value))
+            lines.append(_serialize_csv_row(cells))
+        return CSV_BOM + "".join(lines).encode("utf-8")
+
+
+def _format_csv_cell(value: str) -> str:
+    """Neutralize spreadsheet formulas, then apply RFC 4180 quoting."""
+    if value[:1] in CSV_FORMULA_PREFIXES:
+        value = "'" + value
+    if any(char in value for char in (",", '"', "\r", "\n")):
+        return '"' + value.replace('"', '""') + '"'
+    return value
+
+
+def _serialize_csv_row(cells: list[str]) -> str:
+    """Serialize one CSV logical row with CRLF line ending."""
+    return ",".join(_format_csv_cell(cell) for cell in cells) + "\r\n"

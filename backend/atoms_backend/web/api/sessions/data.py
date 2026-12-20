@@ -7,7 +7,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from redis.asyncio import ConnectionPool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +25,10 @@ from atoms_backend.services.data_validation import (
     parse_data_payload,
     validate_collection_slug,
     validate_content_type,
+)
+from atoms_backend.services.notification_delivery import (
+    NotificationEvent,
+    schedule_submission_notification,
 )
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.services.session_data_storage import (
@@ -128,6 +132,33 @@ async def _read_limited_body(request: Request) -> bytes:
         with contextlib.suppress(Exception):
             await stream.aclose()
     return bytes(buffer)
+
+
+def _schedule_submission_notifications(
+    request: Request,
+    *,
+    session: Session,
+    envelope: Any,
+    data_payload: dict[str, Any],
+    parsed_session: uuid.UUID,
+) -> None:
+    """Schedule best-effort notifications without awaiting any work."""
+    try:
+        schedule_submission_notification(
+            request.app,
+            NotificationEvent(
+                session_id=str(parsed_session),
+                session_title=session.title,
+                collection=envelope.collection,
+                record_id=envelope.id,
+                submitted_at=envelope.submitted_at,
+                data=data_payload,
+            ),
+        )
+    except Exception:
+        logger.warning(
+            "Notification scheduling failed: event=notification_schedule_failed",
+        )
 
 
 async def _get_session_or_404(
@@ -256,7 +287,16 @@ async def submit_public_data(
             "Internal server error.",
         ) from exc
 
-    # (6) 201 contract envelope with no-store caching.
+    # (6) Best-effort asynchronous notification scheduling after the append.
+    _schedule_submission_notifications(
+        request,
+        session=session,
+        envelope=envelope,
+        data_payload=data_payload,
+        parsed_session=parsed_session,
+    )
+
+    # (7) 201 contract envelope with no-store caching.
     return JSONResponse(
         status_code=201,
         content={
@@ -347,4 +387,102 @@ async def read_session_data(
         status_code=200,
         content=payload,
         headers={"Cache-Control": "no-store"},
+    )
+
+
+def _parse_export_collection(request: Request) -> str | None:
+    """Validate the optional single ``collection`` export query parameter."""
+    params = request.query_params
+    if "collection" not in params:
+        return None
+    values = params.getlist("collection")
+    if len(values) != 1:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "The request is invalid.",
+        )
+    try:
+        return validate_collection_slug(values[0])
+    except DataValidationError as exc:
+        raise _validation_to_api_error(exc) from exc
+
+
+@router.get("/sessions/{session_id}/data/stats")
+async def read_session_data_stats(
+    session_id: str,
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Return compact submission statistics for a session's storage."""
+    parsed_session = _parse_session_id(session_id)
+    await _get_session_or_404(db_session, session_id)
+    store = _get_data_store(request)
+    try:
+        payload: dict[str, Any] = await store.read_session_stats(
+            session_id=str(parsed_session),
+        )
+    except SessionStorageError as exc:
+        logger.error("Website data stats failed (%s)", exc.code)
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    except Exception as exc:
+        logger.error("Website data stats failed (%s)", type(exc).__name__)
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content=payload,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/sessions/{session_id}/data/export.csv")
+async def export_session_data_csv(
+    session_id: str,
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+) -> Response:
+    """Export valid stored submissions as a UTF-8 BOM RFC 4180 CSV file."""
+    parsed_session = _parse_session_id(session_id)
+    collection = _parse_export_collection(request)
+    await _get_session_or_404(db_session, session_id)
+    store = _get_data_store(request)
+    try:
+        content = await store.export_session_csv(
+            session_id=str(parsed_session),
+            collection=collection,
+        )
+    except SessionStorageError as exc:
+        logger.error("Website data CSV export failed (%s)", exc.code)
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    except Exception as exc:
+        logger.error("Website data CSV export failed (%s)", type(exc).__name__)
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    short_id = parsed_session.hex[:8]
+    filter_part = collection if collection is not None else "all"
+    filename = f"aether-{short_id}-{filter_part}.csv"
+    return Response(
+        content=content,
+        status_code=200,
+        headers={
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
