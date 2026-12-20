@@ -39,6 +39,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 409 | `cleanup_required` | final `DELETE` requested before staged cleanup completed |
   | 409 | `cleanup_already_complete` | staged cleanup already completed; use `DELETE` to finalize |
   | 409 | `route_name_conflict` | a custom published-site route name is already used by another session or repeated in the submitted list |
+  | 409 | `share_unavailable` | the published site or selected share route is not currently available (not published, offline, deleting, or unknown route) |
+  | 409 | `notification_channel_unavailable` | an enabled new-submission notification channel (email or Telegram) is not configured on this deployment |
   | 409 | `plan_pending` | session is `awaiting_plan`; approve or revise the plan before publishing |
   | 409 | `plan_not_pending` | plan cannot be approved (not the current pending plan, already decided, or session not `awaiting_plan`) |
   | 404 | `plan_not_found` | no plan with that id in this session |
@@ -223,6 +225,88 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Route-name persistence and lifecycle: custom aliases are stored in PostgreSQL with a global unique constraint and updated atomically; concurrent updates that claim the same name result in exactly one success and the others `409 route_name_conflict`. Final session `DELETE` removes the alias records (freeing the names); staged deletion takes the site and all aliases offline in `take_site_offline` and rejects config changes while the session is in `deleting`/`delete_ready`/`delete_failed`.
 - Website data helper under custom aliases: published `index.html` includes `<meta name="atoms-session-id" content="<session-id>">` so the template `submitFormData` helper resolves the session id even when the visitor accesses the site through `/p/<route-name>/` (the helper checks this meta tag first, then the UUID pathname match, then `VITE_SESSION_ID`). Existing sites published before this change keep working at their UUID URL; republish to refresh the meta tag before relying on data submission through a custom alias.
 
+### Site share kit
+
+```json
+{
+  "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+  "published": true,
+  "title": "Petal & Pine",
+  "description": "Hand-poured candles and seasonal gifts.",
+  "image_url": "https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/share-card.png",
+  "favicon_url": "https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/favicon.svg",
+  "published_at": "2026-12-20T12:00:00Z",
+  "urls": [
+    {"name": "petal-pine", "url": "https://aether.treezh.com/p/petal-pine/", "is_default": false},
+    {"name": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f", "url": "https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/", "is_default": true}
+  ]
+}
+```
+
+- `published`: `true` when the session has a published snapshot and is online (`published_url` is set and session status is not `deleting`/`delete_ready`/`delete_failed`); `false` before the first publish or while offline.
+- `title`: published site `<title>` after publish-time normalization (see Published share metadata and assets), or the session `title` when not published. Non-empty string.
+- `description`: normalized published site description; `null` when not published or unavailable.
+- `image_url`: absolute `http(s)` share-card image URL (either the site's own published file under the default route URL, such as `.../share-card.png`, or a preserved absolute external `og:image`); `null` when not published or when a legacy published snapshot has no usable image yet (republish fixes it).
+- `favicon_url`: absolute `http(s)` URL of the site's published favicon file under the default route URL, or an external absolute favicon URL; `null` when not published, unavailable, or the favicon is an inline `data:` URI.
+- `published_at`: ISO 8601 UTC time of the last successful publish; `null` when not published.
+- `urls`: the session's shareable published-site URLs for the current published snapshot: custom route aliases in saved order followed by the immutable default route, using the same `{name, url, is_default}` shape and ordering as route config `routes` (default `name` = session UUID); empty array when not published or in a deletion status. Custom route aliases are reused as share targets (QR/link/copy).
+- Responses are `Cache-Control: no-store`.
+
+### Published share metadata and assets
+
+- During publish, before the atomic snapshot swap, the publish pipeline normalizes the staged `index.html` using the same tag-aware scanning as the `atoms-session-id` injection (comments, `<template>`, and inert raw-text elements are never treated as markup). The published outer document must contain:
+  - exactly one `<meta name="atoms-session-id" content="<session-id>">` (existing behavior unchanged);
+  - exactly one non-empty `<title>`: use the first existing outer-document `<title>` text when non-empty after whitespace collapse/trim and not equal to the starter placeholder `Starter Site`; otherwise use the session `title`; collapse whitespace, trim, truncate to 120 characters, HTML-escape when serialized; remove extra outer-document `<title>` elements;
+  - exactly one `<meta name="description" content="...">`: use the first existing non-empty value not equal to the starter placeholder `A minimal Vite + React starter site`; otherwise fallback `"{title} — website built with Aether."`; collapse whitespace, trim, truncate to 200 characters, HTML-attribute-escape; remove extra description metas;
+  - exactly one each of `og:title` (= title), `og:description` (= description), `og:type` (`website`), `og:image` (absolute `http(s)` URL), `twitter:card` (`summary_large_image`), `twitter:title` (= title), `twitter:description` (= description), `twitter:image` (= `og:image`); replace conflicting existing values/duplicates while keeping other head tags. Existing absolute `http(s)` `og:image` values are preserved as-is; a local `og:image` value (relative or root-relative path) resolves to the absolute default-route URL `<public_origin>/p/<session-id>/<resolved path>` if that regular file exists inside the staged snapshot (reject `..`/symlink escapes); otherwise fallback applies. Fallback image: if the staged snapshot already contains a regular file `share-card.png` at its root, use it; otherwise copy the platform default 1200×630 PNG share card into the staged snapshot root as `share-card.png` (root-owned, mode `0644`) and use `<public_origin>/p/<session-id>/share-card.png`. Never emit `javascript:`/`data:` URLs for `og:image`. All serialized values are HTML-escaped.
+  - exactly one `<link rel="icon" ...>`: keep a valid existing icon link when its href is an absolute `http(s)` URL, a `data:` URI, or a local file path (relative or root-relative) resolving to an existing regular file inside the staged snapshot; normalize a local root-relative href `/x` (not `//host`) to relative `./x` so the icon resolves under `/p/<id>/` and `/p/<alias>/`; otherwise replace/inject `<link rel="icon" type="image/svg+xml" href="./favicon.svg">` and ensure the staged snapshot root has a regular `favicon.svg` (copy the platform default SVG favicon if absent; never overwrite an existing `favicon.svg`). Remove extra icon links.
+- Normalization is idempotent, preserves valid author metadata and unrelated head tags, only touches files inside the staged snapshot, and runs atomically with the existing `atoms-session-id` injection before the snapshot swap; any failure fails the publish and leaves the previous published snapshot, `publish.json`, and session publication fields untouched. Existing published snapshots are not modified until republished.
+- `GET /api/sessions/{id}/share` extracts `title`/`description`/`image_url`/`favicon_url` from the published snapshot using the same rules (read cap 512 KiB for `index.html`; missing/unreadable tags fall back to the session title/fallback description; missing image/favicon files yield `null`). Template and worker guidance (owned by the frontend/backend issues respectively) must make generated sites set a real site title, description, favicon, and optional own `og-image`/`share-card.png` image so shared previews are site-specific.
+
+### Notification settings
+
+```json
+{
+  "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+  "webhooks": [
+    {"url": "https://hooks.example.com/aether-submissions", "enabled": true}
+  ],
+  "email": {"enabled": false, "recipients": []},
+  "telegram": {"enabled": true, "chat_ids": ["123456789"]},
+  "available": {"webhook": true, "email": false, "telegram": true}
+}
+```
+
+- `webhooks`: 0–3 entries in saved order; each `url` is trimmed, absolute `https://` URL with a host, no username/password, max 512 characters; duplicate URLs after trim are rejected; `enabled` is a boolean. Plain `http://` is rejected.
+- `email`: `{enabled: boolean, recipients: [string]}`; 0–3 unique recipients, trimmed, max 254 characters, basic `local@domain.tld` format, duplicates rejected case-insensitively; `enabled: true` requires at least one recipient.
+- `telegram`: `{enabled: boolean, chat_ids: [string]}`; 0–3 unique chat ids matching `^-?[0-9]{5,20}$`; `enabled: true` requires at least one chat id.
+- `available`: computed per request from platform configuration and never persisted: `webhook` is always `true`; `email` is `true` iff `ATOMS_SMTP_HOST` and `ATOMS_SMTP_FROM` are configured; `telegram` is `true` iff `ATOMS_TELEGRAM_BOT_TOKEN` is configured. Defaults for a session with no saved settings: empty webhooks, email disabled with empty recipients, telegram disabled with empty chat ids.
+- Platform credentials/tokens are never returned in API responses, persisted in the config, or written to logs; `Cache-Control: no-store`.
+
+### Notification delivery semantics
+
+- Only successful public submissions (`201` from `POST /api/public/sessions/{id}/data/{collection}`) trigger notifications; validation/rate-limit/quota/404 failures trigger none. After the record is appended, notification delivery is scheduled asynchronously (in-process background work with bounded concurrency ≤10 active delivery units; no new queue service) and is best-effort: scheduling/delivery failures/timeouts never change, delay, or roll back the `201` response or stored record, and pending deliveries may be lost on process restart. Each enabled channel/recipient/chat id is attempted independently; failures are isolated and never block other channels. No ordering or exactly-once guarantee.
+- Record data values, recipient addresses, webhook URLs (query strings), chat ids, SMTP/TG credentials, and notification bodies must never be written to logs or error messages; log only sanitized channel/attempt/status summaries.
+- **Webhook:** for each enabled webhook, HTTP `POST` to the configured URL with `Content-Type: application/json`, `User-Agent: Aether-Notify/1.0`, and body:
+  ```json
+  {
+    "event": "data.submitted",
+    "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+    "session_title": "Petal & Pine",
+    "collection": "submissions",
+    "record": {
+      "id": "7c1e8a52-9d3b-4f0a-8c2e-1a5b6c7d8e9f",
+      "collection": "submissions",
+      "submitted_at": "2026-12-20T12:00:00Z",
+      "data": {"name": "Ada", "email": "ada@example.com"}
+    }
+  }
+  ```
+  Success = any HTTP 2xx response. Timeout 5 s per attempt; max 3 attempts total with backoff 0.5 s then 2 s; do not follow redirects. SSRF protection: resolve the host and refuse to connect when any resolved address is loopback, private, link-local, multicast, reserved, or unspecified; pin/re-check the resolved address at connection time (tests may inject a fake transport/DNS resolver). Never include credentials in the URL.
+- **Email:** when email is enabled and available, send one plain-text email per recipient through platform SMTP configured by env `ATOMS_SMTP_HOST`, `ATOMS_SMTP_PORT` (default `587`), `ATOMS_SMTP_USERNAME`, `ATOMS_SMTP_PASSWORD`, `ATOMS_SMTP_FROM`, `ATOMS_SMTP_STARTTLS` (default `true`). Subject `[Aether] New submission: <session_title> (<collection>)` (strip CR/LF from interpolated values, cap length); plain-text body with session title, collection, `submitted_at`, record id, and top-level `field: value` lines (nested values compact JSON), truncated to ≤8000 characters. No HTML. Timeout 10 s per attempt; max 3 attempts with the same backoff; success = SMTP accepts the message. Failure for one recipient does not stop other recipients or channels.
+- **Telegram:** when Telegram is enabled and available, send one plain-text message per chat id via `POST {ATOMS_TELEGRAM_API_BASE or https://api.telegram.org}/bot<ATOMS_TELEGRAM_BOT_TOKEN>/sendMessage` with JSON `{"chat_id":"<id>","text":"<plain text>"}` (no `parse_mode`); the text includes session title, collection, `submitted_at`, record id, and top-level data fields, truncated to ≤4096 characters. Timeout 5 s per attempt; max 3 attempts with the same backoff; success = HTTP 2xx with JSON `ok: true`. Failure for one chat id does not stop other chat ids or channels.
+- Public submissions are still rate-limited and quota-checked exactly as before; notification work must not delay the response or the rate-limit limiter and must not change 201 response fields/headers.
+
 ## Authentication
 
 - **Model (simple single-file accounts):** the console and every non-public `/api/*` endpoint require a logged-in user. Accounts live in one server-side users file (`ATOMS_BACKEND_AUTH_USERS_FILE`; default `backend/auth_users.json` relative to the repo root, present in the release/image), a JSON object:
@@ -388,7 +472,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 - Purpose: public write endpoint used by generated/published static websites (forms etc.) to submit data into the session's platform storage (`data/session-storage/<id>/<collection>.jsonl`). Auth: none (the session id is embedded in the public site; helper calls the root-relative same-origin URL `/api/public/sessions/<id>/data/<collection>`).
 - Request: path parameters `id` (session UUID) and `collection` (slug `^[a-z0-9][a-z0-9_-]{0,31}$`); `Content-Type: application/json`; body is the JSON object `data` payload satisfying Stored data record limits (client sends just the data object; server wraps it). Invalid JSON/duplicate keys/NaN/Infinity/unpaired surrogates → `400 invalid_request`, never `500`.
-- Behavior/order: (1) validate collection slug syntax (`400 invalid_request`); (2) derive client IP via trusted-proxy rule below and check/increment the Redis fixed-window rate limit per (client IP, session) — every POST attempt reaching this step counts, including later-invalid/oversized/quota/unknown-session requests (`429 rate_limited` with `Retry-After: <seconds until window reset>` when the 60/min budget is exceeded; `503 service_unavailable` if limiter store unavailable); (3) validate session exists and is not in a deletion status (`deleting`/`delete_ready`/`delete_failed` → `404 session_not_found` so nothing is written during/after cleanup); (4) read/enforce body size (`413 payload_too_large` for raw body >16 KiB), content-type/strict JSON object/key/depth/serialized-size limits (`400 invalid_request`); (5) atomically check quotas + create storage dir/file lazily with path-safe owner checks + append one JSONL envelope line under per-session lock; never rewrite existing lines; (6) return `201` with `{"ok":true,"id":"<uuid>","collection":"<slug>","submitted_at":"<ISO UTC>"}` and `Cache-Control: no-store`.
+- Behavior/order: (1) validate collection slug syntax (`400 invalid_request`); (2) derive client IP via trusted-proxy rule below and check/increment the Redis fixed-window rate limit per (client IP, session) — every POST attempt reaching this step counts, including later-invalid/oversized/quota/unknown-session requests (`429 rate_limited` with `Retry-After: <seconds until window reset>` when the 60/min budget is exceeded; `503 service_unavailable` if limiter store unavailable); (3) validate session exists and is not in a deletion status (`deleting`/`delete_ready`/`delete_failed` → `404 session_not_found` so nothing is written during/after cleanup); (4) read/enforce body size (`413 payload_too_large` for raw body >16 KiB), content-type/strict JSON object/key/depth/serialized-size limits (`400 invalid_request`); (5) atomically check quotas + create storage dir/file lazily with path-safe owner checks + append one JSONL envelope line under per-session lock; never rewrite existing lines; (6) return `201` with `{"ok":true,"id":"<uuid>","collection":"<slug>","submitted_at":"<ISO UTC>"}` and `Cache-Control: no-store`. After a successful append, asynchronously trigger configured new-submission notifications per Notification settings and Notification delivery semantics (best-effort; response status/body/headers are unchanged and delivery failures never affect the stored record or timing guarantee of the response).
 - **Trusted client IP (required Ops/Caddy contract):** the backend is never publicly exposed; the public reverse proxy (`ops/proxy/Caddyfile`) must set a canonical header `X-Real-IP` to `{remote_host}` on proxied `/api/*` requests, **overwriting any client-supplied X-Real-IP / X-Forwarded-For values**; backend uses only `X-Real-IP` when the direct peer is the trusted reverse proxy (configured trusted-proxy network/host allowlist; e.g. `ATOMS_TRUSTED_PROXY_CIDRS`/Compose probe network), else falls back to the direct peer address (local/dev/tests). Backend never parses arbitrary client-supplied `X-Forwarded-For`. Do not use uvicorn's default proxy-header trust unless configured for the exact proxy source; Ops must add the `header_up X-Real-IP {remote_host}` (and header stripping of inbound X-Real-IP) to the public proxy and verify via a public POST through Caddy that limiter keys use the visitor IP (not the Caddy container IP). Limiter details specified in Stored data record.
 - Error responses:
   - `400 invalid_request` — invalid collection slug, content-type, or JSON body (non-object/duplicate keys/NaN/Infinity/surrogate/key/depth/size limits)
@@ -680,7 +764,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; session status must be `idle` or `failed`; no other session's publish build is running (global publish limit 1). Sessions in `awaiting_plan` reject publish with `409 plan_pending`; sessions in `deleting`, `delete_ready`, or `delete_failed` reject publish with `409 session_deleting`.
-- Behavior: sets session `status` to `publishing`, clears `last_error`, returns `202` immediately, and runs the build asynchronously: the backend API calls the internal worker to run `pnpm install --frozen-lockfile && pnpm build` as the session uid in `workspaces/<id>/app/` with a bounded timeout (e.g. 300s; logs under `workspaces/<id>/logs/`). On success the worker copies `dist/` into `staging/<id>/`; the backend API verifies `index.html`, atomically replaces `published/<id>/` with the staging snapshot (previous snapshot stays readable until the swap), writes `publish.json` (including `version`), updates the session (`published_url`, `published_at`, `status: "idle"`, `last_error: null`), and broadcasts frames per the WebSocket section. Publishing never copies the platform storage folder (`data/session-storage/<id>/`) into `published/` and never clears or modifies website data; storage persists across rebuilds/publishes. On failure the previous `published/<id>/` and `publish.json` remain untouched; session `status` becomes `failed` with a build error summary in `last_error`.
+- Behavior: sets session `status` to `publishing`, clears `last_error`, returns `202` immediately, and runs the build asynchronously: the backend API calls the internal worker to run `pnpm install --frozen-lockfile && pnpm build` as the session uid in `workspaces/<id>/app/` with a bounded timeout (e.g. 300s; logs under `workspaces/<id>/logs/`). On success the worker copies `dist/` into `staging/<id>/`; the backend API verifies `index.html`, normalizes share/SEO metadata and assets in the staged snapshot per Published share metadata and assets, atomically replaces `published/<id>/` with the staging snapshot (previous snapshot stays readable until the swap), writes `publish.json` (including `version`), updates the session (`published_url`, `published_at`, `status: "idle"`, `last_error: null`), and broadcasts frames per the WebSocket section. Publishing never copies the platform storage folder (`data/session-storage/<id>/`) into `published/` and never clears or modifies website data; storage persists across rebuilds/publishes. On failure the previous `published/<id>/` and `publish.json` remain untouched; session `status` becomes `failed` with a build error summary in `last_error`.
 - Success response:
   - Status: `202`
   - Body: updated Session object (with `status: "publishing"`).
@@ -728,7 +812,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; `status` must be `delete_ready`.
-- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, progress/activity history rows, token-usage rows, and custom route-name records in one transaction (DB cascade/FKs; pending/decided plan rows included), freeing the custom route names for other sessions. Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
+- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, progress/activity history rows, token-usage rows, custom route-name records, and notification settings in one transaction (DB cascade/FKs; pending/decided plan rows included), freeing the custom route names for other sessions. Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
 - Success response:
   - Status: `204` (no body).
 - Error responses:
@@ -798,6 +882,127 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `500 internal_error`
 - Acceptance example: `PUT {"route_names":["My-Shop","landing"]}` → `200` with normalized `["my-shop","landing"]`; `/p/my-shop/` and `/p/landing/` serve the published site and `/p/<session-id>/` still works; a second session's `PUT {"route_names":["my-shop"]}` → `409 route_name_conflict` and its previous config is unchanged; `PUT {"route_names":["my-shop","MY-SHOP"]}` → `409 route_name_conflict`; `PUT {"route_names":["Bad_Name"]}` → `400 invalid_request`; `PUT {"route_names":[]}` → `200` clears custom aliases and `/p/my-shop/` returns `404`.
 
+### GET /api/sessions/{id}/share
+
+- Purpose: read the session's share kit (site title/description/share-card image/favicon and shareable URLs including custom route aliases) for the console and admin share UI.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: no body/query.
+- Behavior: returns the Site share kit object. Unknown session → `404 session_not_found`. Works in any session status: never-published, offline, or deletion statuses return `200` with `published: false`, `urls: []`, `title` = session title, and `description`/`image_url`/`favicon_url`/`published_at` = `null`. When published and online, extracts normalized metadata from the published snapshot and returns current custom aliases in saved order followed by the default route. Never returns unpublished/offline aliases. `Cache-Control: no-store`.
+- Success response:
+  - Status: `200`
+  - Body: Site share kit object.
+- Error responses:
+  - `401 not_authenticated`; `404 session_not_found`; `500 internal_error`.
+- Acceptance example:
+  - For a published session with custom alias `petal-pine`: `200` with `published: true`, `title: "Petal & Pine"`, absolute `image_url`/`favicon_url`, and `urls` = `[{name:"petal-pine", url:".../p/petal-pine/", is_default:false}, {name:"<session-id>", url:".../p/<session-id>/", is_default:true}]`. Before publish: `200` with `published: false`, `urls: []`.
+
+### GET /api/sessions/{id}/share/qr
+
+- Purpose: generate a QR code image for one of the session's current shareable published URLs.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: query parameters:
+  - `route` optional: a route name exactly as listed in the share kit `urls[].name` (a custom alias, or the session UUID for the default route); omitted/empty selects the default route (the session UUID). Trim surrounding whitespace before matching; unknown/unavailable route → `409 share_unavailable`.
+  - `format` optional: `png` (default) or `svg`; any other value → `400 invalid_request`.
+  - `size` optional: integer 128–1024 (default `512`), the square pixel dimension for PNG or intrinsic `width`/`height` for SVG; non-integer/out-of-range → `400 invalid_request`.
+- Behavior: session exists (`404 session_not_found`); session must be published and online and the selected route must be currently shareable, else `409 share_unavailable` with message `The published site or selected route is not available.`. Encodes the exact absolute selected share URL (with trailing slash) as a QR code (error correction level M, 4-module quiet zone, black foreground on white background); PNG output is exactly `size`×`size` pixels; SVG is a standalone `image/svg+xml` document with intrinsic `size`×`size`; pure synchronous generation (no network/service call). Response `Content-Type: image/png` or `image/svg+xml`, `Cache-Control: no-store`, `Content-Disposition: inline; filename="qr-<name>.<ext>"` where `<name>` is the selected route name (default = session UUID). The image contains only the selected URL; other sessions' data is never included.
+- Success response:
+  - Status: `200`
+  - Body: PNG or SVG image bytes.
+- Error responses:
+  - `400 invalid_request` — invalid `format`/`size`
+  - `401 not_authenticated`
+  - `404 session_not_found`
+  - `409 share_unavailable` — session not published/offline/deleting, or route not currently shareable
+  - `500 internal_error`
+- Acceptance example:
+  - Published session with alias `petal-pine`: `GET /api/sessions/<id>/share/qr?route=petal-pine&format=png&size=512` → `200 image/png` 512×512 QR that decodes to `https://aether.treezh.com/p/petal-pine/`; `format=svg` → SVG QR for the same URL; `route=missing` → `409 share_unavailable`; before publish → `409 share_unavailable`; `format=jpg` → `400 invalid_request`.
+
+### GET /api/sessions/{id}/notifications
+
+- Purpose: read per-session new-submission notification configuration and channel availability for the console Data tab.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: no body/query.
+- Behavior: returns the Notification settings object; a session with no saved settings returns empty/disabled defaults and computed `available` flags. Works in any session status including deletion statuses (saved config remains until final delete). `Cache-Control: no-store`.
+- Success response:
+  - Status: `200`
+  - Body: Notification settings object.
+- Error responses:
+  - `401 not_authenticated`; `404 session_not_found`; `500 internal_error`.
+- Acceptance example:
+  - Fresh session → `200` `{"session_id":"<id>","webhooks":[],"email":{"enabled":false,"recipients":[]},"telegram":{"enabled":false,"chat_ids":[]},"available":{"webhook":true,"email":false,"telegram":false}}` (availability depends on deployment config).
+
+### PUT /api/sessions/{id}/notifications
+
+- Purpose: replace a session's new-submission notification configuration.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: JSON object containing all three required fields `webhooks`, `email`, `telegram` (same shapes and validation rules as Notification settings; extra fields ignored):
+  ```json
+  {
+    "webhooks": [{"url": "https://hooks.example.com/aether-submissions", "enabled": true}],
+    "email": {"enabled": false, "recipients": ["owner@example.com"]},
+    "telegram": {"enabled": false, "chat_ids": []}
+  }
+  ```
+  Malformed JSON/non-object/missing field/wrong type/over limits/invalid URL/email/chat id/duplicate/`enabled:true` with empty list → `400 invalid_request`.
+- Workflow/error precedence: (1) session exists else `404 session_not_found`; (2) session status `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`; (3) parse/normalize/validate body → `400 invalid_request`; (4) any enabled channel that is unavailable per `available` → `409 notification_channel_unavailable` with message `Email notifications are not configured on this deployment.` or `Telegram notifications are not configured on this deployment.`; (5) unexpected → `500 internal_error`.
+- Behavior: atomically replaces the session's full notification settings in PostgreSQL (no partial update on any error); idempotent; does not change session `status`, `published_url`, `published_at`, or `updated_at`; persistence survives restarts. New settings apply to subsequent successful public submissions; disabling/removing a channel stops future deliveries (an in-flight attempt may finish). Final session `DELETE` removes the settings; staged deletion keeps them readable via GET but public POST returns 404 so no notifications are sent during deletion statuses. Response includes computed `available` flags. `Cache-Control: no-store`.
+- Success response:
+  - Status: `200`
+  - Body: Notification settings object (with computed `available`).
+- Error responses:
+  - `400 invalid_request`
+  - `401 not_authenticated`
+  - `404 session_not_found`
+  - `409 session_deleting`
+  - `409 notification_channel_unavailable`
+  - `500 internal_error`
+- Acceptance example: `PUT` with a valid HTTPS webhook → `200` and `GET /notifications` returns it; `PUT` with `http://` webhook → `400 invalid_request`; with email enabled while `available.email` is false → `409 notification_channel_unavailable` and previous settings unchanged; on a `delete_ready` session → `409 session_deleting`.
+
+### GET /api/sessions/{id}/data/stats
+
+- Purpose: compact submission statistics for the console Data tab.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: no body/query.
+- Behavior: scans the session's storage files within the existing 5 MiB per-session read budget; counts only valid parsed records (malformed/torn lines skipped); all `.jsonl` collections returned sorted by name. `last_24h`: count of records with `submitted_at >= now - 24 hours`; `last_7d`: count with `submitted_at >= now - 7 days` (server UTC current time; inclusive lower bound). Per-collection `record_count` = valid records, `size_bytes` = file size, `last_submitted_at` = newest valid `submitted_at` or `null`. Totals sum all collections; top-level `last_submitted_at` = newest valid record across all collections or `null`. Missing/empty storage (including deletion statuses) returns `200` with zeros/empty collections/`null`. Unknown/after final DELETE → `404 session_not_found`. `Cache-Control: no-store`; never logs PII.
+- Success response:
+  - Status: `200`
+  - Body:
+    ```json
+    {
+      "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+      "total_records": 12,
+      "total_last_24h": 3,
+      "total_last_7d": 10,
+      "last_submitted_at": "2026-12-20T11:59:00Z",
+      "collections": [
+        {"name": "contact", "record_count": 5, "size_bytes": 1024, "last_submitted_at": "2026-12-19T09:00:00Z", "last_24h": 0, "last_7d": 4},
+        {"name": "submissions", "record_count": 7, "size_bytes": 2048, "last_submitted_at": "2026-12-20T11:59:00Z", "last_24h": 3, "last_7d": 6}
+      ]
+    }
+    ```
+- Error responses:
+  - `401 not_authenticated`; `404 session_not_found`; `500 internal_error`.
+- Acceptance example: two submissions in `submissions` (one now, one 3 days old) → `total_records: 2`, `total_last_24h: 1`, `total_last_7d: 2`, `last_submitted_at` = newest, collection entry with count/size/timestamps; after final DELETE → `404 session_not_found`.
+
+### GET /api/sessions/{id}/data/export.csv
+
+- Purpose: download stored website form submissions as a CSV file for the console Data tab.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: query parameter `collection` optional (same slug rules as `GET /api/sessions/{id}/data`; invalid → `400 invalid_request`); omitted exports all collections. No `limit`/`offset`; exports all valid records within the existing 5 MiB per-session read budget (malformed/torn lines are skipped and never exported).
+- Behavior:
+  - Records are ordered oldest-first by `submitted_at` ascending (ties: collection name ascending, then physical line number ascending).
+  - CSV columns: `collection`, `id`, `submitted_at`, followed by the union of top-level keys present in the exported records' `data` objects in first-seen order scanning records in export order. A data key equal to `collection`, `id`, or `submitted_at` is named `data_<key>`; if a resulting column name duplicates an earlier column (for example an existing `data_collection` key), append `_2`, `_3`, ... until unique (deterministic).
+  - Row values: `collection` = collection slug; `id` = record UUID; `submitted_at` = ISO UTC; each data column = the record's value for that key: strings verbatim, numbers/booleans as JSON text (`true`/`false`/JSON number), `null`/missing as empty string, objects/arrays as compact JSON text.
+  - Formatting: UTF-8 with BOM (`EF BB BF`); RFC 4180 quoting (quote fields containing comma, double quote, CR, or LF; escape `"` as `""`); CRLF line endings with a final CRLF. Spreadsheet formula-injection protection: any cell (header or data) whose serialized string value begins with `=`, `+`, `-`, `@`, tab, or CR is prefixed with a single quote `'` before CSV quoting.
+  - Missing/empty storage (including deletion statuses) returns `200` with BOM + `collection,id,submitted_at\r\n`. Unknown session/after final DELETE → `404 session_not_found`.
+  - Response headers: `Content-Type: text/csv; charset=utf-8`; `Content-Disposition: attachment; filename="aether-<first-8-hex-of-session-id>-<collection-or-all>.csv"` (ASCII-safe; `collection` is the validated slug or `all`); `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`. Never logs record values/PII.
+- Success response:
+  - Status: `200`
+  - Body: CSV file bytes/stream.
+- Error responses:
+  - `400 invalid_request`; `401 not_authenticated`; `404 session_not_found`; `500 internal_error`.
+- Acceptance example: session has `submissions` records `{"name":"Ada","email":"ada@example.com"}` and `{"name":"Liu, "Mei"","note":"=SUM(A1)"}` → CSV starts with UTF-8 BOM, header `collection,id,submitted_at,name,email,note` (plus columns from other collections when exporting all), oldest record first, `"Liu, ""Mei"""` quoted/doubled per RFC 4180, `=SUM(A1)` neutralized to `'=SUM(A1)`, `?collection=submissions` filters to that collection; `?collection=Bad` → `400 invalid_request`; after final DELETE → `404 session_not_found`.
+
 ## Admin console and session management UI behavior
 
 - Add a separate authenticated **admin console** page at `/admin` (plus per-session config page `/admin/sessions/:sessionId`) inside the existing frontend app, protected by the same login gate and runtime-401 handling as the chat console (unauthenticated `/admin*` redirects to `/login?next=<path>`; authenticated user can navigate between the chat console `/` and `/admin` from the console chrome with a keyboard-accessible link/control; responsive, no horizontal overflow, same branding/design system).
@@ -805,15 +1010,29 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - **Per-session config page (`/admin/sessions/:sessionId`):** loads `GET /api/sessions/{id}/config` (and session title/status where available; unknown session shows a clear not-found state with a link back to `/admin`). Shows the immutable default route `/p/<session-id>/` as read-only with copyable/visible URL, and an editable list of up to 5 custom route names (add/remove/edit inputs; each row shows the resulting `/p/<name>/` URL; labels/accessible controls). Client-side validation mirrors the contract: trims/lowercases for comparison, requires the pattern, rejects duplicate names case-insensitively (inline error), enforces max 5 and UUID-format rejection, and disables Save while pending; **Save** sends `PUT /api/sessions/{id}/config` with the full list and updates the displayed config from the response; errors render inline in a `role="alert"` region with clear messages (`Route name is already in use.` for `409 route_name_conflict`, field error for `400`, session unavailable for `404`, deletion status for `409 session_deleting`) and unsaved edits are preserved on error; Cancel/Revert restores the last saved values. Config edits are disabled (with an explanatory note) when the session is in a deletion status. Empty list allowed (clears aliases). Navigating back to `/admin` reflects route count/custom route URL.
 - Accessibility: keyboard-operable navigation and inputs, visible focus, labeled controls, `role="alert"` for errors, polite status for save success, semantic headings/table or list structure; mobile and desktop layouts usable without horizontal page overflow.
 
+## Share and distribution kit UI behavior
+
+- **Share entry points:** the console published-site panel (`PublishPanel`) shows a keyboard-accessible **Share & QR** action when the session has a `published_url` and is not in a deletion status; the admin per-session config page (`/admin/sessions/:sessionId`) exposes the same reusable share kit section/trigger. Opening it loads `GET /api/sessions/{id}/share` (with a manual Refresh action; re-fetch on reopen and after session switch). Unauthenticated responses follow runtime auth handling.
+- **Share kit content:**
+  - **Link selector:** lists all `urls` from the share kit (default route + custom aliases) with the default route selected initially; selecting a route updates the displayed absolute URL, copy actions, QR code, and share text. Provides **Copy link** and **Copy share text** (`<title>` + newline + selected URL) with copied/failed feedback in a polite status region. Custom route aliases are reused directly as share targets.
+  - **QR code:** shows the QR image from `GET /api/sessions/{id}/share/qr?route=<selected name>&format=png&size=512` with accessible alt text naming the selected route/URL, plus **Download PNG** and **Download SVG** actions (authenticated fetch to blob and browser download as `qr-<name>.png`/`qr-<name>.svg`; busy state; error state with Retry without breaking the rest of the panel).
+  - **Share card preview:** renders a share-card preview using `title`, `description`, `image_url` (image thumbnail when present, otherwise a neutral placeholder), and the selected URL, so the creator can verify how the link previews in WeChat/social platforms. All site-derived text is rendered as safe plain text (never `innerHTML`); long values truncate/wrap without horizontal page overflow.
+  - **SEO/metadata summary:** shows title, description, and favicon (`favicon_url` thumbnail or "default favicon" hint) with a short note that these come from the published page (ask the agent to change them, then Publish again).
+  - **Not published / offline / deletion statuses:** `published: false` shows a clear "Publish your site first" state with QR/copy/download controls disabled or hidden; no unpublished or offline alias is shown. Loading uses a skeleton/spinner; errors show an inline message with Retry; `401` follows runtime auth redirect; not-found shows an unavailable state.
+- **Accessibility/responsiveness:** labeled controls/dialog or section heading, full keyboard operation, visible focus, `role="alert"` for errors, polite status for feedback, semantic image alt text; desktop and mobile layouts usable without horizontal page overflow. No new frontend dependency is required (QR is served by the backend).
+
 ## Site data storage and Data tab behavior
 
 - **Storage semantics:** website data lives only in `data/session-storage/<session-id>/<collection>.jsonl` (JSON Lines, envelope and path-safe/ownership rules in Stored data record) owned by the platform backend and inaccessible to the session uid/agent/generated site/Vite build. Generated/published sites never read or write storage files directly; they submit via `POST /api/public/sessions/{id}/data/{collection}`. Publishing copies only the built app into `published/<id>/` and does not clear or include storage; `clean_files` removes `data/session-storage/<id>/`; final `DELETE` removes session DB records (messages/turns/plans) and data endpoints return 404. `GET /api/sessions/{id}/data` requires a logged-in console session (shared console workspace; not per-account private; no read URL embedded in published pages; `Cache-Control: no-store`; no PII logging). Data is read-only in the console v1 (no edit/delete record UI/API).
 - **Template helper + agent guidance:** `templates/site-starter/` ships a trusted helper (e.g. `src/lib/atomsData.js`) exporting `submitFormData(collection, data)` with exact behavior: resolve the session UUID in this order: (1) the published page's `<meta name="atoms-session-id" content="<session-id>">` tag (injected by the backend at publish time so custom `/p/<route-name>/` aliases work), (2) `window.location.pathname` matching `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` (not naive splitting), (3) `import.meta.env.VITE_SESSION_ID`; otherwise throw a clear error; POST JSON to the **root-relative** `/api/public/sessions/<session-id>/data/<collection>` with `Content-Type: application/json` (never a relative path that breaks under `/p/<id>/`), parse the JSON response (`201 {ok,id,collection,submitted_at}`) or throw an `Error` with status/code/message from the error envelope (400/413/429/500/network); no retries with unbounded loops; returns the parsed result. Existing/legacy workspaces without the helper: guidance tells the agent to copy the template helper or implement the same root-relative fetch. The always-on worker prompt prefix/guidance (planning and execution) requires: when the user's requirements involve storing data (form submissions, contact/signup/newsletter/order/feedback etc.), build forms that use this platform storage API/helper with a clear collection slug (e.g. `submissions`) and show success/error feedback to the visitor; do not rely on `localStorage`/mailto-only or invent a custom backend; do not add storage when not needed; mention in the final answer that submissions are viewable in the console Data tab. Site/agent must never attempt to write storage files directly or include hidden server secrets/paths; plain text only.
 - **Data tab UI behavior (console):**
   - The main content pane (right side) gets top-level accessible tabs: **Chat** (default) and **Data** (`role="tablist"`/`tab`, `aria-selected`, keyboard arrow/Home/End, `role="tabpanel"`). Switching to Data does not disconnect the selected session's WebSocket or clear chat/progress/activity state; chat updates continue in the background. Tab selection persists across session switches within the same page session; default Chat after full reload; if the selected session is deleted or the user returns to welcome, reset to Chat. Mobile layout keeps both tabs reachable (e.g. below the session header) without horizontal overflow.
-  - Data panel loads `GET /api/sessions/{id}/data` on open/session switch and on manual **Refresh**; it auto-refreshes about every 5 seconds while the Data tab is visible, the session still exists, and `document.visibilityState === 'visible'` (pause when hidden/tab left; abort in-flight request on session switch/tab leave/unmount; stop auto-refresh on `session_deleted`/404 and show a message; keep the last good data during refresh with a subtle loading indicator). Header shows total records, refresh button, last-updated/auto-refresh hint.
-  - Collection filter: an accessible selector ("All collections" default + one option per collection from `collections` with count/size); selecting filters `records` via `?collection=<slug>` while collections summary remains all collections; filter resets to All on session switch. Records render newest-first in a generic table on desktop (columns = the first 8 keys in deterministic first-seen order across visible records, plus `submitted_at`; values safe plain text, long values ellipsized/expandable) and stacked cards on narrow/mobile; nested objects/arrays or extra keys beyond the 8 columns are expandable as formatted JSON plain text (no HTML/Markdown injection). Each record identifies its collection if multiple are shown.
-  - States: loading skeleton/spinner; empty state (`No data yet` with hint that submissions from the published site's forms will appear here); error state with message and Retry; truncated/limit note (e.g. "Showing latest 200 of N") when `truncated:true`; read-only (no editing/deleting records in v1). Data is re-fetched when switching sessions or returning to the tab; `session_deleted`/deleted session clears data and returns to Chat/welcome; errors never break the chat tab.
+  - Data panel loads `GET /api/sessions/{id}/data` **and** `GET /api/sessions/{id}/data/stats` together on open/session switch and on manual **Refresh**; it auto-refreshes both about every 5 seconds while the Data tab is visible, the session still exists, and `document.visibilityState === 'visible'` (pause when hidden/tab left; abort in-flight requests on session switch/tab leave/unmount; stop auto-refresh on `session_deleted`/404 and show a message; keep the last good data/stats during refresh with a subtle loading indicator). A stats failure renders a compact inline unavailable/retry state without hiding the records table; a records failure keeps the existing error/Retry behavior. Header shows total records, refresh button, last-updated/auto-refresh hint.
+  - **Submission statistics summary:** compact summary chips/cards above the list showing total submissions (`total_records`), last 24 hours (`total_last_24h`), last 7 days (`total_last_7d`), and latest submission time (`last_submitted_at`, formatted, or "No submissions yet"), plus per-collection counts (from `stats.collections`/`collections`). Safe plain text, accessible labels/`aria-live`-free periodic updates (do not announce every auto-refresh tick), readable on desktop and mobile without horizontal page overflow, updates with refresh/auto-refresh without stealing focus.
+  - **Collection filter:** an accessible selector ("All collections" default + one option per collection from `collections` with count/size); selecting filters `records` via `?collection=<slug>` while collections summary remains all collections; filter resets to All on session switch. Records render newest-first in a generic table on desktop (columns = the first 8 keys in deterministic first-seen order across visible records, plus `submitted_at`; values safe plain text, long values ellipsized/expandable) and stacked cards on narrow/mobile; nested objects/arrays or extra keys beyond the 8 columns are expandable as formatted JSON plain text (no HTML/Markdown injection). Each record identifies its collection if multiple are shown.
+  - **CSV export:** an accessible **Export CSV** button exports the currently selected collection, or all collections when the filter is "All collections", via authenticated `GET /api/sessions/{id}/data/export.csv` (same-origin credentials). On click it fetches the CSV blob, reads the filename from `Content-Disposition` (fallback `aether-<short-id>-<collection|all>.csv`; sanitize to a safe filename), and triggers a browser download without navigating away; shows a busy/disabled state while downloading; inline `role="alert"` error with Retry on failure; never puts record values into URLs or logs. The button remains available while the Data tab is visible and works at mobile widths.
+  - **Notification settings:** the Data panel provides an accessible **Notifications** section/panel (collapsible or dialog) that loads `GET /api/sessions/{id}/notifications` when first opened (and after save/session switch, not on every data auto-refresh tick). It shows editable webhooks (0–3 `https://` URLs with per-webhook enabled checkbox, add/remove), email (`enabled` toggle + 0–3 recipient inputs), and Telegram (`enabled` toggle + 0–3 chat id inputs) with availability hints from `available` (unavailable email/Telegram channels show "not configured on this deployment" and cannot be enabled; still display saved disabled values). Client-side validation mirrors the contract (HTTPS URL without credentials, email format, chat id format, max counts, unique entries, enabled channel requires at least one target) with inline field errors; **Save** sends the full `PUT /api/sessions/{id}/notifications` body and updates from the response; success announced politely, errors shown in `role="alert"` preserving unsaved edits (`409 notification_channel_unavailable` message from server, `400` field error, `409 session_deleting` deletion note, `404` unavailable); **Cancel/Revert** restores last saved values. Edits are disabled with an explanatory note for sessions in deletion statuses. Data auto-refresh never resets or discards notification form edits; loading/error/Retry states; add/remove controls keyboard operable with labels; untrusted text rendered as plain text (never `innerHTML`).
+  - States: loading skeleton/spinner; empty state (`No data yet` with hint that submissions from the published site's forms will appear here); error state with message and Retry; truncated/limit note (e.g. "Showing latest 200 of N") when `truncated:true`; read-only records (no editing/deleting records in v1). Data/stats are re-fetched when switching sessions or returning to the tab; `session_deleted`/deleted session clears data and returns to Chat/welcome; errors never break the chat tab or notification panel.
   - Accessibility: proper tab roles/labels, table headers/scope, buttons keyboard focusable, status announcements polite (not on every auto-refresh tick), contrast/readable typography; plain text rendering of untrusted submitted data (never `innerHTML`).
 - **Acceptance flow:** user asks for a site with a contact form; approved plan/execution builds a form using the helper/API and publishes; visitor submits the form on `/p/<id>/`; `201` appends a JSONL line to `data/session-storage/<id>/submissions.jsonl`; creator opens the console Data tab, sees the record (after refresh/auto-refresh), collection count total; switching Chat↔Data preserves chat; deleting the session offline/cleans storage and data endpoints return 404.
 
@@ -829,4 +1048,6 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Website data storage: public submissions are rate-limited via Redis fixed-window 60/min per trusted client IP+session (fail-closed 503 if Redis unavailable; `Retry-After` on 429; Ops/Caddy must supply canonical overwritten `X-Real-IP` header and backend trusts it only from the reverse proxy), individual body ≤16 KiB, per-collection ≤1000 records, per-session storage ≤5 MiB in `data/session-storage/<id>/`; storage writes are serialized per session and never block chat/publish/delete beyond short lock contention; Ops deploy verification includes proxy real-IP/rate-limit, body/413, root ownership 0700/0600, cleanup removal, and helper release; no new Caddy route needed (`/api/*` already proxied).
 - Token usage monitoring: the internal model gateway records provider-reported usage per `(session_id, provider)` with each upstream model call attributed to the session whose worker issued it; recording is best-effort and never blocks or changes model responses; usage rows are deleted with the session. `GET /api/usage/sessions` is read-only and requires login.
 - Custom published-site route names: at most 5 custom aliases per session, globally unique after trim/lowercase validation (duplicates/conflicts return `409 route_name_conflict`), protected by a DB unique constraint; aliases serve the same published snapshot as `/p/<session-id>/` and stop resolving when the site is offline/removed; config changes are rejected for deletion statuses (`409 session_deleting`); aliases and usage rows are removed by final `DELETE`. No new public API route is introduced beyond `/p/<route-name>/` static serving (same Caddy published handler) and the helper meta tag.
+- Share kit: publish-time metadata normalization only rewrites the staged `index.html` and copies bounded local fallback assets (`share-card.png`, `favicon.svg`) inside the staged snapshot; it does not change build concurrency or files outside the snapshot. Share/QR endpoints are authenticated, read-only/stateless (QR generation bounded to 128–1024 px), do not write storage, and reuse custom route aliases; no new public route is added. Existing published sites receive normalization on next publish.
+- Form data return: per-session notification settings are persisted in PostgreSQL via a new Alembic migration (single new head after `f2b8c4e6d1a9`; serialized shared migration); final `DELETE` removes them and deletion statuses reject config changes with `409 session_deleting`. Notification delivery is in-process async best-effort with bounded concurrency, 3 attempts, per-attempt timeouts, isolated channel failures, HTTPS webhooks with SSRF/private-address blocking, optional platform SMTP/Telegram env configuration, and no new queue/service; it never blocks or changes the public `201`. Stats/CSV export are authenticated read-only views over existing storage within the 5 MiB read budget; CSV export applies UTF-8 BOM, RFC 4180 quoting, and spreadsheet formula-injection neutralization; none of these paths log PII.
 - Plan-first flow: every accepted `user_message` starts a planning turn; execution turns start only via plan approval; both share the same per-session one-turn-at-a-time and global max-3 generating/FIFO queue rules. A session has at most one pending plan; only one `POST /plans/{id}/approve` can win; `awaiting_plan` is a non-active status. `GET /api/sessions` lists `awaiting_plan` sessions; the sidebar shows a plan-ready state. `GET /api/sessions/{id}/messages` includes `turn_id`; `GET /api/sessions/{id}/turns` returns persisted turns (bounded/sanitized) for legal sessions until final deletion.
