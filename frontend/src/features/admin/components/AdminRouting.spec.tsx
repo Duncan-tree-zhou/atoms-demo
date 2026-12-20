@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
@@ -89,8 +89,14 @@ describe('Admin routes, auth gate and navigation', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
+    const sessionsTable = await screen.findByRole('table', {
+      name: 'Retained sessions',
+    });
     expect(
-      await screen.findByRole('heading', { name: 'Deep link app' }),
+      within(sessionsTable).getByText('Deep link app'),
+    ).toBeInTheDocument();
+    expect(
+      await within(sessionsTable).findByText('1 custom route'),
     ).toBeInTheDocument();
     expect(adminView.router.state.location.pathname).toBe('/admin');
     adminView.unmount();

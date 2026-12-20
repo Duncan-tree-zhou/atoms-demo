@@ -152,6 +152,20 @@ export function formatLastUsed(value: string | null): string {
   return `${dateTimeFormatter.format(date)} UTC`;
 }
 
+/**
+ * Formats a session timestamp (created/updated) with the same UTC admin date
+ * format used by Token usage. Missing/blank values render `—`; an unparseable
+ * value is shown verbatim instead of `Invalid Date`.
+ */
+export function formatAdminTimestamp(value: string | null | undefined): string {
+  if (value === null || value === undefined || value.trim() === '') {
+    return MISSING_COUNT_LABEL;
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return `${dateTimeFormatter.format(date)} UTC`;
+}
+
 export function safeHttpUrl(value: string | null | undefined): string | null {
   if (value === null || value === undefined || value.trim() === '') return null;
   try {
