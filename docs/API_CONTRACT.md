@@ -38,6 +38,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 409 | `delete_in_progress` | staged deletion cleanup is already running for this session |
   | 409 | `cleanup_required` | final `DELETE` requested before staged cleanup completed |
   | 409 | `cleanup_already_complete` | staged cleanup already completed; use `DELETE` to finalize |
+  | 409 | `route_name_conflict` | a custom published-site route name is already used by another session or repeated in the submitted list |
   | 409 | `plan_pending` | session is `awaiting_plan`; approve or revise the plan before publishing |
   | 409 | `plan_not_pending` | plan cannot be approved (not the current pending plan, already decided, or session not `awaiting_plan`) |
   | 404 | `plan_not_found` | no plan with that id in this session |
@@ -170,6 +171,58 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Deletion: `clean_files` removes `data/session-storage/<id>/` along with the workspace/staging/backups; final `DELETE` removes session DB rows (messages/turns/plans); after cleanup, public POST for deletion statuses returns `404 session_not_found` and `GET /api/sessions/{id}/data` returns `200` empty while the session row still exists (`deleting`/`delete_ready`/`delete_failed`) and `404` after final delete; if `delete_failed` leaves storage, GET returns whatever remains and retry cleanup removes it.
 - Limits (enforced server-side; exact): HTTP request body ≤16 KiB (bytes of raw body; global request-size middleware may reject larger bodies earlier with `413 payload_too_large`); `Content-Type` must be `application/json` (charset param allowed; otherwise `400 invalid_request`); body must be one strict JSON object (not array/null/primitive; reject duplicate top-level/nested keys, `NaN`/`Infinity`, and unpaired UTF-16 surrogates with `400 invalid_request`); `data` has ≤50 top-level keys and nesting depth ≤4 (top-level object = depth 1; each nested object/array increments); serialized `data` (compact UTF-8 JSON without envelope) ≤8 KiB measured in bytes; max 1000 valid records per collection file and max 5 MiB total bytes of all `.jsonl` files per session (checked atomically with the append under per-session lock; over → `413 storage_quota_exceeded`); no cap on number of collections other than total storage and slug rules. Rate limit 60 public submissions per minute per (client IP, session) using a Redis fixed-window counter (`ratelimit:data:<session>:<ip>:<window>` TTL ≈ 2 windows) so it survives API restarts; if the limiter store is unavailable, fail closed with `503 service_unavailable`. Stored data values are plain JSON; the console renders them as safe plain text (no HTML injection).
 
+### Session usage (token monitoring)
+
+```json
+{
+  "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+  "input_tokens": 1000,
+  "output_tokens": 250,
+  "cached_input_tokens": 400,
+  "total_tokens": 1250,
+  "request_count": 3,
+  "last_used_at": "2026-12-20T08:00:00Z",
+  "by_provider": [
+    {
+      "provider": "deepseek",
+      "input_tokens": 1000,
+      "output_tokens": 250,
+      "cached_input_tokens": 400,
+      "total_tokens": 1250,
+      "request_count": 3,
+      "last_used_at": "2026-12-20T08:00:00Z"
+    }
+  ]
+}
+```
+
+- Usage is recorded per `(session_id, provider)` from **provider-reported** token usage returned for model API calls made through the internal model gateway (currently the only provider is DeepSeek with stable id `"deepseek"`; future providers are added as new provider ids without changing the response shape).
+- `input_tokens`: provider-reported prompt/input tokens, including cached input tokens as reported (not double counted in totals); `output_tokens`: provider-reported completion/output tokens (including reasoning tokens the provider counts in completion); `cached_input_tokens`: subset of `input_tokens` served from cache (0 when the provider reports none); `total_tokens = input_tokens + output_tokens`; `request_count`: number of upstream model calls that returned provider-usable usage and were recorded; `last_used_at`: ISO 8601 UTC time of the latest recorded call or `null` when the session has no recorded usage.
+- Session totals are the sum of the `by_provider` entries (`by_provider` is ordered by configured provider order; currently `["deepseek"]`); a session with no recorded usage has zero counts, `request_count: 0`, `last_used_at: null`, and `by_provider: []`. Usage is persisted in PostgreSQL, survives restarts, is never derived from message text or client input, and is deleted with the session on the final `DELETE`. Failed/aborted requests without provider usage are not counted; each upstream call with usage is counted once. Usage persistence is best-effort and must never fail, delay, or alter the model response.
+
+### Session route configuration
+
+```json
+{
+  "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+  "route_names": ["my-shop", "landing"],
+  "default_route_name": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+  "default_url": "https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/",
+  "routes": [
+    {"name": "my-shop", "url": "https://aether.treezh.com/p/my-shop/", "is_default": false},
+    {"name": "landing", "url": "https://aether.treezh.com/p/landing/", "is_default": false},
+    {"name": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f", "url": "https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/", "is_default": true}
+  ]
+}
+```
+
+- `route_names`: the session's custom published-site access route aliases in saved order (0–5 items, canonical lowercase); each custom alias serves the same published site as the immutable default URL under `/p/<route-name>/` (default `/p/<session-id>/` always remains available and cannot be removed). An empty list means only the default route exists.
+- Route-name rules (enforced server-side): after trimming leading/trailing whitespace, ASCII-lowercased, each name matches `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` (1–64 chars, lowercase ASCII letters/digits/hyphen, starts and ends alphanumeric); it must not be in UUID format (`8-4-4-4-12` hex) because UUID paths are reserved for default session routes. Duplicate names are compared after normalization (so `My-Shop`, `my-shop`, and ` my-shop ` are the same name). Custom route names are globally unique across sessions (including sessions in deletion statuses until final `DELETE`); duplicates within one request or conflicts with another session return `409 route_name_conflict`.
+- `routes`: custom routes in saved order (`is_default: false`) followed by the default session route (`is_default: true`); `url` is absolute using the configured public origin with a trailing slash. The default URL in the existing `Session.published_url` field remains the `/p/<session-id>/` URL and is unaffected by custom aliases.
+- Serving semantics: when a session is published and online, each configured custom alias `https://<origin>/p/<name>/` serves the same static published snapshot as `/p/<session-id>/` (relative assets resolve, plain static files, no SPA history fallback, no directory listing), and `/p/<name>` redirects `308` to `/p/<name>/`. Before the first publish, during offline deletion statuses, or after cleanup, custom alias URLs return `404`. Custom aliases never expose files from another session and alias resolution rejects non-canonical/encoded path tricks. Existing `/p/<session-id>/` behavior is unchanged.
+- Route-name persistence and lifecycle: custom aliases are stored in PostgreSQL with a global unique constraint and updated atomically; concurrent updates that claim the same name result in exactly one success and the others `409 route_name_conflict`. Final session `DELETE` removes the alias records (freeing the names); staged deletion takes the site and all aliases offline in `take_site_offline` and rejects config changes while the session is in `deleting`/`delete_ready`/`delete_failed`.
+- Website data helper under custom aliases: published `index.html` includes `<meta name="atoms-session-id" content="<session-id>">` so the template `submitFormData` helper resolves the session id even when the visitor accesses the site through `/p/<route-name>/` (the helper checks this meta tag first, then the UUID pathname match, then `VITE_SESSION_ID`). Existing sites published before this change keep working at their UUID URL; republish to refresh the meta tag before relying on data submission through a custom alias.
+
 ## Authentication
 
 - **Model (simple single-file accounts):** the console and every non-public `/api/*` endpoint require a logged-in user. Accounts live in one server-side users file (`ATOMS_BACKEND_AUTH_USERS_FILE`; default `backend/auth_users.json` relative to the repo root, present in the release/image), a JSON object:
@@ -186,7 +239,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `GET /api/health`
   - `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` (`/me` itself returns `401 not_authenticated` when not logged in)
   - `POST /api/public/sessions/{id}/data/{collection}` (public published-site data submit; canonical path pattern `^/api/public/sessions/[^/]+/data/[^/]+$`, POST only)
-  - Non-API routes: console static shell/assets (`/`, `/login`, `/assets/*`), published static sites under `/p/<id>/`, and `/internal/*` (private, 404 at the public proxy).
+  - Non-API routes: console static shell/assets (`/`, `/login`, `/admin`, `/admin/sessions/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, and `/internal/*` (private, 404 at the public proxy).
 - **Protected scope (fail-closed):** every other `/api/*` HTTP request (any method) and every `/api/*` WebSocket upgrade requires a valid `atoms_session` cookie. Unauthenticated/invalid HTTP requests return `401` with the error envelope `{"error":{"code":"not_authenticated","message":"Authentication required."}}` and `Cache-Control: no-store`, before route matching or any handler/DB/worker side effect (never `404`/`405`/route data; no session/message/data leakage). Unauthenticated WebSocket upgrades are denied with HTTP `401` and the same JSON envelope before upgrade (close code `1008` fallback if denial response cannot be sent); no session frames or snapshots are ever sent to an unauthenticated socket. Allowlist matching uses the canonical request path: normalize duplicate slashes and dot segments (or reject non-canonical/ambiguous paths) consistently with routing so variants such as `/api//sessions`, `/api/health/../sessions`, `/api/public/../sessions`, percent-encoded dot/slash tricks, or trailing-slash variants can never bypass authentication. Auth middleware/routes must add `Cache-Control: no-store` to `/api/auth/*` responses.
 - **Login rate limit:** `POST /api/auth/login` applies a Redis fixed-window per-client-IP limit (same trusted client-IP rule as public data: Caddy-overwritten `X-Real-IP` only from the trusted proxy, else direct peer), max **20 login attempts per IP per 60 s** (every body-valid attempt counts, successful or failed; key e.g. `ratelimit:auth:login:<ip>:<window>` with TTL ≈2 windows). Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no password check; Redis unavailable → `503 service_unavailable` (fail closed). Login/logout/me never log passwords, password hashes, cookies, or session tokens.
 - **Console UX rules (frontend):**
@@ -651,7 +704,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Request: no body.
 - Preconditions: session exists; `status` must be `idle`, `failed`, `awaiting_plan`, or `delete_failed`.
 - Behavior: if the session was `awaiting_plan` with a pending plan, marks that plan `superseded` (`decided_at` set), persists it, and broadcasts a `plan` superseded frame before the deletion start frames. Then sets `status` to `deleting`, clears `last_error`, bumps `updated_at`, returns `202` immediately with the updated Session, and runs the cleanup steps asynchronously in this fixed order (missing paths/files count as success, making every step idempotent):
-  1. `take_site_offline` (label `"Take website offline"`): remove `data/published/<id>/` so `https://atoms.treezh.com/p/<id>/` returns `404` (no-op if never published). The site must be offline before files are removed. This step does not change DB publication fields: the Session still carries its previous `published_url`/`published_at` during `deleting` and if a later step fails (`delete_failed`).
+  1. `take_site_offline` (label `"Take website offline"`): remove `data/published/<id>/` and any published-site alias mappings for the session's custom route names so both `https://aether.treezh.com/p/<id>/` and every `/p/<route-name>/` alias return `404` (no-op if never published). The site must be offline before files are removed. This step does not change DB publication fields: the Session still carries its previous `published_url`/`published_at` during `deleting` and if a later step fails (`delete_failed`).
   2. `clean_files` (label `"Clean session files"`): remove `data/workspaces/<id>/` (including `app/`, `.dsh-home/`, `requirements.md`, `publish.json`, `logs/`), the platform website data folder `data/session-storage/<id>/` (all `.jsonl` files), `data/staging/<id>/`, publish backups `data/staging/.publish-backups/<id>.json` and temp siblings `data/staging/.publish-backups/.<id>.json.tmp-*`, and stale published-swap siblings `data/published/.<id>.old-*`. No session files may remain after this step.
   3. `remove_config` (label `"Remove publication config"`): DB metadata only — set `published_url` and `published_at` to `null` and `last_error` to `null`; no separate publish-records table exists and files/backups are already handled in step 2. The session row, its messages, turns, plans, and progress/activity history are retained for the final confirmation and removed by the final `DELETE`.
   Broadcast `delete_progress` on start, on each step transition, and on completion/failure, plus `session` and `status` frames on status transitions (see WebSocket section). On all steps done: session `status` becomes `delete_ready`, `published_url`/`published_at`/`last_error` are `null`, `updated_at` bumped; the public URL was already taken offline in step 1 and keeps returning `404`.
@@ -675,7 +728,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; `status` must be `delete_ready`.
-- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, and progress/activity history rows in one transaction (DB cascade/FKs; pending/decided plan rows included). Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
+- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, progress/activity history rows, token-usage rows, and custom route-name records in one transaction (DB cascade/FKs; pending/decided plan rows included), freeing the custom route names for other sessions. Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
 - Success response:
   - Status: `204` (no body).
 - Error responses:
@@ -686,10 +739,76 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Acceptance example:
   - `DELETE /api/sessions/{id}` while `delete_ready` → `204`; `GET /api/sessions/{id}` → `404`; session gone from `GET /api/sessions`.
 
+### GET /api/usage/sessions
+
+- Purpose: token-usage monitoring for every existing session, broken down by API provider.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: no body/query params.
+- Behavior: returns every session row that still exists (including `deleting`/`delete_ready`/`delete_failed` rows until final deletion) with zero counts when it has no recorded usage, plus the ordered list of configured provider ids (`providers`, currently `["deepseek"]`). Session ordering matches `GET /api/sessions` (`updated_at` descending). Response `Cache-Control: no-store`.
+- Success response:
+  - Status: `200`
+  - Body:
+    ```json
+    {
+      "providers": ["deepseek"],
+      "sessions": [
+        {
+          "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+          "input_tokens": 1000,
+          "output_tokens": 250,
+          "cached_input_tokens": 400,
+          "total_tokens": 1250,
+          "request_count": 3,
+          "last_used_at": "2026-12-20T08:00:00Z",
+          "by_provider": [{"provider": "deepseek", "input_tokens": 1000, "output_tokens": 250, "cached_input_tokens": 400, "total_tokens": 1250, "request_count": 3, "last_used_at": "2026-12-20T08:00:00Z"}]
+        }
+      ]
+    }
+    ```
+- Error responses: `401 not_authenticated`, `500 internal_error`.
+- Acceptance example: after a session runs turns that call the model gateway with provider-reported usage, `GET /api/usage/sessions` shows that session's input/output/cached/total tokens and `request_count` under `provider: "deepseek"`; a new session with no turns appears with zero counts and `by_provider: []`; deleting a session removes it from the list and its usage rows.
+
+### GET /api/sessions/{id}/config
+
+- Purpose: read a session's published-site route configuration for the admin config page.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: no body.
+- Behavior: returns the Session route configuration object defined in Data objects, including the default route and custom aliases. Works for existing sessions in any status (including deletion statuses, where aliases may already be offline); `404 session_not_found` for unknown ids. `Cache-Control: no-store`.
+- Success response:
+  - Status: `200`
+  - Body: route configuration object (see Session route configuration).
+- Error responses: `401 not_authenticated`, `404 session_not_found`, `500 internal_error`.
+- Acceptance example: a newly created session returns `route_names: []`, `default_route_name: "<session-id>"`, `default_url: "<public-origin>/p/<session-id>/"`, and `routes` containing only the default route; after a successful `PUT` with `{"route_names":["my-shop"]}`, `GET` returns `route_names: ["my-shop"]` and both the custom and default entries in `routes`.
+
+### PUT /api/sessions/{id}/config
+
+- Purpose: replace a session's custom published-site route names (add, rename, or remove aliases).
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: JSON object `{"route_names": ["<string>", ...]}` (JSON content type; `route_names` required; extra fields ignored; malformed JSON/non-object/missing/non-array/non-string items/over 5 items → `400 invalid_request`). Validation/error precedence: (1) session exists → else `404 session_not_found`; (2) session status `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`; (3) parse/normalize/validate names (trim, ASCII lowercase, pattern, UUID-format rejection; invalid → `400 invalid_request`); (4) duplicate within request or name used by another session → `409 route_name_conflict`; (5) unexpected → `500 internal_error`.
+- Behavior: atomically replaces the session's custom alias list with the normalized names in submitted order (empty list clears all custom aliases). No partial update on any error. Names are initially validated against existing sessions and persisted under a global unique constraint so concurrent claims are race-safe (exactly one succeeds; conflicting transaction returns `409 route_name_conflict` without changing prior state). On success, the new aliases immediately resolve to the session's current published snapshot (`/p/<name>/`) when published/online, and removed aliases stop resolving (`404`); the default `/p/<session-id>/` URL is unchanged. Saving unchanged values is idempotent and returns `200`. Does not change session `status`, `published_url`, `published_at`, or `updated_at` (config reads do not alter session ordering). The response is the same route configuration object as `GET`.
+- Success response:
+  - Status: `200`
+  - Body: route configuration object.
+- Error responses:
+  - `400 invalid_request` (malformed body or invalid route name; exact field-level reason in `message`)
+  - `401 not_authenticated`
+  - `404 session_not_found`
+  - `409 session_deleting`
+  - `409 route_name_conflict` — `{"error":{"code":"route_name_conflict","message":"Route name is already in use."}}`
+  - `500 internal_error`
+- Acceptance example: `PUT {"route_names":["My-Shop","landing"]}` → `200` with normalized `["my-shop","landing"]`; `/p/my-shop/` and `/p/landing/` serve the published site and `/p/<session-id>/` still works; a second session's `PUT {"route_names":["my-shop"]}` → `409 route_name_conflict` and its previous config is unchanged; `PUT {"route_names":["my-shop","MY-SHOP"]}` → `409 route_name_conflict`; `PUT {"route_names":["Bad_Name"]}` → `400 invalid_request`; `PUT {"route_names":[]}` → `200` clears custom aliases and `/p/my-shop/` returns `404`.
+
+## Admin console and session management UI behavior
+
+- Add a separate authenticated **admin console** page at `/admin` (plus per-session config page `/admin/sessions/:sessionId`) inside the existing frontend app, protected by the same login gate and runtime-401 handling as the chat console (unauthenticated `/admin*` redirects to `/login?next=<path>`; authenticated user can navigate between the chat console `/` and `/admin` from the console chrome with a keyboard-accessible link/control; responsive, no horizontal overflow, same branding/design system).
+- **Session management + token usage monitoring (`/admin`):** lists all retained sessions (title, status, default published URL/link, custom route count or link to config) and shows per-session token usage with provider distinction: for each session show totals (`total_tokens`, `input_tokens`, `output_tokens`, `cached_input_tokens`, `request_count`, `last_used_at`) and a per-provider breakdown from `by_provider` (currently `deepseek` displayed with a friendly provider label such as `DeepSeek`; unknown/future provider ids render generically without a frontend code change). Loading, empty (`No token usage yet`), and error states with Retry; safe plain-text rendering; numbers formatted readably. Loads `GET /api/usage/sessions` + `GET /api/sessions` (or session data from existing list) and auto-refreshes about every 10 seconds while the page is visible and `document.visibilityState === 'visible'`, plus a manual Refresh button; pauses when hidden/leaving the page, aborts in-flight requests on unmount, and keeps the last good data during refresh with a subtle indicator. No WebSocket required; usage is monitoring/read-only.
+- **Per-session config page (`/admin/sessions/:sessionId`):** loads `GET /api/sessions/{id}/config` (and session title/status where available; unknown session shows a clear not-found state with a link back to `/admin`). Shows the immutable default route `/p/<session-id>/` as read-only with copyable/visible URL, and an editable list of up to 5 custom route names (add/remove/edit inputs; each row shows the resulting `/p/<name>/` URL; labels/accessible controls). Client-side validation mirrors the contract: trims/lowercases for comparison, requires the pattern, rejects duplicate names case-insensitively (inline error), enforces max 5 and UUID-format rejection, and disables Save while pending; **Save** sends `PUT /api/sessions/{id}/config` with the full list and updates the displayed config from the response; errors render inline in a `role="alert"` region with clear messages (`Route name is already in use.` for `409 route_name_conflict`, field error for `400`, session unavailable for `404`, deletion status for `409 session_deleting`) and unsaved edits are preserved on error; Cancel/Revert restores the last saved values. Config edits are disabled (with an explanatory note) when the session is in a deletion status. Empty list allowed (clears aliases). Navigating back to `/admin` reflects route count/custom route URL.
+- Accessibility: keyboard-operable navigation and inputs, visible focus, labeled controls, `role="alert"` for errors, polite status for save success, semantic headings/table or list structure; mobile and desktop layouts usable without horizontal page overflow.
+
 ## Site data storage and Data tab behavior
 
 - **Storage semantics:** website data lives only in `data/session-storage/<session-id>/<collection>.jsonl` (JSON Lines, envelope and path-safe/ownership rules in Stored data record) owned by the platform backend and inaccessible to the session uid/agent/generated site/Vite build. Generated/published sites never read or write storage files directly; they submit via `POST /api/public/sessions/{id}/data/{collection}`. Publishing copies only the built app into `published/<id>/` and does not clear or include storage; `clean_files` removes `data/session-storage/<id>/`; final `DELETE` removes session DB records (messages/turns/plans) and data endpoints return 404. `GET /api/sessions/{id}/data` requires a logged-in console session (shared console workspace; not per-account private; no read URL embedded in published pages; `Cache-Control: no-store`; no PII logging). Data is read-only in the console v1 (no edit/delete record UI/API).
-- **Template helper + agent guidance:** `templates/site-starter/` ships a trusted helper (e.g. `src/lib/atomsData.js`) exporting `submitFormData(collection, data)` with exact behavior: derive the session UUID from `window.location.pathname` matching `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` (not naive splitting; dev may provide `import.meta.env.VITE_SESSION_ID`, otherwise helper throws a clear error), POST JSON to the **root-relative** `/api/public/sessions/<session-id>/data/<collection>` with `Content-Type: application/json` (never a relative path that breaks under `/p/<id>/`), parse the JSON response (`201 {ok,id,collection,submitted_at}`) or throw an `Error` with status/code/message from the error envelope (400/413/429/500/network); no retries with unbounded loops; returns the parsed result. Existing/legacy workspaces without the helper: guidance tells the agent to copy the template helper or implement the same root-relative fetch. The always-on worker prompt prefix/guidance (planning and execution) requires: when the user's requirements involve storing data (form submissions, contact/signup/newsletter/order/feedback etc.), build forms that use this platform storage API/helper with a clear collection slug (e.g. `submissions`) and show success/error feedback to the visitor; do not rely on `localStorage`/mailto-only or invent a custom backend; do not add storage when not needed; mention in the final answer that submissions are viewable in the console Data tab. Site/agent must never attempt to write storage files directly or include hidden server secrets/paths; plain text only.
+- **Template helper + agent guidance:** `templates/site-starter/` ships a trusted helper (e.g. `src/lib/atomsData.js`) exporting `submitFormData(collection, data)` with exact behavior: resolve the session UUID in this order: (1) the published page's `<meta name="atoms-session-id" content="<session-id>">` tag (injected by the backend at publish time so custom `/p/<route-name>/` aliases work), (2) `window.location.pathname` matching `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` (not naive splitting), (3) `import.meta.env.VITE_SESSION_ID`; otherwise throw a clear error; POST JSON to the **root-relative** `/api/public/sessions/<session-id>/data/<collection>` with `Content-Type: application/json` (never a relative path that breaks under `/p/<id>/`), parse the JSON response (`201 {ok,id,collection,submitted_at}`) or throw an `Error` with status/code/message from the error envelope (400/413/429/500/network); no retries with unbounded loops; returns the parsed result. Existing/legacy workspaces without the helper: guidance tells the agent to copy the template helper or implement the same root-relative fetch. The always-on worker prompt prefix/guidance (planning and execution) requires: when the user's requirements involve storing data (form submissions, contact/signup/newsletter/order/feedback etc.), build forms that use this platform storage API/helper with a clear collection slug (e.g. `submissions`) and show success/error feedback to the visitor; do not rely on `localStorage`/mailto-only or invent a custom backend; do not add storage when not needed; mention in the final answer that submissions are viewable in the console Data tab. Site/agent must never attempt to write storage files directly or include hidden server secrets/paths; plain text only.
 - **Data tab UI behavior (console):**
   - The main content pane (right side) gets top-level accessible tabs: **Chat** (default) and **Data** (`role="tablist"`/`tab`, `aria-selected`, keyboard arrow/Home/End, `role="tabpanel"`). Switching to Data does not disconnect the selected session's WebSocket or clear chat/progress/activity state; chat updates continue in the background. Tab selection persists across session switches within the same page session; default Chat after full reload; if the selected session is deleted or the user returns to welcome, reset to Chat. Mobile layout keeps both tabs reachable (e.g. below the session header) without horizontal overflow.
   - Data panel loads `GET /api/sessions/{id}/data` on open/session switch and on manual **Refresh**; it auto-refreshes about every 5 seconds while the Data tab is visible, the session still exists, and `document.visibilityState === 'visible'` (pause when hidden/tab left; abort in-flight request on session switch/tab leave/unmount; stop auto-refresh on `session_deleted`/404 and show a message; keep the last good data during refresh with a subtle loading indicator). Header shows total records, refresh button, last-updated/auto-refresh hint.
@@ -708,4 +827,6 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - `POST /api/sessions/{id}/delete` is allowed while another session's publish build is running (there is no global cleanup limit); conflict checks for turn/publish/delete are per-session status checks before any global `publish_busy` check. `cancel` on a `deleting`/`delete_ready`/`delete_failed` session is a no-op (no active turn). The `status` WS frame carries any Session status, including the deletion statuses.
 - `GET /api/sessions` continues to list `deleting`/`delete_ready`/`delete_failed` sessions (until the final `DELETE`) with their `status`, and `GET /api/sessions/{id}/messages` continues to return retained messages until final deletion (404 afterwards); the sidebar should show these states (`Deleting`, `Ready to delete`, `Delete failed`).
 - Website data storage: public submissions are rate-limited via Redis fixed-window 60/min per trusted client IP+session (fail-closed 503 if Redis unavailable; `Retry-After` on 429; Ops/Caddy must supply canonical overwritten `X-Real-IP` header and backend trusts it only from the reverse proxy), individual body ≤16 KiB, per-collection ≤1000 records, per-session storage ≤5 MiB in `data/session-storage/<id>/`; storage writes are serialized per session and never block chat/publish/delete beyond short lock contention; Ops deploy verification includes proxy real-IP/rate-limit, body/413, root ownership 0700/0600, cleanup removal, and helper release; no new Caddy route needed (`/api/*` already proxied).
+- Token usage monitoring: the internal model gateway records provider-reported usage per `(session_id, provider)` with each upstream model call attributed to the session whose worker issued it; recording is best-effort and never blocks or changes model responses; usage rows are deleted with the session. `GET /api/usage/sessions` is read-only and requires login.
+- Custom published-site route names: at most 5 custom aliases per session, globally unique after trim/lowercase validation (duplicates/conflicts return `409 route_name_conflict`), protected by a DB unique constraint; aliases serve the same published snapshot as `/p/<session-id>/` and stop resolving when the site is offline/removed; config changes are rejected for deletion statuses (`409 session_deleting`); aliases and usage rows are removed by final `DELETE`. No new public API route is introduced beyond `/p/<route-name>/` static serving (same Caddy published handler) and the helper meta tag.
 - Plan-first flow: every accepted `user_message` starts a planning turn; execution turns start only via plan approval; both share the same per-session one-turn-at-a-time and global max-3 generating/FIFO queue rules. A session has at most one pending plan; only one `POST /plans/{id}/approve` can win; `awaiting_plan` is a non-active status. `GET /api/sessions` lists `awaiting_plan` sessions; the sidebar shows a plan-ready state. `GET /api/sessions/{id}/messages` includes `turn_id`; `GET /api/sessions/{id}/turns` returns persisted turns (bounded/sanitized) for legal sessions until final deletion.
