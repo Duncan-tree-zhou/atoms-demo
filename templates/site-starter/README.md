@@ -8,12 +8,14 @@ builds before any agent edits it.
 
 ```text
 site-starter/
-├── index.html          # HTML shell (title and meta tags)
+├── index.html          # HTML shell (title, SEO, favicon and OG/Twitter tags)
 ├── package.json        # scripts and minimal dependencies
 ├── pnpm-lock.yaml      # committed lockfile
 ├── vite.config.js      # base: './' and the React plugin
 ├── .gitignore          # ignores node_modules/ and dist/
 ├── README.md           # this file
+├── public/
+│   └── favicon.svg     # default site favicon (replace with the site's own)
 ├── src/
 │   ├── lib/
 │   │   └── atomsData.js  # trusted form-data submission helper
@@ -47,10 +49,57 @@ Do not commit `dist/` or `node_modules/`.
 
 - Put your UI in `src/` — primarily `src/App.jsx`, `src/main.jsx`, and
   `src/index.css`. Add components under `src/` as needed.
-- Update the `<title>` and meta description in `index.html`.
+- Update the SEO and share metadata in `index.html` and the favicon in
+  `public/favicon.svg` for the real site (see below).
 - Keep the dependency list minimal (`react`, `react-dom`, plus `vite` and
   `@vitejs/plugin-react` as dev dependencies). If you change dependencies,
   update `pnpm-lock.yaml` with `pnpm install` and commit both files.
+
+## SEO, favicon and share metadata
+
+Set real, site-specific metadata in `index.html` before publishing — the
+console/admin share kit and WeChat/social link previews read these values from
+the published page, not from the chat title. The starter ships safe placeholders
+that the backend publish normalization treats as "missing" and replaces with the
+session title/description; do not invent a new placeholder value (it would be
+published verbatim).
+
+- **Title and description:** replace `<title>Starter Site</title>` with the site
+  name (<= 120 characters) and `<meta name="description" content="...">` with a
+  short summary (<= 200 characters). The legacy starter values `Starter Site`
+  and `A minimal Vite + React starter site` are detected as placeholders and
+  replaced with the session title and fallback description at publish time.
+- **Theme color:** adjust `<meta name="theme-color" content="#18181b" />` to
+  match the site's brand color.
+- **Favicon:** keep `<link rel="icon" type="image/svg+xml" href="./favicon.svg" />`
+  (or add your own favicon file under `public/` and reference it with a
+  **relative** `./...` href). Replace `public/favicon.svg` with a site-specific
+  SVG. Do not use a root-absolute `/favicon.svg` path — the site is served under
+  `/p/<session-id>/` and `/p/<route-name>/`, so relative URLs resolve under
+  every share route. If the referenced local favicon does not exist, publish
+  falls back to the default `favicon.svg`.
+- **OG/Twitter share tags:** keep exactly one of each tag in `index.html` and
+  update their values: `og:title`, `og:description`, `og:type` (`website`),
+  `og:image`, `twitter:card` (`summary_large_image`), `twitter:title`,
+  `twitter:description`, and `twitter:image` (matching `og:image`).
+- **Share image (`og:image`):** either
+  - add a local `public/share-card.png` (recommended 1200×630) and keep the
+    local placeholder `<meta property="og:image" content="./share-card.png" />`
+    (the placeholder also works without the file: publish copies the platform
+    default 1200×630 `share-card.png` into the snapshot and uses it), or
+  - set an absolute `https://...` image URL directly.
+  Never use `javascript:`, `data:` or protocol-relative image URLs.
+- **Publish normalization:** on publish, the backend normalizes the staged
+  `index.html` to exactly one canonical `<title>`, one description meta, one
+  each `og:*`/`twitter:*` tag with an absolute `http(s)` image URL on the default
+  route, and one icon link (`./favicon.svg` fallback), preserving valid authored
+  metadata. Local `og:image`/icon paths are resolved to the default route URL so
+  they resolve under custom route aliases too. Editing metadata in `index.html`
+  only updates published previews after the next **Publish**; previously
+  published snapshots are unchanged until republished.
+- **In the share kit UI:** the share kit shows the published title, description,
+  share image and favicon. Ask your agent to change them and **Publish** again to
+  refresh link previews and QR/share links.
 
 ## Build and subpath contract
 
