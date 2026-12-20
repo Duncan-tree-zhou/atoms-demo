@@ -27,6 +27,7 @@ const errorMessages: Record<string, string> = {
     'This plan is no longer awaiting approval. Refresh the session to see the latest plan.',
   plan_not_found:
     'This plan could not be found. Refresh the session to see the latest plan.',
+  share_unavailable: 'The published site or selected route is not available.',
   session_not_found:
     'This session no longer exists. Start a new session to continue.',
   session_limit_reached: sessionLimitReachedMessage(SESSION_LIMIT_DEFAULT),

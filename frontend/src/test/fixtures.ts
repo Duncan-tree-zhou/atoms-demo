@@ -19,6 +19,7 @@ import type {
   SiteDataResponse,
   TurnRecord,
 } from '@/features/console/types';
+import type { SiteShareKit, SiteShareUrl } from '@/features/share/share';
 
 export const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 export const OTHER_SESSION_ID = '22222222-2222-4222-8222-222222222222';
@@ -421,5 +422,64 @@ export function makeSessionRouteConfig(
     default_url: defaultUrl,
     routes,
     ...overrides,
+  };
+}
+
+export function makeSiteShareUrl(
+  overrides: Partial<SiteShareUrl> = {},
+): SiteShareUrl {
+  return {
+    name: 'petal-pine',
+    url: 'https://atoms.treezh.com/p/petal-pine/',
+    is_default: false,
+    ...overrides,
+  };
+}
+
+export function makeSiteShareKit(
+  overrides: Partial<SiteShareKit> = {},
+): SiteShareKit {
+  const sessionId = overrides.session_id ?? SESSION_ID;
+  const published = overrides.published ?? true;
+  const defaultUrl = publishedUrl(sessionId);
+  const title = overrides.title ?? 'Petal & Pine';
+  return {
+    session_id: sessionId,
+    published,
+    title,
+    description: published
+      ? overrides.description !== undefined
+        ? overrides.description
+        : 'Hand-poured candles and seasonal gifts.'
+      : null,
+    image_url: published
+      ? overrides.image_url !== undefined
+        ? overrides.image_url
+        : `${defaultUrl}share-card.png`
+      : null,
+    favicon_url: published
+      ? overrides.favicon_url !== undefined
+        ? overrides.favicon_url
+        : `${defaultUrl}favicon.svg`
+      : null,
+    published_at: published
+      ? overrides.published_at !== undefined
+        ? overrides.published_at
+        : '2026-12-20T12:00:00Z'
+      : null,
+    urls: published
+      ? (overrides.urls ?? [
+          {
+            name: 'petal-pine',
+            url: 'https://atoms.treezh.com/p/petal-pine/',
+            is_default: false,
+          },
+          {
+            name: sessionId,
+            url: defaultUrl,
+            is_default: true,
+          },
+        ])
+      : (overrides.urls ?? []),
   };
 }

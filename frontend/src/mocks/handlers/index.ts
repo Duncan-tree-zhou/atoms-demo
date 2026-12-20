@@ -25,6 +25,7 @@ export {
   type MockSessionSeed,
   type MockSessionsConfig,
   type MockSessionUsageSeed,
+  type MockShareSeed,
   resetMockStore,
   seedMockSession,
 } from './sessions';

@@ -227,6 +227,47 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   `session_not_found`, `invalid_request`, `internal_error`, network failures) map to
   clear messages without losing the chat; failed status shows `last_error` and keeps the
   previous published URL visible.
+- **Share and distribution kit** — the published-site panel (`PublishPanel`) shows a
+  keyboard-accessible **Share & QR** action only when the session has a `published_url`
+  and is not in a deletion status (`deleting`/`delete_ready`/`delete_failed`); the admin
+  per-session config page (`/admin/sessions/:sessionId`) exposes the same reusable
+  `ShareKitDialog` from a **Share & QR** section (hidden/unavailable during deletion
+  statuses), so saved custom aliases can be shared immediately after configuring them.
+  Opening the dialog loads `GET /api/sessions/{id}/share` (same-origin credentials,
+  `cache: 'no-store'`, abort signal, runtime-401 redirect) and re-fetches on reopen,
+  manual **Refresh**, session switches, and when admin aliases are saved; in-flight
+  requests are aborted and stale responses ignored. The robust share-kit parser falls
+  back for titles/session ids, treats unpublished/non-boolean payloads as offline with no
+  aliases, drops malformed or unsafe URLs (`image_url`/`favicon_url`/`urls` must be
+  absolute `http(s)` via `safeHttpUrl`), keeps custom aliases in saved order with the
+  default route last, and maps 404 to an unavailable state and errors to an inline
+  `role="alert"` with Retry. States include a loading skeleton/spinner, `Publish your
+  site first` for `published: false` with QR/copy/download controls hidden and no
+  unpublished/offline aliases, deletion-status unavailable, and 404 unavailable. The
+  labeled native **Share link route** selector lists all urls with the default route
+  initially selected; selecting an alias updates the displayed absolute URL, copy
+  actions, QR preview, share text, and share card preview (refresh preserves the selected
+  route by name when still present, else falls back to default). **Copy link** and
+  **Copy share text** (`<title>` + newline + selected URL) use the clipboard API with
+  copied/failed feedback in a polite `role="status"` region and timers cleaned on
+  unmount/reopen/session switch/route change. The QR section loads the authenticated
+  `GET /api/sessions/{id}/share/qr?route=<selected name>&format=png&size=512` image as a
+  blob with accessible alt text naming the selected route and URL, plus **Download PNG**
+  and **Download SVG** authenticated fetch-to-blob browser downloads (`qr-<name>.png` /
+  `.svg`, default route name = session UUID, sanitized filename), busy states, object URL
+  cleanup, and an independent error/Retry state that does not break link copy or the
+  share card. The share card preview renders title, description, safe image thumbnail
+  (neutral placeholder when missing/broken) or placeholder, and selected URL as plain
+  React text (never `innerHTML`), truncating/wrapping long values; the SEO/metadata
+  summary shows title, description, favicon thumbnail or **Default favicon** hint, with a
+  note that values come from the published page (ask the agent to change them, then
+  Publish again). The dialog is a focus-trapped `role="dialog"` with `aria-modal`,
+  Escape/overlay/close handling, focus restore, visible focus rings, semantic headings,
+  alerts, polite status and mobile 390px layout without horizontal page overflow. The
+  `templates/site-starter/` template ships compatible SEO/share metadata scaffolding
+  (title/description placeholders the backend publish normalization recognizes,
+  `theme-color`, relative `./favicon.svg`, OG/Twitter tags with a safe local
+  `./share-card.png` placeholder) and guidance for site-specific metadata.
 - **Responsive UI** — desktop sidebar + chat, and a mobile drawer for sessions with focus
   move/trap/restore, Escape/overlay close and ARIA wiring; the delete flowchart dialog is
   a scrollable, viewport-fitting modal with focus trap/restore, Escape/overlay close and
@@ -491,6 +532,11 @@ src/
 │   ├── auth-session.ts      → centralized unauthorized listener registry
 │   ├── next.ts              → open-redirect-safe `next` sanitization and login-path helper
 │   └── components/          → LoginPage, AuthGate (RequireAuth/checking/error screens), AuthSpinner
+├── features/share/
+│   ├── share.ts             → Site share kit types/parser/fallbacks, route selection, QR URL/filename/alt/share-text helpers
+│   ├── useShareKit.ts       → share kit load/refresh/selection with abort + stale-response guards
+│   ├── useShareQr.ts        → authenticated QR preview blob/object URL lifecycle
+│   └── components/          → reusable ShareKitDialog/Content, admin ShareKitSection
 ├── features/admin/
 │   ├── admin-utils.ts, route-config.ts → provider labels/formatting, route validation/previews
 │   ├── usage-columns.ts, session-columns.ts → Token usage / Sessions column configs, sanitization and persisted localStorage keys

@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ConsoleApi } from '@/features/console/api';
+import { ShareKitDialog } from '@/features/share/components/ShareKitDialog';
 import { Button } from '@/UI/Base/button';
 import { timing } from '../timing';
-import { CheckIcon, CopyIcon, ExternalLinkIcon } from './Icons';
+import { isDeletionStatus, type SessionStatus } from '../types';
+import { CheckIcon, CopyIcon, ExternalLinkIcon, ShareIcon } from './Icons';
 
 type CopyState = 'idle' | 'copied' | 'failed';
 
@@ -18,11 +21,20 @@ function formatPublishedAt(value: string | null): string {
 export function PublishPanel({
   url,
   publishedAt,
+  sessionId,
+  sessionTitle = null,
+  status = null,
+  api,
 }: {
   url: string;
   publishedAt: string | null;
+  sessionId: string;
+  sessionTitle?: string | null;
+  status?: SessionStatus | null;
+  api?: ConsoleApi;
 }) {
   const [copyState, setCopyState] = useState<CopyState>('idle');
+  const [shareOpen, setShareOpen] = useState(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -54,6 +66,10 @@ export function PublishPanel({
     scheduleReset();
   }, [scheduleReset, url]);
 
+  const closeShare = useCallback(() => setShareOpen(false), []);
+  const showShareAction =
+    url.trim() !== '' && !isDeletionStatus(status ?? undefined);
+
   return (
     <section
       aria-label="Published site"
@@ -67,26 +83,41 @@ export function PublishPanel({
           />
           Published site
         </span>
-        <Button
-          aria-label="Copy published URL"
-          onClick={() => {
-            void handleCopy();
-          }}
-          size="sm"
-          type="button"
-          variant="outline"
-        >
-          {copyState === 'copied' ? (
-            <CheckIcon className="size-3.5" />
-          ) : (
-            <CopyIcon className="size-3.5" />
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            aria-label="Copy published URL"
+            onClick={() => {
+              void handleCopy();
+            }}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            {copyState === 'copied' ? (
+              <CheckIcon className="size-3.5" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+            {copyState === 'copied'
+              ? 'Copied'
+              : copyState === 'failed'
+                ? 'Copy failed'
+                : 'Copy'}
+          </Button>
+          {showShareAction && (
+            <Button
+              aria-haspopup="dialog"
+              data-share-kit-trigger="true"
+              onClick={() => setShareOpen(true)}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              <ShareIcon className="size-3.5" />
+              Share &amp; QR
+            </Button>
           )}
-          {copyState === 'copied'
-            ? 'Copied'
-            : copyState === 'failed'
-              ? 'Copy failed'
-              : 'Copy'}
-        </Button>
+        </div>
       </div>
       <a
         className="inline-flex min-w-0 items-start gap-1.5 rounded-sm text-sm font-medium break-all text-foreground underline underline-offset-4 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
@@ -108,6 +139,15 @@ export function PublishPanel({
             ? "Couldn't copy the link automatically. Select and copy it manually."
             : formatPublishedAt(publishedAt)}
       </p>
+      {shareOpen && showShareAction && (
+        <ShareKitDialog
+          api={api}
+          onClose={closeShare}
+          sessionId={sessionId}
+          sessionStatus={status}
+          sessionTitle={sessionTitle}
+        />
+      )}
     </section>
   );
 }
