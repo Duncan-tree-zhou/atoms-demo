@@ -1,4 +1,6 @@
 import { createBrowserRouter, type RouteObject } from 'react-router';
+import AdminPage from '@/features/admin/components/AdminPage';
+import SessionRouteConfigPage from '@/features/admin/components/SessionRouteConfigPage';
 import { RequireAuth } from '@/features/auth/components/AuthGate';
 import { LoginPage } from '@/features/auth/components/LoginPage';
 import ConsolePage from '@/features/console/components/ConsolePage';
@@ -20,6 +22,14 @@ export function createRoutes(): RouteObject[] {
         {
           index: true,
           Component: ConsolePage,
+        },
+        {
+          path: 'admin',
+          Component: AdminPage,
+        },
+        {
+          path: 'admin/sessions/:sessionId',
+          Component: SessionRouteConfigPage,
         },
         {
           path: '*',

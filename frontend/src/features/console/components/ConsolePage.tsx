@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router';
 import { useAuth } from '@/features/auth/AuthProvider';
 import {
   authApi,
@@ -730,12 +731,19 @@ function ConsolePage() {
             >
               <MenuIcon />
             </Button>
-            <span className="inline-flex items-center gap-2">
+            <span className="inline-flex min-w-0 items-center gap-2">
               <AtomsMark className="size-5 text-primary" />
               <span className="text-sm font-semibold tracking-tight">
                 Aether
               </span>
             </span>
+            <Link
+              aria-label="Admin console"
+              className="rounded-md px-2 py-1 text-sm font-medium text-foreground transition-colors outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
+              to="/admin"
+            >
+              Admin
+            </Link>
           </div>
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
             {selectedSession && (

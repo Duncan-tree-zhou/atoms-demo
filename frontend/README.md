@@ -345,6 +345,20 @@ the client.
   read-only view with no record edit/delete controls. Mock `GET /data` support lives in
   `src/mocks/handlers/sessions.ts` (seeded via `seedMockSession({ data })`, defaults to
   empty data and supports `collection`/`limit` query handling and 404 fixtures).
+- **Admin console and route configuration** — `/admin` lists retained sessions
+  (`GET /api/sessions`), per-session route configs (`GET /api/sessions/{id}/config`),
+  and provider-aware token usage (`GET /api/usage/sessions`), with independent error
+  handling, Retry, manual Refresh, and ~10s auto-refresh while visible. It keeps last
+  good data during refresh, pauses when hidden, aborts in-flight requests on unmount,
+  and renders providers generically from the response (`deepseek` → `DeepSeek`).
+  `/admin/sessions/:sessionId` shows the immutable default route URL (read-only,
+  copyable), edits 0–5 custom route names with trim/ASCII-lowercase, pattern, UUID,
+  max-5 and duplicate validation, route URL previews, Save/Cancel, polite success
+  status, exact conflict/error alerts that preserve unsaved edits, deletion-status
+  read-only notes, and not-found state. Both routes live behind `RequireAuth` with the
+  same runtime-401 flow; the chat console chrome links to `/admin` on desktop and
+  mobile. Mock admin handlers live in `src/mocks/handlers/sessions.ts`
+  (`seedMockSession({ routeNames, usage })`, `configureMockAdmin({ providers })`).
 
 ## Commands
 
@@ -441,8 +455,13 @@ src/
 │   ├── auth-session.ts      → centralized unauthorized listener registry
 │   ├── next.ts              → open-redirect-safe `next` sanitization and login-path helper
 │   └── components/          → LoginPage, AuthGate (RequireAuth/checking/error screens), AuthSpinner
+├── features/admin/
+│   ├── admin-utils.ts, route-config.ts → provider labels/formatting, route validation/previews
+│   ├── useAdminSessions.ts             → sessions + usage + per-session configs, 10s visibility-aware refresh
+│   ├── useRouteConfig.ts               → config load/save/cancel/error mapping
+│   └── components/                     → AdminShell, AdminPage, SessionRouteConfigPage
 ├── features/console/
-│   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
+│   ├── api.ts, admin-types.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
 │   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
 │   ├── markdown.ts          → safe dependency-free assistant Markdown parser/link classifier
@@ -452,8 +471,8 @@ src/
 │   ├── useSessionData.ts    → Data tab fetch/auto-refresh/abort hook
 │   ├── useTargetDeletionSocket.ts → non-selected deletion WebSocket with auth-check reconnect
 │   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, MarkdownContent, DataPanel, Composer, PublishPanel, DeleteDialog…
-├── routes/                  → `/login` public, `/` console + `*` NotFound behind `RequireAuth`
-├── mocks/                   → MSW auth + session handlers, browser worker
+├── routes/                  → `/login` public; `/`, `/admin`, `/admin/sessions/:sessionId` + `*` NotFound behind `RequireAuth`
+├── mocks/                   → MSW auth, session, usage, and route-config handlers, browser worker
 ├── shared/                  → config env, API URL helper, preload error helper
 ├── UI/                      → shadcn/ui Base, Elements (Container, ErrorFallback, Text)
 └── test/                    → Vitest setup, render helpers (auth modes), MSW unhandled check, mock WebSocket, fixtures
