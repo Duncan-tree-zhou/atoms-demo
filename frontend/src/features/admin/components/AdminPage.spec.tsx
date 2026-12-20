@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
+import { USAGE_COLUMNS_STORAGE_KEY } from '@/features/admin/usage-columns';
 import type { UsageSessionsResponse } from '@/features/console/admin-types';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
 import { configureMockAdmin, seedMockSession } from '@/mocks/handlers';
@@ -29,6 +30,15 @@ import {
 } from '@/test/console-test-utils';
 import { renderRoutes, renderWithProviders } from '@/test/render';
 import AdminPage from './AdminPage';
+
+const DEFAULT_HEADERS = [
+  'Session',
+  'Total tokens',
+  'Input tokens',
+  'Output tokens',
+  'Requests',
+  'Last used',
+];
 
 const errorEnvelope = (status: number, code: string, message: string) =>
   HttpResponse.json(
@@ -74,6 +84,30 @@ function sessionCard(title: string): HTMLElement {
   return card;
 }
 
+function usageTable(): HTMLElement {
+  return screen.getByRole('table', { name: 'Token usage by session' });
+}
+
+function usageHeaders(): string[] {
+  return within(usageTable())
+    .getAllByRole('columnheader')
+    .map((header) => header.textContent?.trim() ?? '');
+}
+
+function usageRowFor(title: string): HTMLElement {
+  const table = usageTable();
+  const match = within(table).getByText(title);
+  const row = match.closest('tr');
+  if (!row) throw new Error(`No usage row for ${title}`);
+  return row;
+}
+
+function providerRowFor(sessionId: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(
+    `[data-admin-provider-row="${sessionId}"]`,
+  );
+}
+
 beforeEach(async () => {
   await page.viewport(1280, 900);
   setDocumentVisibility('visible');
@@ -90,7 +124,7 @@ afterAll(async () => {
 });
 
 describe('Admin console page', () => {
-  test('Should render sessions, custom routes, provider-aware usage and safe links', async () => {
+  test('Should render sessions, custom routes, provider-aware compact usage table and safe links', async () => {
     const shop = makeSession({
       id: SESSION_ID,
       title: 'Shop app',
@@ -133,6 +167,7 @@ describe('Admin console page', () => {
       },
     });
     seedMockSession({ session: fresh });
+    const user = userEvent.setup();
 
     renderRoutes(createRoutes, { route: '/admin' });
 
@@ -148,8 +183,12 @@ describe('Admin console page', () => {
     expect(
       screen.getByRole('heading', { name: 'Token usage' }),
     ).toBeInTheDocument();
-    expect(await screen.findByText('Shop app')).toBeInTheDocument();
-    expect(screen.getByText('Fresh app')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Shop app' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Fresh app' }),
+    ).toBeInTheDocument();
     expect(
       await screen.findByText(
         'Configured providers: DeepSeek, Future-provider',
@@ -181,17 +220,93 @@ describe('Admin console page', () => {
       await within(freshCard).findByText('0 custom routes'),
     ).toBeInTheDocument();
 
-    const shopUsage = (
-      await screen.findByRole('heading', { name: 'Token usage for Shop app' })
-    ).closest('li');
-    expect(shopUsage).not.toBeNull();
-    if (!shopUsage) throw new Error('Missing usage card');
-    expect(within(shopUsage).getByText('2,000,075')).toBeInTheDocument();
-    expect(within(shopUsage).getByText('1,250,050')).toBeInTheDocument();
-    expect(within(shopUsage).getByText('750,025')).toBeInTheDocument();
-    expect(within(shopUsage).getAllByText('400,000').length).toBeGreaterThan(0);
-    expect(within(shopUsage).getByText('1,236')).toBeInTheDocument();
-    const deepseekRow = within(shopUsage).getByText('DeepSeek').closest('tr');
+    const table = await screen.findByRole('table', {
+      name: 'Token usage by session',
+    });
+    expect(table).toBeInTheDocument();
+    expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
+    expect(
+      within(table).queryByRole('columnheader', {
+        name: 'Cached input tokens',
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(table).queryByRole('columnheader', { name: 'Providers' }),
+    ).not.toBeInTheDocument();
+
+    const shopRow = usageRowFor('Shop app');
+    expect(within(shopRow).getByText('Shop app')).toHaveAttribute(
+      'title',
+      'Shop app',
+    );
+    expect(within(shopRow).getByText('11111111…')).toHaveAttribute(
+      'title',
+      SESSION_ID,
+    );
+    expect(within(shopRow).getByText('2,000,075')).toBeInTheDocument();
+    expect(within(shopRow).getByText('1,250,050')).toBeInTheDocument();
+    expect(within(shopRow).getByText('750,025')).toBeInTheDocument();
+    expect(within(shopRow).getByText('1,236')).toBeInTheDocument();
+    expect(within(shopRow).queryByText('400,000')).not.toBeInTheDocument();
+    expect(
+      within(shopRow).getByText('Dec 20, 2026, 8:00 AM UTC'),
+    ).toBeInTheDocument();
+    const totalCell = within(shopRow).getByText('2,000,075');
+    expect(totalCell.className).toContain('text-right');
+    expect(totalCell.className).toContain('tabular-nums');
+    expect(
+      within(table).getByRole('columnheader', { name: 'Total tokens' })
+        .className,
+    ).toContain('text-right');
+
+    const freshRow = usageRowFor('Fresh app');
+    expect(within(freshRow).getByText('Never')).toBeInTheDocument();
+    expect(within(freshRow).getAllByText('0')).toHaveLength(4);
+    const freshProvidersButton = within(freshRow).getByRole('button', {
+      name: 'Show provider breakdown for Fresh app',
+    });
+    expect(freshProvidersButton).toHaveAttribute('aria-expanded', 'false');
+    await user.click(freshProvidersButton);
+    expect(
+      within(usageRowFor('Fresh app')).getByRole('button', {
+        name: 'Hide provider breakdown for Fresh app',
+      }),
+    ).toHaveAttribute('aria-expanded', 'true');
+    const freshProviderRow = providerRowFor(OTHER_SESSION_ID);
+    expect(freshProviderRow).not.toBeNull();
+    if (!freshProviderRow) throw new Error('Missing fresh provider row');
+    expect(
+      within(freshProviderRow).getByText('No token usage yet'),
+    ).toBeInTheDocument();
+
+    const shopProvidersButton = within(usageRowFor('Shop app')).getByRole(
+      'button',
+      { name: 'Show provider breakdown for Shop app' },
+    );
+    await user.click(shopProvidersButton);
+    const expandedShopProvidersButton = within(
+      usageRowFor('Shop app'),
+    ).getByRole('button', {
+      name: 'Hide provider breakdown for Shop app',
+    });
+    expect(expandedShopProvidersButton).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    const controlsId =
+      expandedShopProvidersButton.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+    const shopProviderRow = providerRowFor(SESSION_ID);
+    expect(shopProviderRow).not.toBeNull();
+    expect(document.getElementById(controlsId ?? '')).toBe(shopProviderRow);
+
+    const providerTable = screen.getByRole('table', {
+      name: 'Token usage by provider for Shop app',
+    });
+    expect(within(providerTable).getAllByRole('row')).toHaveLength(3);
+    const deepseekRow = within(providerTable)
+      .getByText('DeepSeek')
+      .closest('tr');
     expect(deepseekRow).not.toBeNull();
     if (!deepseekRow) throw new Error('Missing DeepSeek row');
     expect(within(deepseekRow).getByText('2,000,000')).toBeInTheDocument();
@@ -199,29 +314,456 @@ describe('Admin console page', () => {
     expect(within(deepseekRow).getByText('750,000')).toBeInTheDocument();
     expect(within(deepseekRow).getByText('400,000')).toBeInTheDocument();
     expect(within(deepseekRow).getByText('1,234')).toBeInTheDocument();
-    const futureRow = within(shopUsage)
+    const futureRow = within(providerTable)
       .getByText('Future-provider')
       .closest('tr');
     expect(futureRow).not.toBeNull();
     if (!futureRow) throw new Error('Missing future-provider row');
     expect(within(futureRow).getByText('75')).toBeInTheDocument();
     expect(
-      within(shopUsage).getAllByText('Dec 20, 2026, 8:00 AM UTC').length,
-    ).toBeGreaterThan(0);
-    expect(within(shopUsage).getByText('DeepSeek')).toBeInTheDocument();
-    expect(within(shopUsage).getByText('Future-provider')).toBeInTheDocument();
-    expect(within(shopUsage).getAllByRole('row')).toHaveLength(3);
-
-    const freshUsage = (
-      await screen.findByRole('heading', { name: 'Token usage for Fresh app' })
-    ).closest('li');
-    expect(freshUsage).not.toBeNull();
-    if (!freshUsage) throw new Error('Missing usage card');
-    expect(
-      within(freshUsage).getByText('No token usage yet'),
+      within(providerTable).getByText('Dec 20, 2026, 8:00 AM UTC'),
     ).toBeInTheDocument();
-    expect(within(freshUsage).getByText('Never')).toBeInTheDocument();
-    expect(within(freshUsage).getAllByText('0')).toHaveLength(5);
+    expect(
+      within(providerTable).getByText('Dec 19, 2026, 7:30 AM UTC'),
+    ).toBeInTheDocument();
+
+    await user.click(expandedShopProvidersButton);
+    expect(providerRowFor(SESSION_ID)).toBeNull();
+
+    // Providers is also available as an optional configured column.
+    await user.click(screen.getByRole('button', { name: 'Columns' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Providers' }));
+    expect(usageHeaders()).toEqual([...DEFAULT_HEADERS, 'Providers']);
+    expect(
+      within(usageRowFor('Fresh app')).getByText('None'),
+    ).toBeInTheDocument();
+    expect(
+      within(usageRowFor('Shop app')).getByText('DeepSeek, Future-provider'),
+    ).toBeInTheDocument();
+  });
+
+  test('Should render a compact semantic table with sticky header, truncated title and tabular numbers', async () => {
+    const longTitle =
+      'A very long session title that must truncate inside the compact token usage table without causing page overflow';
+    const session = makeSession({ id: SESSION_ID, title: longTitle });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 1_234_567,
+        input_tokens: 1_000_000,
+        output_tokens: 234_567,
+        cached_input_tokens: 99_999,
+        request_count: 12_345,
+        last_used_at: '2026-12-20T08:00:00Z',
+        by_provider: [
+          makeProviderUsage({ provider: 'deepseek' }),
+          makeProviderUsage({ provider: 'future-provider' }),
+        ],
+      },
+    });
+
+    renderRoutes(createRoutes, { route: '/admin' });
+    const table = await screen.findByRole('table', {
+      name: 'Token usage by session',
+    });
+    expect(table.tagName).toBe('TABLE');
+    expect(table.querySelector('caption')).toHaveTextContent(
+      'Token usage by session',
+    );
+    expect(table.querySelector('thead')).not.toBeNull();
+    expect(table.querySelector('tbody')).not.toBeNull();
+    expect(table.querySelectorAll('th[scope="col"]').length).toBe(6);
+    expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
+    const thead = table.querySelector('thead');
+    expect(thead?.className).toContain('sticky');
+    expect(thead?.className).toContain('top-0');
+
+    const scrollContainer = table.closest('[data-admin-usage-scroll]');
+    expect(scrollContainer).not.toBeNull();
+    if (!scrollContainer) throw new Error('Missing usage scroll container');
+    expect(scrollContainer.className).toContain('overflow-auto');
+    expect(scrollContainer.className).toContain('max-h-80');
+    expect(scrollContainer.className).toContain('min-w-0');
+
+    const row = usageRowFor(longTitle);
+    expect(within(row).getByRole('rowheader')).toBeInTheDocument();
+    const titleSpan = within(row).getByText(longTitle);
+    expect(titleSpan).toHaveAttribute('title', longTitle);
+    expect(titleSpan.className).toContain('truncate');
+    expect(titleSpan.className).toContain('max-w-56');
+    const shortId = within(row).getByText('11111111…');
+    expect(shortId.tagName).toBe('CODE');
+    expect(shortId).toHaveAttribute('title', SESSION_ID);
+    expect(within(row).getByText(`Full session ID: ${SESSION_ID}`)).toHaveClass(
+      'sr-only',
+    );
+
+    const totalCell = within(row).getByText('1,234,567');
+    expect(totalCell.className).toContain('text-right');
+    expect(totalCell.className).toContain('tabular-nums');
+    expect(within(row).getByText('1,000,000')).toBeInTheDocument();
+    expect(within(row).getByText('234,567')).toBeInTheDocument();
+    expect(within(row).getByText('12,345')).toBeInTheDocument();
+    expect(
+      within(row).getByText('Dec 20, 2026, 8:00 AM UTC'),
+    ).toBeInTheDocument();
+    expect(within(row).queryByText('99,999')).not.toBeInTheDocument();
+    expect(
+      within(table).getByRole('columnheader', { name: 'Requests' }).className,
+    ).toContain('text-right');
+    expect(
+      within(table).getByRole('columnheader', { name: 'Session' }).className,
+    ).toContain('text-left');
+
+    const providerButton = within(row).getByRole('button', {
+      name: `Show provider breakdown for ${longTitle}`,
+    });
+    expect(providerButton).toHaveTextContent('Providers (2)');
+    expect(providerButton).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  test('Should open Columns with keyboard, toggle columns live, lock Session, reset and close on Escape', async () => {
+    const session = makeSession({ id: SESSION_ID, title: 'Columns app' });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 1000,
+        input_tokens: 600,
+        output_tokens: 400,
+        cached_input_tokens: 250,
+        request_count: 7,
+        last_used_at: '2026-12-20T08:00:00Z',
+        by_provider: [
+          makeProviderUsage({ provider: 'deepseek' }),
+          makeProviderUsage({ provider: 'future-provider' }),
+        ],
+      },
+    });
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/admin' });
+    const table = await screen.findByRole('table', {
+      name: 'Token usage by session',
+    });
+    const trigger = screen.getByRole('button', { name: 'Columns' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(trigger.className).toContain('focus-visible:ring');
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Show columns',
+    });
+    expect(trigger).toHaveAttribute('aria-controls', dialog.id);
+
+    const sessionCheckbox = within(dialog).getByRole('checkbox', {
+      name: /Session/,
+    });
+    expect(sessionCheckbox).toBeChecked();
+    expect(sessionCheckbox).toBeDisabled();
+    expect(
+      within(dialog).getByText('Session cannot be hidden.'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('7 optional columns')).toBeInTheDocument();
+    const totalCheckbox = within(dialog).getByRole('checkbox', {
+      name: 'Total tokens',
+    });
+    const cachedCheckbox = within(dialog).getByRole('checkbox', {
+      name: 'Cached input tokens',
+    });
+    const providersCheckbox = within(dialog).getByRole('checkbox', {
+      name: 'Providers',
+    });
+    expect(totalCheckbox).toBeChecked();
+    expect(cachedCheckbox).not.toBeChecked();
+    expect(providersCheckbox).not.toBeChecked();
+
+    await user.tab();
+    expect(totalCheckbox).toHaveFocus();
+    await user.keyboard(' ');
+    expect(totalCheckbox).not.toBeChecked();
+    expect(
+      within(table).queryByRole('columnheader', { name: 'Total tokens' }),
+    ).not.toBeInTheDocument();
+    expect(within(usageRowFor('Columns app')).queryByText('1,000')).toBeNull();
+    const storedAfterToggle = JSON.parse(
+      localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY) ?? '{}',
+    );
+    expect(storedAfterToggle).toMatchObject({ version: 1 });
+    expect(storedAfterToggle.visible).not.toContain('total_tokens');
+
+    await user.click(totalCheckbox);
+    expect(totalCheckbox).toBeChecked();
+    expect(
+      within(table).getByRole('columnheader', { name: 'Total tokens' }),
+    ).toBeInTheDocument();
+    expect(
+      within(usageRowFor('Columns app')).getByText('1,000'),
+    ).toBeInTheDocument();
+
+    await user.click(cachedCheckbox);
+    expect(
+      within(table).getByRole('columnheader', { name: 'Cached input tokens' }),
+    ).toBeInTheDocument();
+    expect(
+      within(usageRowFor('Columns app')).getByText('250'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(sessionCheckbox);
+    expect(sessionCheckbox).toBeChecked();
+    expect(
+      within(table).getByRole('columnheader', { name: 'Session' }),
+    ).toBeInTheDocument();
+
+    await user.click(providersCheckbox);
+    expect(
+      within(table).getByRole('columnheader', { name: 'Providers' }),
+    ).toBeInTheDocument();
+    const providersCell = within(usageRowFor('Columns app')).getByText(
+      'DeepSeek, Future-provider',
+    );
+    expect(providersCell).toHaveAttribute('title', 'DeepSeek, Future-provider');
+
+    cachedCheckbox.focus();
+    expect(cachedCheckbox).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: 'Show columns' }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+
+    await user.keyboard(' ');
+    expect(
+      await screen.findByRole('dialog', { name: 'Show columns' }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('heading', { name: 'Admin console' }));
+    expect(
+      screen.queryByRole('dialog', { name: 'Show columns' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(trigger);
+    const reopenedDialog = screen.getByRole('dialog', {
+      name: 'Show columns',
+    });
+    expect(
+      within(reopenedDialog).getByRole('checkbox', {
+        name: 'Cached input tokens',
+      }),
+    ).toBeChecked();
+    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).not.toBeNull();
+    await user.click(
+      within(reopenedDialog).getByRole('button', {
+        name: 'Reset to defaults',
+      }),
+    );
+    expect(
+      within(reopenedDialog).getByRole('checkbox', {
+        name: 'Cached input tokens',
+      }),
+    ).not.toBeChecked();
+    expect(
+      within(reopenedDialog).getByRole('checkbox', { name: 'Providers' }),
+    ).not.toBeChecked();
+    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toBeNull();
+    expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
+    expect(
+      within(usageRowFor('Columns app')).queryByText('250'),
+    ).not.toBeInTheDocument();
+  });
+
+  test('Should restore persisted columns after remount and fall back safely for invalid stored config', async () => {
+    const session = makeSession({ id: SESSION_ID, title: 'Restore app' });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 1000,
+        input_tokens: 600,
+        output_tokens: 400,
+        cached_input_tokens: 250,
+        request_count: 7,
+        by_provider: [makeProviderUsage({ provider: 'deepseek' })],
+      },
+    });
+    localStorage.setItem(
+      USAGE_COLUMNS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        visible: ['session', 'cached_input_tokens', 'providers'],
+      }),
+    );
+    const user = userEvent.setup();
+    const view = renderRoutes(createRoutes, { route: '/admin' });
+    await screen.findByRole('table', { name: 'Token usage by session' });
+    expect(usageHeaders()).toEqual([
+      'Session',
+      'Cached input tokens',
+      'Providers',
+    ]);
+    expect(
+      within(usageRowFor('Restore app')).getByText('250'),
+    ).toBeInTheDocument();
+    expect(
+      within(usageRowFor('Restore app')).getByText('DeepSeek'),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Columns' }));
+    expect(
+      screen.getByRole('checkbox', { name: 'Cached input tokens' }),
+    ).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Providers' })).toBeChecked();
+    expect(
+      screen.getByRole('checkbox', { name: 'Total tokens' }),
+    ).not.toBeChecked();
+    view.unmount();
+
+    for (const invalid of [
+      '{not json',
+      JSON.stringify({ version: 99, visible: ['session', 'providers'] }),
+      JSON.stringify({ version: 1, visible: ['unknown', 'unknown'] }),
+      JSON.stringify(['session', 'providers']),
+    ]) {
+      localStorage.setItem(USAGE_COLUMNS_STORAGE_KEY, invalid);
+      const fallbackView = renderRoutes(createRoutes, { route: '/admin' });
+      const fallbackTable = await screen.findByRole('table', {
+        name: 'Token usage by session',
+      });
+      expect(usageHeaders(), invalid).toEqual(DEFAULT_HEADERS);
+      expect(
+        within(fallbackTable).queryByRole('columnheader', {
+          name: 'Cached input tokens',
+        }),
+      ).not.toBeInTheDocument();
+      fallbackView.unmount();
+    }
+  });
+
+  test('Should keep column toggles working when localStorage access throws', async () => {
+    const session = makeSession({ id: SESSION_ID, title: 'Storage app' });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 1000,
+        input_tokens: 600,
+        output_tokens: 400,
+        cached_input_tokens: 250,
+        request_count: 7,
+        by_provider: [makeProviderUsage({ provider: 'deepseek' })],
+      },
+    });
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, 'getItem')
+      .mockImplementation(() => {
+        throw new Error('denied');
+      });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => {
+        throw new Error('denied');
+      });
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/admin' });
+    await screen.findByRole('table', { name: 'Token usage by session' });
+    expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
+    await user.click(screen.getByRole('button', { name: 'Columns' }));
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Cached input tokens' }),
+    );
+    expect(usageHeaders()).toContain('Cached input tokens');
+    expect(
+      within(usageRowFor('Storage app')).getByText('250'),
+    ).toBeInTheDocument();
+    getItemSpy.mockRestore();
+    setItemSpy.mockRestore();
+  });
+
+  test('Should keep persisted column selection across manual and auto refresh', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date('2026-12-20T08:15:00Z'));
+    const session = makeSession({
+      id: SESSION_ID,
+      title: 'Refresh columns app',
+    });
+    const config = makeSessionRouteConfig({ session_id: SESSION_ID });
+    let usageCalls = 0;
+    const listSessions = vi
+      .fn<ConsoleApi['listSessions']>()
+      .mockResolvedValue({ sessions: [session], limit: 10 });
+    const getSessionConfig = vi
+      .fn<ConsoleApi['getSessionConfig']>()
+      .mockResolvedValue(config);
+    const getUsageSessions = vi
+      .fn<ConsoleApi['getUsageSessions']>()
+      .mockImplementation(async () => {
+        usageCalls += 1;
+        return makeUsageSessionsResponse({
+          providers: ['deepseek'],
+          sessions: [
+            makeSessionUsage({
+              session_id: SESSION_ID,
+              total_tokens: usageCalls * 100,
+              input_tokens: 50,
+              output_tokens: 50,
+              cached_input_tokens: 25,
+              request_count: 2,
+              last_used_at: '2026-12-20T08:00:00Z',
+              by_provider: [makeProviderUsage({ provider: 'deepseek' })],
+            }),
+          ],
+        });
+      });
+    const api: ConsoleApi = {
+      ...consoleApi,
+      listSessions,
+      getSessionConfig,
+      getUsageSessions,
+    };
+    renderWithProviders(<AdminPage api={api} />);
+    expect((await screen.findAllByText('100')).length).toBeGreaterThan(0);
+
+    const trigger = screen.getByRole('button', { name: 'Columns' });
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('checkbox', { name: 'Cached input tokens' }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Requests' }));
+    });
+    expect(usageHeaders()).toContain('Cached input tokens');
+    expect(usageHeaders()).not.toContain('Requests');
+    expect(
+      within(usageRowFor('Refresh columns app')).getByText('25'),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toContain(
+      'cached_input_tokens',
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect((await screen.findAllByText('200')).length).toBeGreaterThan(0);
+    expect(usageHeaders()).toContain('Cached input tokens');
+    expect(usageHeaders()).not.toContain('Requests');
+    expect(
+      within(usageRowFor('Refresh columns app')).getByText('25'),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toContain(
+      'cached_input_tokens',
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    });
+    expect((await screen.findAllByText('300')).length).toBeGreaterThan(0);
+    expect(usageHeaders()).toContain('Cached input tokens');
+    expect(usageHeaders()).not.toContain('Requests');
+    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toContain(
+      'cached_input_tokens',
+    );
   });
 
   test('Should show empty states and keep unsafe URLs as plain text', async () => {
@@ -242,7 +784,15 @@ describe('Admin console page', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(
-      await screen.findByText('<img src=x onerror=alert(1)>'),
+      await screen.findByRole('heading', {
+        name: '<img src=x onerror=alert(1)>',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('table', { name: 'Token usage by session' }),
+    ).toBeInTheDocument();
+    expect(
+      within(usageTable()).getByText('<img src=x onerror=alert(1)>'),
     ).toBeInTheDocument();
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
     expect(
@@ -270,11 +820,10 @@ describe('Admin console page', () => {
       }),
     );
     const view = renderRoutes(createRoutes, { route: '/admin' });
-    expect(
-      await screen.findByRole('heading', {
-        name: `Token usage for ${SESSION_ID}`,
-      }),
-    ).toBeInTheDocument();
+    const initialTable = await screen.findByRole('table', {
+      name: 'Token usage by session',
+    });
+    expect(within(initialTable).getByText(SESSION_ID)).toBeInTheDocument();
     expect(
       await screen.findByText('Could not load sessions'),
     ).toBeInTheDocument();
@@ -282,10 +831,10 @@ describe('Admin console page', () => {
     await user.click(
       screen.getByRole('button', { name: 'Retry loading sessions' }),
     );
-    expect(await screen.findByText('Retry app')).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', { name: 'Token usage for Retry app' }),
+      await screen.findByRole('heading', { name: 'Retry app' }),
     ).toBeInTheDocument();
+    expect(within(usageTable()).getByText('Retry app')).toBeInTheDocument();
     expect(
       screen.queryByText('Could not load sessions'),
     ).not.toBeInTheDocument();
@@ -313,10 +862,15 @@ describe('Admin console page', () => {
       }),
     );
     const usageView = renderRoutes(createRoutes, { route: '/admin' });
-    expect(await screen.findByText('Retry app')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Retry app' }),
+    ).toBeInTheDocument();
     expect(
       await screen.findByText('Could not load token usage'),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('table', { name: 'Token usage by session' }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole('link', { name: 'Manage routes for Retry app' }),
     ).toBeInTheDocument();
@@ -324,8 +878,9 @@ describe('Admin console page', () => {
       screen.getByRole('button', { name: 'Retry loading token usage' }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Token usage for Retry app' }),
+      await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
+    expect(within(usageTable()).getByText('Retry app')).toBeInTheDocument();
     expect(
       screen.queryByText('Could not load token usage'),
     ).not.toBeInTheDocument();
@@ -360,22 +915,25 @@ describe('Admin console page', () => {
     );
     renderRoutes(createRoutes, { route: '/admin' });
 
-    expect(await screen.findByText('Healthy config app')).toBeInTheDocument();
-    expect(screen.getByText('Config error app')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Healthy config app' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Config error app' }),
+    ).toBeInTheDocument();
     expect(
       await screen.findByText('Could not load custom routes.'),
     ).toBeInTheDocument();
     expect(await screen.findByText('1 custom route')).toBeInTheDocument();
     expect(screen.getByText('/p/healthy-shop/')).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', {
-        name: 'Token usage for Config error app',
-      }),
+      await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', {
-        name: 'Token usage for Healthy config app',
-      }),
+      within(usageTable()).getByText('Config error app'),
+    ).toBeInTheDocument();
+    expect(
+      within(usageTable()).getByText('Healthy config app'),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('link', { name: 'Manage routes for Config error app' }),
@@ -625,12 +1183,37 @@ describe('Admin console page', () => {
     });
     const user = userEvent.setup();
     renderRoutes(createRoutes, { route: '/admin' });
-    expect(await screen.findByText(session.title)).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', {
-        name: `Token usage for ${session.title}`,
-      }),
+      await screen.findByRole('heading', { name: session.title }),
     ).toBeInTheDocument();
+    const table = await screen.findByRole('table', {
+      name: 'Token usage by session',
+    });
+    const titleSpan = within(table).getByText(session.title);
+    expect(titleSpan).toHaveAttribute('title', session.title);
+    expect(titleSpan.className).toContain('truncate');
+    const scrollContainer = table.closest('[data-admin-usage-scroll]');
+    expect(scrollContainer).not.toBeNull();
+    if (!scrollContainer) throw new Error('Missing usage scroll container');
+    expect(scrollContainer.className).toContain('overflow-auto');
+    expect(scrollContainer.className).toContain('max-h-80');
+    expect(scrollContainer.scrollWidth).toBeGreaterThan(
+      scrollContainer.clientWidth,
+    );
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+
+    const columnsTrigger = screen.getByRole('button', { name: 'Columns' });
+    await user.click(columnsTrigger);
+    expect(
+      screen.getByRole('dialog', { name: 'Show columns' }),
+    ).toBeInTheDocument();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+    await user.keyboard('{Escape}');
+    expect(columnsTrigger).toHaveFocus();
 
     const chatLink = screen.getByRole('link', { name: 'Chat console' });
     const adminLink = screen.getByRole('link', { name: 'Admin console' });

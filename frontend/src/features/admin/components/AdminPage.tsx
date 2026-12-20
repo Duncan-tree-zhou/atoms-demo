@@ -1,9 +1,5 @@
-import { type ReactNode, useMemo } from 'react';
+import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import type {
-  ProviderUsage,
-  SessionUsage,
-} from '@/features/console/admin-types';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
 import {
   ExternalLinkIcon,
@@ -21,19 +17,22 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
-import {
-  formatLastUsed,
-  formatTokenCount,
-  formatUpdatedTime,
-  providerLabel,
-  safeHttpUrl,
-} from '../admin-utils';
+import { formatUpdatedTime, providerLabel, safeHttpUrl } from '../admin-utils';
 import { routePathFor } from '../route-config';
+import {
+  readStoredUsageColumns,
+  resetStoredUsageColumns,
+  toggleUsageColumn,
+  type UsageColumnId,
+  writeStoredUsageColumns,
+} from '../usage-columns';
 import {
   type AdminSessionConfigState,
   useAdminSessions,
 } from '../useAdminSessions';
 import { AdminShell } from './AdminShell';
+import { UsageColumnsControl } from './UsageColumnsControl';
+import { UsageTable } from './UsageTable';
 
 export interface AdminPageProps {
   api?: ConsoleApi;
@@ -62,17 +61,14 @@ function SessionsSkeleton() {
 
 function UsageSkeleton() {
   return (
-    <div aria-live="polite" className="flex flex-col gap-3" role="status">
+    <div
+      aria-live="polite"
+      className="flex flex-col gap-2 rounded-lg border border-border p-3"
+      role="status"
+    >
       <span className="sr-only">Loading token usage…</span>
-      {[0, 1].map((item) => (
-        <div
-          className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-          key={item}
-        >
-          <Skeleton className="h-5 w-1/2" />
-          <Skeleton className="h-12 w-full" />
-          <Skeleton className="h-20 w-full" />
-        </div>
+      {[0, 1, 2].map((item) => (
+        <Skeleton className="h-8 w-full" key={item} />
       ))}
     </div>
   );
@@ -239,166 +235,21 @@ function SessionCard({
   );
 }
 
-function ProviderUsageTable({
-  usage,
-  title,
-}: {
-  usage: SessionUsage;
-  title: string;
-}) {
-  if (usage.by_provider.length === 0) {
-    return <p className="text-sm text-muted-foreground">No token usage yet</p>;
-  }
-  return (
-    <div className="max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border">
-      <table className="w-max min-w-full border-collapse text-left text-sm">
-        <caption className="sr-only">
-          Token usage by provider for {title}
-        </caption>
-        <thead>
-          <tr className="border-b border-border bg-muted/40">
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Provider
-            </th>
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Total tokens
-            </th>
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Input tokens
-            </th>
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Output tokens
-            </th>
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Cached input tokens
-            </th>
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Requests
-            </th>
-            <th
-              className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-              scope="col"
-            >
-              Last used
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {usage.by_provider.map((provider: ProviderUsage) => (
-            <tr
-              className="border-b border-border last:border-b-0"
-              data-provider-row={provider.provider}
-              key={provider.provider}
-            >
-              <th
-                className="px-3 py-2 font-medium whitespace-nowrap text-foreground"
-                scope="row"
-              >
-                <span data-provider={provider.provider}>
-                  {providerLabel(provider.provider)}
-                </span>
-              </th>
-              <td className="px-3 py-2 tabular-nums">
-                {formatTokenCount(provider.total_tokens)}
-              </td>
-              <td className="px-3 py-2 tabular-nums">
-                {formatTokenCount(provider.input_tokens)}
-              </td>
-              <td className="px-3 py-2 tabular-nums">
-                {formatTokenCount(provider.output_tokens)}
-              </td>
-              <td className="px-3 py-2 tabular-nums">
-                {formatTokenCount(provider.cached_input_tokens)}
-              </td>
-              <td className="px-3 py-2 tabular-nums">
-                {formatTokenCount(provider.request_count)}
-              </td>
-              <td className="px-3 py-2 whitespace-nowrap">
-                {formatLastUsed(provider.last_used_at)}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-function UsageCard({
-  usage,
-  session,
-}: {
-  usage: SessionUsage;
-  session: Session | undefined;
-}) {
-  const title = session?.title ?? usage.session_id;
-  const totals = [
-    { label: 'Total tokens', value: formatTokenCount(usage.total_tokens) },
-    { label: 'Input tokens', value: formatTokenCount(usage.input_tokens) },
-    { label: 'Output tokens', value: formatTokenCount(usage.output_tokens) },
-    {
-      label: 'Cached input tokens',
-      value: formatTokenCount(usage.cached_input_tokens),
-    },
-    { label: 'Requests', value: formatTokenCount(usage.request_count) },
-    { label: 'Last used', value: formatLastUsed(usage.last_used_at) },
-  ];
-  return (
-    <li
-      className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4 shadow-xs"
-      data-admin-usage={usage.session_id}
-    >
-      <div className="flex min-w-0 flex-col gap-1">
-        <h3 className="min-w-0 text-base leading-snug font-medium wrap-anywhere">
-          {`Token usage for ${title}`}
-        </h3>
-        <p className="min-w-0 font-mono text-xs wrap-anywhere text-muted-foreground">
-          {usage.session_id}
-        </p>
-      </div>
-      <dl
-        aria-label={`Token usage totals for ${title}`}
-        className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6"
-      >
-        {totals.map((item) => (
-          <div className="flex min-w-0 flex-col gap-0.5" key={item.label}>
-            <dt className="text-xs text-muted-foreground">{item.label}</dt>
-            <dd className="min-w-0 text-sm font-medium wrap-break-word tabular-nums">
-              {item.value}
-            </dd>
-          </div>
-        ))}
-      </dl>
-      <div className="flex min-w-0 flex-col gap-2">
-        <h4 className="text-sm font-medium text-foreground">
-          Provider breakdown
-        </h4>
-        <ProviderUsageTable title={title} usage={usage} />
-      </div>
-    </li>
-  );
-}
-
 function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
   const admin = useAdminSessions(api);
+  const [visibleUsageColumns, setVisibleUsageColumns] = useState<
+    UsageColumnId[]
+  >(() => readStoredUsageColumns());
+  const handleToggleUsageColumn = useCallback(
+    (id: UsageColumnId) => {
+      const next = toggleUsageColumn(visibleUsageColumns, id);
+      setVisibleUsageColumns(writeStoredUsageColumns(next));
+    },
+    [visibleUsageColumns],
+  );
+  const handleResetUsageColumns = useCallback(() => {
+    setVisibleUsageColumns(resetStoredUsageColumns());
+  }, []);
   const sessionMap = useMemo(
     () => new Map(admin.sessions.map((session) => [session.id, session])),
     [admin.sessions],
@@ -526,22 +377,29 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         className="flex min-w-0 flex-col gap-3"
         data-admin-usage-section="true"
       >
-        <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-2">
-          <h2
-            className="text-lg font-semibold tracking-tight"
-            id="admin-usage-heading"
-          >
-            Token usage
-          </h2>
-          {usage !== null && (
-            <span className="text-xs wrap-break-word text-muted-foreground">
-              {`Configured providers: ${
-                usage.providers.length === 0
-                  ? 'None'
-                  : usage.providers.map(providerLabel).join(', ')
-              }`}
-            </span>
-          )}
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h2
+              className="text-lg font-semibold tracking-tight"
+              id="admin-usage-heading"
+            >
+              Token usage
+            </h2>
+            {usage !== null && (
+              <span className="text-xs wrap-break-word text-muted-foreground">
+                {`Configured providers: ${
+                  usage.providers.length === 0
+                    ? 'None'
+                    : usage.providers.map(providerLabel).join(', ')
+                }`}
+              </span>
+            )}
+          </div>
+          <UsageColumnsControl
+            onReset={handleResetUsageColumns}
+            onToggle={handleToggleUsageColumn}
+            visibleColumns={visibleUsageColumns}
+          />
         </div>
 
         {admin.usageState === 'loading' && <UsageSkeleton />}
@@ -582,18 +440,11 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         {admin.usageState === 'ready' &&
           usage !== null &&
           usage.sessions.length > 0 && (
-            <ul
-              className="flex min-w-0 flex-col gap-3"
-              aria-label="Token usage by session"
-            >
-              {usage.sessions.map((sessionUsage) => (
-                <UsageCard
-                  key={sessionUsage.session_id}
-                  session={sessionMap.get(sessionUsage.session_id)}
-                  usage={sessionUsage}
-                />
-              ))}
-            </ul>
+            <UsageTable
+              sessionMap={sessionMap}
+              usage={usage}
+              visibleColumns={visibleUsageColumns}
+            />
           )}
       </section>
     </AdminShell>

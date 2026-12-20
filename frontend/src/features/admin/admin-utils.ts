@@ -8,6 +8,8 @@ const dateTimeFormatter = new Intl.DateTimeFormat('en-US', {
   timeStyle: 'short',
   timeZone: 'UTC',
 });
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const NEVER_USED_LABEL = 'Never';
 
@@ -26,6 +28,18 @@ export function providerLabel(provider: string): string {
 
 export function formatTokenCount(value: number): string {
   return numberFormatter.format(value);
+}
+
+/**
+ * Short, readable session id for compact table cells. Full ids stay available
+ * through the `title` attribute and screen-reader text.
+ */
+export function shortSessionId(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '') return 'Unknown session';
+  if (UUID_PATTERN.test(trimmed)) return `${trimmed.slice(0, 8)}…`;
+  if (trimmed.length <= 12) return trimmed;
+  return `${trimmed.slice(0, 8)}…${trimmed.slice(-4)}`;
 }
 
 export function formatLastUsed(value: string | null): string {
