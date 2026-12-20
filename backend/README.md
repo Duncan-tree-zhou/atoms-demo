@@ -270,10 +270,13 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   workspace/data/server roots, `/Users`, `.dsh-home`): when the suffix leads to
   such a root `/` preceded by a path-segment character, the path portion is
   rewritten as usual (`server/x`, `home/x`). Scanning is bounded to at most the
-  malformed suffix token and one immediately following path-like token, so
-  following prose, newlines, Markdown links, and public URLs are preserved;
-  `[file://localhost](https://example.com)`, `](` link boundaries, and
-  `file://localhost). Next` stay intact. Public URLs (`https://...`,
+  malformed suffix token and one immediately following path-like token, each
+  inspected only up to 256 chars; longer unresolved tokens abort to preserved
+  text instead of holding/force-redacting the buffer, so long assistant tokens,
+  relative paths, and Markdown link labels after `file://` stay intact and
+  batch equals streamed output. Following prose, newlines, Markdown links, and
+  public URLs are preserved; `[file://localhost](https://example.com)`, `](`
+  link boundaries, and `file://localhost). Next` stay intact. Public URLs (`https://...`,
   `mailto:`), app routes (`/p/<id>/`, `/api/...`, `/assets/...`), relative
   paths, markdown links/images/code, and HTML entities are preserved; no HTML
   rendering or protocol changes are introduced. Markdown link/image targets

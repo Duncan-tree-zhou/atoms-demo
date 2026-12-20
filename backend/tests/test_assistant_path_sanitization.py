@@ -1084,6 +1084,51 @@ def test_file_url_followed_by_prose_relative_urls_markdown_newlines_preserved() 
         assert "".join(pieces) == expected
 
 
+def test_file_url_long_holdback_tokens_preserve_text_and_stream_equality() -> None:
+    """Long unresolved tokens after file:// must not be force-truncated."""
+    sanitizer = _sanitizer()
+    long_relative = "frontend/app/src/" * 80
+    long_markdown_label = "[" + ("a" * 1100) + "](https://example.com/x)"
+    cases = {
+        "file://localhost " + ("a" * 1007): "redacted " + ("a" * 1007),
+        "file://localhost " + ("a" * 1006): "redacted " + ("a" * 1006),
+        "file://host;x " + ("a" * 1100): "redacted;x " + ("a" * 1100),
+        "file://localhost " + long_relative: "redacted " + long_relative,
+        "file://localhost " + ("a" * 1100) + " and more": (
+            "redacted " + ("a" * 1100) + " and more"
+        ),
+        "file://localhost " + long_markdown_label: "redacted " + long_markdown_label,
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        _assert_no_host_paths(cleaned)
+        assert len(source) >= 1000
+        for size in (1, 2, 3, 5, 7, 13, 16, 64, 128, 256):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            emitted: list[str] = []
+            for index in range(0, len(source), size):
+                emitted.append(stream.feed(source[index : index + size]))
+                assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+            emitted.append(stream.flush())
+            assert "".join(emitted) == expected, (size, len(source))
+        cuts = (
+            set(range(min(len(source), 300)))
+            | set(range(max(0, len(source) - 100), len(source) + 1))
+            | {1023, 1024}
+        )
+        for cut in sorted(cuts):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            joined = (
+                stream.feed(source[:cut]) + stream.feed(source[cut:]) + stream.flush()
+            )
+            assert joined == expected, (cut, len(source))
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        emitted = [char_stream.feed(char) for char in source]
+        emitted.append(char_stream.flush())
+        assert "".join(emitted) == expected, ("char", len(source))
+
+
 def test_continuation_concrete_roots_after_brackets_and_links_are_sanitized() -> None:
     """Known concrete roots inside continuation still sanitize and are idempotent."""
     sanitizer = _sanitizer()
