@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import json
 import secrets
+import statistics
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,9 @@ from atoms_backend.services import auth as auth_module
 from atoms_backend.services.auth import (
     AUTH_RATE_LIMIT_WINDOW_SECONDS,
     AUTH_SESSION_TTL_SECONDS,
+    DEFAULT_PBKDF2_ITERATIONS,
+    MAX_PBKDF2_ITERATIONS,
+    MIN_PBKDF2_ITERATIONS,
     AuthConfigError,
     ParsedPasswordHash,
     auth_login_rate_limit_key,
@@ -34,6 +39,12 @@ from atoms_backend.services.auth import (
     verify_password,
 )
 from atoms_backend.settings import DEFAULT_AUTH_USERS_FILE, REPO_ROOT
+from atoms_backend.web.request_paths import (
+    canonical_route_path,
+    is_api_scope,
+    is_auth_namespace,
+    is_canonical_path,
+)
 from tests.conftest import TemporaryAuthAccount
 
 
@@ -81,6 +92,8 @@ def test_hash_password_roundtrip_format_and_parameters() -> None:
     with pytest.raises(ValueError):
         hash_password(password, iterations=599999)
     with pytest.raises(ValueError):
+        hash_password(password, iterations=MAX_PBKDF2_ITERATIONS + 1)
+    with pytest.raises(ValueError):
         hash_password(password, salt=b"short")
     explicit = hash_password(password, salt=b"x" * 16, iterations=600000)
     assert parse_password_hash(explicit).salt == b"x" * 16
@@ -102,6 +115,268 @@ def test_verify_password_uses_compare_digest(
     monkeypatch.setattr(auth_module.hmac, "compare_digest", spy)
     assert verify_password(password, parsed)
     assert calls
+
+
+def test_unknown_user_runs_dummy_pbkdf2_with_configured_parameters(
+    auth_test_account: TemporaryAuthAccount,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unknown-user login runs PBKDF2 + compare_digest like known wrong."""
+    parsed = parse_password_hash(auth_test_account.password_hash)
+    users = {auth_test_account.username: parsed}
+    salt_b64, digest_b64 = auth_test_account.password_hash.split("$")[2:]
+    assert base64.b64encode(parsed.salt).decode("ascii") == salt_b64
+    assert base64.b64encode(parsed.derived_key).decode("ascii") == digest_b64
+    password = secrets.token_urlsafe(24)
+    unknown = "unknown-" + secrets.token_hex(4)
+
+    pbkdf2_calls: list[tuple[bytes, bytes, int, int]] = []
+    original_pbkdf2 = auth_module.hashlib.pbkdf2_hmac
+
+    def pbkdf2_spy(
+        name: str,
+        password_bytes: bytes,
+        salt: bytes,
+        iterations: int,
+        dklen: int | None = None,
+    ) -> bytes:
+        pbkdf2_calls.append((password_bytes, salt, iterations, int(dklen or 0)))
+        return original_pbkdf2(name, password_bytes, salt, iterations, dklen=dklen)
+
+    compare_calls: list[tuple[bytes, bytes]] = []
+    original_compare = hmac.compare_digest
+
+    def compare_spy(left: bytes, right: bytes) -> bool:
+        compare_calls.append((left, right))
+        return original_compare(left, right)
+
+    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
+    monkeypatch.setattr(auth_module.hmac, "compare_digest", compare_spy)
+
+    assert not authenticate_user(users, unknown, password)
+    assert len(pbkdf2_calls) == 1
+    assert len(compare_calls) == 1
+    unknown_pbkdf2 = pbkdf2_calls.pop()
+    unknown_compare = compare_calls.pop()
+    assert unknown_pbkdf2[0] == password.encode("utf-8")
+    assert unknown_pbkdf2[2] == parsed.iterations
+    assert unknown_pbkdf2[3] == len(parsed.derived_key)
+    assert len(unknown_pbkdf2[1]) == len(parsed.salt)
+    assert unknown_pbkdf2[1] != parsed.salt
+    assert unknown_compare[1] == bytes(len(parsed.derived_key))
+    assert len(unknown_compare[0]) == len(parsed.derived_key)
+    assert unknown_compare[0] != parsed.derived_key
+
+    assert not authenticate_user(users, auth_test_account.username, password)
+    assert len(pbkdf2_calls) == 1
+    assert len(compare_calls) == 1
+    known_pbkdf2 = pbkdf2_calls.pop()
+    known_compare = compare_calls.pop()
+    assert known_pbkdf2[1:] == (parsed.salt, parsed.iterations, 32)
+    assert known_pbkdf2[2] == unknown_pbkdf2[2]
+    assert known_pbkdf2[3] == unknown_pbkdf2[3]
+    assert known_compare[1] == parsed.derived_key
+
+
+def test_unknown_user_with_empty_users_uses_default_pbkdf2_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty users file still performs default-policy dummy verification."""
+    pbkdf2_calls: list[tuple[int, int]] = []
+    original_pbkdf2 = auth_module.hashlib.pbkdf2_hmac
+
+    def pbkdf2_spy(
+        name: str,
+        password_bytes: bytes,
+        salt: bytes,
+        iterations: int,
+        dklen: int | None = None,
+    ) -> bytes:
+        pbkdf2_calls.append((iterations, int(dklen or 0)))
+        return original_pbkdf2(name, password_bytes, salt, iterations, dklen=dklen)
+
+    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
+    assert not authenticate_user(
+        {},
+        "unknown-" + secrets.token_hex(4),
+        secrets.token_urlsafe(16),
+    )
+    assert pbkdf2_calls == [(DEFAULT_PBKDF2_ITERATIONS, 32)]
+
+
+def test_unknown_user_dummy_verification_timing_tolerance(
+    auth_test_account: TemporaryAuthAccount,
+) -> None:
+    """Unknown and known-wrong PBKDF2 timings stay within a tolerant ratio.
+
+    Five alternating in-process samples (no HTTP/rate-limit/Redis noise)
+    keep the median stable on slow CI; the old early-return path was >1000x
+    faster, so the 0.25..4.0 ratio window is meaningful and non-flaky.
+    """
+    parsed = parse_password_hash(auth_test_account.password_hash)
+    users = {auth_test_account.username: parsed}
+    wrong_password = secrets.token_urlsafe(24)
+    unknown = "unknown-" + secrets.token_hex(4)
+    unknown_times: list[int] = []
+    known_times: list[int] = []
+    for _ in range(5):
+        started = time.perf_counter_ns()
+        assert not authenticate_user(users, unknown, wrong_password)
+        unknown_times.append(time.perf_counter_ns() - started)
+        started = time.perf_counter_ns()
+        assert not authenticate_user(
+            users,
+            auth_test_account.username,
+            wrong_password,
+        )
+        known_times.append(time.perf_counter_ns() - started)
+    ratio = statistics.median(unknown_times) / statistics.median(known_times)
+    assert 0.25 <= ratio <= 4.0, f"unknown/known timing ratio {ratio:.3f}"
+
+
+def test_parse_password_hash_iteration_bounds_and_safe_rejection(
+    auth_test_account: TemporaryAuthAccount,
+) -> None:
+    """Huge/malformed/out-of-range iterations are rejected fast as config error."""
+    parts = auth_test_account.password_hash.split("$")
+    salt_b64, digest_b64 = parts[2], parts[3]
+    huge_digits = "9" * 5000
+    long_non_digits = "a" * 5000
+    invalid_iterations = [
+        huge_digits,
+        "9" * 100_000,
+        long_non_digits,
+        "a" * 100_000,
+        str(MAX_PBKDF2_ITERATIONS + 1),
+        "9" * 8,
+        "0",
+        "-1",
+        "-600000",
+        "",
+        "abc",
+        "600000x",
+        "1.5",
+        "+600000",
+        " 600000",
+        str(MIN_PBKDF2_ITERATIONS - 1),
+    ]
+    for iterations_text in invalid_iterations:
+        candidate = f"pbkdf2_sha256${iterations_text}${salt_b64}${digest_b64}"
+        started = time.perf_counter()
+        with pytest.raises(AuthConfigError) as exc_info:
+            parse_password_hash(candidate)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 0.25, f"iteration parse too slow: {elapsed:.3f}s"
+        message = str(exc_info.value)
+        assert candidate not in message
+        assert digest_b64 not in message
+        assert auth_test_account.password not in message
+
+    for valid_boundary in (MIN_PBKDF2_ITERATIONS, MAX_PBKDF2_ITERATIONS):
+        parsed = parse_password_hash(
+            f"pbkdf2_sha256${valid_boundary}${salt_b64}${digest_b64}",
+        )
+        assert parsed.iterations == valid_boundary
+
+
+@pytest.mark.parametrize("error_type", [ValueError, OverflowError])
+def test_parse_password_hash_maps_int_conversion_errors(
+    error_type: type[Exception],
+    auth_test_account: TemporaryAuthAccount,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Int conversion errors are mapped to safe AuthConfigError, not 500."""
+    parts = auth_test_account.password_hash.split("$")
+    salt_b64, digest_b64 = parts[2], parts[3]
+    candidate = f"pbkdf2_sha256$600000${salt_b64}${digest_b64}"
+
+    def failing_int(_value: object) -> int:
+        raise error_type("synthetic")
+
+    caught: BaseException | None = None
+    with monkeypatch.context() as mp:
+        mp.setattr("builtins.int", failing_int)
+        try:
+            parse_password_hash(candidate)
+        except Exception as exc:
+            caught = exc
+    assert isinstance(caught, AuthConfigError)
+
+
+def test_users_file_with_huge_iteration_digits_is_safe_config_error(
+    tmp_path: Path,
+    auth_test_account: TemporaryAuthAccount,
+) -> None:
+    """Huge iteration digits in users-file map to AuthConfigError with no leak."""
+    parts = auth_test_account.password_hash.split("$")
+    salt_b64, digest_b64 = parts[2], parts[3]
+    path = tmp_path / "huge-iterations.json"
+    marker = "9" * 5000
+    path.write_text(
+        json.dumps(
+            {
+                "users": [
+                    {
+                        "username": auth_test_account.username,
+                        "password_hash": (
+                            f"pbkdf2_sha256${marker}${salt_b64}${digest_b64}"
+                        ),
+                    },
+                ],
+            },
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AuthConfigError) as exc_info:
+        load_users_file(path)
+    message = str(exc_info.value)
+    assert marker not in message
+    assert digest_b64 not in message
+    assert auth_test_account.password not in message
+
+
+@pytest.mark.parametrize(
+    ("root_path", "path", "expected_api", "expected_auth"),
+    [
+        ("", "/api/sessions", True, False),
+        ("", "/api/auth/login", True, True),
+        ("", "/prefix/api/sessions", False, False),
+        ("/prefix", "/api/sessions", True, False),
+        ("/prefix", "/api/auth/login", True, True),
+        ("/prefix", "/prefix/api/sessions", True, False),
+        ("/prefix", "/prefix/api/auth/login", True, True),
+        ("/prefix", "/prefix/api/health", True, False),
+        ("/prefix", "/prefix//api/sessions", True, False),
+        ("/prefix", "/prefix/%61pi/sessions", True, False),
+        ("/prefix", "/prefix/api/authx", True, False),
+        ("/prefix", "/prefixfoo/api/sessions", False, False),
+        ("/prefix", "/prefix/prefix/api/sessions", False, False),
+        ("/prefix/api", "/prefix/api/sessions", False, False),
+        ("/prefix", "/prefix", False, False),
+        ("/api", "/api/foo", False, False),
+        ("/api", "/api/auth/login", False, False),
+        ("/api", "/api/api/sessions", True, False),
+        ("/api", "/api/api/auth/login", True, True),
+    ],
+)
+def test_request_paths_root_path_scope_classification(
+    root_path: str,
+    path: str,
+    expected_api: bool,
+    expected_auth: bool,
+) -> None:
+    """Route-relative root_path stripping mirrors Starlette fail-closed scope."""
+    scope = {
+        "type": "http",
+        "path": path,
+        "raw_path": path.encode("latin-1"),
+        "root_path": root_path,
+        "method": "GET",
+    }
+    assert is_api_scope(scope) is expected_api
+    assert is_auth_namespace(scope) is expected_auth
+    if root_path and is_canonical_path(path) and path.startswith(f"{root_path}/"):
+        assert canonical_route_path(scope) == path[len(root_path) :]
 
 
 def test_cookie_headers_and_extraction() -> None:

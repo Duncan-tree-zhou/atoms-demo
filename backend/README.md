@@ -1088,6 +1088,35 @@ non-public `/api/*` HTTP/WebSocket route. Backend implementation:
   unauthenticated WebSocket denial before accept + fallback `1008`, authenticated
   WS, unchanged public health/data POST, `/internal/*`, and no secrets in
   logs/errors/responses. Unit/API tests never hardcode the seeded password.
+- **Hardening follow-ups (issue #85):**
+  - Unknown usernames run the same PBKDF2-HMAC-SHA256 + `hmac.compare_digest`
+    verification path as a known user with wrong password, using non-secret
+    dummy salt/digest parameters matched to a configured credential's
+    iterations/salt length/derived-key length (or the default 600000/16/32
+    policy for an empty users file). The result is always rejected, so login
+    timing no longer reveals username existence while status/body/headers,
+    rate-limit accounting, and no-secret logging stay identical. Timing tests
+    use alternating in-process and HTTP samples and assert a wide
+    `0.25..4.0x` unknown/known-wrong median ratio (and >=5 ms medians at the
+    API level); the old early return was `<0.1 ms`.
+  - Iteration parsing is bounded before `int()`/PBKDF2: decimal digits only,
+    max 7 digits, `MIN_PBKDF2_ITERATIONS=600000` and
+    `MAX_PBKDF2_ITERATIONS=5000000` (current hashes use 600000; the 5M cap
+    keeps hardening headroom while preventing a malformed/huge config from
+    pinning the event loop), with `ValueError`/`OverflowError` mapped to a safe
+    `AuthConfigError` reason and `503 service_unavailable` + `no-store` (never
+    `500`, never config/hash/password leakage). `hash_password` enforces the
+    same upper bound.
+  - Unexpected 500 responses on `/api/auth/*` now include
+    `Cache-Control: no-store` from the outer `ServerErrorMiddleware` error
+    handler path (unhandled route/middleware/dependency exceptions) without
+    exposing stack/details or changing non-auth/data behavior or explicit auth
+    error headers.
+  - `AuthMiddleware` path classification and allowlist matching consider ASGI
+    `root_path` with Starlette's route-relative path semantics (both
+    root-prefixed and already-stripped scope paths work; lookalikes,
+    double-prefix, noncanonical/encoded variants stay fail-closed; HTTP and WS
+    behavior is unchanged for the frozen `root_path=""` deployment).
 - **Ops deploy notes:** no DB migration/backup is required and no default
   compose/proxy/Caddyfile change is needed. The release image must contain the
   packaged `backend/auth_users.json` at `/app/backend/auth_users.json` (the Ops

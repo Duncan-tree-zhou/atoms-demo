@@ -1,9 +1,12 @@
 """API, middleware, WebSocket, and security tests for issue #81 auth gate."""
 
 import hashlib
+import hmac
 import json
 import logging
 import secrets
+import statistics
+import time
 import uuid
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
@@ -25,13 +28,17 @@ from atoms_backend.db.models.session_model import Session
 from atoms_backend.services import auth as auth_module
 from atoms_backend.services.auth import (
     AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    MAX_PBKDF2_ITERATIONS,
     SESSION_COOKIE_NAME,
     hash_session_token,
+    parse_password_hash,
     session_redis_key,
 )
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.settings import settings
+from atoms_backend.web import auth_middleware as auth_middleware_module
 from tests.auth_helpers import (
+    authenticate_client,
     authenticated_test_client,
     current_test_session_token,
 )
@@ -142,8 +149,13 @@ async def _client(
     *,
     peer: str = "127.0.0.1",
     cookie: str | None = None,
+    raise_app_exceptions: bool = True,
 ) -> AsyncIterator[AsyncClient]:
-    transport = ASGITransport(app=app, client=(peer, 45678))
+    transport = ASGITransport(
+        app=app,
+        client=(peer, 45678),
+        raise_app_exceptions=raise_app_exceptions,
+    )
     async with AsyncClient(
         transport=transport,
         base_url="http://test",
@@ -299,10 +311,12 @@ async def test_login_validation_matrix_400_no_rate_count_no_echo(
 async def test_login_wrong_password_and_unknown_user_identical_401(
     fastapi_app: FastAPI,
     auth_test_account: TemporaryAuthAccount,
+    login_clock: tuple[int, int],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Unknown user and wrong password produce the identical 401 envelope."""
     caplog.set_level(logging.DEBUG)
+    window, _retry_after = login_clock
     wrong_password = secrets.token_urlsafe(24)
     unknown_user = "unknown-" + secrets.token_hex(5)
     async with _client(fastapi_app, peer="127.0.0.3") as client:
@@ -317,6 +331,12 @@ async def test_login_wrong_password_and_unknown_user_identical_401(
         },
     }
     assert unknown.json() == wrong.json()
+    assert {name.lower(): value for name, value in wrong.headers.items()} == {
+        name.lower(): value for name, value in unknown.headers.items()
+    }
+    rate_key = f"ratelimit:auth:login:127.0.0.3:{window}"
+    assert _keys("ratelimit:auth:*") == [rate_key]
+    assert _rate_value(rate_key) == 2
     assert _keys("auth:session:*") == [session_redis_key(current_test_session_token())]
     assert wrong_password not in wrong.text + unknown.text + caplog.text
     assert auth_test_account.password not in caplog.text
@@ -1001,6 +1021,7 @@ async def _raw_http(
     raw_path: str | None = None,
     headers: dict[str, str] | None = None,
     body: bytes = b"",
+    root_path: str = "",
 ) -> tuple[int, dict[str, str], bytes, list[dict[str, Any]]]:
     """Invoke the ASGI app directly with an exact decoded/raw path."""
     sent: list[dict[str, Any]] = []
@@ -1032,7 +1053,7 @@ async def _raw_http(
         "path": path,
         "raw_path": raw_bytes,
         "query_string": b"",
-        "root_path": "",
+        "root_path": root_path,
         "headers": request_headers,
         "client": ("127.0.0.1", 45678),
         "server": ("test", 80),
@@ -1167,6 +1188,7 @@ async def _raw_ws(
     *,
     cookie: str | None = None,
     support_denial_extension: bool = True,
+    root_path: str = "",
 ) -> list[dict[str, Any]]:
     """Invoke the ASGI app directly with an exact WebSocket scope."""
     sent: list[dict[str, Any]] = []
@@ -1187,7 +1209,7 @@ async def _raw_ws(
         "scheme": "ws",
         "server": ("test", 80),
         "client": ("127.0.0.1", 1234),
-        "root_path": "",
+        "root_path": root_path,
         "path": path,
         "raw_path": path.encode(),
         "query_string": b"",
@@ -1338,3 +1360,435 @@ async def test_middleware_redis_unavailable_fails_closed_503(
     finally:
         fastapi_app.state.redis_pool = original_pool
         await bad_pool.disconnect()
+
+
+async def test_login_unknown_and_known_wrong_same_pbkdf2_and_compare_paths(
+    fastapi_app: FastAPI,
+    auth_test_account: TemporaryAuthAccount,
+    login_clock: tuple[int, int],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """HTTP login runs PBKDF2 + compare_digest for unknown and wrong paths."""
+    window, _retry_after = login_clock
+    parsed = parse_password_hash(auth_test_account.password_hash)
+    wrong_password = secrets.token_urlsafe(24)
+    unknown_user = "unknown-" + secrets.token_hex(4)
+    pbkdf2_calls: list[tuple[bytes, bytes, int, int]] = []
+    original_pbkdf2 = auth_module.hashlib.pbkdf2_hmac
+
+    def pbkdf2_spy(
+        name: str,
+        password_bytes: bytes,
+        salt: bytes,
+        iterations: int,
+        dklen: int | None = None,
+    ) -> bytes:
+        pbkdf2_calls.append((password_bytes, salt, iterations, int(dklen or 0)))
+        return original_pbkdf2(name, password_bytes, salt, iterations, dklen=dklen)
+
+    compare_calls: list[tuple[bytes, bytes]] = []
+    original_compare = hmac.compare_digest
+
+    def compare_spy(left: bytes, right: bytes) -> bool:
+        compare_calls.append((left, right))
+        return original_compare(left, right)
+
+    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
+    monkeypatch.setattr(auth_module.hmac, "compare_digest", compare_spy)
+    async with _client(fastapi_app, peer="127.0.0.20") as client:
+        wrong = await _login(client, auth_test_account.username, wrong_password)
+        assert wrong.status_code == 401
+        wrong_pbkdf2 = pbkdf2_calls.pop()
+        wrong_compare = compare_calls.pop()
+        assert pbkdf2_calls == []
+        assert compare_calls == []
+        unknown = await _login(client, unknown_user, wrong_password)
+        assert unknown.status_code == 401
+        unknown_pbkdf2 = pbkdf2_calls.pop()
+        unknown_compare = compare_calls.pop()
+        assert pbkdf2_calls == []
+        assert compare_calls == []
+    assert wrong.json() == unknown.json()
+    assert {name.lower(): value for name, value in wrong.headers.items()} == {
+        name.lower(): value for name, value in unknown.headers.items()
+    }
+    assert wrong_pbkdf2[2] == unknown_pbkdf2[2] == parsed.iterations
+    assert wrong_pbkdf2[3] == unknown_pbkdf2[3] == len(parsed.derived_key)
+    assert len(wrong_pbkdf2[1]) == len(unknown_pbkdf2[1]) == len(parsed.salt)
+    assert wrong_pbkdf2[1] == parsed.salt
+    assert unknown_pbkdf2[1] != parsed.salt
+    assert wrong_compare[1] == parsed.derived_key
+    assert unknown_compare[1] == bytes(len(parsed.derived_key))
+    rate_key = f"ratelimit:auth:login:127.0.0.20:{window}"
+    assert _keys("ratelimit:auth:*") == [rate_key]
+    assert _rate_value(rate_key) == 2
+
+
+async def test_login_timing_unknown_vs_known_wrong_tolerant(
+    fastapi_app: FastAPI,
+    auth_test_account: TemporaryAuthAccount,
+    login_clock: tuple[int, int],
+) -> None:
+    """Unknown/known-wrong HTTP login medians stay within a tolerant ratio.
+
+    Five alternating requests from one frozen-window peer (10 attempts below
+    the 20 limit, no reset needed) yield a stable median; the tolerance window
+    is 0.25..4.0x and both medians must be at least 5 ms, while the legacy
+    early return was <0.1 ms.
+    """
+    _window, _retry_after = login_clock
+    wrong_password = secrets.token_urlsafe(24)
+    unknown_user = "unknown-" + secrets.token_hex(4)
+    unknown_times: list[int] = []
+    known_times: list[int] = []
+    async with _client(fastapi_app, peer="127.0.0.21") as client:
+        for _ in range(5):
+            started = time.perf_counter_ns()
+            unknown = await _login(client, unknown_user, wrong_password)
+            unknown_times.append(time.perf_counter_ns() - started)
+            assert unknown.status_code == 401
+            started = time.perf_counter_ns()
+            known = await _login(
+                client,
+                auth_test_account.username,
+                wrong_password,
+            )
+            known_times.append(time.perf_counter_ns() - started)
+            assert known.status_code == 401
+    unknown_median = statistics.median(unknown_times)
+    known_median = statistics.median(known_times)
+    assert unknown_median >= 5_000_000
+    assert known_median >= 5_000_000
+    ratio = unknown_median / known_median
+    assert 0.25 <= ratio <= 4.0, f"API unknown/known timing ratio {ratio:.3f}"
+
+
+async def test_login_extreme_iteration_config_returns_503_not_500_fast(
+    fastapi_app: FastAPI,
+    tmp_path: Path,
+    auth_test_account: TemporaryAuthAccount,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Malformed/extreme iteration config maps to safe 503 quickly, never 500."""
+    caplog.set_level(logging.DEBUG)
+    users_path = tmp_path / "extreme-iterations.json"
+    monkeypatch.setattr(settings, "auth_users_file", users_path)
+    parts = auth_test_account.password_hash.split("$")
+    salt_b64, digest_b64 = parts[2], parts[3]
+    huge_digits = "9" * 5000
+    cases = [
+        huge_digits,
+        "9" * 100_000,
+        "a" * 5000,
+        str(MAX_PBKDF2_ITERATIONS + 1),
+        "999999999999",
+        "0",
+        "-1",
+        "abc",
+        "",
+    ]
+
+    def forbid_pbkdf2(*_args: Any, **_kwargs: Any) -> bytes:
+        raise AssertionError("PBKDF2 must not run for invalid iteration config")
+
+    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", forbid_pbkdf2)
+    async with _client(fastapi_app, peer="127.0.0.22") as client:
+        for iterations_text in cases:
+            _write_users(
+                users_path,
+                [
+                    {
+                        "username": auth_test_account.username,
+                        "password_hash": (
+                            f"pbkdf2_sha256${iterations_text}${salt_b64}${digest_b64}"
+                        ),
+                    },
+                ],
+            )
+            started = time.perf_counter()
+            response = await _login(
+                client,
+                auth_test_account.username,
+                auth_test_account.password,
+            )
+            elapsed = time.perf_counter() - started
+            assert elapsed < 1.0, f"iteration config login too slow: {elapsed:.3f}s"
+            _assert_auth_error(
+                response,
+                503,
+                "service_unavailable",
+                message="The service is temporarily unavailable.",
+            )
+            assert "internal_error" not in response.text
+            assert auth_test_account.username not in response.text
+            assert auth_test_account.password not in response.text
+            assert auth_test_account.password_hash not in response.text
+            if iterations_text:
+                assert iterations_text not in response.text
+    assert "Authentication configuration error" in caplog.text
+    assert huge_digits not in caplog.text
+    assert "a" * 5000 not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "ValueError" not in caplog.text
+    assert auth_test_account.password not in caplog.text
+    assert auth_test_account.password_hash not in caplog.text
+
+
+async def test_unhandled_500_auth_has_no_store_and_generic_body(  # noqa: PLR0915
+    fastapi_app: FastAPI,
+    auth_test_account: TemporaryAuthAccount,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Unhandled route/middleware/dependency 500s on auth paths carry no-store."""
+    caplog.set_level(logging.DEBUG)
+    marker = "UNHANDLED_AUTH_SECRET_MARKER"
+    expected_body = {
+        "error": {
+            "code": "internal_error",
+            "message": "Internal server error.",
+        },
+    }
+
+    async def auth_boom() -> None:
+        raise RuntimeError(marker)
+
+    async def auth_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    async def dummy_boom() -> None:
+        raise RuntimeError(marker)
+
+    fastapi_app.add_api_route("/api/auth/boom", auth_boom, methods=["GET"])
+    fastapi_app.add_api_route("/api/auth/ok", auth_ok, methods=["GET"])
+    fastapi_app.add_api_route("/api/dummy/boom", dummy_boom, methods=["GET"])
+
+    async with _client(
+        fastapi_app,
+        peer="127.0.0.23",
+        cookie=current_test_session_token(),
+        raise_app_exceptions=False,
+    ) as client:
+        route_error = await client.get("/api/auth/boom")
+    assert route_error.status_code == 500
+    assert route_error.json() == expected_body
+    assert route_error.headers.get("cache-control") == "no-store"
+    assert "set-cookie" not in route_error.headers
+    assert marker not in route_error.text
+    assert "Traceback" not in route_error.text
+
+    async def broken_session_lookup(*_args: Any, **_kwargs: Any) -> str | None:
+        raise RuntimeError(marker)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            auth_middleware_module,
+            "get_auth_session_username",
+            broken_session_lookup,
+        )
+        async with _client(
+            fastapi_app,
+            peer="127.0.0.24",
+            cookie=current_test_session_token(),
+            raise_app_exceptions=False,
+        ) as client:
+            middleware_error = await client.get("/api/auth/ok")
+    assert middleware_error.status_code == 500
+    assert middleware_error.json() == expected_body
+    assert middleware_error.headers.get("cache-control") == "no-store"
+    assert "set-cookie" not in middleware_error.headers
+    assert marker not in middleware_error.text
+    assert "Traceback" not in middleware_error.text
+
+    def broken_pool() -> Any:
+        raise RuntimeError(marker)
+
+    original_override = fastapi_app.dependency_overrides[get_redis_pool]
+    fastapi_app.dependency_overrides[get_redis_pool] = broken_pool
+    try:
+        async with _client(
+            fastapi_app,
+            peer="127.0.0.25",
+            raise_app_exceptions=False,
+        ) as client:
+            dependency_error = await client.post(
+                "/api/auth/login",
+                json={
+                    "username": auth_test_account.username,
+                    "password": auth_test_account.password,
+                },
+            )
+    finally:
+        fastapi_app.dependency_overrides[get_redis_pool] = original_override
+    assert dependency_error.status_code == 500
+    assert dependency_error.json() == expected_body
+    assert dependency_error.headers.get("cache-control") == "no-store"
+    assert "set-cookie" not in dependency_error.headers
+    assert marker not in dependency_error.text
+    assert "Traceback" not in dependency_error.text
+    assert auth_test_account.password not in dependency_error.text
+    assert auth_test_account.password_hash not in dependency_error.text
+
+    async with _client(
+        fastapi_app,
+        peer="127.0.0.26",
+        cookie=current_test_session_token(),
+        raise_app_exceptions=False,
+    ) as client:
+        dummy_error = await client.get("/api/dummy/boom")
+    assert dummy_error.status_code == 500
+    assert dummy_error.json() == expected_body
+    assert "cache-control" not in dummy_error.headers
+
+    async with _client(
+        fastapi_app,
+        peer="127.0.0.27",
+        raise_app_exceptions=False,
+    ) as client:
+        explicit_error = await client.get("/api/auth/me")
+    _assert_auth_error(
+        explicit_error,
+        401,
+        "not_authenticated",
+        message="Authentication required.",
+    )
+    assert marker not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert auth_test_account.password not in caplog.text
+    assert auth_test_account.password_hash not in caplog.text
+
+
+async def test_root_path_api_scope_allowlist_and_lookalikes(
+    fastapi_app: FastAPI,
+    auth_test_account: TemporaryAuthAccount,
+) -> None:
+    """Non-empty ASGI root_path keeps /api fail-closed and allowlist working."""
+    status, headers, body, _sent = await _raw_http(
+        fastapi_app,
+        "GET",
+        "/api/sessions",
+    )
+    assert status == 401
+    assert headers.get("cache-control") == "no-store"
+    assert json.loads(body)["error"]["code"] == "not_authenticated"
+
+    denied_variants: list[tuple[str, str, str | None]] = [
+        ("GET", "/prefix/api/sessions", None),
+        ("GET", "/prefix/api", None),
+        ("GET", "/api/sessions", None),
+        ("GET", "/prefix/api/auth/me", None),
+        ("OPTIONS", "/prefix/api/sessions", None),
+        ("GET", "/prefix//api/sessions", None),
+        ("GET", "/prefix/api/healthx", None),
+        ("GET", "/prefix/api/auth/login", None),
+        ("GET", "/prefix/api/health/../sessions", None),
+        ("GET", "/prefix/api/sessions/", None),
+        ("GET", "/prefix/%61pi/sessions", None),
+        ("GET", "/prefix/api/sessions", "/prefix/%61pi/sessions"),
+    ]
+    for method, path, raw_path in denied_variants:
+        status, headers, body, sent = await _raw_http(
+            fastapi_app,
+            method,
+            path,
+            raw_path=raw_path,
+            root_path="/prefix",
+        )
+        assert status == 401, (method, path, status, body)
+        assert headers.get("cache-control") == "no-store"
+        assert headers.get("content-type", "").startswith("application/json")
+        assert "set-cookie" not in headers
+        assert json.loads(body) == {
+            "error": {
+                "code": "not_authenticated",
+                "message": "Authentication required.",
+            },
+        }
+        assert all(
+            message["type"] in {"http.response.start", "http.response.body"}
+            for message in sent
+        )
+
+    for path in ("/api/health", "/prefix/api/health"):
+        status, headers, body, _sent = await _raw_http(
+            fastapi_app,
+            "GET",
+            path,
+            root_path="/prefix",
+        )
+        assert status == 200
+        assert json.loads(body) == {"status": "ok"}
+
+    login_body = _login_body(
+        auth_test_account.username,
+        auth_test_account.password,
+    )
+    status, headers, body, _sent = await _raw_http(
+        fastapi_app,
+        "POST",
+        "/prefix/api/auth/login",
+        body=login_body,
+        root_path="/prefix",
+    )
+    assert status == 200
+    assert json.loads(body) == {"user": {"username": auth_test_account.username}}
+    assert headers.get("cache-control") == "no-store"
+    assert "set-cookie" in headers
+
+    for lookalike in (
+        "/prefixfoo/api/sessions",
+        "/prefix/prefix/api/sessions",
+    ):
+        status, _headers, body, _sent = await _raw_http(
+            fastapi_app,
+            "GET",
+            lookalike,
+            root_path="/prefix",
+        )
+        assert status == 404
+        assert json.loads(body)["error"]["code"] == "not_found"
+
+
+async def test_root_path_websocket_denial(fastapi_app: FastAPI) -> None:
+    """WebSocket /api upgrades stay fail-closed under non-empty root_path."""
+    session_id = str(uuid.uuid4())
+    paths = [
+        (f"/prefix/api/sessions/{session_id}/ws", "/prefix"),
+        (f"/api/sessions/{session_id}/ws", "/prefix"),
+        ("/prefix/api/health", "/prefix"),
+    ]
+    for path, root_path in paths:
+        sent = await _raw_ws(fastapi_app, path, root_path=root_path)
+        status, headers, payload = _ws_denial_payload(sent)
+        assert status == 401
+        assert headers.get("cache-control") == "no-store"
+        assert headers.get("content-type", "").startswith("application/json")
+        assert payload == {
+            "error": {
+                "code": "not_authenticated",
+                "message": "Authentication required.",
+            },
+        }
+        assert all(
+            message["type"]
+            in {"websocket.http.response.start", "websocket.http.response.body"}
+            for message in sent
+        )
+
+
+def test_authenticated_root_path_websocket_upgrade_still_works() -> None:
+    """A valid session still upgrades under non-empty root_path."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with TestClient(app, root_path="/prefix") as client:
+        authenticate_client(client)
+        created = client.post("/prefix/api/sessions", json={"title": "WS root"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+        with client.websocket_connect(
+            f"/prefix/api/sessions/{session_id}/ws",
+        ) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "ready"
+            assert ready["session"]["id"] == session_id
