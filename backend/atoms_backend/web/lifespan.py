@@ -4,6 +4,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from atoms_backend.services.notification_delivery import (
+    drain_notification_tasks,
+)
 from atoms_backend.services.redis.lifespan import init_redis, shutdown_redis
 from atoms_backend.services.usage import drain_usage_tasks
 from atoms_backend.settings import settings
@@ -54,6 +57,7 @@ async def lifespan_setup(
     await app.state.deletion_coordinator.shutdown()
     await app.state.turn_coordinator.shutdown()
     await app.state.session_hub.shutdown()
+    await drain_notification_tasks(app)
     await drain_usage_tasks(app)
     await app.state.db_engine.dispose()
 

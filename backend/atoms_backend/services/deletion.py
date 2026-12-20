@@ -17,6 +17,7 @@ from atoms_backend.db.models.session_model import (
     Plan,
     PlanStatus,
     Session,
+    SessionNotificationSettings,
     SessionRouteName,
     SessionStatus,
     SessionUsage,
@@ -815,6 +816,11 @@ class DeletionCoordinator:
                 await db.execute(
                     sa_delete(SessionUsage).where(
                         SessionUsage.session_id == session.id,
+                    ),
+                )
+                await db.execute(
+                    sa_delete(SessionNotificationSettings).where(
+                        SessionNotificationSettings.session_id == session.id,
                     ),
                 )
                 await db.execute(

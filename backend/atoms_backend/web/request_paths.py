@@ -14,6 +14,15 @@ _PUBLIC_DATA_PATTERN = re.compile(
 _USAGE_SESSIONS_PATTERN = re.compile(r"^/api/usage/sessions$")
 _SESSION_CONFIG_PATTERN = re.compile(r"^/api/sessions/[^/]+/config$")
 _SESSION_SHARE_PATTERN = re.compile(r"^/api/sessions/[^/]+/share(?:/qr)?$")
+_SESSION_NOTIFICATIONS_PATTERN = re.compile(
+    r"^/api/sessions/[^/]+/notifications$",
+)
+_SESSION_DATA_STATS_PATTERN = re.compile(
+    r"^/api/sessions/[^/]+/data/stats$",
+)
+_SESSION_DATA_EXPORT_PATTERN = re.compile(
+    r"^/api/sessions/[^/]+/data/export\.csv$",
+)
 
 
 def normalize_path_for_auth(path: str) -> str:
@@ -129,8 +138,8 @@ def _normalized_data_endpoint_path(path: str) -> str:
 def is_data_endpoint_path(path: str) -> bool:
     """Return whether a route-relative path is a no-store endpoint.
 
-    Covers website-data endpoints plus the authenticated usage and per-session
-    route-config endpoints (including their error responses).
+    Covers website-data endpoints plus the authenticated usage, per-session
+    route-config, share, notification, stats, and CSV export endpoints.
     """
     normalized = _normalized_data_endpoint_path(path)
     return bool(
@@ -138,7 +147,10 @@ def is_data_endpoint_path(path: str) -> bool:
         or _PUBLIC_DATA_PATTERN.match(normalized)
         or _USAGE_SESSIONS_PATTERN.match(normalized)
         or _SESSION_CONFIG_PATTERN.match(normalized)
-        or _SESSION_SHARE_PATTERN.match(normalized),
+        or _SESSION_SHARE_PATTERN.match(normalized)
+        or _SESSION_NOTIFICATIONS_PATTERN.match(normalized)
+        or _SESSION_DATA_STATS_PATTERN.match(normalized)
+        or _SESSION_DATA_EXPORT_PATTERN.match(normalized),
     )
 
 
