@@ -74,10 +74,10 @@ published verbatim).
 - **Favicon:** keep `<link rel="icon" type="image/svg+xml" href="./favicon.svg" />`
   (or add your own favicon file under `public/` and reference it with a
   **relative** `./...` href). Replace `public/favicon.svg` with a site-specific
-  SVG. Do not use a root-absolute `/favicon.svg` path — the site is served under
-  `/p/<session-id>/` and `/p/<route-name>/`, so relative URLs resolve under
-  every share route. If the referenced local favicon does not exist, publish
-  falls back to the default `favicon.svg`.
+  SVG. Prefer relative paths because the site is served under `/p/<session-id>/`
+  and `/p/<route-name>/`; publish normalizes a valid local root-relative icon
+  href (for example `/favicon.svg`) to `./favicon.svg`. If the referenced local
+  favicon does not exist, publish falls back to the default `favicon.svg`.
 - **OG/Twitter share tags:** keep exactly one of each tag in `index.html` and
   update their values: `og:title`, `og:description`, `og:type` (`website`),
   `og:image`, `twitter:card` (`summary_large_image`), `twitter:title`,
@@ -93,10 +93,24 @@ published verbatim).
   `index.html` to exactly one canonical `<title>`, one description meta, one
   each `og:*`/`twitter:*` tag with an absolute `http(s)` image URL on the default
   route, and one icon link (`./favicon.svg` fallback), preserving valid authored
-  metadata. Local `og:image`/icon paths are resolved to the default route URL so
-  they resolve under custom route aliases too. Editing metadata in `index.html`
-  only updates published previews after the next **Publish**; previously
-  published snapshots are unchanged until republished.
+  metadata.
+  - **Local `og:image`:** a local `./...` or root-relative `/...` `og:image`
+    resolves to an absolute `https://.../p/<session-id>/...` URL on the default
+    route only when the referenced path is a regular file inside the published
+    snapshot. If it is missing or invalid, publish falls back to the snapshot
+    root `share-card.png` (copying the platform default 1200×630 card if no
+    author-provided file exists there) and uses its absolute default-route URL.
+  - **Local icon (favicon):** a valid local icon href is normalized to a
+    relative `./...` href (a root-relative `/icons/fav.png` becomes
+    `./icons/fav.png`, and `./favicon.svg` stays relative), not an absolute
+    default-route URL, so it resolves under every share route. If the referenced
+    local icon is missing or invalid, publish falls back to `./favicon.svg` and
+    copies the platform default favicon into the snapshot if needed. The share
+    kit API still reports an absolute default-route favicon URL derived from the
+    resolved snapshot file.
+  - Editing metadata in `index.html` only updates published previews after the
+    next **Publish**; previously published snapshots are unchanged until
+    republished.
 - **In the share kit UI:** the share kit shows the published title, description,
   share image and favicon. Ask your agent to change them and **Publish** again to
   refresh link previews and QR/share links.
