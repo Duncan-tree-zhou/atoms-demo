@@ -1,7 +1,9 @@
 import {
   classifyLinkTarget,
+  createMarkdownInlineBudget,
   type InlineNode,
   inlinePlainText,
+  MARKDOWN_LIMITS,
   parseInlineMarkdown,
   parseMarkdown,
 } from './markdown';
@@ -287,7 +289,11 @@ describe('Markdown inline parser', () => {
       'file:///etc/passwd',
       '//evil.example/path',
       '&#106;avascript:alert(1)',
+      '&#X6A;avascript:alert(1)',
+      '&#X2F;&#X2F;evil.example',
+      '&#X64;ata:text/html,<script>alert(1)</script>',
       'java&#115;cript:alert(1)',
+      'java&#X73;cript:alert(1)',
       'javascript&colon;alert(1)',
       'java\tscript:alert(1)',
       '\u0000javascript:alert(1)',
@@ -303,12 +309,31 @@ describe('Markdown inline parser', () => {
     expect(inlinePlainText(malformed)).toBe('[label](https://example.com');
   });
 
-  test('Should keep raw HTML as literal inline text', () => {
+  test('Should keep raw HTML and HTML entities as literal text', () => {
     const raw =
       '<script>alert(1)</script><img src=x onerror=alert(1)><svg onload=alert(1)><iframe src=x></iframe><style>body{}</style>';
     const nodes = parseInlineMarkdown(raw);
     expect(collectInlineTypes(nodes)).toEqual(['text']);
     expect(inlinePlainText(nodes)).toBe(raw);
+
+    const entities = parseInlineMarkdown('Petal &amp; Pine and &lt;script&gt;');
+    expect(collectInlineTypes(entities)).toEqual(['text']);
+    expect(inlinePlainText(entities)).toBe(
+      'Petal &amp; Pine and &lt;script&gt;',
+    );
+    expect(parseMarkdown('# Petal &amp; Pine\n\n- &lt;item&gt;')).toEqual([
+      { type: 'heading', level: 1, source: 'Petal &amp; Pine' },
+      {
+        type: 'list',
+        ordered: false,
+        start: 1,
+        items: [
+          {
+            blocks: [{ type: 'paragraph', source: '&lt;item&gt;' }],
+          },
+        ],
+      },
+    ]);
   });
 });
 
@@ -347,6 +372,31 @@ describe('Markdown link classification', () => {
       kind: 'mailto',
       href: 'mailto:hello@example.com',
     });
+    // Safe entity-obfuscated/encoded destinations still classify normally.
+    expect(classifyLinkTarget('&#X68;ttps://example.com/path')).toEqual({
+      kind: 'external',
+      href: 'https://example.com/path',
+    });
+    expect(classifyLinkTarget('https&colon;//example.com')).toEqual({
+      kind: 'external',
+      href: 'https://example.com',
+    });
+    expect(classifyLinkTarget('https://example.com/?a=1&amp;b=2')).toEqual({
+      kind: 'external',
+      href: 'https://example.com/?a=1&b=2',
+    });
+    expect(classifyLinkTarget('&#X2F;docs/guide')).toEqual({
+      kind: 'relative',
+      href: '/docs/guide',
+    });
+    expect(classifyLinkTarget('&#X23;section')).toEqual({
+      kind: 'relative',
+      href: '#section',
+    });
+    expect(classifyLinkTarget('&#X3F;q=1')).toEqual({
+      kind: 'relative',
+      href: '?q=1',
+    });
   });
 
   test('Should reject unsafe schemes, protocol-relative, obfuscated and malformed URLs', () => {
@@ -368,10 +418,26 @@ describe('Markdown link classification', () => {
       '\\\\evil.example\\share',
       '&#106;avascript:alert(1)',
       '&#x6a;avascript:alert(1)',
+      '&#X6A;avascript:alert(1)',
+      '&#X6A;avascript&colon;alert(1)',
+      '&#X2F;&#X2F;evil.example',
+      '&#X2F;&#x2F;evil.example',
+      '&#X64;ata:text/html,<script>alert(1)</script>',
+      '&#X56;bscript:msgbox(1)',
       'java&#115;cript:alert(1)',
+      'java&#X73;cript:alert(1)',
       'javascript&colon;alert(1)',
       '&amp;#106;avascript:alert(1)',
+      '&amp;#X6A;avascript:alert(1)',
+      '&#38;#X6A;avascript:alert(1)',
+      '&#X0A;javascript:alert(1)',
+      '&#X0D;javascript:alert(1)',
+      '&#X09;javascript:alert(1)',
+      '&#X20;javascript:alert(1)',
+      '&#X5C;evil.example',
       '&sol;&sol;evil.example',
+      '&#X110000;evil.example',
+      'https://example.com/&#x110000;',
       '\u0000javascript:alert(1)',
       'https://exa mple.com',
       'https://',
@@ -388,5 +454,72 @@ describe('Markdown link classification', () => {
     for (const url of unsafe) {
       expect(classifyLinkTarget(url), url).toBeNull();
     }
+  });
+});
+
+describe('Markdown parser bounds', () => {
+  test('Should bound giant fence labels, input length, lines, blocks, list items and shared inline nodes', () => {
+    const giantLanguage = 'a'.repeat(60_000);
+    const fenceBlocks = parseMarkdown(`\`\`\`${giantLanguage}\ncode\n\`\`\``);
+    expect(fenceBlocks).toHaveLength(1);
+    const fence = fenceBlocks[0];
+    expect(fence?.type).toBe('code');
+    if (fence?.type !== 'code') return;
+    const languagePoints = Array.from(fence.language ?? '');
+    expect(languagePoints.length).toBeLessThanOrEqual(
+      MARKDOWN_LIMITS.languageLabel,
+    );
+    expect(languagePoints.at(-1)).toBe('…');
+    expect(fence.code).toBe('code');
+
+    const hugeInput = 'a'.repeat(MARKDOWN_LIMITS.inputLength + 5000);
+    const inputBlocks = parseMarkdown(hugeInput);
+    expect(inputBlocks.length).toBeLessThanOrEqual(2);
+    expect(inputBlocks.at(-1)).toEqual({
+      type: 'paragraph',
+      source: '…[truncated]',
+    });
+    const inputText = inputBlocks
+      .map((block) => (block.type === 'paragraph' ? block.source : ''))
+      .join('\n');
+    expect(inputText.length).toBeLessThanOrEqual(
+      MARKDOWN_LIMITS.inputLength + 32,
+    );
+
+    const manyLines = 'line\n'.repeat(MARKDOWN_LIMITS.lines + 1000);
+    const lineBlocks = parseMarkdown(manyLines);
+    expect(lineBlocks.length).toBeLessThanOrEqual(2);
+    expect(lineBlocks.at(-1)).toEqual({
+      type: 'paragraph',
+      source: '…[truncated]',
+    });
+
+    const manyBlocks = 'Paragraph\n\n'.repeat(MARKDOWN_LIMITS.blocks + 100);
+    const blockList = parseMarkdown(manyBlocks);
+    expect(blockList.length).toBeLessThanOrEqual(MARKDOWN_LIMITS.blocks + 1);
+    expect(blockList.at(-1)).toEqual({
+      type: 'paragraph',
+      source: '…[truncated]',
+    });
+
+    const manyItems = '- item\n'.repeat(MARKDOWN_LIMITS.listItems + 100);
+    const itemBlocks = parseMarkdown(manyItems);
+    let itemCount = 0;
+    for (const block of itemBlocks) {
+      if (block.type === 'list') itemCount += block.items.length;
+    }
+    expect(itemCount).toBeLessThanOrEqual(MARKDOWN_LIMITS.listItems);
+    expect(itemBlocks.at(-1)).toEqual({
+      type: 'paragraph',
+      source: '…[truncated]',
+    });
+
+    const budget = createMarkdownInlineBudget();
+    const repeated = '*a* '.repeat(MARKDOWN_LIMITS.inlineNodes + 100);
+    const inlineNodes = parseInlineMarkdown(repeated, true, budget);
+    expect(budget.nodes).toBeLessThanOrEqual(MARKDOWN_LIMITS.inlineNodes + 1);
+    expect(inlinePlainText(inlineNodes)).toContain('*a*');
+    const afterBudget = parseInlineMarkdown('**tail**', true, budget);
+    expect(afterBudget).toEqual([{ type: 'text', text: '**tail**' }]);
   });
 });

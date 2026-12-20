@@ -109,12 +109,17 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   relative paths (`/…`, `./…`, `../…`, `#…`, `?…`) stay same-origin, and `mailto:` is
   allowed; unsafe schemes (`javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, unknown
   schemes), protocol-relative `//…`, control/whitespace/entity-obfuscated or malformed
-  URLs render their label as inert plain text with no `href`. Raw HTML (`<script>`,
-  `<img onerror>`, `<svg>`, `<iframe>`, `<style>`, tags/attributes) is always literal
-  escaped text, Markdown inside inline code/code blocks is not parsed, and malformed or
-  partial streaming input (unclosed emphasis/links/fences) is handled deterministically
-  without throwing or console errors. User and approval (`Approve plan: …`) messages stay
-  plain text; Plan cards, Progress cards, Technical details, Data tab, status/error
+  URLs (including uppercase/lowercase numeric and named entity-obfuscated forms) render
+  their label as inert plain text with no `href`. Raw HTML (`<script>`, `<img onerror>`,
+  `<svg>`, `<iframe>`, `<style>`, tags/attributes) is always literal escaped text, and
+  HTML entities in Markdown prose are intentionally shown literally (`Petal &amp; Pine`
+  displays `&amp;`) because entity decoding is only used to validate link destinations.
+  Markdown inside inline code/code blocks is not parsed, and malformed or partial
+  streaming input (unclosed emphasis/links/fences) is handled deterministically without
+  throwing or console errors. Parsing is bounded by document input/line/block/list-item
+  caps, a shared inline node/scan budget and an early-truncated fence language label
+  (oversized input shows `…[truncated]`). User and approval (`Approve plan: …`) messages
+  stay plain text; Plan cards, Progress cards, Technical details, Data tab, status/error
   banners and notifications are not parsed as Markdown. Rendered text remains selectable,
   copyable and responsive (long code scrolls inside its block at 390px).
 - **Friendly progress card** — each live turn shows a primary user-friendly **Progress
@@ -413,12 +418,15 @@ browser still talks to the same-origin `/api` base without CORS.
   `DeleteDialog.spec.tsx`, which covers the live flowchart, final-button gating, conflict
   paths, Retry, dialog close/reopen/switch, removal/navigation, reconnect fallback,
   focus/ARIA/keyboard and mobile drawer delete affordance.
-- Assistant Markdown coverage lives in `markdown.spec.ts` (block/inline parser and link
-  classification), `MarkdownContent.spec.tsx` (DOM semantics, raw-HTML/XSS escaping, code
-  scrolling/wrapping classes), `ChatMessage.spec.tsx` (assistant Markdown vs. plain user
-  text and partial streaming) and `MarkdownChat.spec.tsx` (history hydration, streaming
-  partial → single final replacement, reconnect/session switch, and Plan/Progress/
-  Technical details/Data/notifications staying plain text).
+- Assistant Markdown coverage lives in `markdown.spec.ts` (block/inline parser, link
+  classification including uppercase/lowercase numeric entity obfuscation, parser
+  input/line/block/list-item/inline-node bounds and literal entities),
+  `MarkdownContent.spec.tsx` (DOM semantics, raw-HTML/XSS escaping, hostile href and
+  fence-language attribute-injection resistance, uppercase-X entity inert labels, code
+  scrolling/wrapping classes, DOM bounds), `ChatMessage.spec.tsx` (assistant Markdown vs.
+  plain user text and partial streaming) and `MarkdownChat.spec.tsx` (history hydration,
+  streaming partial → single final replacement, reconnect/session switch, and
+  Plan/Progress/Technical details/Data/notifications staying plain text).
 
 ## Structure
 

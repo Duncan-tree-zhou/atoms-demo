@@ -78,7 +78,7 @@ const HISTORY_MARKDOWN = [
   '```',
   '',
   'Read the [docs](https://example.com/docs) or open the [guide](/guide).',
-  'Ignore [this link](javascript:alert(1)).',
+  'Ignore [this link](javascript:alert(1)), [upper link](&#X6A;avascript:alert(1)) and [upper proto](&#X2F;&#X2F;evil.example).',
   '',
   '<script>window.__markdown_chat_xss = 1</script>',
   '<img src=x onerror="window.__markdown_chat_xss = 2">',
@@ -167,9 +167,18 @@ describe('Chat assistant Markdown integration', () => {
     expect(relative).toHaveAttribute('href', '/guide');
     expect(relative).not.toHaveAttribute('target');
     expect(relative).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(assistant.textContent).toContain('Ignore this link.');
+    expect(assistant.textContent).toContain(
+      'Ignore this link, upper link and upper proto.',
+    );
     expect(assistant.innerHTML).not.toContain('javascript:');
     expect(assistant.querySelector('a[href*="javascript"]')).toBeNull();
+    expect(assistant.querySelectorAll('a[href*="&#X"]')).toHaveLength(0);
+    expect(
+      within(assistant).queryByRole('link', { name: /upper link/ }),
+    ).toBeNull();
+    expect(
+      within(assistant).queryByRole('link', { name: /upper proto/ }),
+    ).toBeNull();
 
     // Raw HTML stays literal text; no elements/scripts are created.
     expect(assistant.querySelector('script')).toBeNull();

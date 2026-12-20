@@ -1,9 +1,11 @@
 import { cn } from 'cn';
 import { type ReactNode, useMemo } from 'react';
 import {
+  createMarkdownInlineBudget,
   type InlineNode,
   inlinePlainText,
   type MarkdownBlock,
+  type MarkdownInlineBudget,
   parseInlineMarkdown,
   parseMarkdown,
 } from '../markdown';
@@ -105,6 +107,7 @@ function renderInlineNodes(
 function renderListItemContent(
   blocks: MarkdownBlock[],
   keyPrefix: string,
+  inlineBudget: MarkdownInlineBudget,
 ): ReactNode {
   if (blocks.length === 0) return null;
   if (blocks.length === 1 && blocks[0]?.type === 'paragraph') {
@@ -113,19 +116,24 @@ function renderListItemContent(
       <div className="space-y-1">
         <p className="m-0 leading-relaxed wrap-break-word">
           {renderInlineNodes(
-            parseInlineMarkdown(paragraph.source),
+            parseInlineMarkdown(paragraph.source, true, inlineBudget),
             `${keyPrefix}-p`,
           )}
         </p>
       </div>
     );
   }
-  return <div className="space-y-1">{renderBlocks(blocks, keyPrefix)}</div>;
+  return (
+    <div className="space-y-1">
+      {renderBlocks(blocks, keyPrefix, inlineBudget)}
+    </div>
+  );
 }
 
 function renderBlocks(
   blocks: MarkdownBlock[],
   keyPrefix: string,
+  inlineBudget: MarkdownInlineBudget,
   trailing?: ReactNode,
 ): ReactNode[] {
   return blocks.map((block, index) => {
@@ -138,7 +146,10 @@ function renderBlocks(
         const Tag = HEADING_TAGS[level];
         return (
           <Tag className={headingClassName(Tag)} key={key}>
-            {renderInlineNodes(parseInlineMarkdown(block.source), `${key}-h`)}
+            {renderInlineNodes(
+              parseInlineMarkdown(block.source, true, inlineBudget),
+              `${key}-h`,
+            )}
             {nodeTrailing}
           </Tag>
         );
@@ -146,7 +157,10 @@ function renderBlocks(
       case 'paragraph':
         return (
           <p className="m-0 leading-relaxed wrap-break-word" key={key}>
-            {renderInlineNodes(parseInlineMarkdown(block.source), `${key}-p`)}
+            {renderInlineNodes(
+              parseInlineMarkdown(block.source, true, inlineBudget),
+              `${key}-p`,
+            )}
             {nodeTrailing}
           </p>
         );
@@ -159,7 +173,7 @@ function renderBlocks(
               : undefined;
           return (
             <li className="min-w-0 wrap-break-word" key={itemKey}>
-              {renderListItemContent(item.blocks, `${itemKey}-c`)}
+              {renderListItemContent(item.blocks, `${itemKey}-c`, inlineBudget)}
               {trailingForItem}
             </li>
           );
@@ -218,6 +232,7 @@ export function MarkdownContent({
   trailing?: ReactNode;
 }) {
   const blocks = useMemo(() => parseMarkdown(content), [content]);
+  const inlineBudget = createMarkdownInlineBudget();
   const lastBlock = blocks[blocks.length - 1];
   const hostsTrailing =
     trailing !== undefined &&
@@ -232,7 +247,12 @@ export function MarkdownContent({
         className,
       )}
     >
-      {renderBlocks(blocks, 'md', hostsTrailing ? trailing : undefined)}
+      {renderBlocks(
+        blocks,
+        'md',
+        inlineBudget,
+        hostsTrailing ? trailing : undefined,
+      )}
       {!hostsTrailing ? trailing : null}
     </div>
   );

@@ -1,4 +1,5 @@
 import { render, screen } from '@testing-library/react';
+import { MARKDOWN_LIMITS } from '../markdown';
 import { MarkdownContent } from './MarkdownContent';
 
 describe('MarkdownContent', () => {
@@ -178,7 +179,14 @@ describe('MarkdownContent', () => {
       '[blob](blob:https://example.com/id)',
       '[proto](//evil.example/path)',
       '[obf](&#106;avascript:alert(1))',
+      '[upperObf](&#X6A;avascript:alert(1))',
+      '[upperProto](&#X2F;&#X2F;evil.example)',
+      '[upperData](&#X64;ata:text/html,<script>alert(1)</script>)',
+      '[upperCtrl](java&#X09;script:alert(1))',
+      '[upperBackslash](&#X5C;evil.example)',
+      '[doubleUpper](&amp;#X6A;avascript:alert(1))',
       '[entity](java&#115;cript:alert(1))',
+      '[upperEntity](java&#X73;cript:alert(1))',
       '[colon](javascript&colon;alert(1))',
       '[ctrl](java\tscript:alert(1))',
       '[space](java script:alert(1))',
@@ -217,6 +225,140 @@ describe('MarkdownContent', () => {
     expect(container.textContent).toContain('<svg onload=');
     expect(container.textContent).toContain('<iframe src=');
     expect(container.textContent).toContain('<style>');
+  });
+
+  test('Should keep safe entity-encoded links and relative paths working', () => {
+    render(
+      <MarkdownContent
+        content={
+          '[safe](&#X68;ttps://example.com/path?x=1&amp;y=2) [rel](&#X2F;guide)'
+        }
+      />,
+    );
+    const safe = screen.getByRole('link', {
+      name: /safe \(opens in a new tab\)/,
+    });
+    expect(safe).toHaveAttribute('href', 'https://example.com/path?x=1&y=2');
+    expect(safe).toHaveAttribute('target', '_blank');
+    expect(safe).toHaveAttribute('rel', 'noopener noreferrer');
+    const relative = screen.getByRole('link', { name: 'rel' });
+    expect(relative).toHaveAttribute('href', '/guide');
+    expect(relative).not.toHaveAttribute('target');
+  });
+
+  test('Should not allow attribute or element injection through hostile external hrefs', () => {
+    const xssGlobal = globalThis as { __markdown_attr_xss?: number };
+    const cases = [
+      '[space](https://example.com/" onmouseover="window.__markdown_attr_xss=1)',
+      '[entitySpace](https://example.com/&quot; onmouseover=&quot;window.__markdown_attr_xss=1)',
+      '[quoteOnly](https://example.com/"onmouseover="window.__markdown_attr_xss=1)',
+      '[numericQuote](https://example.com/&#34;onmouseover=&#34;window.__markdown_attr_xss=1)',
+      '[upperQuote](https://example.com/&#X22;onmouseover=&#X22;window.__markdown_attr_xss=1)',
+      '[tag](https://example.com/&#X3C;svg&#X20;onload&#X3D;alert(1)&#X3E;)',
+    ];
+    for (const markdown of cases) {
+      const { container, unmount } = render(
+        <MarkdownContent content={markdown} />,
+      );
+      expect(
+        container.querySelector('[onmouseover], [onload]'),
+        markdown,
+      ).toBeNull();
+      expect(
+        container.querySelectorAll('script, img, svg, style'),
+        markdown,
+      ).toHaveLength(0);
+      const link = container.querySelector('a');
+      if (link !== null) {
+        expect(link.protocol, markdown).toBe('https:');
+        expect(link.getAttribute('onmouseover'), markdown).toBeNull();
+        const attributeNames = Array.from(link.attributes).map(
+          (attribute) => attribute.name,
+        );
+        expect(
+          attributeNames.some((name) => name.startsWith('on')),
+          markdown,
+        ).toBe(false);
+      }
+      expect(xssGlobal.__markdown_attr_xss, markdown).toBeUndefined();
+      unmount();
+    }
+  });
+
+  test('Should render hostile fenced code language labels as literal text', () => {
+    const xssGlobal = globalThis as { __markdown_fence_xss?: number };
+    const labels = [
+      '<img/onerror=x>',
+      '"><svg/onload=x>',
+      '<script>alert(1)</script>',
+    ];
+    for (const label of labels) {
+      const { container, unmount } = render(
+        <MarkdownContent content={`\`\`\`${label}\nconst safe = 1;\n\`\`\``} />,
+      );
+      const wrapper = container.querySelector(
+        '[data-markdown-code-block="true"]',
+      );
+      expect(wrapper?.textContent, label).toContain(label);
+      expect(wrapper?.querySelector('pre code')?.textContent, label).toBe(
+        'const safe = 1;',
+      );
+      expect(
+        container.querySelectorAll(
+          'script, img, svg, style, [onerror], [onload]',
+        ),
+        label,
+      ).toHaveLength(0);
+      const attributeNames = Array.from(
+        container.querySelectorAll('*'),
+      ).flatMap((element) =>
+        Array.from(element.attributes).map((attr) => attr.name),
+      );
+      expect(
+        attributeNames.some((name) => name.startsWith('on')),
+        label,
+      ).toBe(false);
+      expect(xssGlobal.__markdown_fence_xss, label).toBeUndefined();
+      unmount();
+    }
+  });
+
+  test('Should display HTML entities in Markdown text literally', () => {
+    const { container } = render(
+      <MarkdownContent
+        content={'# Petal &amp; Pine\n\n- &lt;item&gt; &amp; more'}
+      />,
+    );
+    expect(container.querySelector('h2')?.textContent).toBe('Petal &amp; Pine');
+    expect(container.querySelector('li')?.textContent).toBe(
+      '&lt;item&gt; &amp; more',
+    );
+    expect(container.textContent).toContain('&amp;');
+    expect(container.textContent).not.toContain('Petal & Pine');
+    expect(container.querySelector('script, img')).toBeNull();
+  });
+
+  test('Should bound giant fenced labels and excessive block counts in the DOM', () => {
+    const giantLabel = 'a'.repeat(60_000);
+    const { container, rerender } = render(
+      <MarkdownContent content={`\`\`\`${giantLabel}\ncode\n\`\`\``} />,
+    );
+    const wrapper = container.querySelector(
+      '[data-markdown-code-block="true"]',
+    );
+    expect(wrapper?.textContent?.length ?? 0).toBeLessThan(200);
+    expect(wrapper?.textContent).toContain('…');
+    expect(wrapper?.querySelector('pre code')?.textContent).toBe('code');
+
+    rerender(
+      <MarkdownContent
+        content={'Paragraph\n\n'.repeat(MARKDOWN_LIMITS.blocks + 100)}
+      />,
+    );
+    expect(container.querySelectorAll('p').length).toBeLessThanOrEqual(
+      MARKDOWN_LIMITS.blocks + 1,
+    );
+    expect(container.textContent).toContain('…[truncated]');
   });
 
   test('Should not crash or log console errors on malformed or partial streaming markdown', () => {

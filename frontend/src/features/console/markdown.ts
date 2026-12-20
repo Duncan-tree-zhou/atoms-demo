@@ -41,7 +41,17 @@ export interface MarkdownLinkTarget {
   href: string;
 }
 
-interface InlineBudget {
+export const MARKDOWN_LIMITS = {
+  inputLength: 200_000,
+  lines: 5000,
+  blocks: 500,
+  listItems: 500,
+  languageLabel: 32,
+  inlineNodes: 20_000,
+  inlineScanBudget: 400_000,
+} as const;
+
+export interface MarkdownInlineBudget {
   remaining: number;
   nodes: number;
 }
@@ -49,7 +59,13 @@ interface InlineBudget {
 interface InlineParseOptions {
   allowLinks: boolean;
   depth: number;
-  budget: InlineBudget;
+  budget: MarkdownInlineBudget;
+}
+
+interface BlockBudget {
+  blocks: number;
+  listItems: number;
+  truncated: boolean;
 }
 
 interface ParsedLink {
@@ -79,13 +95,12 @@ interface ClosingMatch {
 
 const MAX_INLINE_DEPTH = 8;
 const MAX_BLOCK_DEPTH = 8;
-const MAX_INLINE_NODES = 20_000;
-const INLINE_SCAN_BUDGET = 400_000;
 const MAX_LINK_LABEL_LENGTH = 500;
 const MAX_LINK_DESTINATION_LENGTH = 2048;
 const MAX_LINK_LENGTH = 2048;
-const MAX_LANGUAGE_LENGTH = 32;
 const MAX_ENTITY_DECODE_PASSES = 8;
+const TRUNCATION_MARKER = '…[truncated]';
+const LEFTOVER_NUMERIC_ENTITY_REGEX = /&#(?:[xX][0-9a-fA-F]*|[0-9a-fA-F]+);?/;
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -164,7 +179,7 @@ function decodeHtmlEntitiesOnce(value: string): {
 } {
   let changed = false;
   const decoded = value.replace(
-    /&(?:#(x[0-9a-fA-F]{1,6}|[0-9]{1,7});?|([a-zA-Z][a-zA-Z0-9]{1,31});)/g,
+    /&(?:#([xX][0-9a-fA-F]{1,6}|[0-9]{1,7});?|([a-zA-Z][a-zA-Z0-9]{1,31});)/g,
     (match, numeric: string | undefined, named: string | undefined): string => {
       if (numeric !== undefined) {
         const hex = numeric[0] === 'x' || numeric[0] === 'X';
@@ -216,6 +231,10 @@ export function classifyLinkTarget(rawUrl: string): MarkdownLinkTarget | null {
   const decoded = decodeHtmlEntitiesStable(trimmed);
   if (decoded === null) return null;
   if (decoded.length === 0 || decoded.length > MAX_LINK_LENGTH) return null;
+  // Reject any numeric character reference that could not be decoded (for
+  // example invalid code points or malformed uppercase/lowercase forms) so
+  // entity-obfuscated destinations never survive as anchors.
+  if (LEFTOVER_NUMERIC_ENTITY_REGEX.test(decoded)) return null;
   // Reject ASCII controls/space, any Unicode whitespace, and backslashes; these
   // can be used to obfuscate schemes or confuse URL parsers.
   for (const char of decoded) {
@@ -262,7 +281,7 @@ export function classifyLinkTarget(rawUrl: string): MarkdownLinkTarget | null {
 function appendText(
   nodes: InlineNode[],
   text: string,
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): void {
   if (text === '') return;
   const last = nodes[nodes.length - 1];
@@ -277,7 +296,7 @@ function appendText(
 function pushInlineNode(
   nodes: InlineNode[],
   node: InlineNode,
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): void {
   budget.nodes += 1;
   nodes.push(node);
@@ -286,7 +305,7 @@ function pushInlineNode(
 function appendInlineNodes(
   nodes: InlineNode[],
   incoming: InlineNode[],
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): void {
   for (const node of incoming) {
     if (node.type === 'text') {
@@ -307,7 +326,7 @@ function findBacktickClose(
   source: string,
   from: number,
   runLength: number,
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): number {
   let index = from;
   while (index < source.length) {
@@ -328,7 +347,7 @@ function findBacktickClose(
 function skipLinkLike(
   source: string,
   start: number,
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): number {
   let depth = 1;
   let index = start + 1;
@@ -381,7 +400,7 @@ function findClosingEmphasis(
   from: number,
   marker: string,
   markerLength: number,
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): ClosingMatch | null {
   let index = from;
   while (index < source.length) {
@@ -448,7 +467,7 @@ function findClosingEmphasis(
 function tryParseLink(
   source: string,
   start: number,
-  budget: InlineBudget,
+  budget: MarkdownInlineBudget,
 ): ParsedLink | null {
   let depth = 1;
   let index = start + 1;
@@ -577,7 +596,7 @@ function parseInline(
   };
 
   while (index < source.length) {
-    if (budget.remaining <= 0 || budget.nodes >= MAX_INLINE_NODES) {
+    if (budget.remaining <= 0 || budget.nodes >= MARKDOWN_LIMITS.inlineNodes) {
       text += source.slice(index);
       break;
     }
@@ -727,14 +746,18 @@ function parseInline(
   return nodes;
 }
 
+export function createMarkdownInlineBudget(): MarkdownInlineBudget {
+  return {
+    remaining: MARKDOWN_LIMITS.inlineScanBudget,
+    nodes: 0,
+  };
+}
+
 export function parseInlineMarkdown(
   source: string,
   allowLinks = true,
+  budget: MarkdownInlineBudget = createMarkdownInlineBudget(),
 ): InlineNode[] {
-  const budget: InlineBudget = {
-    remaining: INLINE_SCAN_BUDGET,
-    nodes: 0,
-  };
   return parseInline(source, { allowLinks, depth: 0, budget });
 }
 
@@ -793,13 +816,28 @@ function stripIndent(line: string, maxColumns: number): string {
 function sanitizeLanguageLabel(value: string): string | null {
   if (value === '') return null;
   const cleaned: string[] = [];
-  for (const char of Array.from(value)) {
+  const scanLimit = MARKDOWN_LIMITS.languageLabel * 4;
+  let scanned = 0;
+  let truncated = false;
+  // Iterate lazily and stop early so a giant fence info token is never copied
+  // into an array in full.
+  for (const char of value) {
+    if (scanned >= scanLimit) {
+      truncated = true;
+      break;
+    }
+    scanned += 1;
     const code = char.codePointAt(0) ?? 0;
-    if (code > 0x20 && code !== 0x7f) cleaned.push(char);
+    if (code <= 0x20 || code === 0x7f) continue;
+    if (cleaned.length >= MARKDOWN_LIMITS.languageLabel) {
+      truncated = true;
+      break;
+    }
+    cleaned.push(char);
   }
   if (cleaned.length === 0) return null;
-  if (cleaned.length > MAX_LANGUAGE_LENGTH) {
-    return `${cleaned.slice(0, MAX_LANGUAGE_LENGTH - 1).join('')}…`;
+  if (truncated) {
+    return `${cleaned.slice(0, MARKDOWN_LIMITS.languageLabel - 1).join('')}…`;
   }
   return cleaned.join('');
 }
@@ -810,9 +848,18 @@ function parseFenceOpen(line: string): FenceOpen | null {
   const fence = match[1] ?? '';
   const char = fence[0];
   if (char !== '`' && char !== '~') return null;
-  const info = (match[2] ?? '').trim();
+  const info = match[2] ?? '';
   if (char === '`' && info.includes('`')) return null;
-  const firstToken = info.split(/\s+/)[0] ?? '';
+  const tokenScanLimit = MARKDOWN_LIMITS.languageLabel * 4;
+  let tokenEnd = 0;
+  while (
+    tokenEnd < info.length &&
+    tokenEnd < tokenScanLimit &&
+    !isWhitespaceChar(info[tokenEnd] ?? '')
+  ) {
+    tokenEnd += 1;
+  }
+  const firstToken = info.slice(0, tokenEnd);
   return {
     char,
     length: fence.length,
@@ -862,10 +909,33 @@ function parseListItem(line: string): ParsedListItem | null {
   };
 }
 
+function createBlockBudget(): BlockBudget {
+  return { blocks: 0, listItems: 0, truncated: false };
+}
+
+function reserveBlock(budget: BlockBudget): boolean {
+  if (budget.truncated || budget.blocks >= MARKDOWN_LIMITS.blocks) {
+    budget.truncated = true;
+    return false;
+  }
+  budget.blocks += 1;
+  return true;
+}
+
+function reserveListItem(budget: BlockBudget): boolean {
+  if (budget.truncated || budget.listItems >= MARKDOWN_LIMITS.listItems) {
+    budget.truncated = true;
+    return false;
+  }
+  budget.listItems += 1;
+  return true;
+}
+
 function parseListBlocks(
   lines: string[],
   startIndex: number,
   depth: number,
+  budget: BlockBudget,
 ): { block: MarkdownBlock; next: number } {
   const first = parseListItem(lines[startIndex] ?? '');
   if (first === null) {
@@ -880,7 +950,7 @@ function parseListBlocks(
   const items: MarkdownListItem[] = [];
   let index = startIndex;
 
-  while (index < lines.length) {
+  while (index < lines.length && !budget.truncated) {
     if (isBlankLine(lines[index] ?? '')) {
       let nextIndex = index;
       while (nextIndex < lines.length && isBlankLine(lines[nextIndex] ?? '')) {
@@ -910,12 +980,13 @@ function parseListBlocks(
     ) {
       break;
     }
+    if (!reserveListItem(budget)) break;
 
     const contentIndent = itemStart.contentIndent;
     const itemLines: string[] = [itemStart.content];
     index += 1;
 
-    while (index < lines.length) {
+    while (index < lines.length && !budget.truncated) {
       const current = lines[index] ?? '';
       if (isBlankLine(current)) {
         let nextIndex = index;
@@ -947,7 +1018,8 @@ function parseListBlocks(
       break;
     }
 
-    items.push({ blocks: parseBlocks(itemLines, depth + 1) });
+    items.push({ blocks: parseBlocks(itemLines, depth + 1, budget) });
+    if (budget.truncated) break;
     if (index >= lines.length) break;
     const nextItem = parseListItem(lines[index] ?? '');
     if (
@@ -965,19 +1037,25 @@ function parseListBlocks(
   };
 }
 
-function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
+function parseBlocks(
+  lines: string[],
+  depth: number,
+  budget: BlockBudget,
+): MarkdownBlock[] {
+  if (budget.truncated) return [];
   if (depth > MAX_BLOCK_DEPTH) {
     const source = lines.join('\n');
     return source === '' ? [] : [{ type: 'paragraph', source }];
   }
   const blocks: MarkdownBlock[] = [];
   let index = 0;
-  while (index < lines.length) {
+  while (index < lines.length && !budget.truncated) {
     const line = lines[index] ?? '';
     if (isBlankLine(line)) {
       index += 1;
       continue;
     }
+    if (!reserveBlock(budget)) break;
 
     const fence = parseFenceOpen(line);
     if (fence !== null) {
@@ -1013,7 +1091,7 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
     }
 
     if (parseListItem(line) !== null) {
-      const result = parseListBlocks(lines, index, depth);
+      const result = parseListBlocks(lines, index, depth, budget);
       blocks.push(result.block);
       index = result.next;
       continue;
@@ -1039,8 +1117,33 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
   return blocks;
 }
 
+function limitMarkdownInput(content: string): {
+  content: string;
+  truncated: boolean;
+} {
+  if (content.length <= MARKDOWN_LIMITS.inputLength) {
+    return { content, truncated: false };
+  }
+  let end = MARKDOWN_LIMITS.inputLength;
+  const lastCode = content.charCodeAt(end - 1);
+  if (lastCode >= 0xd8_00 && lastCode <= 0xdb_ff) end -= 1;
+  return { content: content.slice(0, end), truncated: true };
+}
+
 export function parseMarkdown(content: string): MarkdownBlock[] {
   if (content === '') return [];
-  const normalized = content.replace(/\r\n?/g, '\n');
-  return parseBlocks(normalized.split('\n'), 0);
+  const limited = limitMarkdownInput(content);
+  const normalized = limited.content.replace(/\r\n?/g, '\n');
+  let lines = normalized.split('\n');
+  let truncated = limited.truncated;
+  if (lines.length > MARKDOWN_LIMITS.lines) {
+    lines = lines.slice(0, MARKDOWN_LIMITS.lines);
+    truncated = true;
+  }
+  const budget = createBlockBudget();
+  const blocks = parseBlocks(lines, 0, budget);
+  if (truncated || budget.truncated) {
+    blocks.push({ type: 'paragraph', source: TRUNCATION_MARKER });
+  }
+  return blocks;
 }
