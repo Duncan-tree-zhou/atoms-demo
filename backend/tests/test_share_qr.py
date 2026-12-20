@@ -412,10 +412,13 @@ async def test_qr_png_svg_default_alias_headers_and_sizes(  # noqa: PLR0915
     """Default/alias QR responses match headers, filename, size, and URL."""
     async with feature_client() as (app, client, _publish):
         session_id = await _create_session(client)
+        special_session_id = await _create_session(client, title="Special")
         alias = "petal-pine"
         special = "a--b"
-        await _set_aliases(client, session_id, [alias, special])
+        await _set_aliases(client, session_id, [alias])
+        await _set_aliases(client, special_session_id, [special])
         await _publish_online(app, session_id)
+        await _publish_online(app, special_session_id)
         before_tree = sorted(
             str(path.relative_to(isolated_data_dir))
             for path in isolated_data_dir.rglob("*")
@@ -498,7 +501,7 @@ async def test_qr_png_svg_default_alias_headers_and_sizes(  # noqa: PLR0915
         )
 
         special_svg = await client.get(
-            f"/api/sessions/{session_id}/share/qr?route={special}&format=svg",
+            f"/api/sessions/{special_session_id}/share/qr?route={special}&format=svg",
         )
         assert special_svg.status_code == 200
         assert special_svg.headers["content-disposition"] == (

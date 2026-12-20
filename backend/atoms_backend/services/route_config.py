@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from atoms_backend.constants import MAX_ROUTE_NAMES
 from atoms_backend.db.models.session_model import SessionRouteName
 from atoms_backend.services.route_names import (
     is_route_name_style,
@@ -55,11 +56,17 @@ async def load_route_names(
     db_session: AsyncSession,
     session_id: uuid.UUID,
 ) -> list[str]:
-    """Load a session's saved route names in saved order."""
+    """Load a session's saved route names in saved order (at most max names).
+
+    The API only writes at most ``MAX_ROUTE_NAMES`` (1) row at position 0; the
+    limit on reads also keeps responses at max 1 if legacy/out-of-band rows
+    ever exist in the table.
+    """
     rows = await db_session.execute(
         select(SessionRouteName.route_name)
         .where(SessionRouteName.session_id == session_id)
-        .order_by(SessionRouteName.position.asc()),
+        .order_by(SessionRouteName.position.asc())
+        .limit(MAX_ROUTE_NAMES),
     )
     return [str(name) for name in rows.scalars().fetchall()]
 
@@ -83,8 +90,11 @@ async def replace_route_names(
     The caller owns the transaction/commit and filesystem synchronization. On
     conflict the transaction is rolled back by the caller, preserving prior
     rows; PostgreSQL's global unique constraint on ``route_name`` guarantees
-    race safety across concurrent transactions.
+    race safety across concurrent transactions. At most ``MAX_ROUTE_NAMES``
+    (1) normalized name is accepted; more raises ``ValueError``.
     """
+    if len(normalized_names) > MAX_ROUTE_NAMES:
+        raise ValueError("too many normalized route names")
     for name in normalized_names:
         if not is_route_name_style(name):
             raise ValueError("normalized route name is invalid")

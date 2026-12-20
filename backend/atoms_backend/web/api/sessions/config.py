@@ -199,6 +199,9 @@ async def _parse_and_validate_route_names(request: Request) -> list[str]:
         normalized_names = validate_config_route_names(raw_names)
     except RouteNameValidationError as exc:
         raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
+    # validate_config_route_names enforces max 1 name, so repeated names in
+    # one request are necessarily more than 1 item and already rejected as
+    # 400 invalid_request before this uniqueness check can raise 409.
     try:
         ensure_unique_request_names(normalized_names)
     except RouteNameConflictError as exc:
