@@ -280,6 +280,16 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   always reference workspace files by relative paths and never write absolute
   server/workspace/host or `.dsh-home` paths in chat prose or markdown
   links/images. Existing #57/#53/#62/#91/#93 guidance and tests remain intact.
+- **Limitations / residual notes:** HTML-entity-encoded and percent-encoded
+  path spellings, Windows/backslash paths, and arbitrary absolute paths
+  outside the known root list are not rewritten (entity decoding for
+  progress/plan/approval text is #72 and is not included here). Legacy
+  assistant DB rows are sanitized on read only and are not backfilled; raw DB
+  rows remain unchanged for direct DB access. Activity/thinking/plan/progress/
+  error fields keep the pre-existing `ActivitySanitizer`/error-message
+  behavior and are not passed through the new assistant sanitizer. The prompt
+  guidance only asks the model to avoid host paths; the server-side sanitizer
+  is the guarantee.
 
 ### Session lifecycle and workspace
 

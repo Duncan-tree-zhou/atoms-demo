@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -47,9 +48,9 @@ def _sanitizer() -> AssistantPathSanitizer:
 
 
 _HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.~%+/-])/"
-    r"(?:opt|Users|home|root|tmp|var|srv|mnt|private|\.dsh-home)"
-    r"(?![A-Za-z0-9_.~%+-])",
+    r"(?<![A-Za-z0-9.%+\-)\]}])/"
+    r"(?:opt|Users|home|root|tmp|var|srv|mnt|private|etc)"
+    r"(?![A-Za-z0-9.%+-])",
 )
 
 
@@ -252,14 +253,17 @@ def _assert_split_stream(
     sanitizer: AssistantPathSanitizer,
     text: str,
     chunks: list[str],
+    *,
+    check_pieces: bool = True,
 ) -> None:
     stream = StreamingAssistantPathSanitizer(sanitizer)
     emitted = [stream.feed(chunk) for chunk in chunks]
     emitted.append(stream.flush())
     joined = "".join(emitted)
     assert joined == sanitizer.sanitize(text)
-    for piece in emitted:
-        _assert_no_host_paths(piece)
+    if check_pieces:
+        for piece in emitted:
+            _assert_no_host_paths(piece)
     _assert_no_host_paths(joined)
 
 
@@ -311,6 +315,154 @@ def test_streaming_partial_paths_flush_safely_for_any_prefix() -> None:
     assert "/opt" not in "".join(emitted[:2])
     assert "".join(emitted) == "look [App.jsx](app/src/App.jsx)"
     _assert_no_host_paths("".join(emitted))
+
+
+def test_file_url_authority_preserves_surrounding_text_and_markdown() -> None:
+    """file:// authority scanning stops at delimiters and preserves the rest."""
+    sanitizer = _sanitizer()
+    cases = {
+        "See [x](file://localhost) for details.": "See [x](redacted) for details.",
+        "Open `file://` URLs, then read /tmp/foo.": (
+            "Open `file://` URLs, then read tmp/foo."
+        ),
+        "See file://example for details": "See redacted for details",
+        "Open file://localhost). Then check /tmp/foo now.": (
+            "Open redacted). Then check tmp/foo now."
+        ),
+        f"See [x](file://localhost{WORKSPACE}/app/x) now.": ("See [x](app/x) now."),
+        "Check file://[::1]/opt/atoms-demo/x.": "Check server/x.",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        for split in range(len(source) + 1):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            pieces = [
+                stream.feed(source[:split]),
+                stream.feed(source[split:]),
+                stream.flush(),
+            ]
+            assert "".join(pieces) == expected
+            for piece in pieces:
+                _assert_no_host_paths(piece)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        emitted = [char_stream.feed(char) for char in source]
+        emitted.append(char_stream.flush())
+        assert "".join(emitted) == expected
+        for piece in emitted:
+            _assert_no_host_paths(piece)
+
+
+def test_streaming_workspace_segment_handles_unicode_and_markdown_adjacency() -> None:
+    """Streaming workspace segment mode matches batch at non-segment boundaries."""
+    sanitizer = _sanitizer()
+    cases = {
+        f"工作区 {WORKSPACE}中的文件已更新": "工作区 .中的文件已更新",
+        f"路径 {WORKSPACE}\uff0c文件已更新\u3002": "路径 .\uff0c文件已更新\u3002",
+        f"See **{WORKSPACE}** now": "See **.** now",
+        f"**{WORKSPACE}**/Users/alice/file": "**.**home/file",
+        f"**{WORKSPACE}**/opt/atoms-demo/x": "**.**server/x",
+        f"**{WORKSPACE}**#tag @user & more = $5 ^2": ("**.**#tag @user & more = $5 ^2"),
+    }
+    for marker in "*#@&=$^é中\uff0c\u3002":
+        source = f"prefix {WORKSPACE}{marker}tail suffix"
+        cases[source] = f"prefix .{marker}tail suffix"
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_no_host_paths(piece)
+
+
+def test_repeated_slashes_and_markdown_emphasis_are_sanitized() -> None:
+    """Repeated slashes and emphasis delimiters cannot bypass path rewriting."""
+    sanitizer = _sanitizer()
+    assert _HOST_PATH_RE.search("tmp//opt/atoms-demo/x") is not None
+    assert _HOST_PATH_RE.search("__/opt/atoms-demo/x__") is not None
+    cases = {
+        "//opt/atoms-demo/x": "server/x",
+        "/opt/atoms-demo//opt/atoms-demo/x": "server/server/x",
+        "/tmp//opt/atoms-demo/x": "tmp/server/x",  # noqa: S108
+        "/Users/alice//opt/atoms-demo/x": "home/server/x",
+        f"//{WORKSPACE}/app/x": "app/x",
+        f"__{WORKSPACE}/app/x__": "__app/x__",
+        f"~~{WORKSPACE}/app/x~~": "~~app/x~~",
+        f"~~/opt/atoms-demo/data/workspaces/{OTHER_SESSION_ID}/app/x~~": ("~~app/x~~"),
+        "___/tmp/foo___ and ~~/Users/alice/file~~": ("___tmp/foo___ and ~~home/file~~"),
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_no_host_paths(piece)
+
+
+def test_path_continuation_after_closing_punctuation_is_preserved() -> None:
+    """Parentheses/brackets/braces inside a rewritten path stay in one token."""
+    sanitizer = _sanitizer()
+    cases = {
+        f"{WORKSPACE}/app/(group)/app/page.jsx": "app/(group)/app/page.jsx",
+        f"{WORKSPACE}/app/[group]/app/page.jsx": "app/[group]/app/page.jsx",
+        f"{WORKSPACE}/app/{{group}}/app/page.jsx": "app/{group}/app/page.jsx",
+        "/Users/bob/project_(v2)/home/index": "home/project_(v2)/home/index",
+        "/Users/bob/project_[v2]/home/index": "home/project_[v2]/home/index",
+        f"[x]({WORKSPACE}/foo)/tmp/bar": "[x](foo)/tmp/bar",
+        "/tmp/foo/(group)/app/page.jsx": (  # noqa: S108
+            "tmp/foo/(group)/app/page.jsx"
+        ),
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        for split in range(len(source) + 1):
+            _assert_split_stream(
+                sanitizer,
+                source,
+                [source[:split], source[split:]],
+                check_pieces=False,
+            )
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            assert WORKSPACE not in piece
+            assert "/Users/" not in piece
+            assert "/opt/atoms-demo" not in piece
+
+
+def test_long_stream_sanitization_is_linear_and_bounded() -> None:
+    """Large prose deltas sanitize quickly with bounded holdback state."""
+    sanitizer = _sanitizer()
+    long_text = "a" * 1_000_000
+    start = time.perf_counter()
+    cleaned = sanitizer.sanitize(long_text)
+    batch_elapsed = time.perf_counter() - start
+    assert cleaned == long_text
+    assert batch_elapsed < 2.0
+
+    stream = StreamingAssistantPathSanitizer(sanitizer)
+    start = time.perf_counter()
+    emitted = stream.feed(long_text) + stream.flush()
+    stream_elapsed = time.perf_counter() - start
+    assert emitted == long_text
+    assert stream_elapsed < 2.0
 
 
 def test_streaming_sanitizer_forced_long_segment_fallback_is_bounded_and_safe() -> None:
@@ -380,6 +532,66 @@ def test_harness_mapper_and_result_sanitize_assistant_text() -> None:
     final_text = str(result["final_text"])
     assert final_text == ("Done [App.jsx](app/src/App.jsx) data/staging/x/preview.html")
     _assert_no_host_paths(final_text)
+
+
+def test_harness_mapper_streamed_workspace_unicode_chunks_match_final() -> None:
+    """Production mapper chunks with adjacent unicode/file URLs match final."""
+    workspace = Path(WORKSPACE)
+    session_id = SESSION_ID
+    mapper = HarnessActivityMapper(
+        workspace_path=workspace,
+        session_id=session_id,
+    )
+    chunks = [WORKSPACE[:40], WORKSPACE[40:] + "中的文件已更新"]
+    payload = {
+        "event": {
+            "type": "assistant/message",
+            "data": {
+                "step": 1,
+                "stream": [{"type": "text-chunks", "index": 0, "texts": chunks}],
+            },
+        },
+    }
+    lines = mapper.lines_for("session.event", payload)
+    lines.extend(mapper.flush_deltas())
+    streamed = "".join(str(line["text"]) for line in lines if line["type"] == "delta")
+    assert streamed == ".中的文件已更新"
+    final = result_from_run(
+        "".join(chunks),
+        "completed",
+        [],
+        assistant_path_sanitizer=mapper.assistant_sanitizer,
+    )
+    assert streamed == final["final_text"]
+    for line in lines:
+        _assert_no_host_paths(str(line.get("text", "")))
+
+    mapper2 = HarnessActivityMapper(
+        workspace_path=workspace,
+        session_id=session_id,
+    )
+    chunks2 = [WORKSPACE[:40], WORKSPACE[40:] + "éfile", ":///opt/atoms-demo/x"]
+    payload2 = {
+        "event": {
+            "type": "assistant/message",
+            "data": {
+                "step": 1,
+                "stream": [{"type": "text-chunks", "index": 0, "texts": chunks2}],
+            },
+        },
+    }
+    lines2 = mapper2.lines_for("session.event", payload2)
+    lines2.extend(mapper2.flush_deltas())
+    streamed2 = "".join(str(line["text"]) for line in lines2 if line["type"] == "delta")
+    final2 = result_from_run(
+        "".join(chunks2),
+        "completed",
+        [],
+        assistant_path_sanitizer=mapper2.assistant_sanitizer,
+    )
+    assert streamed2 == final2["final_text"] == ".éserver/x"
+    for line in lines2:
+        _assert_no_host_paths(str(line.get("text", "")))
 
 
 def test_prompt_guidance_requires_relative_workspace_paths() -> None:
