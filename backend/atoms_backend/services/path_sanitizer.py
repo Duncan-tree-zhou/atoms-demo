@@ -27,7 +27,7 @@ _BOUNDARY_SENTINEL = "\x00"
 _PATH_SEGMENT_CHARS = frozenset(string.ascii_letters + string.digits + "._~%+-")
 _SLASH_BLOCK_CHARS = _PATH_SEGMENT_CHARS | frozenset("/")
 _POST_PATH_PUNCTUATION = frozenset(")]}")
-_CONTINUATION_END_CHARS = frozenset(" \t\r\n\v\f\"'`<>,;!?|\\")
+_CONTINUATION_END_CHARS = frozenset(" \t\r\n\v\f\"'`<>,;!?|\\#")
 _PATH_TERMINATOR_CHARS = frozenset("\"'`<>()[]{},;:!?|\\")
 _RECENT_LIMIT = 8
 _HOME_ROOTS = ("/Users", "/home")
@@ -96,7 +96,10 @@ def _is_path_terminator(char: str) -> bool:
 
 def _is_file_authority_char(char: str) -> bool:
     """Return whether ``char`` can appear in a ``file://`` URL authority."""
-    return char.isascii() and (char.isalnum() or char in ".-_~%:@[]+")
+    return char.isascii() and (char.isalnum() or char in ".-_~%:@+")
+
+
+_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
 
 
 def _normalize_prefix(value: Path | str | None) -> str:
@@ -208,6 +211,24 @@ class StreamingAssistantPathSanitizer:
         self._prev_was_replacement_separator = False
         self._recent = ""
         self._path_continuation = False
+        self._continuation_link_target = False
+        self._continuation_brackets: list[str] = []
+        names: set[str] = set(_GENERIC_HOST_ROOTS)
+        for prefixes in (
+            sanitizer.workspace_prefixes,
+            sanitizer.workspaces_roots,
+            sanitizer.data_roots,
+            sanitizer.server_roots,
+            _HOME_ROOTS,
+            ("/.dsh-home",),
+        ):
+            for prefix in prefixes:
+                normalized = _normalize_prefix(prefix)
+                if normalized:
+                    names.add(normalized[1:])
+        self._absolute_name_candidates = tuple(
+            sorted(names, key=len, reverse=True),
+        )
         self._discard_segment = False
         self._segment_mode: str | None = None
         self._segment_seen = False
@@ -235,7 +256,7 @@ class StreamingAssistantPathSanitizer:
         self._discard_segment = False
         self._segment_mode = None
         self._segment_seen = False
-        self._path_continuation = False
+        self._clear_continuation()
         self._prev_was_replacement_separator = False
         return output
 
@@ -271,11 +292,32 @@ class StreamingAssistantPathSanitizer:
             entered_segment = False
             while index < length:
                 char = text[index]
-                if char in "/.f":
+                if char in "/.fF":
+                    if not self._could_start_candidate(char, text, index, final):
+                        index += 1
+                        continue
                     if index > literal_start:
                         self._emit_literal(text[literal_start:index], parts)
                         literal_start = index
-                    if not self._candidate_allowed(char):
+                    if char == "/":
+                        allowed = self._slash_start_allowed() or text.startswith(
+                            "//",
+                            index,
+                        )
+                    elif char == ".":
+                        allowed = self._dot_start_allowed()
+                    else:
+                        allowed = self._file_start_allowed()
+                    if not allowed:
+                        suffix = text[index:]
+                        if (
+                            not final
+                            and suffix
+                            and all(slash == "/" for slash in suffix)
+                        ):
+                            self._pending = suffix
+                            hold = True
+                            break
                         self._emit_literal(char, parts)
                         index += 1
                         literal_start = index
@@ -329,16 +371,40 @@ class StreamingAssistantPathSanitizer:
         if not chunk:
             return
         parts.append(chunk)
+        if self._path_continuation:
+            self._advance_continuation(chunk)
         self._prev_char = chunk[-1]
         self._prev_was_replacement_separator = False
         if len(chunk) >= _RECENT_LIMIT:
             self._recent = chunk[-_RECENT_LIMIT:]
         else:
             self._recent = (self._recent + chunk)[-_RECENT_LIMIT:]
-        if self._path_continuation and any(
-            char in _CONTINUATION_END_CHARS for char in chunk
-        ):
-            self._path_continuation = False
+
+    def _advance_continuation(self, chunk: str) -> None:
+        """Track brackets/terminators while emitting a rewritten path token."""
+        for char in chunk:
+            if char in _CONTINUATION_END_CHARS:
+                self._clear_continuation()
+                return
+            if char in "([{":
+                self._continuation_brackets.append(char)
+            elif char in ")]}":
+                if (
+                    self._continuation_brackets
+                    and _BRACKET_PAIRS[self._continuation_brackets[-1]] == char
+                ):
+                    self._continuation_brackets.pop()
+                elif char == ")" and self._continuation_link_target:
+                    self._continuation_link_target = False
+                else:
+                    self._clear_continuation()
+                    return
+
+    def _clear_continuation(self) -> None:
+        """Clear path-continuation tracking state."""
+        self._path_continuation = False
+        self._continuation_link_target = False
+        self._continuation_brackets.clear()
 
     def _emit_replacement(
         self,
@@ -348,40 +414,96 @@ class StreamingAssistantPathSanitizer:
         continuation: bool = False,
     ) -> None:
         """Append one replacement and update the boundary state."""
+        old_continuation = self._path_continuation
+        recent_before = self._recent
         parts.append(replacement)
-        self._path_continuation = continuation
+        if continuation:
+            if not old_continuation:
+                self._path_continuation = True
+                self._continuation_link_target = recent_before.endswith(
+                    ("](", "](<"),
+                )
+                self._continuation_brackets = []
+        else:
+            self._clear_continuation()
         if replacement:
             self._prev_char = replacement[-1]
             self._prev_was_replacement_separator = replacement.endswith("/")
-            self._recent = (self._recent + replacement)[-_RECENT_LIMIT:]
+            self._recent = (recent_before + replacement)[-_RECENT_LIMIT:]
         else:
             self._prev_char = _BOUNDARY_SENTINEL
             self._prev_was_replacement_separator = continuation
             self._recent = ""
 
-    def _candidate_allowed(self, char: str) -> bool:
-        """Return whether a potential rewrite starter is allowed here."""
+    def _could_start_candidate(
+        self,
+        char: str,
+        text: str,
+        index: int,
+        final: bool,
+    ) -> bool:
+        """Return whether a cheap content check permits matcher invocation."""
         if char == "/":
-            return self._slash_start_allowed()
+            return self._could_start_absolute_path(text, index, final)
         if char == ".":
-            return self._dot_start_allowed()
-        return self._file_start_allowed()
+            return self._could_start_literal_prefix(
+                text,
+                index,
+                ".dsh-home",
+                final,
+            )
+        return self._could_start_file_scheme(text, index, final)
+
+    def _could_start_absolute_path(
+        self,
+        text: str,
+        index: int,
+        final: bool,
+    ) -> bool:
+        """Cheap prefix test for any known absolute root at ``index``."""
+        probe = index
+        while probe < len(text) and text[probe] == "/":
+            probe += 1
+        remaining = len(text) - probe
+        if remaining == 0:
+            return not final
+        for name in self._absolute_name_candidates:
+            if remaining >= len(name):
+                if text.startswith(name, probe):
+                    return True
+            elif not final and name.startswith(text[probe:]):
+                return True
+        return False
+
+    @staticmethod
+    def _could_start_literal_prefix(
+        text: str,
+        index: int,
+        candidate: str,
+        final: bool,
+    ) -> bool:
+        """Cheap prefix test for a literal marker at ``index``."""
+        remaining = len(text) - index
+        if remaining >= len(candidate):
+            return text.startswith(candidate, index)
+        if final:
+            return False
+        return candidate.startswith(text[index:])
+
+    @staticmethod
+    def _could_start_file_scheme(text: str, index: int, final: bool) -> bool:
+        """Case-insensitive cheap prefix test for the ``file://`` scheme."""
+        candidate = "file://"
+        remaining = len(text) - index
+        if remaining >= len(candidate):
+            return text[index : index + len(candidate)].lower() == candidate
+        if final:
+            return False
+        return candidate.startswith(text[index:].lower())
 
     def _emphasis_boundary_allowed(self) -> bool:
         """Allow a path right after a Markdown emphasis ``_``/``~`` delimiter."""
-        last = self._prev_char
-        if last not in ("_", "~"):
-            return False
-        recent = self._recent
-        if not recent:
-            return True
-        index = len(recent) - 1
-        while index >= 0 and recent[index] == last:
-            index -= 1
-        if index < 0:
-            return True
-        before = recent[index]
-        return before not in _PATH_SEGMENT_CHARS and before != "/"
+        return self._prev_char in ("_", "~")
 
     def _slash_start_allowed(self) -> bool:  # noqa: PLR0911
         """Return whether a ``/`` may begin a new absolute-path token."""
@@ -393,10 +515,7 @@ class StreamingAssistantPathSanitizer:
         if prev == "/":
             return self._prev_was_replacement_separator
         if prev in _POST_PATH_PUNCTUATION:
-            if self._path_continuation:
-                return False
-            before = self._recent[-2] if len(self._recent) >= 2 else _BOUNDARY_SENTINEL
-            return before not in _PATH_SEGMENT_CHARS and before != "/"
+            return True
         if prev in _PATH_SEGMENT_CHARS:
             if self._path_continuation:
                 return False
@@ -591,20 +710,33 @@ class StreamingAssistantPathSanitizer:
         for root in self._sanitizer.workspaces_roots:
             if text.startswith(f"{root}/"):
                 return _Match(f"{WORKSPACES_ROOT_RELATIVE}/", len(text))
-        if text.startswith("file://"):
+        if text[:7].lower() == "file://":
             return _Match(INTERNAL_REDACTED, len(text))
         if text.startswith("/"):
             return _Match(INTERNAL_REDACTED, len(text))
         return None
 
-    def _match_at_start(self, text: str, final: bool) -> _MatchResult:
+    def _match_at_start(self, text: str, final: bool) -> _MatchResult:  # noqa: PLR0911
         """Try a candidate rewrite at the start of the pending text."""
         char = text[0]
-        if char == "/" and self._slash_start_allowed():
-            return self._match_absolute(text, final)
+        if char == "/":
+            if self._slash_start_allowed():
+                return self._match_absolute(text, final)
+            if text.startswith("//"):
+                result = self._match_absolute(text[1:], final)
+                if isinstance(result, _NeedMoreType):
+                    return result
+                if result is None:
+                    return None
+                return _Match(
+                    "/" + result.replacement,
+                    result.consumed + 1,
+                    result.continuation,
+                )
+            return None
         if char == "." and self._dot_start_allowed():
             return _match_dsh_home(text, final)
-        if char == "f" and self._file_start_allowed():
+        if char in "fF" and self._file_start_allowed():
             return self._match_file_url(text, final)
         return None
 
@@ -702,7 +834,7 @@ class StreamingAssistantPathSanitizer:
             final,
         )
 
-    def _match_file_url(  # noqa: C901, PLR0911
+    def _match_file_url(  # noqa: PLR0911
         self,
         text: str,
         final: bool,
@@ -710,10 +842,10 @@ class StreamingAssistantPathSanitizer:
         """Rewrite ``file://`` URLs so their host path cannot leak."""
         scheme = "file://"
         if len(text) < len(scheme):
-            if not final and scheme.startswith(text):
+            if not final and scheme.startswith(text.lower()):
                 return _NEED_MORE
             return None
-        if not text.startswith(scheme):
+        if text[: len(scheme)].lower() != scheme:
             return None
         inner_start = len(scheme)
         if inner_start >= len(text):
@@ -722,20 +854,51 @@ class StreamingAssistantPathSanitizer:
             return None
         if text[inner_start] == "/":
             return self._match_file_path(text, inner_start, final)
-        if not _is_file_authority_char(text[inner_start]):
+        authority_end = self._scan_file_authority(text, inner_start, final)
+        if isinstance(authority_end, _NeedMoreType):
+            return _NEED_MORE
+        if authority_end is None:
             return None
-        authority_end = inner_start
-        while authority_end < len(text) and _is_file_authority_char(
-            text[authority_end],
-        ):
-            authority_end += 1
-        if authority_end == len(text):
-            if not final:
-                return _NEED_MORE
-            return _Match(INTERNAL_REDACTED, authority_end)
-        if text[authority_end] == "/":
+        if authority_end < len(text) and text[authority_end] == "/":
             return self._match_file_path(text, authority_end, final)
         return _Match(INTERNAL_REDACTED, authority_end)
+
+    @staticmethod
+    def _scan_file_authority(  # noqa: C901, PLR0911, PLR0912
+        text: str,
+        start: int,
+        final: bool,
+    ) -> int | _NeedMoreType | None:
+        """Find the end of a ``file://`` authority token."""
+        if text[start] == "[":
+            close = text.find("]", start + 1)
+            if close == -1:
+                return _NEED_MORE if not final else None
+            end = close + 1
+            if end < len(text) and text[end] == ":":
+                port_end = end + 1
+                while port_end < len(text) and text[port_end].isdigit():
+                    port_end += 1
+                if port_end > end + 1:
+                    end = port_end
+            if end == len(text) and not final:
+                return _NEED_MORE
+            return end
+        if not (text[start].isascii() and text[start].isalnum()):
+            return None
+        end = start
+        while end < len(text) and _is_file_authority_char(text[end]):
+            end += 1
+        if end == len(text):
+            if not final:
+                return _NEED_MORE
+            while end > start and text[end - 1] in ".~":
+                end -= 1
+            return end if end > start else None
+        if text[end] != "/":
+            while end > start and text[end - 1] in ".~":
+                end -= 1
+        return end if end > start else None
 
     def _match_file_path(
         self,

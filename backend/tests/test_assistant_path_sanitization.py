@@ -8,6 +8,7 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -48,15 +49,36 @@ def _sanitizer() -> AssistantPathSanitizer:
 
 
 _HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9.%+\-)\]}])/"
+    r"(?<![A-Za-z0-9.%+\-])/"
     r"(?:opt|Users|home|root|tmp|var|srv|mnt|private|etc)"
     r"(?![A-Za-z0-9.%+-])",
 )
 
 
+_STREAM_PIECE_LEAK_RE = re.compile(
+    r"(?<![A-Za-z0-9.%+-])/(?:opt/atoms-demo|Users/|etc/)|\.dsh-home",
+)
+
+
 def _assert_no_host_paths(text: str, *, workspace: Path | None = None) -> None:
     assert _HOST_PATH_RE.search(text) is None, text
+    assert "/opt/atoms-demo" not in text, text
+    assert "/Users/" not in text, text
     assert ".dsh-home" not in text, text
+    assert WORKSPACE not in text, text
+    if workspace is not None:
+        assert str(workspace) not in text
+
+
+def _assert_stream_piece_safe(
+    text: str,
+    *,
+    workspace: Path | None = None,
+) -> None:
+    """Check one delta piece without flagging relative path continuation."""
+    assert _STREAM_PIECE_LEAK_RE.search(text) is None, text
+    assert "/opt/atoms-demo" not in text, text
+    assert "/Users/" not in text, text
     assert WORKSPACE not in text, text
     if workspace is not None:
         assert str(workspace) not in text
@@ -255,6 +277,7 @@ def _assert_split_stream(
     chunks: list[str],
     *,
     check_pieces: bool = True,
+    check_joined: bool = True,
 ) -> None:
     stream = StreamingAssistantPathSanitizer(sanitizer)
     emitted = [stream.feed(chunk) for chunk in chunks]
@@ -263,8 +286,9 @@ def _assert_split_stream(
     assert joined == sanitizer.sanitize(text)
     if check_pieces:
         for piece in emitted:
-            _assert_no_host_paths(piece)
-    _assert_no_host_paths(joined)
+            _assert_stream_piece_safe(piece)
+    if check_joined:
+        _assert_no_host_paths(joined)
 
 
 def test_streaming_sanitizer_matches_batch_across_all_split_boundaries() -> None:
@@ -292,7 +316,7 @@ def test_streaming_sanitizer_char_by_char_unicode_and_holdback_bound() -> None:
     emitted.append(stream.flush())
     assert "".join(emitted) == sanitizer.sanitize(text)
     for piece in emitted:
-        _assert_no_host_paths(piece)
+        _assert_stream_piece_safe(piece)
 
 
 def test_streaming_partial_paths_flush_safely_for_any_prefix() -> None:
@@ -344,13 +368,13 @@ def test_file_url_authority_preserves_surrounding_text_and_markdown() -> None:
             ]
             assert "".join(pieces) == expected
             for piece in pieces:
-                _assert_no_host_paths(piece)
+                _assert_stream_piece_safe(piece)
         char_stream = StreamingAssistantPathSanitizer(sanitizer)
         emitted = [char_stream.feed(char) for char in source]
         emitted.append(char_stream.flush())
         assert "".join(emitted) == expected
         for piece in emitted:
-            _assert_no_host_paths(piece)
+            _assert_stream_piece_safe(piece)
 
 
 def test_streaming_workspace_segment_handles_unicode_and_markdown_adjacency() -> None:
@@ -380,7 +404,7 @@ def test_streaming_workspace_segment_handles_unicode_and_markdown_adjacency() ->
         pieces.append(char_stream.flush())
         assert "".join(pieces) == expected
         for piece in pieces:
-            _assert_no_host_paths(piece)
+            _assert_stream_piece_safe(piece)
 
 
 def test_repeated_slashes_and_markdown_emphasis_are_sanitized() -> None:
@@ -410,7 +434,7 @@ def test_repeated_slashes_and_markdown_emphasis_are_sanitized() -> None:
         pieces.append(char_stream.flush())
         assert "".join(pieces) == expected
         for piece in pieces:
-            _assert_no_host_paths(piece)
+            _assert_stream_piece_safe(piece)
 
 
 def test_path_continuation_after_closing_punctuation_is_preserved() -> None:
@@ -436,11 +460,15 @@ def test_path_continuation_after_closing_punctuation_is_preserved() -> None:
                 source,
                 [source[:split], source[split:]],
                 check_pieces=False,
+                check_joined=False,
             )
         char_stream = StreamingAssistantPathSanitizer(sanitizer)
         pieces = [char_stream.feed(char) for char in source]
         pieces.append(char_stream.flush())
-        assert "".join(pieces) == expected
+        joined = "".join(pieces)
+        assert joined == expected
+        for forbidden in (WORKSPACE, "/opt/atoms-demo", "/Users/"):
+            assert forbidden not in joined
         for piece in pieces:
             assert WORKSPACE not in piece
             assert "/Users/" not in piece
@@ -464,6 +492,20 @@ def test_long_stream_sanitization_is_linear_and_bounded() -> None:
     assert emitted == long_text
     assert stream_elapsed < 2.0
 
+    candidate_heavy = ("foo bar foo. " * 170_000)[:2_000_000]
+    start = time.perf_counter()
+    candidate_cleaned = sanitizer.sanitize(candidate_heavy)
+    candidate_elapsed = time.perf_counter() - start
+    assert candidate_cleaned == candidate_heavy
+    assert candidate_elapsed < 2.0
+    candidate_stream = StreamingAssistantPathSanitizer(sanitizer)
+    start = time.perf_counter()
+    streamed_candidates = candidate_stream.feed(candidate_heavy)
+    streamed_candidates += candidate_stream.flush()
+    stream_candidate_elapsed = time.perf_counter() - start
+    assert streamed_candidates == candidate_heavy
+    assert stream_candidate_elapsed < 2.0
+
 
 def test_streaming_sanitizer_forced_long_segment_fallback_is_bounded_and_safe() -> None:
     """Absurdly long unresolved path segments fall back safely within bounds."""
@@ -484,6 +526,13 @@ def test_streaming_sanitizer_forced_long_segment_fallback_is_bounded_and_safe() 
     home_output += home_stream.feed("/app/x") + home_stream.flush()
     assert "a" * 32 not in home_output
     assert home_output == "home/app/x"
+
+    slash_stream = StreamingAssistantPathSanitizer(sanitizer)
+    slash_output = slash_stream.feed("a" + ("/" * 3000))
+    assert slash_stream.buffered_length <= MAX_STREAM_HOLDBACK
+    slash_output += slash_stream.feed("/opt/atoms-demo/x") + slash_stream.flush()
+    assert "/opt/atoms-demo" not in slash_output
+    assert _HOST_PATH_RE.search(slash_output) is None, slash_output
 
 
 def test_harness_mapper_and_result_sanitize_assistant_text() -> None:
@@ -592,6 +641,196 @@ def test_harness_mapper_streamed_workspace_unicode_chunks_match_final() -> None:
     assert streamed2 == final2["final_text"] == ".éserver/x"
     for line in lines2:
         _assert_no_host_paths(str(line.get("text", "")))
+
+
+def test_nested_repeated_slashes_after_rewritten_tokens_are_sanitized() -> None:
+    """Nested // or /// before known roots cannot leak host paths."""
+    sanitizer = _sanitizer()
+    cases = {
+        "/tmp/foo//opt/atoms-demo/x": "tmp/foo/server/x",  # noqa: S108
+        "/Users/alice/foo//opt/atoms-demo/x": "home/foo/server/x",
+        "/opt/atoms-demo/foo//Users/alice/x": "server/foo/home/x",
+        f"/tmp/foo///{WORKSPACE}/app/x": (  # noqa: S108
+            "tmp/foo/app/x"
+        ),
+        "prefix//opt/atoms-demo/x": "prefix/server/x",
+        f"/p/{SESSION_ID}//opt/atoms-demo/x": f"/p/{SESSION_ID}/server/x",
+        "file://host/tmp/foo//opt/atoms-demo/x": "tmp/foo/server/x",
+        "https://example.com//path": "https://example.com//path",
+        "foo//bar": "foo//bar",
+        "//cdn.example.com/opt/x": "//cdn.example.com/opt/x",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        if expected != source:
+            _assert_no_host_paths(cleaned)
+        changed = expected != source
+        for split in range(len(source) + 1):
+            _assert_split_stream(
+                sanitizer,
+                source,
+                [source[:split], source[split:]],
+                check_pieces=changed,
+                check_joined=not changed,
+            )
+        for size in (2, 3, 5, 7):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(
+                sanitizer,
+                source,
+                chunks,
+                check_pieces=changed,
+                check_joined=not changed,
+            )
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        if expected != source:
+            for piece in pieces:
+                _assert_stream_piece_safe(piece)
+
+
+def test_closing_markdown_emphasis_before_paths_is_sanitized() -> None:
+    """Opening and closing _/__/~/~~ emphasis cannot suppress path matching."""
+    sanitizer = _sanitizer()
+    cases = {
+        "__bold__/opt/atoms-demo/x": "__bold__server/x",
+        "~~bold~~/opt/atoms-demo/x": "~~bold~~server/x",
+        "_bold_/opt/atoms-demo/x": "_bold_server/x",
+        "~bold~/opt/atoms-demo/x": "~bold~server/x",
+        "__bold__/Users/alice/x": "__bold__home/x",
+        "__bold__/tmp/x": "__bold__tmp/x",
+        "~~/opt/atoms-demo/x~~": "~~server/x~~",
+        f"__{WORKSPACE}/app/x__": "__app/x__",
+        f"~~{WORKSPACE}/app/x~~": "~~app/x~~",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
+def test_absolute_paths_after_closing_punctuation_are_sanitized() -> None:
+    """Non-continuation paths after ) ] } # or links are sanitized like before."""
+    sanitizer = _sanitizer()
+    cases = {
+        "word)/opt/atoms-demo/x": "word)server/x",
+        "(see /tmp/x)/opt/atoms-demo/y": "(see tmp/x)server/y",
+        "[link](https://example.com)/opt/atoms-demo/y": (
+            "[link](https://example.com)server/y"
+        ),
+        "see[1]/opt/atoms-demo/x": "see[1]server/x",
+        "value}/opt/atoms-demo/x": "value}server/x",
+        f"({WORKSPACE}/a)/({WORKSPACE}/b)": "(a)/(b)",
+        "file://host/tmp/x#/opt/atoms-demo/x": "tmp/x#server/x",
+        "[link](/p/abc)/tmp/y": "[link](/p/abc)tmp/y",
+        "(see /tmp/x) /tmp/y": "(see tmp/x) tmp/y",
+        "test /tmp/a). Then /tmp/b.": "test tmp/a). Then tmp/b.",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
+def test_file_url_scheme_is_case_insensitive() -> None:
+    """File:// scheme matching/rewriting is case-insensitive per RFC 3986."""
+    sanitizer = _sanitizer()
+    cases = {
+        "File://localhost/opt/atoms-demo/x": "server/x",
+        "FILE://localhost/opt/atoms-demo/x": "server/x",
+        "FiLe://localhost/opt/atoms-demo/x": "server/x",
+        "FILE://localhost/Users/alice/x": "home/x",
+        "FILE:///opt/atoms-demo/x": "server/x",
+        "File://localhost": "redacted",
+        "FILE://localhost) ok": "redacted) ok",
+        "fIlE://localhost/tmp/x": "tmp/x",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
+def test_file_url_authority_preserves_markdown_and_punctuation() -> None:
+    """file:// authority scan stops before trailing .~ and markdown brackets."""
+    sanitizer = _sanitizer()
+    cases = {
+        "[file://localhost](https://example.com)": "[redacted](https://example.com)",
+        "[file://localhost]": "[redacted]",
+        "See file://localhost. Next /tmp/x": "See redacted. Next tmp/x",
+        "file://localhost~": "redacted~",
+        "[file://localhost](file://localhost) now": "[redacted](redacted) now",
+        "file://[::1]/opt/atoms-demo/x": "server/x",
+        "file://[::1]": "redacted",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
+def test_leak_assertion_helper_covers_round2_bypass_forms() -> None:
+    """The test leak helper itself must flag all round-2 bypass shapes."""
+    for leaked in (
+        "word)/opt/atoms-demo/x",
+        "[link](https://example.com)/opt/atoms-demo/x",
+        "(see tmp/x)/opt/atoms-demo/y",
+        "__bold__/opt/atoms-demo/x",
+        "tmp/foo//opt/atoms-demo/x",
+        "prefix//opt/atoms-demo/x",
+        "File://localhost/opt/atoms-demo/x",
+        "FILE://localhost/Users/alice/x",
+    ):
+        with pytest.raises(AssertionError):
+            _assert_no_host_paths(leaked)
+        with pytest.raises(AssertionError):
+            _assert_stream_piece_safe(leaked)
 
 
 def test_prompt_guidance_requires_relative_workspace_paths() -> None:
