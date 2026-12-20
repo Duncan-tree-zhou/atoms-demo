@@ -21,6 +21,11 @@ from atoms_backend.services.published_aliases import (
     PublishedAliasConflictError,
     PublishedAliasError,
 )
+from atoms_backend.services.route_config import replace_route_names
+from atoms_backend.services.route_names import (
+    RouteNameValidationError,
+    validate_route_names,
+)
 from atoms_backend.settings import settings
 from tests.feature_helpers import feature_client
 
@@ -204,57 +209,57 @@ async def test_config_get_works_all_statuses_and_put_rejects_deleting() -> None:
 
 
 @pytest.mark.anyio
-async def test_config_put_normalization_order_idempotence_and_metadata(
+async def test_config_put_normalization_idempotence_and_metadata(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """PUT normalizes ASCII-lowercase, preserves order, and leaves session alone."""
+    """PUT normalizes ASCII-lowercase, accepts one alias, idempotent, clears."""
     monkeypatch.setattr(settings, "public_origin", "https://example.test/")
     async with feature_client() as (app, client, _publish):
         session_id = await _create_session(client)
         before = await _get_session_row(app, session_id)
         long_name = "a" + "b" * 62 + "9"
         assert len(long_name) == 64
-        response = await client.put(
-            f"/api/sessions/{session_id}/config",
-            json={
-                "route_names": [
-                    " My-Shop ",
-                    "LANDING",
-                    "a",
-                    "a--b",
-                    long_name,
-                ],
-                "ignored_extra": {"x": 1},
-            },
-        )
-        assert response.status_code == 200
-        assert response.headers["cache-control"] == "no-store"
-        expected_names = ["my-shop", "landing", "a", "a--b", long_name]
         origin = "https://example.test"
-        expected_body = {
-            "session_id": session_id,
-            "route_names": expected_names,
-            "default_route_name": session_id,
-            "default_url": f"{origin}/p/{session_id}/",
-            "routes": [
-                {
-                    "name": name,
-                    "url": f"{origin}/p/{name}/",
-                    "is_default": False,
-                }
-                for name in expected_names
-            ]
-            + [
-                {
-                    "name": session_id,
-                    "url": f"{origin}/p/{session_id}/",
-                    "is_default": True,
+        valid_cases = [
+            (" My-Shop ", "my-shop"),
+            ("LANDING", "landing"),
+            ("a", "a"),
+            ("a--b", "a--b"),
+            (long_name, long_name),
+        ]
+        last_body: dict[str, Any] = {}
+        for raw_name, expected_name in valid_cases:
+            response = await client.put(
+                f"/api/sessions/{session_id}/config",
+                json={
+                    "route_names": [raw_name],
+                    "ignored_extra": {"x": 1},
                 },
-            ],
-        }
-        assert response.json() == expected_body
-        got = await client.get(f"/api/sessions/{session_id}/config")
-        assert got.json() == expected_body
+            )
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            expected_body = {
+                "session_id": session_id,
+                "route_names": [expected_name],
+                "default_route_name": session_id,
+                "default_url": f"{origin}/p/{session_id}/",
+                "routes": [
+                    {
+                        "name": expected_name,
+                        "url": f"{origin}/p/{expected_name}/",
+                        "is_default": False,
+                    },
+                    {
+                        "name": session_id,
+                        "url": f"{origin}/p/{session_id}/",
+                        "is_default": True,
+                    },
+                ],
+            }
+            assert response.json() == expected_body
+            last_body = response.json()
+            got = await client.get(f"/api/sessions/{session_id}/config")
+            assert got.json() == expected_body
 
         after = await _get_session_row(app, session_id)
         assert after.updated_at == before.updated_at
@@ -265,21 +270,20 @@ async def test_config_put_normalization_order_idempotence_and_metadata(
         # Idempotent identical save returns the same object.
         same = await client.put(
             f"/api/sessions/{session_id}/config",
-            json={"route_names": expected_names},
+            json={"route_names": [long_name]},
         )
         assert same.status_code == 200
-        assert same.json() == expected_body
+        assert same.json() == last_body
 
-        # Reorder preserves submitted order.
-        reordered = await client.put(
+        # Replacing the single alias updates the route slot.
+        replaced = await client.put(
             f"/api/sessions/{session_id}/config",
-            json={"route_names": ["landing", "my-shop"]},
+            json={"route_names": ["landing"]},
         )
-        assert reordered.status_code == 200
-        assert reordered.json()["route_names"] == ["landing", "my-shop"]
-        assert [r["name"] for r in reordered.json()["routes"]] == [
+        assert replaced.status_code == 200
+        assert replaced.json()["route_names"] == ["landing"]
+        assert [r["name"] for r in replaced.json()["routes"]] == [
             "landing",
-            "my-shop",
             session_id,
         ]
 
@@ -331,7 +335,27 @@ async def test_config_put_normalization_order_idempotence_and_metadata(
         (b'{"route_names":[null]}', {"content-type": "application/json"}),
         (b'{"route_names":[["a"]]}', {"content-type": "application/json"}),
         (
-            b'{"route_names":["a","b","c","d","e","f"]}',
+            b'{"route_names":["my-shop","landing"]}',
+            {"content-type": "application/json"},
+        ),
+        (
+            b'{"route_names":["MY-SHOP","my-shop"]}',
+            {"content-type": "application/json"},
+        ),
+        (
+            b'{"route_names":["keep-me","other"]}',
+            {"content-type": "application/json"},
+        ),
+        (
+            b'{"route_names":["keep-me","Bad_Name"]}',
+            {"content-type": "application/json"},
+        ),
+        (
+            b'{"route_names":["keep-me",1]}',
+            {"content-type": "application/json"},
+        ),
+        (
+            b'{"route_names":["a","b","c"]}',
             {"content-type": "application/json"},
         ),
         (b'{"route_names":[""]}', {"content-type": "application/json"}),
@@ -417,10 +441,179 @@ async def test_config_put_400_validation_field_reasons(
 
 
 @pytest.mark.anyio
+async def test_config_put_over_max_rejects_atomically_preserves_alias_db_and_fs(
+    monkeypatch: MonkeyPatch,
+    isolated_data_dir: Any,
+) -> None:
+    """More than 1 submitted name returns 400 before any DB/alias mutation."""
+    monkeypatch.setattr(settings, "public_origin", PUBLIC_ORIGIN)
+    async with feature_client() as (app, client, _publish):
+        session_id = await _create_session(client)
+        await _seed_published_snapshot(isolated_data_dir, session_id)
+        initial = await client.put(
+            f"/api/sessions/{session_id}/config",
+            json={"route_names": ["keep-me"]},
+        )
+        assert initial.status_code == 200
+        published_root = isolated_data_dir / "published"
+        keep_link = published_root / "keep-me"
+        assert keep_link.is_symlink()
+        assert keep_link.readlink().as_posix() == session_id
+        before_entries = sorted(path.name for path in published_root.iterdir())
+
+        calls: list[str] = []
+        original_replace = config_api.replace_route_names
+        original_sync = config_api.sync_alias_mappings
+
+        async def _tracked_replace(*args: Any, **kwargs: Any) -> list[str]:
+            calls.append("replace")
+            result: list[str] = await original_replace(*args, **kwargs)
+            return result
+
+        def _tracked_sync(*args: Any, **kwargs: Any) -> Any:
+            calls.append("sync")
+            return original_sync(*args, **kwargs)
+
+        monkeypatch.setattr(config_api, "replace_route_names", _tracked_replace)
+        monkeypatch.setattr(config_api, "sync_alias_mappings", _tracked_sync)
+
+        rejected_bodies: list[list[Any]] = [
+            ["my-shop", "landing"],
+            ["keep-me", "other"],
+            ["MY-SHOP", "my-shop"],
+            ["keep-me", "Bad_Name"],
+            ["keep-me", 1],
+            ["keep-me", None],
+            ["a", "b", "c"],
+        ]
+        for names in rejected_bodies:
+            response = await client.put(
+                f"/api/sessions/{session_id}/config",
+                json={"route_names": names},
+            )
+            assert response.status_code == 400, names
+            assert response.headers["cache-control"] == "no-store"
+            assert response.headers["content-type"].startswith("application/json")
+            assert response.json() == {
+                "error": {
+                    "code": "invalid_request",
+                    "message": "route_names must contain at most 1 item.",
+                },
+            }
+            assert calls == []
+            got = await client.get(f"/api/sessions/{session_id}/config")
+            assert got.json()["route_names"] == ["keep-me"]
+            assert sorted(path.name for path in published_root.iterdir()) == (
+                before_entries
+            )
+            assert keep_link.is_symlink()
+            assert keep_link.readlink().as_posix() == session_id
+            assert not (published_root / "my-shop").exists()
+            assert not (published_root / "landing").exists()
+            assert not (published_root / "other").exists()
+            async with app.state.db_session_factory() as db:
+                rows = (
+                    (
+                        await db.execute(
+                            select(SessionRouteName).where(
+                                SessionRouteName.session_id == uuid.UUID(session_id),
+                            ),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert [(row.route_name, row.position) for row in rows] == [
+                ("keep-me", 0),
+            ]
+
+
+def test_validate_route_names_enforces_max_one() -> None:
+    """Validation accepts 0 or 1 names and rejects any list of 2+ names."""
+    assert validate_route_names([]) == []
+    assert validate_route_names([" My-Shop "]) == ["my-shop"]
+    for names in (
+        ["my-shop", "landing"],
+        ["MY-SHOP", "my-shop"],
+        ["valid", "Bad_Name"],
+        ["valid", 1],
+    ):
+        with pytest.raises(RouteNameValidationError, match="at most 1 item"):
+            validate_route_names(names)
+
+
+@pytest.mark.anyio
+async def test_replace_route_names_service_rejects_more_than_one_name() -> None:
+    """The persistence service also refuses >1 names defensively."""
+    async with feature_client() as (app, client, _publish):
+        session_id = await _create_session(client)
+        async with app.state.db_session_factory() as db:
+            with pytest.raises(ValueError, match="too many normalized route names"):
+                await replace_route_names(
+                    db,
+                    uuid.UUID(session_id),
+                    ["alpha", "beta"],
+                )
+            await db.rollback()
+        got = await client.get(f"/api/sessions/{session_id}/config")
+        assert got.status_code == 200
+        assert got.json()["route_names"] == []
+
+
+@pytest.mark.anyio
+async def test_config_get_and_put_cap_legacy_multi_rows_to_one() -> None:
+    """Legacy/out-of-band extra rows read as max 1 and are replaced on PUT."""
+    async with feature_client() as (app, client, _publish):
+        session_id = await _create_session(client)
+        async with app.state.db_session_factory() as db:
+            db.add_all(
+                [
+                    SessionRouteName(
+                        session_id=uuid.UUID(session_id),
+                        route_name="legacy-first",
+                        position=0,
+                    ),
+                    SessionRouteName(
+                        session_id=uuid.UUID(session_id),
+                        route_name="legacy-second",
+                        position=1,
+                    ),
+                ],
+            )
+            await db.commit()
+        got = await client.get(f"/api/sessions/{session_id}/config")
+        assert got.status_code == 200
+        assert got.json()["route_names"] == ["legacy-first"]
+        assert [route["name"] for route in got.json()["routes"]] == [
+            "legacy-first",
+            session_id,
+        ]
+        replaced = await client.put(
+            f"/api/sessions/{session_id}/config",
+            json={"route_names": ["fresh"]},
+        )
+        assert replaced.status_code == 200
+        assert replaced.json()["route_names"] == ["fresh"]
+        async with app.state.db_session_factory() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(SessionRouteName).where(
+                            SessionRouteName.session_id == uuid.UUID(session_id),
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert [(row.route_name, row.position) for row in rows] == [("fresh", 0)]
+
+
+@pytest.mark.anyio
 async def test_config_put_conflicts_exact_envelope_and_validation_precedence(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Duplicate/other-session conflicts return the exact 409 envelope."""
+    """Other-session conflicts return exact 409; >1 names stay 400."""
     monkeypatch.setattr(settings, "public_origin", PUBLIC_ORIGIN)
     async with feature_client() as (app, client, _publish):
         session_a = await _create_session(client, "A")
@@ -428,7 +621,7 @@ async def test_config_put_conflicts_exact_envelope_and_validation_precedence(
         assert (
             await client.put(
                 f"/api/sessions/{session_a}/config",
-                json={"route_names": ["my-shop", "landing"]},
+                json={"route_names": ["my-shop"]},
             )
         ).status_code == 200
         conflict = await client.put(
@@ -450,7 +643,7 @@ async def test_config_put_conflicts_exact_envelope_and_validation_precedence(
         ).status_code == 200
         conflict_again = await client.put(
             f"/api/sessions/{session_b}/config",
-            json={"route_names": [" LANDING "]},
+            json={"route_names": [" MY-SHOP "]},
         )
         assert conflict_again.status_code == 409
         assert conflict_again.json() == CONFLICT_ENVELOPE
@@ -458,23 +651,40 @@ async def test_config_put_conflicts_exact_envelope_and_validation_precedence(
             "route_names"
         ] == ["stable"]
 
+        # A repeated-name request is >1 items -> 400 invalid_request, not 409.
         duplicate = await client.put(
             f"/api/sessions/{session_a}/config",
             json={"route_names": ["MY-SHOP", "my-shop"]},
         )
-        assert duplicate.status_code == 409
-        assert duplicate.json() == CONFLICT_ENVELOPE
+        assert duplicate.status_code == 400
+        assert duplicate.json() == {
+            "error": {
+                "code": "invalid_request",
+                "message": "route_names must contain at most 1 item.",
+            },
+        }
         assert (await client.get(f"/api/sessions/{session_a}/config")).json()[
             "route_names"
-        ] == ["my-shop", "landing"]
+        ] == ["my-shop"]
 
-        # Validation (step 3) wins over conflict (step 4).
-        invalid_and_conflict = await client.put(
+        # Over-max (step 3) wins over a conflicting first name (step 4).
+        over_max_conflict = await client.put(
             f"/api/sessions/{session_b}/config",
-            json={"route_names": ["LANDING", "Bad_Name"]},
+            json={"route_names": ["my-shop", "other-name"]},
         )
-        assert invalid_and_conflict.status_code == 400
-        assert invalid_and_conflict.json()["error"]["code"] == "invalid_request"
+        assert over_max_conflict.status_code == 400
+        assert over_max_conflict.json()["error"]["code"] == "invalid_request"
+        assert (await client.get(f"/api/sessions/{session_b}/config")).json()[
+            "route_names"
+        ] == ["stable"]
+
+        # Single invalid name is 400 and preserves the existing alias.
+        invalid_name = await client.put(
+            f"/api/sessions/{session_b}/config",
+            json={"route_names": ["Bad_Name"]},
+        )
+        assert invalid_name.status_code == 400
+        assert invalid_name.json()["error"]["code"] == "invalid_request"
         assert (await client.get(f"/api/sessions/{session_b}/config")).json()[
             "route_names"
         ] == ["stable"]
@@ -504,7 +714,7 @@ async def test_config_put_conflicts_exact_envelope_and_validation_precedence(
         assert deleting_invalid.json()["error"]["code"] == "session_deleting"
         assert (await client.get(f"/api/sessions/{session_a}/config")).json()[
             "route_names"
-        ] == ["my-shop", "landing"]
+        ] == ["my-shop"]
 
 
 @pytest.mark.anyio

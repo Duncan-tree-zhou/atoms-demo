@@ -1141,10 +1141,10 @@ def _snapshot_tree(root: Path) -> dict[str, bytes]:
 
 
 @pytest.mark.anyio
-async def test_publish_pipeline_normalizes_serves_and_keeps_aliases(
+async def test_publish_pipeline_normalizes_serves_and_keeps_alias(
     isolated_data_dir: Path,
 ) -> None:
-    """Publishing normalizes staged index/assets and serves via default+aliases."""
+    """Publishing normalizes staged index/assets and serves via default+alias."""
     html = (
         "<!doctype html><html><head>"
         "<title>Starter Site</title>"
@@ -1170,9 +1170,15 @@ async def test_publish_pipeline_normalizes_serves_and_keeps_aliases(
         session_id = created.json()["id"]
         config = await client.put(
             f"/api/sessions/{session_id}/config",
-            json={"route_names": ["petal-pine", "shop"]},
+            json={"route_names": ["petal-pine"]},
         )
         assert config.status_code == 200
+        over_max = await client.put(
+            f"/api/sessions/{session_id}/config",
+            json={"route_names": ["petal-pine", "shop"]},
+        )
+        assert over_max.status_code == 400
+        assert over_max.json()["error"]["code"] == "invalid_request"
         session = await _publish_and_wait(client, session_id)
         assert session["status"] == "idle"
         published_root = isolated_data_dir / "published"
@@ -1193,11 +1199,11 @@ async def test_publish_pipeline_normalizes_serves_and_keeps_aliases(
         assert (snapshot / "icons/fav.png").read_bytes() == b"FAV"
         assert not (snapshot / SHARE_CARD_FILENAME).exists()
         assert not (snapshot / FAVICON_FILENAME).exists()
-        for alias in ("petal-pine", "shop"):
-            link = published_root / alias
-            assert link.is_symlink()
-            assert link.readlink().as_posix() == session_id
-            assert (link / "index.html").read_text(encoding="utf-8") == index_text
+        alias_link = published_root / "petal-pine"
+        assert alias_link.is_symlink()
+        assert alias_link.readlink().as_posix() == session_id
+        assert (alias_link / "index.html").read_text(encoding="utf-8") == index_text
+        assert not (published_root / "shop").exists()
 
         share = await client.get(f"/api/sessions/{session_id}/share")
         assert share.status_code == 200
@@ -1212,11 +1218,6 @@ async def test_publish_pipeline_normalizes_serves_and_keeps_aliases(
             {
                 "name": "petal-pine",
                 "url": f"{ORIGIN}/p/petal-pine/",
-                "is_default": False,
-            },
-            {
-                "name": "shop",
-                "url": f"{ORIGIN}/p/shop/",
                 "is_default": False,
             },
             {

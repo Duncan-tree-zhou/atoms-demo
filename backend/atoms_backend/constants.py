@@ -19,6 +19,6 @@ PUBLISH_INITIAL_REQUIREMENTS = "# Requirements\n\n_No requirements recorded yet.
 # Model provider ids for provider-aware token usage (ordered for API output).
 MODEL_PROVIDER_DEEPSEEK = "deepseek"
 CONFIGURED_MODEL_PROVIDERS = (MODEL_PROVIDER_DEEPSEEK,)
-MAX_ROUTE_NAMES = 5
+MAX_ROUTE_NAMES = 1
 MAX_ROUTE_NAME_LENGTH = 64
 SESSION_META_NAME = "atoms-session-id"

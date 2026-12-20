@@ -200,10 +200,10 @@ async def test_share_unpublished_offline_and_deletion_statuses(
 
 
 @pytest.mark.anyio
-async def test_share_published_manual_aliases_order_and_urls(
+async def test_share_published_manual_alias_and_urls(
     isolated_data_dir: Path,
 ) -> None:
-    """Published manual snapshot returns metadata and aliases in saved order."""
+    """Published manual snapshot returns metadata and the single custom alias."""
     async with feature_client() as (app, client, _publish):
         session_id = await _create_session(client, title="Session Title")
         workspace = WorkspaceService(data_dir=isolated_data_dir)
@@ -223,10 +223,16 @@ async def test_share_published_manual_aliases_order_and_urls(
         before = _tree_bytes(snapshot)
         config = await client.put(
             f"/api/sessions/{session_id}/config",
-            json={"route_names": ["second-alias", "first-alias"]},
+            json={"route_names": ["petal-pine"]},
         )
         assert config.status_code == 200
         assert snapshot == workspace.published_path(uuid.UUID(session_id))
+        over_max = await client.put(
+            f"/api/sessions/{session_id}/config",
+            json={"route_names": ["petal-pine", "shop"]},
+        )
+        assert over_max.status_code == 400
+        assert over_max.json()["error"]["code"] == "invalid_request"
         await _set_session_fields(
             app,
             session_id,
@@ -251,13 +257,8 @@ async def test_share_published_manual_aliases_order_and_urls(
             "published_at": format_iso_utc(PUBLISHED_AT),
             "urls": [
                 {
-                    "name": "second-alias",
-                    "url": f"{ORIGIN}/p/second-alias/",
-                    "is_default": False,
-                },
-                {
-                    "name": "first-alias",
-                    "url": f"{ORIGIN}/p/first-alias/",
+                    "name": "petal-pine",
+                    "url": f"{ORIGIN}/p/petal-pine/",
                     "is_default": False,
                 },
                 {

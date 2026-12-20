@@ -55,8 +55,9 @@ def validate_route_names(raw: object) -> list[str]:
     if not isinstance(raw, list):
         raise RouteNameValidationError("route_names must be an array.")
     if len(raw) > MAX_ROUTE_NAMES:
+        item_label = "item" if MAX_ROUTE_NAMES == 1 else "items"
         raise RouteNameValidationError(
-            f"route_names must contain at most {MAX_ROUTE_NAMES} items.",
+            f"route_names must contain at most {MAX_ROUTE_NAMES} {item_label}.",
         )
     names: list[str] = []
     for index, item in enumerate(raw):

@@ -160,7 +160,7 @@ async def test_aliases_serve_snapshot_only_after_publish_and_sync_config(
     async with feature_client() as (_app, client, _publish):
         session_id = await _create_session(client)
         root = isolated_data_dir / "published"
-        config = await _set_config(client, session_id, ["My-Shop", "landing"])
+        config = await _set_config(client, session_id, ["My-Shop"])
         assert config.status_code == 200
         assert not root.exists() or not (root / "my-shop").exists()
         assert _static_get(root, "/p/my-shop/") == (404, None)
@@ -170,36 +170,44 @@ async def test_aliases_serve_snapshot_only_after_publish_and_sync_config(
         snapshot = root / session_id
         index_bytes = (snapshot / "index.html").read_bytes()
         asset_bytes = (snapshot / "assets" / "app.js").read_bytes()
-        for alias in ("my-shop", "landing"):
-            link = root / alias
-            assert link.is_symlink()
-            assert link.readlink().as_posix() == session_id
-            assert not stat.S_ISLNK((root / session_id).lstat().st_mode)
-            assert _static_get(root, f"/p/{alias}/") == (200, index_bytes)
-            assert _static_get(
-                root,
-                f"/p/{alias}/assets/app.js",
-            ) == (200, asset_bytes)
-            assert _static_get(root, f"/p/{alias}") == (308, None)
-            assert _static_get(root, f"/p/{alias}/assets/") == (404, None)
-            assert _static_get(root, f"/p/{alias}/missing.js") == (404, None)
+        link = root / "my-shop"
+        assert link.is_symlink()
+        assert link.readlink().as_posix() == session_id
+        assert not stat.S_ISLNK((root / session_id).lstat().st_mode)
+        assert _static_get(root, "/p/my-shop/") == (200, index_bytes)
+        assert _static_get(
+            root,
+            "/p/my-shop/assets/app.js",
+        ) == (200, asset_bytes)
+        assert _static_get(root, "/p/my-shop") == (308, None)
+        assert _static_get(root, "/p/my-shop/assets/") == (404, None)
+        assert _static_get(root, "/p/my-shop/missing.js") == (404, None)
         assert _static_get(root, f"/p/{session_id}/") == (200, index_bytes)
         assert index_bytes.count(b'name="atoms-session-id"') == 1
         assert session_id.encode() in index_bytes
 
-        # Add a new alias after publish: it resolves immediately.
-        added = await _set_config(
-            client,
-            session_id,
-            ["my-shop", "new-alias"],
-        )
+        # Replace the single alias after publish: it resolves immediately.
+        added = await _set_config(client, session_id, ["new-alias"])
         assert added.status_code == 200
         assert (root / "new-alias").is_symlink()
-        assert not (root / "landing").exists()
+        assert not (root / "my-shop").exists()
         assert _static_get(root, "/p/new-alias/") == (200, index_bytes)
+        assert _static_get(root, "/p/my-shop/") == (404, None)
+
+        # More than 1 name is rejected atomically; the current alias stays.
+        rejected = await _set_config(
+            client,
+            session_id,
+            ["new-alias", "landing"],
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["error"]["code"] == "invalid_request"
+        assert (root / "new-alias").is_symlink()
+        assert _static_get(root, "/p/new-alias/") == (200, index_bytes)
+        assert not (root / "landing").exists()
         assert _static_get(root, "/p/landing/") == (404, None)
 
-        # Removing all aliases keeps the default route working.
+        # Removing the alias keeps the default route working.
         cleared = await _set_config(client, session_id, [])
         assert cleared.status_code == 200
         for alias in ("my-shop", "new-alias"):
@@ -218,13 +226,18 @@ async def test_alias_special_names_and_cross_session_isolation(
         session_b = await _create_session(client, "B")
         long_name = "a" + "b" * 62 + "9"
         names = ["a", "9", "a--b", long_name]
-        assert (await _set_config(client, session_a, names)).status_code == 200
+        assert (await _set_config(client, session_a, ["a"])).status_code == 200
         assert (await _set_config(client, session_b, ["other-site"])).status_code == 200
         await _publish_wait(client, session_a)
         await _publish_wait(client, session_b)
         root = isolated_data_dir / "published"
         for alias in names:
+            configured = await _set_config(client, session_a, [alias])
+            assert configured.status_code == 200
+            assert configured.json()["route_names"] == [alias]
             assert _static_get(root, f"/p/{alias}/")[0] == 200
+        # Reset to alias "a" for the traversal checks below.
+        assert (await _set_config(client, session_a, ["a"])).status_code == 200
         html_a = (root / session_a / "index.html").read_bytes()
         html_b = (root / session_b / "index.html").read_bytes()
         assert html_a != html_b
@@ -250,10 +263,13 @@ async def test_alias_special_names_and_cross_session_isolation(
             assert status == 404
             assert content is None
 
-        # Config rejects traversal/encoded/special names.
+        # Config rejects traversal/encoded/special names and preserves alias "a".
         for invalid in ("../x", "%2e%2e", "a/b", "a.b", "a_b", "ä", "a b"):
             response = await _set_config(client, session_a, [invalid])
             assert response.status_code == 400
+            assert (await client.get(f"/api/sessions/{session_a}/config")).json()[
+                "route_names"
+            ] == ["a"]
 
 
 @pytest.mark.anyio
@@ -310,9 +326,10 @@ async def test_alias_mapping_protects_real_dirs_unsafe_symlinks_and_cleans_stale
         # by this session's DB config (DB global uniqueness is authoritative).
         stale_other = root / "taken-old"
         stale_other.symlink_to(session_b, target_is_directory=True)
-        claimed = await _set_config(client, session_a, ["my-shop", "taken-old"])
+        claimed = await _set_config(client, session_a, ["taken-old"])
         assert claimed.status_code == 200
         assert stale_other.readlink().as_posix() == session_a
+        assert not (root / "my-shop").exists()
         assert _static_get(root, "/p/taken-old/") == (200, html_a)
         assert _static_get(root, f"/p/{session_b}/") == (200, html_b)
 
@@ -349,14 +366,11 @@ async def test_staged_and_final_delete_alias_usage_and_config_lifecycle(  # noqa
     async with feature_client() as (app, client, _publish):
         session_a = await _create_session(client, "A")
         session_b = await _create_session(client, "B")
-        assert (
-            await _set_config(client, session_a, ["shop-a", "landing"])
-        ).status_code == 200
+        assert (await _set_config(client, session_a, ["shop-a"])).status_code == 200
         await _publish_wait(client, session_a)
         await _insert_usage(app, session_a, input_tokens=21, output_tokens=7)
         root = isolated_data_dir / "published"
         assert (root / "shop-a").is_symlink()
-        assert (root / "landing").is_symlink()
         assert _static_get(root, "/p/shop-a/")[0] == 200
 
         # Plant a stale alias-like symlink pointing to A; take_site_offline
@@ -367,7 +381,7 @@ async def test_staged_and_final_delete_alias_usage_and_config_lifecycle(  # noqa
         # Plant a final-delete residual mapping after cleanup completes.
         await _delete_until(client, session_a, "delete_ready")
         assert not (root / session_a).exists()
-        for alias in ("shop-a", "landing", "ghost-old"):
+        for alias in ("shop-a", "ghost-old"):
             assert not (root / alias).exists()
             assert _static_get(root, f"/p/{alias}/") == (404, None)
         assert _static_get(root, f"/p/{session_a}/") == (404, None)
@@ -375,7 +389,7 @@ async def test_staged_and_final_delete_alias_usage_and_config_lifecycle(  # noqa
         # Config reads + usage reads still work in delete_ready; writes reject.
         config_read = await client.get(f"/api/sessions/{session_a}/config")
         assert config_read.status_code == 200
-        assert config_read.json()["route_names"] == ["shop-a", "landing"]
+        assert config_read.json()["route_names"] == ["shop-a"]
         assert config_read.headers["cache-control"] == "no-store"
         rejected_put = await _set_config(client, session_a, ["renamed"])
         assert rejected_put.status_code == 409
