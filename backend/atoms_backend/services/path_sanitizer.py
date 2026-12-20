@@ -30,8 +30,6 @@ _SLASH_BLOCK_CHARS = _PATH_SEGMENT_CHARS | frozenset("/")
 _POST_PATH_PUNCTUATION = frozenset(")]}")
 _CONTINUATION_END_CHARS = frozenset(" \t\r\n\v\f\"'`<>,;!?|\\#")
 _PATH_TERMINATOR_CHARS = frozenset("\"'`<>()[]{},;:!?|\\")
-_FILE_STRUCTURAL_CHARS = frozenset("\"'`<>()[]{}")
-_FILE_OPENING_STRUCTURAL_CHARS = frozenset("([{")
 _RECENT_LIMIT = 8
 _HOME_ROOTS = ("/Users", "/home")
 _GENERIC_HOST_ROOTS = (
@@ -109,11 +107,6 @@ def _is_path_terminator(char: str) -> bool:
 def _is_file_authority_char(char: str) -> bool:
     """Return whether ``char`` can appear in a ``file://`` URL authority."""
     return char.isascii() and (char.isalnum() or char in ".-_~%:@+")
-
-
-def _is_file_structural_char(char: str) -> bool:
-    """Return whether ``char`` is prose/Markdown structure, not path suffix."""
-    return char.isspace() or char in _FILE_STRUCTURAL_CHARS
 
 
 def _is_markdown_punctuation(char: str) -> bool:
@@ -1081,54 +1074,62 @@ class StreamingAssistantPathSanitizer:
             return self._match_file_path(text, authority_end, final)
         return _Match(INTERNAL_REDACTED, authority_end)
 
-    @staticmethod
-    def _scan_malformed_file_suffix(  # noqa: PLR0911
+    def _scan_malformed_file_suffix(  # noqa: C901, PLR0911
+        self,
         text: str,
         end: int,
         final: bool,
     ) -> int | _NeedMoreType | None:
-        """Find a path slash after a malformed ``file://`` authority terminator.
+        """Find a concrete-root path slash after a malformed file authority.
 
-        Malformed separators followed by a path-segment suffix (for example
-        ``file://host;x/opt/atoms-demo/x`` or ``file://host]x/Users/alice/x``)
-        would otherwise leave ``x/opt/...`` as relative-looking literal text
-        whose concrete host root is never rewritten. When such a suffix leads
-        to a ``/``, return that path start so normal file-path rewriting hides
-        the concrete root; otherwise preserve prose/Markdown punctuation.
+        Malformed separators, opening-bracket terminators, or structural
+        characters inside a path-segment suffix (for example
+        ``file://host;x/opt/atoms-demo/x``, ``file://host(x/Users/alice/x``,
+        or ``file://host;x]y/opt/atoms-demo/x``) would otherwise leave a
+        relative-looking literal ``x/opt/...`` whose concrete host root is
+        never rewritten. When a suffix leads to a known-root ``/`` preceded by
+        a segment character (the case normal slash-start rules refuse to
+        rewrite), return that path start so normal file-path rewriting hides
+        the concrete root. Valid Markdown link destinations (``](...``) and
+        ordinary prose punctuation without such a suffix are preserved.
         """
         if end >= len(text) or text[end] == "/":
             return None
+        if text[end] == "]" and end + 1 < len(text) and text[end + 1] == "(":
+            return None
         probe = end
-        while (
-            probe < len(text)
-            and not text[probe].isspace()
-            and text[probe] != "/"
-            and text[probe] not in _FILE_OPENING_STRUCTURAL_CHARS
-            and not _is_segment_char(text[probe])
-        ):
+        while probe < len(text):
+            char = text[probe]
+            if _is_segment_char(char) or char == "/":
+                break
             probe += 1
         if probe >= len(text):
             if not final:
                 return _NEED_MORE
             return None
         if not _is_segment_char(text[probe]):
-            # Keep Markdown destinations such as ``[file://localhost](url)``;
-            # an opening bracket/whitespace ends the malformed candidate.
             return None
-        scan = probe
+        scan = probe + 1
         while scan < len(text):
             char = text[scan]
-            if char == "/":
+            if char == "]":
+                if scan + 1 < len(text) and text[scan + 1] == "(":
+                    return None
+                scan += 1
+                continue
+            if (
+                char == "/"
+                and _is_segment_char(text[scan - 1])
+                and self._could_start_absolute_path(text, scan, final)
+            ):
                 return scan
-            if char.isspace() or char in "\"'`<>]":
-                break
             scan += 1
         if scan == len(text) and not final:
             return _NEED_MORE
         return None
 
-    @staticmethod
     def _scan_file_authority(  # noqa: C901
+        self,
         text: str,
         start: int,
         final: bool,
@@ -1156,11 +1157,7 @@ class StreamingAssistantPathSanitizer:
             return _NEED_MORE
         if end < len(text) and text[end] == "/":
             return end
-        malformed_path = StreamingAssistantPathSanitizer._scan_malformed_file_suffix(
-            text,
-            end,
-            final,
-        )
+        malformed_path = self._scan_malformed_file_suffix(text, end, final)
         if isinstance(malformed_path, _NeedMoreType):
             return malformed_path
         if malformed_path is not None:

@@ -115,9 +115,10 @@ def _assert_marker_in_no_frame_text(value: Any, marker: str) -> None:
     deterministic without weakening checks on progress/assistant/user payloads.
     """
     if isinstance(value, dict):
-        for child in value.values():
+        for key, child in value.items():
+            _assert_marker_in_no_frame_text(key, marker)
             _assert_marker_in_no_frame_text(child, marker)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for child in value:
             _assert_marker_in_no_frame_text(child, marker)
     elif isinstance(value, str):
@@ -309,6 +310,18 @@ def test_surrogate_marker_assertion_ignores_uuid_hex_only() -> None:
     }
     with raises(AssertionError):
         _assert_marker_in_no_frame_text([leaked], "bad")
+    for leaked_value in (
+        {"badkey": "ok"},
+        {"outer": {"badkey": "ok"}},
+        ("ok", "baditem"),
+        {"tuple": ("ok", "baditem")},
+    ):
+        with raises(AssertionError):
+            _assert_marker_in_no_frame_text([leaked_value], "bad")
+    _assert_marker_in_no_frame_text(
+        [("00000000-0000-4000-8000-000000000bad",)],
+        "bad",
+    )
 
 
 def test_surrogate_model_progress_and_text_never_fail_turn() -> None:

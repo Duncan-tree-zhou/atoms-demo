@@ -297,16 +297,23 @@ def test_unknown_user_dummy_parameters_follow_dominant_heterogeneous_config(
 def test_unknown_user_heterogeneous_timing_matches_dominant_tolerance(
     auth_test_account: TemporaryAuthAccount,
 ) -> None:
-    """Unknown-user timing tracks the dominant entry in a mixed users file."""
+    """Unknown-user timing tracks the dominant entry in a mixed users file.
+
+    The known-wrong account is present in ``users`` so its branch performs a
+    real password verification. The first-listed minority uses the maximum
+    iteration cap: first-entry dummy selection would make the unknown branch
+    roughly 8x slower and exceed the 4.0x upper bound, while dominant selection
+    keeps the ratio near 1x.
+    """
     dominant = parse_password_hash(auth_test_account.password_hash)
     minority = ParsedPasswordHash(
-        iterations=700_000,
+        iterations=MAX_PBKDF2_ITERATIONS,
         salt=b"m" * 20,
         derived_key=b"k" * 32,
     )
     users = {
         "minority-first": minority,
-        "dominant-a": dominant,
+        auth_test_account.username: dominant,
         "dominant-b": dominant,
     }
     wrong_password = secrets.token_urlsafe(24)

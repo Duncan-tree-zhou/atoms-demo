@@ -258,14 +258,18 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   `/opt/...`, `/tmp/...`, `/var/...`, `/srv/...`, `/mnt/...`, `/private/...`,
   `/workspace/...`, `/app/...`, training/etc.) become relative or `home/...`
   with usernames dropped; `.dsh-home` segments become `redacted`; `file://`
-  URLs become relative. Malformed `file://` authorities whose terminator is
-  followed by a segment-char path suffix (for example
-  `file://host;x/opt/atoms-demo/x`, `file://host]x/Users/alice/x`,
-  `file://host?x/opt/...`, `file://]x/Users/...`) no longer leave a literal
-  relative-looking `x/opt/...` fragment: when the suffix leads to a `/` the
-  path portion is rewritten as usual (`server/x`, `home/x`), and plain
-  prose/Markdown punctuation such as `[file://localhost](https://example.com)`
-  or `file://localhost). Next` stays intact. Public URLs (`https://...`,
+  URLs become relative. Malformed `file://` authorities whose terminator
+  (including `;`, `]`, `?`, other punctuation, opening brackets `(`/`{`/`[`,
+  quotes, backtick, angle brackets, or whitespace) is followed by a
+  segment-char path suffix (for example `file://host;x/opt/atoms-demo/x`,
+  `file://host]x/Users/alice/x`, `file://host?x/opt/...`,
+  `file://]x/Users/...`, `file://host(x/opt/...`, `file://host;x]y/Users/...`,
+  `file://host;x'y/opt/...`, or `file://host;x y/opt/...`) no longer leave a
+  literal relative-looking `x/opt/...` fragment: when the suffix leads to a
+  known-root `/` preceded by a path-segment character, the path portion is
+  rewritten as usual (`server/x`, `home/x`), and plain prose/Markdown
+  punctuation such as `[file://localhost](https://example.com)`, `](` link
+  boundaries, or `file://localhost). Next` stays intact. Public URLs (`https://...`,
   `mailto:`), app routes (`/p/<id>/`, `/api/...`, `/assets/...`), relative
   paths, markdown links/images/code, and HTML entities are preserved; no HTML
   rendering or protocol changes are introduced. Markdown link/image targets
@@ -308,7 +312,9 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   example `word./opt/atoms-demo/x`, `-/opt/...`, `+/opt/...`, `%/opt/...`, and
   relative-looking paths such as `foo/opt/...`) remain preserved by design
   because they are indistinguishable from relative paths; malformed `file://`
-  terminator+suffix forms that lead to a `/` are handled as above.
+  terminator+suffix forms (including structural/whitespace suffix characters
+  and opening-bracket terminators) that lead to a known-root `/` are handled
+  as above, while `](` Markdown link boundaries stay preserved.
   Extremely long unresolved slash/segment runs use a bounded fail-safe
   redaction and are not guaranteed byte-identical between batch and streamed
   chunk boundaries. Idempotence is verified for canonical path outputs and

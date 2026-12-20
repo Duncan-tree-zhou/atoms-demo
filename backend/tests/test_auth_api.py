@@ -1653,17 +1653,25 @@ async def test_unhandled_500_auth_has_no_store_and_generic_body(  # noqa: PLR091
         "not_authenticated",
         message="Authentication required.",
     )
-    # The app handlers log nothing containing the marker/credentials; a live
-    # uvicorn server additionally logs Starlette's re-raised traceback at the
-    # server layer (expected; outside these application loggers), while the
-    # HTTP response itself stays generic with no traceback/secrets.
-    app_log_text = "\n".join(
-        record.getMessage()
-        for record in caplog.records
-        if record.name.startswith("atoms_backend")
+    # The app handlers log nothing containing the marker/credentials, including
+    # any formatted exc_info tracebacks; a live uvicorn server additionally
+    # logs Starlette's re-raised traceback at the server layer (expected;
+    # outside these application loggers), while the HTTP response itself stays
+    # generic with no traceback/secrets.
+    app_records = [
+        record for record in caplog.records if record.name.startswith("atoms_backend")
+    ]
+    app_log_text = "\n".join(record.getMessage() for record in app_records)
+    app_exception_text = "\n".join(
+        logging.Formatter().formatException(record.exc_info)
+        for record in app_records
+        if record.exc_info is not None
     )
     assert marker not in app_log_text
     assert "Traceback" not in app_log_text
+    assert marker not in app_exception_text
+    assert "Traceback" not in app_exception_text
+    assert all(record.exc_info is None for record in app_records)
     assert marker not in caplog.text
     assert auth_test_account.password not in caplog.text
     assert auth_test_account.password_hash not in caplog.text

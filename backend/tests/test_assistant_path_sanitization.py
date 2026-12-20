@@ -935,13 +935,44 @@ def test_malformed_file_authority_terminator_suffix_redacts_host_roots() -> None
         "See [x](file://host;x/opt/atoms-demo/x) now": "See [x](server/x) now",
         "file://host;x": "redacted;x",
         "file://host;x/opt/atoms-demo/x".replace("file://", "FILE://"): "server/x",
+        # Opening-bracket terminators.
+        "file://host(x/opt/atoms-demo/x": "server/x",
+        "file://host{x/opt/atoms-demo/x": "server/x",
+        "file://host[x/opt/atoms-demo/x": "server/x",
+        "file://host(x/Users/alice/x": "home/x",
+        "file://host{x/Users/alice/x": "home/x",
+        "file://host(x/tmp/x": "tmp/x",
+        # Structural characters inside the suffix.
+        "file://host;x]y/opt/atoms-demo/x": "server/x",
+        "file://host;x]y/Users/alice/x": "home/x",
+        "file://host;x'y/opt/atoms-demo/x": "server/x",
+        'file://host;x"y/opt/atoms-demo/x': "server/x",
+        "file://host;x`y/opt/atoms-demo/x": "server/x",
+        "file://host;x<y/opt/atoms-demo/x": "server/x",
+        "file://host;x>y/opt/atoms-demo/x": "server/x",
+        "file://host;x y/opt/atoms-demo/x": "server/x",
+        "file://host;x\ty/opt/atoms-demo/x": "server/x",
+        "file://host;x\ny/opt/atoms-demo/x": "server/x",
+        "file://host;x\ry/Users/alice/x": "home/x",
+        "file://host; x/opt/atoms-demo/x": "server/x",
+        "file://host x/opt/atoms-demo/x": "server/x",
+        "file://host x/Users/alice/x": "home/x",
+        "file://host'x/opt/atoms-demo/x": "server/x",
+        'file://host"x/opt/atoms-demo/x': "server/x",
+        "file://host`x/opt/atoms-demo/x": "server/x",
+        "file://host<x/opt/atoms-demo/x": "server/x",
+        "file://host>x/Users/alice/x": "home/x",
         # Valid file:// shapes and surrounding prose/markdown stay intact.
         "See [x](file://localhost) for details.": ("See [x](redacted) for details."),
         "Open file://localhost). Then check /tmp/foo now.": (
             "Open redacted). Then check tmp/foo now."
         ),
+        "Open file://localhost). Then check /tmp/foo/bar now.": (
+            "Open redacted). Then check tmp/foo/bar now."
+        ),
         "file://localhost: next": "redacted: next",
         "[file://localhost](https://example.com)": ("[redacted](https://example.com)"),
+        "[file://host;x](https://example.com)": ("[redacted;x](https://example.com)"),
     }
     for source, expected in cases.items():
         cleaned = sanitizer.sanitize(source)
