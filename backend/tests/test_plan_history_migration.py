@@ -18,6 +18,7 @@ from tests.test_deletion import (
 
 HEAD_REVISION = "d7f1a3c5e9b2"
 PREVIOUS_REVISION = "c3d5e7f9a1b2"
+NEW_HEAD_REVISION = "f2b8c4e6d1a9"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -96,11 +97,11 @@ def test_plan_history_migration_upgrade_downgrade_and_legacy_rows() -> None:  # 
                 },
             ),
         )
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", HEAD_REVISION)
         assert upgrade.returncode == 0, upgrade.stderr
         current = _run_alembic(db_name, "current")
         assert current.returncode == 0
-        assert f"{HEAD_REVISION} (head)" in current.stdout
+        assert HEAD_REVISION in current.stdout
         assert "awaiting_plan" in asyncio.run(_enum_labels(url))
         for table in ("turns", "plans", "turn_progress", "turn_activity"):
             assert asyncio.run(_table_exists(url, table))
@@ -218,6 +219,7 @@ def test_plan_history_migration_upgrade_downgrade_and_legacy_rows() -> None:  # 
 
         reupgrade = _run_alembic(db_name, "upgrade", "head")
         assert reupgrade.returncode == 0, reupgrade.stderr
+        assert NEW_HEAD_REVISION in _run_alembic(db_name, "current").stdout
         assert "awaiting_plan" in asyncio.run(_enum_labels(url))
         assert asyncio.run(_table_exists(url, "turn_activity"))
     finally:

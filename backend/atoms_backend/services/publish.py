@@ -15,6 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.publish_meta import (
+    PublishMetaError,
+    inject_session_meta_file,
+)
 from atoms_backend.services.publish_storage import (
     PublishedSwap,
     PublishStorageError,
@@ -24,6 +28,13 @@ from atoms_backend.services.publish_storage import (
     rollback_published_swap,
     verify_staged_site,
 )
+from atoms_backend.services.published_aliases import (
+    AliasSyncRollback,
+    PublishedAliasError,
+    rollback_alias_sync,
+    sync_alias_mappings,
+)
+from atoms_backend.services.route_config import load_route_names
 from atoms_backend.services.serialization import serialize_session
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
@@ -755,7 +766,14 @@ class PublishCoordinator:
             raise _PublishFailureError(
                 "Publish failed: the built site is missing index.html (see logs).",
             ) from exc
+        try:
+            inject_session_meta_file(staging_path / "index.html", session_id)
+        except PublishMetaError as exc:
+            raise _PublishFailureError(
+                "Publish failed: the published site could not be updated.",
+            ) from exc
         previous = await self._load_previous_publication(session_id)
+        route_names = await self._load_route_names(session_id)
         try:
             swap = replace_published_from_staging(
                 staging_path=staging_path,
@@ -766,12 +784,24 @@ class PublishCoordinator:
             raise _PublishFailureError(
                 "Publish failed: the published site could not be updated.",
             ) from exc
+        try:
+            alias_rollback = sync_alias_mappings(
+                published_root,
+                session_id,
+                route_names,
+            )
+        except PublishedAliasError as exc:
+            self._rollback_swap(swap, staging_path)
+            raise _PublishFailureError(
+                "Publish failed: the published site could not be updated.",
+            ) from exc
         return await self._run_finalize_and_commit(
             session_id,
             metadata,
             swap,
             staging_path,
             previous,
+            alias_rollback=alias_rollback,
         )
 
     async def _run_finalize_and_commit(
@@ -781,6 +811,8 @@ class PublishCoordinator:
         swap: PublishedSwap,
         staging_path: Path,
         previous: _PreviousPublication,
+        *,
+        alias_rollback: AliasSyncRollback | None = None,
     ) -> dict[str, Any]:
         """Run worker finalize then commit DB success/idle and remove backup."""
         finalize_started = False
@@ -811,6 +843,7 @@ class PublishCoordinator:
                     metadata,
                     reconcile_state,
                 )
+            self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
             await self._restore_publication_after_cancel_shielded(
                 session_id,
@@ -823,6 +856,7 @@ class PublishCoordinator:
                 finalize_started,
                 reconcile_state,
             )
+            self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
             raise
         except Exception as exc:
@@ -831,11 +865,29 @@ class PublishCoordinator:
                 finalize_started,
                 reconcile_state,
             )
+            self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
             logger.error("Unexpected publish success finalization error")
             raise _PublishFailureError(
                 "Publish failed: the publish result could not be saved.",
                 previous_publication=previous,
+            ) from exc
+
+    @staticmethod
+    def _rollback_alias_changes(alias_rollback: AliasSyncRollback | None) -> None:
+        """Undo alias mapping changes made for an unsuccessful publish."""
+        if alias_rollback is not None:
+            rollback_alias_sync(alias_rollback)
+
+    async def _load_route_names(self, session_id: str) -> list[str]:
+        """Load the session's configured route aliases for publish mapping."""
+        try:
+            async with self._db() as db:
+                return await load_route_names(db, uuid.UUID(session_id))
+        except Exception as exc:
+            logger.error("Failed to load route config for publish")
+            raise _PublishFailureError(
+                "Publish failed: the publish result could not be saved.",
             ) from exc
 
     async def _reconcile_for_failure(

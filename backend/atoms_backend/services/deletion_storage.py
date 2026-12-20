@@ -13,8 +13,13 @@ import logging
 import shutil
 import stat
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
+from atoms_backend.services.published_aliases import (
+    PublishedAliasError,
+    remove_alias_mappings,
+)
 from atoms_backend.services.workspace import WorkspaceService
 
 logger = logging.getLogger(__name__)
@@ -27,18 +32,30 @@ class DeletionStorageError(RuntimeError):
     """Raised when session artifacts cannot be removed safely."""
 
 
-def remove_published_site(workspace: WorkspaceService, session_id: uuid.UUID) -> None:
-    """Remove ``published/<id>`` so the public site path is offline.
+def remove_published_site(
+    workspace: WorkspaceService,
+    session_id: uuid.UUID,
+    *,
+    route_names: Sequence[str] = (),
+) -> None:
+    """Remove ``published/<id>`` and all alias mappings so the site is offline.
 
     Missing paths are a no-op. A file or symlink planted at the artifact path
-    is unlinked without following it.
+    is unlinked without following it; real default session snapshots are never
+    removed by alias cleanup.
     """
     target = _direct_child(workspace.published_root(), str(session_id))
     if target is not None:
         _remove_entry(target)
+    _remove_alias_mappings(workspace, session_id, route_names)
 
 
-def remove_session_files(workspace: WorkspaceService, session_id: uuid.UUID) -> None:
+def remove_session_files(
+    workspace: WorkspaceService,
+    session_id: uuid.UUID,
+    *,
+    route_names: Sequence[str] = (),
+) -> None:
     """Remove every session-owned workspace, storage, staging, publish artifact.
 
     Covers ``workspaces/<id>``, ``staging/<id>``, website data
@@ -58,12 +75,36 @@ def remove_session_files(workspace: WorkspaceService, session_id: uuid.UUID) -> 
             _remove_entry(target)
     _remove_backup_entries(workspace, session_name)
     _remove_published_swap_siblings(workspace, session_name)
+    _remove_alias_mappings(workspace, session_id, route_names)
 
 
-def remove_residual_files(workspace: WorkspaceService, session_id: uuid.UUID) -> None:
+def remove_residual_files(
+    workspace: WorkspaceService,
+    session_id: uuid.UUID,
+    *,
+    route_names: Sequence[str] = (),
+) -> None:
     """Best-effort idempotent residual artifact cleanup for final delete."""
-    remove_published_site(workspace, session_id)
-    remove_session_files(workspace, session_id)
+    remove_published_site(workspace, session_id, route_names=route_names)
+    remove_session_files(workspace, session_id, route_names=route_names)
+
+
+def _remove_alias_mappings(
+    workspace: WorkspaceService,
+    session_id: uuid.UUID,
+    route_names: Sequence[str],
+) -> None:
+    """Remove alias symlink mappings for a session, path-safely."""
+    try:
+        remove_alias_mappings(
+            workspace.published_root(),
+            str(session_id),
+            route_names,
+        )
+    except PublishedAliasError as exc:
+        raise DeletionStorageError(
+            "Could not remove published alias mappings.",
+        ) from exc
 
 
 def _validate_component(name: str) -> None:

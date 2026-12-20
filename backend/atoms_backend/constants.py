@@ -15,3 +15,10 @@ APP_DIRNAME = "app"
 LOGS_DIRNAME = "logs"
 DSH_HOME_DIRNAME = ".dsh-home"
 PUBLISH_INITIAL_REQUIREMENTS = "# Requirements\n\n_No requirements recorded yet._\n"
+
+# Model provider ids for provider-aware token usage (ordered for API output).
+MODEL_PROVIDER_DEEPSEEK = "deepseek"
+CONFIGURED_MODEL_PROVIDERS = (MODEL_PROVIDER_DEEPSEEK,)
+MAX_ROUTE_NAMES = 5
+MAX_ROUTE_NAME_LENGTH = 64
+SESSION_META_NAME = "atoms-session-id"

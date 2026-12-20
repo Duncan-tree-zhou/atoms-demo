@@ -503,9 +503,10 @@ class TurnSupervisor:
                 ErrorCode.INTERNAL_ERROR.value,
                 "Could not prepare session isolation.",
             ) from exc
+        session_gateway_base_url = gateway_base_url(session_id)
         env = build_harness_env(
             context.dsh_home,
-            gateway_base_url(),
+            session_gateway_base_url,
             settings.worker_token,
         )
         privileges = subprocess_privileges(context)
@@ -616,7 +617,7 @@ class TurnSupervisor:
             "turn_kind": turn_kind,
             "model": settings.deepseek_model,
             "workspace_path": str(context.workspace_path),
-            "gateway_base_url": gateway_base_url(),
+            "gateway_base_url": session_gateway_base_url,
             "gateway_token": settings.worker_token,
             "harness_durable_state_max_bytes": settings.harness_durable_state_max_bytes,
             "harness_tmp_max_bytes": settings.harness_tmp_max_bytes,

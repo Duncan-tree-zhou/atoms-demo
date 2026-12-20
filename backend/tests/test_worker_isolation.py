@@ -1183,11 +1183,14 @@ def test_non_root_fallback_refuses_non_dev_environment(
 
 
 def test_gateway_base_url_uses_internal_api_setting(monkeypatch: MonkeyPatch) -> None:
-    """The Harness gateway URL points at the backend internal model gateway."""
+    """The Harness gateway URL is session-scoped on the internal gateway."""
     monkeypatch.setattr(settings, "internal_api_base_url", "http://api:8000/")
     from atoms_backend.worker.isolation import gateway_base_url
 
-    assert gateway_base_url() == "http://api:8000/internal/llm/v1"
+    session_id = "11111111-1111-4111-8111-111111111111"
+    assert gateway_base_url(session_id) == (
+        f"http://api:8000/internal/llm/sessions/{session_id}/v1"
+    )
 
 
 def test_settings_defaults_for_publish_and_verified_model(

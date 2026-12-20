@@ -11,6 +11,8 @@ _SESSION_ID_PATTERN = re.compile(r"^/api/sessions/[^/]+/data$")
 _PUBLIC_DATA_PATTERN = re.compile(
     r"^/api/public/sessions/[^/]+/data/[^/]+$",
 )
+_USAGE_SESSIONS_PATTERN = re.compile(r"^/api/usage/sessions$")
+_SESSION_CONFIG_PATTERN = re.compile(r"^/api/sessions/[^/]+/config$")
 
 
 def normalize_path_for_auth(path: str) -> str:
@@ -124,10 +126,17 @@ def _normalized_data_endpoint_path(path: str) -> str:
 
 
 def is_data_endpoint_path(path: str) -> bool:
-    """Return whether a route-relative path is a website-data endpoint."""
+    """Return whether a route-relative path is a no-store endpoint.
+
+    Covers website-data endpoints plus the authenticated usage and per-session
+    route-config endpoints (including their error responses).
+    """
     normalized = _normalized_data_endpoint_path(path)
     return bool(
-        _SESSION_ID_PATTERN.match(normalized) or _PUBLIC_DATA_PATTERN.match(normalized),
+        _SESSION_ID_PATTERN.match(normalized)
+        or _PUBLIC_DATA_PATTERN.match(normalized)
+        or _USAGE_SESSIONS_PATTERN.match(normalized)
+        or _SESSION_CONFIG_PATTERN.match(normalized),
     )
 
 
