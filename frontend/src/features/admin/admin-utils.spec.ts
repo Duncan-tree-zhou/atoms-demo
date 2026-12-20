@@ -85,10 +85,63 @@ describe('Admin formatting helpers', () => {
     expect(formatTokenCount(999_950_000)).toBe('1B');
     expect(formatTokenCount(999_999_999)).toBe('1B');
 
-    // No larger suffix (T) is invented; very large values remain compact in B.
+    // No larger suffix (T) is invented; large values remain compact in B up to
+    // the documented display bound (1e15 tokens -> 1000000B).
     expect(formatTokenCount(1_000_000_000_000)).toBe('1000B');
     expect(formatTokenCount(1_000_000_000_000_000)).toBe('1000000B');
     expect(formatTokenCount(999_950_000_000)).toBe('1000B');
+  });
+
+  test('Should clamp huge finite token counts without scientific notation while preserving exact values', () => {
+    // Boundary around the 1e15 display limit: at/below stays in B, above
+    // saturates to 1000000B+.
+    expect(formatTokenCount(999_999_999_999_999)).toBe('1000000B');
+    expect(formatTokenCount(1_000_000_000_000_000)).toBe('1000000B');
+    expect(formatTokenCount(1_000_000_000_000_001)).toBe('1000000B+');
+    expect(formatTokenCount(1_000_000_000_100_000)).toBe('1000000B+');
+    expect(formatTokenCount(-999_999_999_999_999)).toBe('-1000000B');
+    expect(formatTokenCount(-1_000_000_000_000_000)).toBe('-1000000B');
+    expect(formatTokenCount(-1_000_000_000_000_001)).toBe('-1000000B+');
+
+    for (const huge of [1e21, 1e24, 1e30, Number.MAX_VALUE]) {
+      const compact = formatTokenCount(huge);
+      expect(compact, String(huge)).toBe('1000000B+');
+      expect(compact, String(huge)).not.toMatch(/[eE][+-]?/);
+      expect(formatTokenCount(-huge), `-${String(huge)}`).toBe('-1000000B+');
+    }
+
+    // Exact grouped integers stay complete for huge finite values and never
+    // fall back to scientific notation/Infinity/NaN.
+    expect(formatExactTokenCount(1e21)).toBe('1,000,000,000,000,000,000,000');
+    expect(formatExactTokenCount(1e24)).toBe(
+      '1,000,000,000,000,000,000,000,000',
+    );
+    expect(formatExactTokenCount(1e30)).toBe(
+      '1,000,000,000,000,000,000,000,000,000,000',
+    );
+    expect(formatExactTokenCount(-1e21)).toBe('-1,000,000,000,000,000,000,000');
+    expect(formatExactTokenCount(-1e30)).toBe(
+      '-1,000,000,000,000,000,000,000,000,000,000',
+    );
+
+    const maxExact = formatExactTokenCount(Number.MAX_VALUE);
+    expect(maxExact).toBe(
+      new Intl.NumberFormat('en-US').format(Number.MAX_VALUE),
+    );
+    expect(maxExact).toMatch(/^\d{1,3}(,\d{3})*$/);
+    expect(maxExact.startsWith('179,769,313,486,231,570,')).toBe(true);
+    expect(maxExact).toHaveLength(411);
+    expect(maxExact).not.toMatch(/[eE][+-]?|Infinity|NaN/);
+    expect(formatExactTokenCount(-Number.MAX_VALUE)).toBe(`-${maxExact}`);
+
+    for (const huge of [1e21, 1e24, 1e30, Number.MAX_VALUE]) {
+      expect(formatExactTokenCount(huge), String(huge)).not.toMatch(
+        /[eE][+-]?|Infinity|NaN/,
+      );
+      expect(formatExactTokenCount(huge), String(huge)).toMatch(
+        /^\d{1,3}(,\d{3})*$/,
+      );
+    }
   });
 
   test('Should handle decimals, negatives, and non-finite token counts gracefully', () => {
