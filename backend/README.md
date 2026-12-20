@@ -270,11 +270,28 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   bracket authorities) enters malformed-token redaction instead of being
   preserved literally: `file://host;x/opt/atoms-demo/x`,
   `file://;./Users/alice/x`, `file://#;y/Users/alice/x`,
-  `file://.;./opt/atoms-demo/x`, `file://\x00;y/opt/atoms-demo/x` redact to
-  `redacted`, and `See [x](file://;.y/opt/atoms-demo/x) now` becomes
-  `See [x](redacted) now`, while standalone literal `file://` in
-  backticks/quotes and valid
-  `file://` shapes (`file:///...`, host/IPv6/userinfo/port authorities, paths,
+  `file://.;./opt/atoms-demo/x`, `file://\x00;y/opt/atoms-demo/x`,
+  `file://,:/opt/atoms-demo/x` redact to `redacted`, and
+  `See [x](file://;.y/opt/atoms-demo/x) now` becomes
+  `See [x](redacted) now`. Trim-to-empty `.~:` authorities followed by
+  `]`/`)`/`}` suffix content also enter malformed handling instead of being
+  preserved literally (`file://~:]hello` -> `redacted`, `file://.:]` /
+  `file://~:}` / `file://.:)` -> `redacted`, and
+  `file://~:]hello hellox/opt/atoms-demo/x` -> `redacted helloxserver/x`).
+  `]`/`)`/`}`-terminated malformed authority content with a non-whitespace
+  suffix enters malformed redaction regardless of long suffix, early unmatched
+  `)`, or `](` boundaries (`file://host]` + 520 `a` + `/opt/atoms-demo/x` ->
+  `redacted`, `file://host]x)a/opt/atoms-demo/x` -> `redacted`,
+  `file://host]x:)y/opt/atoms-demo/x` -> `redacted:)yserver/x`), while
+  markdown closes/prose are still preserved
+  (`[x](file://host]x/opt/atoms-demo/x)hello` -> `[x](redacted)hello`).
+  Standalone bare `file://` mentions with sentence punctuation/closing wrappers
+  or quotes/backticks stay intact (`file://;`, `file://!`, `(file://)`,
+  `[x](file://)`, `Use file://; then`, `file://.`, `file://:`, `file://~`,
+  `` `file://` ``, `"file://"`, `'file://'`), while following tokens after a
+  bare scheme mention still get follow-up root protection
+  (`file://; ./opt/atoms-demo/x` -> `file://; .server/x`). Valid `file://`
+  shapes (`file:///...`, host/IPv6/userinfo/port authorities, paths,
   case-insensitive scheme, trailing punctuation, markdown wrappers) stay
   intact. Malformed redaction continues across punctuation only for path-like
   continuations (a non-URL slash before whitespace, markdown close, or public
@@ -284,20 +301,29 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   `file://host;x/opt/atoms-demo/x,next sentence` ->
   `redacted,next sentence`, `file://host;x/opt/atoms-demo/x,https://example.com/a`
   preserves `,https://example.com/a`, and safe trailing `.`/`).` punctuation is
-  kept. In malformed or overlong file-token contexts only, concrete roots
-  (configured workspace/data/server prefixes, default `/opt/atoms-demo` roots,
-  `/Users`, `/home`, `/root`, `.dsh-home`) attached after path-segment
-  characters in the first two following tokens are rewritten/redacted, so long
-  suffix tokens cannot hide a root (for example `file://host;x ` + long token +
-  `/opt/atoms-demo/x`); valid `file://` URLs are not followed by this
+  kept. Preserved malformed-token tail fragments (`;x`, `,next`, `.Next`,
+  `]next`, `)hello`, etc.) are absorbed as the malformed tail and do **not**
+  consume the follow-up root budget; in malformed or overlong file-token
+  contexts, concrete roots (configured workspace/data/server prefixes, default
+  `/opt/atoms-demo` roots, `/Users`, `/home`, `/root`, `.dsh-home`) attached
+  after path-segment characters in the first two **full** tokens after the
+  malformed token delimiter are rewritten/redacted, so long suffix tokens
+  cannot hide a root (for example `file://host;x a b/opt/atoms-demo/x` ->
+  `redacted;x a bserver/x`, `file://host;x a ` + long token +
+  `/opt/atoms-demo/x` rewrites the root, and
+  `file://host;x/opt/atoms-demo/x,next a b/opt/atoms-demo/x` ->
+  `redacted,next a bserver/x`). Valid `file://` URLs are not followed by this
   embedded-root rewriting, so following relative paths/markdown targets remain
   intact (`file:///opt/atoms-demo/x docs/Users/alice` ->
-  `server/x docs/Users/alice`, `file://host/opt/atoms-demo/x foo/home/bob/x` ->
-  `server/x foo/home/bob/x`; relative `foo/.dsh-home/tmp` keeps its separator
-  and becomes `foo/redacted/tmp` under existing `.dsh-home` segment rules).
-  Malformed lookahead is bounded (no fixed 256-char token cap) and streaming
-  is stateful with holdback at or below `MAX_STREAM_HOLDBACK`, batch==stream
-  parity across arbitrary chunking, and idempotent outputs.
+  `server/x docs/Users/alice`, `file://localhost). docs/Users/alice` ->
+  `redacted). docs/Users/alice`, `[x](file://localhost) docs/Users/alice` ->
+  `[x](redacted) docs/Users/alice`, `file://host/opt/atoms-demo/x
+  foo/home/bob/x` -> `server/x foo/home/bob/x`; relative `foo/.dsh-home/tmp`
+  keeps its separator and becomes `foo/redacted/tmp` under existing
+  `.dsh-home` segment rules). Malformed lookahead is bounded (512-char
+  continuation scan, no fixed 256-char token cap) and streaming is stateful
+  with holdback at or below `MAX_STREAM_HOLDBACK`, batch==stream parity across
+  arbitrary chunking, and idempotent outputs.
 - CommonMark emphasis: closing `_`/`__` runs before a rewritten path keep a
   punctuation-safe closer (`__bold__/opt/atoms-demo/x` ->
   `__bold__./server/x`, `_bold_/opt/atoms-demo/x` -> `_bold_./server/x`,
@@ -352,11 +378,13 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   `y/home/bob/x` or `file://host/foo/tmp/x` -> `foo/tmp/x`) retain relative
   path behavior; unbalanced bracket-form authorities are redacted as
   malformed. Tests cover malformed authority/terminator matrices including
-  empty/trimmed authorities, terminator-plus-suffix shapes, punctuation+prose
+  empty/trimmed authorities, preserved-tail two-token root budget,
+  terminator-plus-suffix shapes, `]`/`)`/`}` boundary/long-suffix and mixed
+  suffix regressions, trim-to-empty `.~:` closer suffixes, punctuation+prose
   and public-URL preservation, valid-URL+relative-path/markdown preservation,
-  exact `MAX_STREAM_HOLDBACK` boundary sweeps, long-suffix sweeps,
-  batch/stream chunk parity, idempotence, CommonMark output shape, and valid
-  `file://` shapes.
+  standalone bare-scheme sentence punctuation, exact `MAX_STREAM_HOLDBACK`
+  boundary sweeps, long-suffix sweeps, batch/stream chunk parity, idempotence,
+  CommonMark output shape, and valid `file://` shapes.
 
 ### Session lifecycle and workspace
 
