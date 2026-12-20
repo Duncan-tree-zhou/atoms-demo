@@ -12,9 +12,11 @@ from dataclasses import dataclass
 from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
     has_unpaired_surrogate,
-    truncate_with_marker,
 )
-from atoms_backend.services.progress import normalize_progress_text
+from atoms_backend.services.progress import (
+    finalize_model_plain_text,
+    normalize_progress_text,
+)
 
 PLAN_TITLE_MIN_CHARS = 1
 PLAN_TITLE_MAX_CHARS = 120
@@ -35,6 +37,19 @@ PLAN_MISSING_MESSAGE = "The agent did not propose a plan. Please try again."
 def normalize_plan_text(value: str) -> str:
     """Trim and collapse ECMAScript whitespace runs to single plain spaces."""
     return normalize_progress_text(value)
+
+
+def build_approval_message_content(title: str) -> str:
+    """Derive the approval user message from the sanitized/decoded plan title.
+
+    Plan titles are finalized (sanitized, entity-decoded once, revalidated, and
+    bounded) before persistence, so the derived approval message inherits the
+    exact plain-text title. The title is deliberately not decoded a second time
+    here, which would make double-encoded input (``&amp;amp;`` stored as
+    ``&amp;``) decay inconsistently between the plan title and its approval
+    message.
+    """
+    return f"Approve plan: {title}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,41 +187,55 @@ def sanitize_plan_payload(
     raw: object,
     sanitizer: ActivitySanitizer,
 ) -> dict[str, object] | None:
-    """Return sanitized and post-sanitization-bounded plan fields.
+    """Return sanitized, decoded, and post-sanitization-bounded plan fields.
 
     Invalid raw internal events (including unpaired surrogates) return ``None``
     and are ignored safely. Known-secret redaction and known-path replacement
-    happen before truncation so secrets can never survive the bound.
+    happen first, then common HTML entities are decoded to plain characters, the
+    sanitizer is re-applied to the decoded text so entity-encoded secrets/paths
+    cannot bypass redaction, and finally each field is bounded with the
+    truncation marker counting inside its limit. Required fields that become
+    empty after decoding (for example an entity-only title) make the whole
+    payload invalid and are ignored instead of storing blank text.
     """
     payload, reason = normalize_and_validate_plan(raw)
     if reason is not None or payload is None:
         return None
-    title = truncate_with_marker(
-        sanitizer.clean(payload.title),
+    title = finalize_model_plain_text(
+        payload.title,
+        sanitizer,
         PLAN_TITLE_MAX_CHARS,
     )
-    summary = truncate_with_marker(
-        sanitizer.clean(payload.summary),
+    summary = finalize_model_plain_text(
+        payload.summary,
+        sanitizer,
         PLAN_SUMMARY_MAX_CHARS,
     )
+    if not title or not summary:
+        return None
     steps: list[dict[str, object]] = []
     for step in payload.steps:
+        step_title = finalize_model_plain_text(
+            str(step.get("title", "")),
+            sanitizer,
+            PLAN_STEP_TITLE_MAX_CHARS,
+        )
+        if not step_title:
+            return None
         raw_detail = step.get("detail")
         detail: str | None = None
         if isinstance(raw_detail, str):
-            cleaned_detail = sanitizer.clean(raw_detail)
+            cleaned_detail = finalize_model_plain_text(
+                raw_detail,
+                sanitizer,
+                PLAN_STEP_DETAIL_MAX_CHARS,
+            )
             if cleaned_detail:
-                detail = truncate_with_marker(
-                    cleaned_detail,
-                    PLAN_STEP_DETAIL_MAX_CHARS,
-                )
+                detail = cleaned_detail
         steps.append(
             {
                 "id": step.get("id"),
-                "title": truncate_with_marker(
-                    sanitizer.clean(str(step.get("title", ""))),
-                    PLAN_STEP_TITLE_MAX_CHARS,
-                ),
+                "title": step_title,
                 "detail": detail,
             },
         )

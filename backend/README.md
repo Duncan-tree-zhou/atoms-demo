@@ -1700,7 +1700,7 @@ verification item (Docker build was not run locally).
 ### `propose_plan` static plugin and turn guidance
 
 `atoms_backend/worker/assets/propose_plan/plugin.mjs` (pin
-`c9a1af41322d149d23f6f2088184c18aadecec0770c6fee0912e5a148aaabf9c`) is a
+`188dd40406284eff53cd215ef9481e1c4fc93bd6159cc41d1d94f55cb587a0ea`) is a
 trusted static control-tool asset with the same precheck/patch/fallback
 lifecycle (`atoms_backend/worker/plan_plugin.py`, read-only patch
 `id: atoms-propose-plan`). It registers a custom `ToolDefinition` named
@@ -1811,6 +1811,85 @@ superseded frame), and never changes the tool's `{ok:true}` result.
   approval message/plan), so revision details survive even when a concise plan
   omits them. Planning `requirement_history` is stored internally on the turn
   (JSONB), not as fabricated message rows.
+
+### Plain-text HTML-entity decoding for model-authored progress/plan/approval text (issue #72)
+
+The backend guarantees that common HTML entities emitted by the model (for
+example `Chapter &amp; Chat`) are normalized to plain Unicode characters in all
+model-authored progress, plan, and derived approval-message text. Frontend cards
+and messages already render these fields as plain text (no XSS), but literal
+`&amp;` looked broken in live acceptance.
+
+- **Shared decoder** (`services/html_entities.py`, pure, deterministic,
+  dependency-free): one pass over semicolon-terminated references only. Named
+  entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, and `&nbsp;` (mapped to
+  an ordinary ASCII space) plus decimal (`&#38;`) and hex (`&#x26;`/`&#X26;`)
+  numeric references decode to plain characters. One-pass means `&amp;amp;`
+  becomes `&amp;` (not `&`) and `&amp;lt;` becomes `&lt;`; semicolon-less or
+  unknown forms stay literal to avoid over-decoding prose. Out-of-range
+  (`> 0x10FFFF`), UTF-16 surrogate (`0xD800–0xDFFF`), NUL, malformed, and
+  non-whitespace C0/C1 control references are left literal; whitespace
+  code points (tab/newline/CR/FF/VT and Unicode spaces including `&nbsp;`) map
+  to a plain space, never a control character or line break. Decoding maps each
+  entity to at most one character and never renders HTML: `&lt;script&gt;`
+  becomes the literal plain-text string `<script>`, which the backend only
+  stores/streams as JSON text (frontend plain-text contract unchanged; #30
+  assistant Markdown and #29 path sanitizer semantics are untouched).
+- **Order and safety** (`progress.finalize_model_plain_text`, used by
+  `sanitize_progress_payload` and `sanitize_plan_payload`): raw
+  shape/whitespace/code-point validation (over-limit raw still fails, never
+  truncated) → existing `ActivitySanitizer.clean` (known-secret redaction then
+  server-path replacement) → one-pass entity decode → defense-in-depth
+  re-run of `sanitizer.clean` on the decoded text so entity-encoded secrets or
+  server paths (for example `&#47;opt/atoms-demo/...` or `&#83;3CR3T`) cannot
+  bypass redaction/path normalization → ECMAScript whitespace/control
+  normalization to a single line → existing truncation bound with
+  `…[truncated]` counting inside the limit. Required fields that become empty
+  after decoding (for example an entity-only title/label/summary/step title)
+  invalidate the event instead of storing blank text; an entity-only optional
+  detail becomes `null`.
+- **Surfaces wired**: `report_progress` title/detail/plan labels pass through
+  `sanitize_progress_payload` before persistence (`turn_progress`), WS
+  live/snapshot frames, and `GET /turns`; `propose_plan` title/summary/steps
+  pass through `sanitize_plan_payload` before the `plans` row, WS
+  `plan`/superseded/approval frames, connect pending-plan snapshots,
+  `GET /turns`, revision/execution task context, and `requirement_history`.
+  The approval user message is derived by
+  `plan.build_approval_message_content(plan.title)` from the already-finalized,
+  persisted plan title, so persisted approval messages, WS `user_message`,
+  `GET /messages`, and turn/execution context all show the same plain title
+  with the exact `Approve plan: ` prefix. The title is deliberately not decoded
+  a second time at approval time: double-encoded input (`&amp;amp;`) stores
+  `&amp;` once and keeps the approval message suffix identical to the plan
+  title (no double-decoding discrepancy). Legacy rows written before this
+  change are not migrated/rewritten and are not re-decoded on read (read-side
+  decoding would double-decode newly stored literal entity-looking text); user
+  messages (other than the derived approval message), assistant chat messages,
+  and activity/technical-details thinking/tool text are untouched.
+- **Guidance**: `worker/isolation.py` includes
+  `PLAIN_TEXT_ENTITIES_GUIDANCE` in both `AGENT_INSTRUCTION_PREFIX`
+  (execution/ordinary) and `PLANNING_INSTRUCTION_PREFIX` (planning/revision)
+  plus a plan-specific sentence in the planning bullet; the
+  `report_progress`/`propose_plan` static plugins update their guidance and
+  tool descriptions (and parameter descriptions) to require plain characters
+  (`&`, `<`, `>`, `"`, `'`) such as `Chapter & Chat` instead of
+  `Chapter &amp; Chat`/`&lt;`, never HTML entities or markup, and their pinned
+  SHA-256 hashes in `progress_plugin.py`/`plan_plugin.py` (and this README)
+  match the updated assets. Existing #57/#53/#62/#91/#94/#29 guidance and
+  tests remain intact; real-SDK fake-SSE prompt-capture tests assert the
+  guidance in ordinary/planning/revision/execution prompts and tool
+  descriptions.
+- **Tests**: `tests/test_html_entity_decode.py` covers named/numeric/hex,
+  one-pass/double-encoded semantics, missing semicolons, invalid/surrogate/
+  out-of-range/NUL/control/whitespace references, JSON/UTF-8 safety, bounds and
+  post-decode redaction expansion, entity-encoded secret/path redaction,
+  entity-only required-field handling, plan/progress sanitization, approval
+  helper consistency, and prompt guidance. `tests/test_entity_decode_flows.py`
+  covers live WS frames, raw DB rows, `GET /turns`/`GET /messages`, pending plan
+  and approved plan frames, derived approval message, revision superseded
+  frames/task context, execution task context, double-encoded consistency, and
+  entity-encoded secret/path redaction; assistant messages containing `&amp;`
+  remain unchanged. No migration, new dependency, or contract change.
 
 ### Persisted turn history, activity bounds, and snapshots
 

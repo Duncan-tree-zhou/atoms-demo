@@ -30,7 +30,10 @@ const GUIDANCE_TEXT =
   "Write titles, details, and plan labels in the user's language, concise and non-technical plain text. " +
   'Never include commands, file paths, internal errors, raw chain-of-thought, or secrets. ' +
   'Describe what is happening or next honestly; never claim a build or publish is done or published before the work is actually complete ' +
-  'and server-verified (publishing is user-triggered).';
+  'and server-verified (publishing is user-triggered). ' +
+  'Write titles, details, and plan labels with plain characters (&, <, >, ", \'): ' +
+  'use "Chapter & Chat" instead of "Chapter &amp; Chat" or "&lt;"; ' +
+  'never emit HTML entities or HTML markup.';
 
 const TOOL_DESCRIPTION =
   'Report a short user-facing progress update for the current turn. ' +
@@ -40,7 +43,10 @@ const TOOL_DESCRIPTION =
   '(typically 3-6 calls; never skip the initial call and do not spam every tool call). ' +
   'Example first call: ' + PROGRESS_EXAMPLE + ' ' +
   "Use the user's language and concise, non-technical plain text; do not include commands, file paths, internal errors, raw chain-of-thought, or secrets. " +
-  'Never claim a build or publish is done or published before the task is complete and server-verified; publishing is user-triggered.';
+  'Never claim a build or publish is done or published before the task is complete and server-verified; publishing is user-triggered. ' +
+  'Write titles, details, and plan labels with plain characters (&, <, >, ", \'), ' +
+  'for example "Chapter & Chat" not "Chapter &amp; Chat" or "&lt;"; ' +
+  'never emit HTML entities or HTML markup.';
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -146,12 +152,12 @@ export function apply(ctx) {
         title: {
           type: 'string',
           description:
-            'Short user-facing progress title, 1-80 characters after whitespace normalization.',
+            'Short user-facing progress title, 1-80 characters after whitespace normalization; use plain characters (write & not &amp;), never HTML entities or markup.',
         },
         detail: {
           type: ['string', 'null'],
           description:
-            'Optional concise user-facing detail, up to 240 characters; null or empty means no detail.',
+            'Optional concise user-facing detail, up to 240 characters; null or empty means no detail; use plain characters, never HTML entities or markup.',
         },
         plan: {
           type: 'array',
@@ -168,7 +174,8 @@ export function apply(ctx) {
               },
               label: {
                 type: 'string',
-                description: 'Short user-facing step label, 1-60 characters.',
+                description:
+                  'Short user-facing step label, 1-60 characters; use plain characters (write & not &amp;), never HTML entities or markup.',
               },
               status: {
                 type: 'string',

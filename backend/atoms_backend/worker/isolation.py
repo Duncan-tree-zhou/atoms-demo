@@ -51,6 +51,15 @@ PROGRESS_REPORT_EXAMPLE = (
     '"in_progress"},{"id":"build","label":"Build the site","status":"pending"},'
     '{"id":"check","label":"Check the result","status":"pending"}]})\n'
 )
+PLAIN_TEXT_ENTITIES_GUIDANCE = (
+    "- Always write user-facing progress and plan text as plain characters, "
+    "never HTML entities or HTML markup: use `&`, `<`, `>`, `\"`, and `'` "
+    "directly (write `Chapter & Chat`, not `Chapter &amp; Chat`; never emit "
+    "`&lt;`, `&gt;`, `&quot;`, `&#39;`, or numeric entities). This applies to "
+    "progress titles, details, plan labels, plan titles, summaries, step "
+    "titles/details, and approval messages. The backend also decodes common "
+    "HTML entities as a safety net.\n"
+)
 LISTING_SCOPE_GUIDANCE = (
     "- Scope `glob`, `grep`, and `read` to `app/` or specific source paths; "
     "avoid `glob *` or `**/*` from the workspace root, and never list, search, "
@@ -106,6 +115,7 @@ AGENT_INSTRUCTION_PREFIX = (
     "Non-negotiable rules:\n"
     + PROGRESS_REPORT_RULE
     + PROGRESS_REPORT_EXAMPLE
+    + PLAIN_TEXT_ENTITIES_GUIDANCE
     + "- Work only inside the `app/` directory and the workspace-root "
     "`requirements.md` file. Never modify or read `.dsh-home/`, `logs/`, or "
     "paths outside the workspace.\n"
@@ -134,6 +144,7 @@ PLANNING_INSTRUCTION_PREFIX = (
     "Non-negotiable rules:\n"
     + PROGRESS_REPORT_RULE
     + PROGRESS_REPORT_EXAMPLE
+    + PLAIN_TEXT_ENTITIES_GUIDANCE
     + "- This planning turn is READ-ONLY. The only available tools are `read`, "
     "`glob`, `grep`, `read_image`, `propose_plan`, and `report_progress`; every "
     "other tool (write, edit, apply_patch, bash, pwsh, shell/exec, background "
@@ -147,7 +158,11 @@ PLANNING_INSTRUCTION_PREFIX = (
     "characters), and 3-8 concrete steps with unique ids, short titles, and "
     "optional details. Write in the user's language as plain non-technical "
     "text; never include commands, file paths, internal errors, raw "
-    "chain-of-thought, or secrets, and never claim implementation is done.\n"
+    "chain-of-thought, or secrets, and never claim implementation is done. "
+    "Write plan titles, summaries, and steps with plain characters (`&`, `<`, "
+    "`>`, `\"`, `'`) directly, for example `Chapter & Chat` instead of "
+    "`Chapter &amp; Chat` or `&lt;`; never output HTML entities or HTML "
+    "markup.\n"
     "- You MAY inspect the existing workspace/template read-only, and you MUST "
     "call `propose_plan` before any implementation. If the user asked to revise "
     "an existing plan, propose a revised plan only (do not implement it).\n"

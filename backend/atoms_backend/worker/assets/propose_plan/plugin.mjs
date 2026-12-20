@@ -29,7 +29,10 @@ const GUIDANCE_TEXT =
   'Write in the user\'s language, plain non-technical text; never include commands, file paths, ' +
   'raw chain-of-thought, internal errors, or secrets. Never claim implementation is done. ' +
   'After proposing, end your turn briefly and wait for the user to approve the plan or request changes. ' +
-  'A second call in the same planning turn replaces the earlier plan.\n' +
+  'A second call in the same planning turn replaces the earlier plan. ' +
+  'Write plan titles, summaries, step titles, and details with plain characters (&, <, >, ", \'): ' +
+  'use "Chapter & Chat" instead of "Chapter &amp; Chat" or "&lt;"; ' +
+  'never emit HTML entities or HTML markup.\n' +
   'Example: ' + PLAN_EXAMPLE;
 
 const TOOL_DESCRIPTION =
@@ -38,7 +41,9 @@ const TOOL_DESCRIPTION =
   'title (1-120 chars), a 1-2 sentence summary (1-400 chars), and 3-8 concrete steps with unique ' +
   'ids, short titles, and optional details, in the user\'s language as plain non-technical text ' +
   'without commands, file paths, internal errors, raw chain-of-thought, or secrets. After proposing, ' +
-  'end the turn briefly and wait for approval. In execution turns this tool returns ' +
+  'end the turn briefly and wait for approval. Use plain characters (&, <, >, ", \') in titles, ' +
+  'summaries, and steps (write "Chapter & Chat" not "Chapter &amp; Chat" or "&lt;"); never emit ' +
+  'HTML entities or HTML markup. In execution turns this tool returns ' +
   'plan_not_allowed_in_execution. Example: ' + PLAN_EXAMPLE;
 
 function isPlainObject(value) {
@@ -150,12 +155,12 @@ export function apply(ctx) {
         title: {
           type: 'string',
           description:
-            'Concise user-facing plan title, 1-120 characters after whitespace normalization.',
+            'Concise user-facing plan title, 1-120 characters after whitespace normalization; use plain characters (write & not &amp;), never HTML entities or markup.',
         },
         summary: {
           type: 'string',
           description:
-            'Short plain-text plan summary, 1-400 characters after whitespace normalization.',
+            'Short plain-text plan summary, 1-400 characters after whitespace normalization; use plain characters (write & not &amp;), never HTML entities or markup.',
         },
         steps: {
           type: 'array',
@@ -173,12 +178,13 @@ export function apply(ctx) {
               },
               title: {
                 type: 'string',
-                description: 'Short user-facing step title, 1-80 characters.',
+                description:
+                  'Short user-facing step title, 1-80 characters; use plain characters (write & not &amp;), never HTML entities or markup.',
               },
               detail: {
                 type: ['string', 'null'],
                 description:
-                  'Optional concise step detail, up to 240 characters; null or empty means no detail.',
+                  'Optional concise step detail, up to 240 characters; null or empty means no detail; use plain characters, never HTML entities or markup.',
               },
             },
             required: ['id', 'title'],
