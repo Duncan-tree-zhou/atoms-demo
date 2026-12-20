@@ -21,6 +21,9 @@ from atoms_backend.services import notification_settings as ns_module
 from atoms_backend.services.notification_settings import (
     EMAIL_UNAVAILABLE_MESSAGE,
     TELEGRAM_UNAVAILABLE_MESSAGE,
+    NotificationSettingsValidationError,
+    normalize_webhook_url,
+    parse_notification_settings_payload,
 )
 from atoms_backend.settings import settings
 from atoms_backend.web.api.sessions import notifications as notifications_api
@@ -908,6 +911,177 @@ async def _settings_row_exists(session_id: str) -> bool:
         await engine.dispose()
 
 
+async def test_put_rejects_unpaired_surrogates_with_400_and_previous_unchanged(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Unpaired surrogates anywhere in the PUT body return 400, never 500."""
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    monkeypatch.setattr(settings, "telegram_bot_token", "")
+    async with feature_client() as (_app, client, _publish):
+        session_id = await _create_session(client)
+        seeded = await _put(client, session_id, _valid_payload())
+        assert seeded.status_code == 200, seeded.text
+        previous = (
+            await client.get(f"/api/sessions/{session_id}/notifications")
+        ).json()
+        raw_cases = [
+            (
+                b'{"webhooks":[{"url":"https://example.com/\\ud800",'
+                b'"enabled":true}],"email":{"enabled":false,"recipients":[]},'
+                b'"telegram":{"enabled":false,"chat_ids":[]}}'
+            ),
+            (
+                b'{"webhooks":[{"url":"https://exa\\ud800mple.com/hook",'
+                b'"enabled":true}],"email":{"enabled":false,"recipients":[]},'
+                b'"telegram":{"enabled":false,"chat_ids":[]}}'
+            ),
+            (
+                b'{"webhooks":[],"email":{"enabled":false,'
+                b'"recipients":["owner\\ud800@example.com"]},'
+                b'"telegram":{"enabled":false,"chat_ids":[]}}'
+            ),
+            (
+                b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
+                b'"telegram":{"enabled":false,"chat_ids":["12\\ud800345"]}}'
+            ),
+            (
+                b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
+                b'"telegram":{"enabled":false,"chat_ids":[]},'
+                b'"extra":"\\ud800"}'
+            ),
+            (
+                b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
+                b'"telegram":{"enabled":false,"chat_ids":[]},'
+                b'"extra":{"nested":["\\ud800"]}}'
+            ),
+            (
+                b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
+                b'"telegram":{"enabled":false,"chat_ids":[]},'
+                b'"\\ud800":1}'
+            ),
+        ]
+        for raw in raw_cases:
+            response = await _put(client, session_id, raw=raw)
+            _assert_error(response, 400, "invalid_request")
+            assert response.json()["error"]["message"] == "The request is invalid."
+            assert "internal_error" not in response.text
+            assert (
+                await client.get(f"/api/sessions/{session_id}/notifications")
+            ).json() == previous
+        # Paired UTF-16 escapes are valid JSON (a real astral character) and
+        # remain accepted in ignored extra fields; webhook URLs are ASCII-only.
+        paired = (
+            b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
+            b'"telegram":{"enabled":false,"chat_ids":[]},'
+            b'"extra":"\\ud83d\\ude00"}'
+        )
+        accepted = await _put(client, session_id, raw=paired)
+        assert accepted.status_code == 200, accepted.text
+        accepted_json = accepted.json()
+        assert "extra" not in accepted_json
+        assert (
+            await client.get(f"/api/sessions/{session_id}/notifications")
+        ).json() == accepted_json
+
+
+async def test_put_rejects_non_ascii_webhook_urls_and_accepts_ascii_forms(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Non-ASCII/IDN webhook URLs are rejected; ASCII encoded forms work."""
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    monkeypatch.setattr(settings, "telegram_bot_token", "")
+    invalid_urls = [
+        "https://例え.テスト/hook",
+        "https://example.com/路径?q=世界",
+        "https://bücher.example/hook",
+        "https://example.com/hook#世界",
+        "https://example.com/a世界b?q=é",
+        "https://example.com/emoji/😀",
+        "https://user:pass@例え.テスト/hook",
+    ]
+    async with feature_client() as (_app, client, _publish):
+        session_id = await _create_session(client)
+        assert (await _put(client, session_id, _valid_payload())).status_code == 200
+        previous = (
+            await client.get(f"/api/sessions/{session_id}/notifications")
+        ).json()
+        for url in invalid_urls:
+            payload = _valid_payload()
+            payload["webhooks"] = [{"url": url, "enabled": True}]
+            response = await _put(client, session_id, payload)
+            _assert_error(response, 400, "invalid_request")
+            assert response.json()["error"]["message"] == "The request is invalid."
+            assert (
+                await client.get(f"/api/sessions/{session_id}/notifications")
+            ).json() == previous
+
+        valid_urls = [
+            "https://example.com/%E8%B7%AF%E5%BE%84?q=%E4%B8%96%E7%95%8C",
+            "https://example.com/a%20b?x=1",
+            "https://[2001:4860:4860::8888]:8443/hook",
+            "https://EXAMPLE.com/Path",
+        ]
+        for url in valid_urls:
+            payload = _valid_payload()
+            payload["webhooks"] = [{"url": url, "enabled": True}]
+            response = await _put(client, session_id, payload)
+            assert response.status_code == 200, (url, response.text)
+            expected = payload["webhooks"]
+            assert response.json()["webhooks"] == expected
+            got = await client.get(f"/api/sessions/{session_id}/notifications")
+            assert got.json()["webhooks"] == expected
+
+
+async def test_put_requires_application_json_content_type(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """PUT matches config conventions: JSON Content-Type required (charset ok)."""
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    monkeypatch.setattr(settings, "telegram_bot_token", "")
+    async with feature_client() as (_app, client, _publish):
+        session_id = await _create_session(client)
+        assert (await _put(client, session_id, _valid_payload())).status_code == 200
+        previous = (
+            await client.get(f"/api/sessions/{session_id}/notifications")
+        ).json()
+        body = json.dumps(_valid_payload()).encode("utf-8")
+        path = f"/api/sessions/{session_id}/notifications"
+        for headers in (
+            {},
+            {"Content-Type": "text/plain"},
+            {"Content-Type": "application/jsonx"},
+            {"Content-Type": "text/application/json"},
+        ):
+            response = await client.put(path, content=body, headers=headers)
+            _assert_error(response, 400, "invalid_request")
+            assert (
+                response.json()["error"]["message"]
+                == "Content-Type must be application/json."
+            )
+            assert (await client.get(path)).json() == previous
+        for content_type in (
+            "application/json",
+            "application/json; charset=utf-8",
+            "Application/JSON; charset=UTF-8",
+        ):
+            response = await client.put(
+                path,
+                content=body,
+                headers={"Content-Type": content_type},
+            )
+            assert response.status_code == 200, (content_type, response.text)
+            assert response.json() == previous
+        unknown = await client.put(
+            f"/api/sessions/{uuid.uuid4()}/notifications",
+            content=body,
+            headers={"Content-Type": "text/plain"},
+        )
+        _assert_error(unknown, 404, "session_not_found")
+
+
 async def test_settings_validation_unit_helpers(monkeypatch: MonkeyPatch) -> None:
     """Normalization helpers enforce exact contract shapes."""
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
@@ -928,3 +1102,37 @@ async def test_settings_validation_unit_helpers(monkeypatch: MonkeyPatch) -> Non
     default = ns_module.default_notification_settings()
     assert ns_module.unavailable_channel_message(default) is None
     assert copy.deepcopy(serialized) == serialized
+
+    assert (
+        normalize_webhook_url(
+            "https://example.com/%E8%B7%AF%E5%BE%84?q=%E4%B8%96%E7%95%8C",
+        )
+        == "https://example.com/%E8%B7%AF%E5%BE%84?q=%E4%B8%96%E7%95%8C"
+    )
+    assert (
+        normalize_webhook_url("https://[2001:4860:4860::8888]:8443/hook")
+        == "https://[2001:4860:4860::8888]:8443/hook"
+    )
+    for bad_url in (
+        "https://例え.テスト/hook",
+        "https://bücher.example/hook",
+        "https://example.com/路径?q=世界",
+        "https://example.com/\ud800",
+        "https://example.com/😀",
+    ):
+        try:
+            normalize_webhook_url(bad_url)
+        except NotificationSettingsValidationError:
+            pass
+        else:
+            raise AssertionError(f"expected validation error for {bad_url!r}")
+    for raw in (
+        b'{"webhooks":[{"url":"https://example.com/\\ud800","enabled":true}],"email":{"enabled":false,"recipients":[]},"telegram":{"enabled":false,"chat_ids":[]}}',
+        b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"telegram":{"enabled":false,"chat_ids":[]},"x":"\\udc00"}',
+    ):
+        try:
+            parse_notification_settings_payload(raw)
+        except NotificationSettingsValidationError:
+            pass
+        else:
+            raise AssertionError(f"expected validation error for {raw!r}")

@@ -324,6 +324,55 @@ async def test_default_send_webhook_http_pins_ip_host_sni_and_parses_status(
         await engine.default_send_webhook_http(timed_request)
 
 
+async def test_default_sender_ascii_percent_and_ipv6_urls_no_unicode_error(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Accepted ASCII percent/IPv6 URLs never raise in the raw sender."""
+    connections: list[tuple[tuple[Any, ...], dict[str, Any], FakeWriter]] = []
+
+    async def _fake_open_connection(*args: Any, **kwargs: Any) -> Any:
+        writer = FakeWriter()
+        connections.append((args, kwargs, writer))
+        reader = FakeReader(
+            [b"HTTP/1.1 204 No Content\r\n", b"Content-Length: 0\r\n", b"\r\n"],
+        )
+        return reader, writer
+
+    monkeypatch.setattr(delivery.asyncio, "open_connection", _fake_open_connection)
+    engine, _sleeps = _engine()
+    engine.resolver = lambda host: [PUBLIC_IP]
+    encoded_path = "/%E8%B7%AF%E5%BE%84?q=%E4%B8%96%E7%95%8C"
+    status = await engine.webhook_http_attempt(
+        f"https://hooks.example.com{encoded_path}",
+        b"{}",
+    )
+    assert status == 204
+    args, kwargs, writer = connections[-1]
+    written = bytes(writer.data)
+    assert args == (PUBLIC_IP, 443)
+    assert kwargs["server_hostname"] == "hooks.example.com"
+    assert written.startswith(
+        f"POST {encoded_path} HTTP/1.1\r\nHost: hooks.example.com\r\n".encode(),
+    )
+    assert all(byte < 0x80 for byte in written)
+
+    ipv6_host = "2001:4860:4860::8888"
+    engine.resolver = lambda host: [ipv6_host]
+    status = await engine.webhook_http_attempt(
+        f"https://[{ipv6_host}]:8443/hook?x=1",
+        b"{}",
+    )
+    assert status == 204
+    args, kwargs, writer = connections[-1]
+    written = bytes(writer.data)
+    assert args == (ipv6_host, 8443)
+    assert kwargs["server_hostname"] == ipv6_host
+    assert written.startswith(
+        f"POST /hook?x=1 HTTP/1.1\r\nHost: [{ipv6_host}]:8443\r\n".encode(),
+    )
+    assert all(byte < 0x80 for byte in written)
+
+
 async def test_webhook_ssrf_blocks_unsafe_ipv4_ipv6_and_mapped(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -342,6 +391,8 @@ async def test_webhook_ssrf_blocks_unsafe_ipv4_ipv6_and_mapped(
         "fc00::1",
         "fe80::1",
         "ff02::1",
+        "fec0::1",
+        "fec0:ffff::1",
         "::",
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
@@ -531,6 +582,69 @@ async def test_webhook_retries_backoff_statuses_and_timeouts(
     elapsed = time.monotonic() - started
     assert elapsed < 0.5
     assert sleeps5 == [0.5, 2.0]
+
+
+async def test_webhook_non_ascii_and_surrogate_urls_blocked_safely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Corrupt non-ASCII/surrogate URLs revalidate as blocked, never UnicodeError."""
+    caplog.set_level(logging.DEBUG)
+    for index, bad_url in enumerate(
+        (
+            "https://例え.テスト/hook",
+            "https://bücher.example/hook",
+            "https://example.com/路径?q=世界",
+            "https://example.com/\ud800",
+            "https://example.com/hook#世界",
+        ),
+    ):
+        engine, sleeps = _engine()
+        engine.resolver = lambda host: [PUBLIC_IP]
+        sender = FakeWebhookSender([200])
+        engine.send_webhook_http = sender
+        caplog.clear()
+        await engine.deliver_webhook(_event(), bad_url)
+        assert sender.requests == []
+        assert sleeps == [0.5, 2.0], index
+        assert "blocked_invalid_url" in caplog.text
+        assert "UnicodeEncodeError" not in caplog.text
+        assert "hooks.example.com" not in caplog.text
+
+    # Accepted ASCII forms (percent-encoding and IPv6 literal) deliver with
+    # ASCII-only request-target/Host headers and exact pinned address.
+    engine, sleeps = _engine()
+    engine.resolver = lambda host: [PUBLIC_IP]
+    sender = FakeWebhookSender([200])
+    engine.send_webhook_http = sender
+    encoded_url = "https://hooks.example.com/%E8%B7%AF%E5%BE%84?q=%E4%B8%96%E7%95%8C"
+    await engine.deliver_webhook(_event(), encoded_url)
+    assert sleeps == []
+    assert sender.requests[0].request_target == (
+        "/%E8%B7%AF%E5%BE%84?q=%E4%B8%96%E7%95%8C"
+    )
+    for _name, value in sender.requests[0].headers:
+        assert value.encode("latin-1")
+    assert dict(sender.requests[0].headers)["Host"] == "hooks.example.com"
+
+    ipv6_engine, ipv6_sleeps = _engine()
+    ipv6_host = "2001:4860:4860::8888"
+    ipv6_engine.resolver = lambda host: [ipv6_host]
+    ipv6_sender = FakeWebhookSender([200])
+    ipv6_engine.send_webhook_http = ipv6_sender
+    await ipv6_engine.deliver_webhook(
+        _event(),
+        f"https://[{ipv6_host}]:8443/hook?x=1",
+    )
+    assert ipv6_sleeps == []
+    ipv6_request = ipv6_sender.requests[0]
+    assert ipv6_request.pinned_ip == ipv6_host
+    assert ipv6_request.host == ipv6_host
+    assert ipv6_request.port == 8443
+    assert ipv6_request.request_target == "/hook?x=1"
+    assert dict(ipv6_request.headers)["Host"] == f"[{ipv6_host}]:8443"
+    for _name, value in ipv6_request.headers:
+        assert value.encode("latin-1")
+    assert ipv6_request.headers[0][1].isascii()
 
 
 def _smtp_config(

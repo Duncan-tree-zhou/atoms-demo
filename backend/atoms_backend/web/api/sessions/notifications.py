@@ -104,6 +104,14 @@ async def get_session_notifications(
     )
 
 
+def _is_json_content_type(content_type: str | None) -> bool:
+    """Return whether Content-Type is application/json (charset allowed)."""
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == "application/json"
+
+
 async def _read_request_body(request: Request) -> bytes:
     """Read the request body, mapping read failures to 400 invalid_request."""
     try:
@@ -141,6 +149,13 @@ async def put_session_notifications(
                 409,
                 ErrorCode.SESSION_DELETING,
                 _DELETING_MESSAGE,
+                headers=_NO_STORE,
+            )
+        if not _is_json_content_type(request.headers.get("content-type")):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "Content-Type must be application/json.",
                 headers=_NO_STORE,
             )
         raw_body = await _read_request_body(request)

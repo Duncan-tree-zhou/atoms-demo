@@ -6,6 +6,7 @@ availability/delivery and are never persisted, returned, or logged.
 """
 
 import json
+import math
 import re
 import uuid
 from dataclasses import dataclass
@@ -113,15 +114,46 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _has_unpaired_surrogate(value: str) -> bool:
+    """Return whether a string contains a lone UTF-16 surrogate code point."""
+    return any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+
+
+def _check_json_clean(value: Any) -> None:
+    """Reject unpaired surrogates/non-finite numbers anywhere in a payload."""
+    if isinstance(value, str):
+        if _has_unpaired_surrogate(value):
+            raise NotificationSettingsValidationError
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or _has_unpaired_surrogate(key):
+                raise NotificationSettingsValidationError
+            _check_json_clean(item)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _check_json_clean(item)
+        return
+    if isinstance(value, float) and not math.isfinite(value):
+        raise NotificationSettingsValidationError
+
+
 def normalize_webhook_url(value: Any) -> str:
-    """Validate and trim one absolute HTTPS webhook URL without credentials."""
+    """Validate/trim one absolute ASCII HTTPS webhook URL without credentials.
+
+    Only printable ASCII URLs are accepted so the raw Host/server_hostname and
+    request target are always well-formed and consistent (IDNA/unicode hosts
+    and non-ASCII paths/queries are rejected; clients must use punycode/percent
+    encoding).
+    """
     if not isinstance(value, str):
         raise NotificationSettingsValidationError
     candidate = value.strip()
     if not candidate or len(candidate) > WEBHOOK_URL_MAX_LENGTH:
         raise NotificationSettingsValidationError
     if "\\" in candidate or any(
-        ord(char) < 0x20 or ord(char) == 0x7F or char.isspace() for char in candidate
+        ord(char) < 0x20 or ord(char) > 0x7E or char.isspace() for char in candidate
     ):
         raise NotificationSettingsValidationError
     try:
@@ -241,6 +273,7 @@ def parse_notification_settings_payload(raw: bytes) -> NormalizedNotificationSet
         raise NotificationSettingsValidationError from exc
     if not isinstance(payload, dict):
         raise NotificationSettingsValidationError
+    _check_json_clean(payload)
     for field_name in ("webhooks", "email", "telegram"):
         if field_name not in payload:
             raise NotificationSettingsValidationError

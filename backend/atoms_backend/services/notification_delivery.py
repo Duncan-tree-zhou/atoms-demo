@@ -244,6 +244,8 @@ def is_public_ip(address: str) -> bool:
         return False
     if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
         parsed = parsed.ipv4_mapped
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.is_site_local:
+        return False
     if not parsed.is_global:
         return False
     return not (
