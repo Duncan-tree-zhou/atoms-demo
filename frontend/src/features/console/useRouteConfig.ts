@@ -16,6 +16,7 @@ import {
 import {
   cleanBaselineNames,
   isRouteConfigDirty,
+  limitRouteConfig,
   MAX_CUSTOM_ROUTE_NAMES,
   orderedRouteNames,
   ROUTE_CONFLICT_MESSAGE,
@@ -61,6 +62,7 @@ export interface UseRouteConfigResult {
   deletionStatus: SessionStatus | null;
   deletionDisabled: boolean;
   atMaxRoutes: boolean;
+  legacyTruncated: boolean;
   retry: () => void;
   addRow: () => void;
   updateRow: (id: string, value: string) => void;
@@ -118,6 +120,7 @@ export function useRouteConfig(
   const [saveError, setSaveError] = useState<RouteSaveError | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [serverDeleting, setServerDeleting] = useState(false);
+  const [legacyTruncated, setLegacyTruncated] = useState(false);
 
   const mountedRef = useRef(true);
   const loadCycleRef = useRef(0);
@@ -157,6 +160,7 @@ export function useRouteConfig(
     setSaveError(null);
     setSavedNotice(null);
     setServerDeleting(false);
+    setLegacyTruncated(false);
 
     void api.getSession(requestedSessionId, controller.signal).then(
       (fetched) => {
@@ -178,10 +182,12 @@ export function useRouteConfig(
       if (!mountedRef.current || cycle !== loadCycleRef.current) {
         return;
       }
-      setConfig(fetchedConfig);
-      const baseline = cleanBaselineNames(fetchedConfig.route_names);
+      const limited = limitRouteConfig(fetchedConfig);
+      setConfig(limited.config);
+      const baseline = cleanBaselineNames(limited.config.route_names);
       setSavedNames(baseline);
-      setRows(rowsFromNames(fetchedConfig.route_names));
+      setRows(rowsFromNames(limited.config.route_names));
+      setLegacyTruncated(limited.legacyTruncated);
       setState('ready');
       setLoadError(null);
     } catch (caught) {
@@ -284,6 +290,7 @@ export function useRouteConfig(
     if (state !== 'ready' || savingRef.current || deletionDisabled) return;
     if (validation.hasErrors) return;
     const normalizedNames = orderedRouteNames(rows);
+    if (normalizedNames.length > MAX_CUSTOM_ROUTE_NAMES) return;
     savingRef.current = true;
     setSaving(true);
     setSaveError(null);
@@ -300,10 +307,12 @@ export function useRouteConfig(
       if (!mountedRef.current || controller.signal.aborted) {
         return;
       }
-      setConfig(updated);
-      const baseline = cleanBaselineNames(updated.route_names);
+      const limited = limitRouteConfig(updated);
+      setConfig(limited.config);
+      const baseline = cleanBaselineNames(limited.config.route_names);
       setSavedNames(baseline);
-      setRows(rowsFromNames(updated.route_names));
+      setRows(rowsFromNames(limited.config.route_names));
+      setLegacyTruncated(limited.legacyTruncated);
       setServerDeleting(false);
       setSaveError(null);
       setSavedNotice(ROUTE_SAVED_MESSAGE);
@@ -359,6 +368,7 @@ export function useRouteConfig(
     deletionStatus,
     deletionDisabled,
     atMaxRoutes,
+    legacyTruncated,
     retry,
     addRow,
     updateRow,

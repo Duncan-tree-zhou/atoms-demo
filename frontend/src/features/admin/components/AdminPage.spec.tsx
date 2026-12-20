@@ -156,7 +156,7 @@ describe('Admin console page', () => {
     configureMockAdmin({ providers: ['deepseek', 'future-provider'] });
     seedMockSession({
       session: shop,
-      routeNames: ['my-shop', 'landing'],
+      routeNames: ['my-shop'],
       usage: {
         by_provider: [
           makeProviderUsage({

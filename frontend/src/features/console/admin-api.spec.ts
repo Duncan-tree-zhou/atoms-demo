@@ -64,7 +64,7 @@ const usagePayload: UsageSessionsResponse = {
 
 const configPayload: SessionRouteConfig = {
   session_id: '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f',
-  route_names: ['my-shop', 'landing'],
+  route_names: ['my-shop'],
   default_route_name: '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f',
   default_url:
     'https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/',
@@ -72,11 +72,6 @@ const configPayload: SessionRouteConfig = {
     {
       name: 'my-shop',
       url: 'https://aether.treezh.com/p/my-shop/',
-      is_default: false,
-    },
-    {
-      name: 'landing',
-      url: 'https://aether.treezh.com/p/landing/',
       is_default: false,
     },
     {
@@ -121,12 +116,12 @@ describe('Admin REST client methods', () => {
     const controller = new AbortController();
     const { api, calls } = setupFetch(() => jsonResponse(configPayload));
     await expect(
-      api.updateSessionConfig('s/1', ['my-shop', 'landing'], controller.signal),
+      api.updateSessionConfig('s/1', ['my-shop'], controller.signal),
     ).resolves.toEqual(configPayload);
     expect(calls[0]?.url).toBe('/api/sessions/s%2F1/config');
     expect(calls[0]?.init?.method).toBe('PUT');
     expect(calls[0]?.init?.body).toBe(
-      JSON.stringify({ route_names: ['my-shop', 'landing'] }),
+      JSON.stringify({ route_names: ['my-shop'] }),
     );
     expect(calls[0]?.init?.cache).toBe('no-store');
     expect(calls[0]?.init?.credentials).toBe('same-origin');
@@ -367,10 +362,24 @@ describe('Admin contract response parsers', () => {
 
   test('Should validate every malformed route config shape and accept empty aliases', () => {
     expect(parseSessionRouteConfig(configPayload)).toEqual(configPayload);
+    const legacy: SessionRouteConfig = {
+      ...configPayload,
+      route_names: ['my-shop', 'landing'],
+      routes: [
+        ...configPayload.routes.slice(0, 1),
+        {
+          name: 'landing',
+          url: 'https://aether.treezh.com/p/landing/',
+          is_default: false,
+        },
+        ...configPayload.routes.slice(1),
+      ],
+    };
+    expect(parseSessionRouteConfig(legacy)).toEqual(legacy);
     const empty: SessionRouteConfig = {
       ...configPayload,
       route_names: [],
-      routes: [configPayload.routes[2] as SessionRouteConfig['routes'][number]],
+      routes: [configPayload.routes[1] as SessionRouteConfig['routes'][number]],
     };
     expect(parseSessionRouteConfig(empty)).toEqual(empty);
 

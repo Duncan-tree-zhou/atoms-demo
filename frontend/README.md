@@ -239,13 +239,16 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   are aborted and stale responses ignored. The robust share-kit parser falls
   back for titles/session ids, treats unpublished/non-boolean payloads as offline with no
   aliases, drops malformed or unsafe URLs (`image_url`/`favicon_url`/`urls` must be
-  absolute `http(s)` via `safeHttpUrl`), keeps custom aliases in saved order with the
-  default route last, and maps 404 to an unavailable state and errors to an inline
+  absolute `http(s)` via `safeHttpUrl`), keeps custom aliases in saved order (at most
+  one after the one-custom-route-name limit; legacy share responses with extra custom
+  aliases keep only the first custom alias) with the default route last, and maps 404
+  to an unavailable state and errors to an inline
   `role="alert"` with Retry. States include a loading skeleton/spinner, `Publish your
   site first` for `published: false` with QR/copy/download controls hidden and no
   unpublished/offline aliases, deletion-status unavailable, and 404 unavailable. The
-  labeled native **Share link route** selector lists all urls with the default route
-  initially selected; selecting an alias updates the displayed absolute URL, copy
+  labeled native **Share link route** selector lists the default route and at most one
+  custom alias with the default route initially selected; selecting an alias updates
+  the displayed absolute URL, copy
   actions, QR preview, share text, and share card preview (refresh preserves the selected
   route by name when still present, else falls back to default). **Copy link** and
   **Copy share text** (`<title>` + newline + selected URL) use the clipboard API with
@@ -357,16 +360,24 @@ the client.
   tabs. **Site config** lazily mounts the per-session route configuration and Share & QR
   section for the selected session (remounted/reset on session switch, with abort/stale
   guards): it shows the immutable default route URL (read-only, copyable with polite
-  copied status and relative path), edits 0–5 custom route names with trim/ASCII-lowercase
-  comparison, pattern/UUID/max-5/case-insensitive duplicate validation, route URL previews
-  (`/p/<name>/` plus absolute URL when available), Save pending-disabled state and ordered
-  full `PUT /api/sessions/{id}/config` `{route_names}` body, response-driven updates,
-  polite saved status and a Saved routes list (custom aliases + Default), Cancel/Revert,
-  clearing all aliases, exact inline `role="alert"` `Route name is already in use.` 409
-  conflict plus 400/404/409 `session_deleting`/network errors that preserve edits,
+  copied status and relative path), edits 0 or 1 custom route names (max 1, centralized in
+  the `MAX_CUSTOM_ROUTE_NAMES` constant) with trim/ASCII-lowercase comparison,
+  pattern/UUID/max-1/case-insensitive duplicate validation, route URL previews
+  (`/p/<name>/` plus absolute URL when available), a `0 of 1` / `1 of 1 used` count with
+  `Add route name` hidden at the limit (so a second row cannot be added client-side),
+  Save pending-disabled state and ordered full 0-or-1 `PUT /api/sessions/{id}/config`
+  `{route_names}` body (never more than one name; client validation also blocks >1),
+  response-driven updates, polite saved status and a Saved routes list (custom aliases +
+  Default), Cancel/Revert, clearing all aliases, exact inline `role="alert"`
+  `Route name is already in use.` 409 conflict plus server max-1 400 `invalid_request`
+  message/fallback, 404/409 `session_deleting`/network errors that preserve edits,
   deletion-status read-only notes/disabled editing, loading/error+Retry/not-found states,
   runtime-401 handling, and session metadata (title/status) shared with the header,
-  deletion notes and Share & QR. Switching between Chat/Data/Site config keeps the
+  deletion notes and Share & QR. Legacy `GET /api/sessions/{id}/config` responses with
+  more than one saved alias are handled deterministically: only the first alias is shown
+  (count `1 of 1`, Saved routes and Share & QR trimmed to that alias) with a visible
+  inline notice; Save sends `[first]`, removing/clearing sends `[]`, and the client never
+  PUTs more than one route name. Switching between Chat/Data/Site config keeps the
   existing Data semantics: leaving Data unmounts the panel and stops its 5s polling,
   returning re-fetches data while preserving the ChatView collection filter/expanded rows,
   and Site config requests never touch Data/notifications endpoints or state.
