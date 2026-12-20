@@ -921,3 +921,501 @@ def turn_finished_count(
         for frame in broadcasts
         if frame.get("type") == "turn_finished" and frame.get("turn_id") == turn_id
     )
+
+
+def _record_broadcasts(
+    monkeypatch: MonkeyPatch,
+    hub: SessionHub,
+) -> list[dict[str, Any]]:
+    """Record JSON frames broadcast through the hub."""
+    broadcasts: list[dict[str, Any]] = []
+    original_broadcast = hub._broadcast_locked  # noqa: SLF001
+
+    async def record_broadcast(target_session_id: str, text: str) -> None:
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                broadcasts.append(parsed)
+        await original_broadcast(target_session_id, text)
+
+    monkeypatch.setattr(hub, "_broadcast_locked", record_broadcast)
+    return broadcasts
+
+
+def _install_commit_failure(
+    monkeypatch: MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event, Callable[[], None]]:
+    """Fail the next AsyncSession.commit after a deterministic release gate."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    state: dict[str, bool] = {"armed": True}
+    original_commit = AsyncSession.commit
+
+    async def failing_commit(self: AsyncSession) -> None:
+        if state["armed"]:
+            state["armed"] = False
+            entered.set()
+            await release.wait()
+            raise RuntimeError("simulated approval commit failure")
+        await original_commit(self)
+
+    def disarm() -> None:
+        state["armed"] = False
+        release.set()
+
+    monkeypatch.setattr(AsyncSession, "commit", failing_commit)
+    return entered, release, disarm
+
+
+async def _get_session_turns_and_messages(
+    app: Any,
+    session_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetch a session's turns and messages through the real REST API."""
+    transport = ASGITransport(app=app)
+    async with authenticated_async_client(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        turns_response = await client.get(f"/api/sessions/{session_id}/turns")
+        assert turns_response.status_code == 200
+        messages_response = await client.get(
+            f"/api/sessions/{session_id}/messages",
+        )
+        assert messages_response.status_code == 200
+    return turns_response.json()["turns"], messages_response.json()["messages"]
+
+
+def _frames_for_session(
+    broadcasts: list[dict[str, Any]],
+    session_id: str,
+) -> list[dict[str, Any]]:
+    """Return frames that reference a session id in a public payload."""
+    return [
+        frame
+        for frame in broadcasts
+        if frame.get("session_id") == session_id
+        or frame.get("session", {}).get("id") == session_id
+        or frame.get("message", {}).get("session_id") == session_id
+    ]
+
+
+async def test_failed_queued_approval_commit_schedules_later_queued_approval(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A failed pending approval commit releases later queued approval work."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    approval_b: asyncio.Task[dict[str, object]] | None = None
+    disarm_commit: Callable[[], None] | None = None
+    try:
+        monkeypatch.setattr(coordinator, "_max_concurrent_turns", lambda: 1)
+        broadcasts = _record_broadcasts(monkeypatch, hub)
+        sessions = await _create_sessions(app, 3)
+        session_a, session_b, session_c = (session["id"] for session in sessions)
+        plan_a = await seed_pending_plan_async(session_a, "gate-a")
+        plan_b = await seed_pending_plan_async(session_b, "gate-b")
+        plan_c = await seed_pending_plan_async(session_c, "gate-c")
+        await coordinator.approve_plan(session_a, plan_a)
+        assert await asyncio.to_thread(fake.wait_started, "gate-a", 5.0)
+        assert coordinator._generating_count == 1  # noqa: SLF001
+
+        commit_entered, commit_release, disarm_commit = _install_commit_failure(
+            monkeypatch,
+        )
+        approval_b = asyncio.create_task(
+            coordinator.approve_plan(session_b, plan_b),
+        )
+        await asyncio.wait_for(commit_entered.wait(), timeout=5.0)
+        turn_b = coordinator._queue[0]  # noqa: SLF001
+        assert turn_b.session_id == session_b
+        assert turn_b.state == "queued"
+        assert turn_b.pending is True
+
+        result_c = await coordinator.approve_plan(session_c, plan_c)
+        assert result_c["status"] == "queued"
+        assert [
+            turn.session_id
+            for turn in coordinator._queue  # noqa: SLF001
+        ] == [session_b, session_c]
+        turn_c = coordinator._queue[1]  # noqa: SLF001
+        assert turn_c.pending is False
+        assert turn_c.state == "queued"
+        assert coordinator._active[session_c] is turn_c  # noqa: SLF001
+        assert not await _wait_started(fake, "gate-c", timeout=0.1)
+
+        # Free A's slot while B is still pending: FIFO must not bypass B.
+        fake.release("gate-a")
+        await _wait_until(
+            lambda: (
+                session_a not in coordinator._active  # noqa: SLF001
+                and coordinator._generating_count == 0  # noqa: SLF001
+            ),
+            timeout=5.0,
+        )
+        assert [
+            turn.session_id
+            for turn in coordinator._queue  # noqa: SLF001
+        ] == [session_b, session_c]
+        assert turn_c.state == "queued"
+        assert not await _wait_started(fake, "gate-c", timeout=0.1)
+
+        # B's approval commit fails: B rolls back cleanly and C starts once.
+        commit_release.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_b, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert exc_info.value.message == "The plan could not be approved."
+        assert coordinator._queue == deque()  # noqa: SLF001
+        assert turn_b.pending is False
+        assert session_b not in coordinator._active  # noqa: SLF001
+        assert coordinator._active[session_c] is turn_c  # noqa: SLF001
+        assert turn_c.state == "generating"
+        assert turn_c.task is not None
+        assert coordinator._generating_count == 1  # noqa: SLF001
+        assert await asyncio.to_thread(fake.wait_started, "gate-c", 5.0)
+        runs_b = [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ]
+        runs_c = [
+            request for request in fake.run_requests if "gate-c" in request.prompt
+        ]
+        assert runs_b == []
+        assert len(runs_c) == 1
+        execution_turn_c = runs_c[0].turn_id
+        assert turn_b.task is None
+        assert _frames_for_session(broadcasts, session_b) == []
+        assert coordinator._accepting == 0  # noqa: SLF001
+        assert session_b not in coordinator._session_locks  # noqa: SLF001
+        assert session_b not in hub._session_locks  # noqa: SLF001
+        assert session_b not in hub._progress_snapshots  # noqa: SLF001
+        assert session_b not in hub._activity_snapshots  # noqa: SLF001
+        assert session_b not in hub._active_turn_ids  # noqa: SLF001
+
+        row_b = await get_session_row_async(session_b)
+        assert row_b["status"] == "awaiting_plan"
+        assert row_b["last_error"] is None
+        turns_b, messages_b = await _get_session_turns_and_messages(app, session_b)
+        assert [(turn["kind"], turn["status"]) for turn in turns_b] == [
+            ("planning", "completed"),
+        ]
+        assert turns_b[0]["plan"]["plan_id"] == plan_b
+        assert turns_b[0]["plan"]["status"] == "pending"
+        assert messages_b == []
+
+        fake.release("gate-c")
+        await _wait_until(
+            lambda: session_c not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+
+        # Retrying B's approval after the failure succeeds exactly once.
+        result_b = await coordinator.approve_plan(session_b, plan_b)
+        assert result_b["status"] == "generating"
+        assert await asyncio.to_thread(fake.wait_started, "gate-b", 5.0)
+        runs_b = [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ]
+        assert len(runs_b) == 1
+        execution_turn_b = runs_b[0].turn_id
+        fake.release("gate-b")
+        await _wait_until(
+            lambda: session_b not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+        assert (await get_session_row_async(session_b))["status"] == "idle"
+        assert (await get_session_row_async(session_c))["status"] == "idle"
+        turns_b, messages_b = await _get_session_turns_and_messages(app, session_b)
+        assert [(turn["kind"], turn["status"]) for turn in turns_b] == [
+            ("planning", "completed"),
+            ("execution", "completed"),
+        ]
+        assert turns_b[0]["plan"]["status"] == "approved"
+        assert [message["role"] for message in messages_b] == ["user", "assistant"]
+        turns_c, messages_c = await _get_session_turns_and_messages(app, session_c)
+        assert [(turn["kind"], turn["status"]) for turn in turns_c] == [
+            ("planning", "completed"),
+            ("execution", "completed"),
+        ]
+        assert [message["role"] for message in messages_c] == ["user", "assistant"]
+
+        generating_c = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "session"
+            and frame.get("session", {}).get("id") == session_c
+            and frame["session"]["status"] == "generating"
+        ]
+        status_generating_c = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "status"
+            and frame.get("session_id") == session_c
+            and frame.get("status") == "generating"
+        ]
+        progress_c = [
+            frame
+            for frame in broadcasts
+            if frame.get("type") == "progress"
+            and frame.get("turn_id") == execution_turn_c
+        ]
+        progress_seqs_c = [frame["seq"] for frame in progress_c]
+        assert len(generating_c) == 1
+        assert len(status_generating_c) == 1
+        assert len(progress_seqs_c) == len(set(progress_seqs_c))
+        assert turn_finished_count(broadcasts, execution_turn_c) == 1
+        assert turn_finished_count(broadcasts, execution_turn_b) == 1
+    finally:
+        if disarm_commit is not None:
+            disarm_commit()
+        if approval_b is not None and not approval_b.done():
+            approval_b.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await approval_b
+        fake.release("gate-a")
+        fake.release("gate-b")
+        fake.release("gate-c")
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_failed_reserved_approval_commit_starts_later_queued_approval(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A failed approval that reserved a slot releases it and starts queued work."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    approval_b: asyncio.Task[dict[str, object]] | None = None
+    disarm_commit: Callable[[], None] | None = None
+    try:
+        monkeypatch.setattr(coordinator, "_max_concurrent_turns", lambda: 2)
+        broadcasts = _record_broadcasts(monkeypatch, hub)
+        sessions = await _create_sessions(app, 3)
+        session_a, session_b, session_c = (session["id"] for session in sessions)
+        plan_a = await seed_pending_plan_async(session_a, "gate-a")
+        plan_b = await seed_pending_plan_async(session_b, "gate-b")
+        plan_c = await seed_pending_plan_async(session_c, "gate-c")
+        await coordinator.approve_plan(session_a, plan_a)
+        assert await asyncio.to_thread(fake.wait_started, "gate-a", 5.0)
+        assert coordinator._generating_count == 1  # noqa: SLF001
+
+        commit_entered, commit_release, disarm_commit = _install_commit_failure(
+            monkeypatch,
+        )
+        approval_b = asyncio.create_task(
+            coordinator.approve_plan(session_b, plan_b),
+        )
+        await asyncio.wait_for(commit_entered.wait(), timeout=5.0)
+        assert coordinator._queue == deque()  # noqa: SLF001
+        assert coordinator._generating_count == 2  # noqa: SLF001
+
+        result_c = await coordinator.approve_plan(session_c, plan_c)
+        assert result_c["status"] == "queued"
+        assert [
+            turn.session_id
+            for turn in coordinator._queue  # noqa: SLF001
+        ] == [session_c]
+        turn_c = coordinator._queue[0]  # noqa: SLF001
+        assert turn_c.pending is False
+        assert turn_c.state == "queued"
+        assert coordinator._active[session_c] is turn_c  # noqa: SLF001
+        assert not await _wait_started(fake, "gate-c", timeout=0.1)
+
+        commit_release.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_b, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert coordinator._queue == deque()  # noqa: SLF001
+        assert session_b not in coordinator._active  # noqa: SLF001
+        assert coordinator._active[session_c] is turn_c  # noqa: SLF001
+        assert turn_c.state == "generating"
+        assert turn_c.task is not None
+        assert coordinator._generating_count == 2  # noqa: SLF001
+        assert await asyncio.to_thread(fake.wait_started, "gate-c", 5.0)
+        assert [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ] == []
+        runs_c = [
+            request for request in fake.run_requests if "gate-c" in request.prompt
+        ]
+        assert len(runs_c) == 1
+        assert _frames_for_session(broadcasts, session_b) == []
+        row_b = await get_session_row_async(session_b)
+        assert row_b["status"] == "awaiting_plan"
+        turns_b, messages_b = await _get_session_turns_and_messages(app, session_b)
+        assert [(turn["kind"], turn["status"]) for turn in turns_b] == [
+            ("planning", "completed"),
+        ]
+        assert turns_b[0]["plan"]["status"] == "pending"
+        assert messages_b == []
+
+        fake.release("gate-c")
+        await _wait_until(
+            lambda: session_c not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+        assert coordinator._generating_count == 1  # noqa: SLF001
+        assert (await get_session_row_async(session_c))["status"] == "idle"
+        fake.release("gate-a")
+        await _wait_until(
+            lambda: session_a not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+        assert coordinator._generating_count == 0  # noqa: SLF001
+        assert (await get_session_row_async(session_a))["status"] == "idle"
+        assert (
+            len(
+                [
+                    request
+                    for request in fake.run_requests
+                    if "gate-c" in request.prompt
+                ],
+            )
+            == 1
+        )
+        assert _frames_for_session(broadcasts, session_b) == []
+        assert turn_finished_count(broadcasts, runs_c[0].turn_id) == 1
+    finally:
+        if disarm_commit is not None:
+            disarm_commit()
+        if approval_b is not None and not approval_b.done():
+            approval_b.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await approval_b
+        fake.release("gate-a")
+        fake.release("gate-b")
+        fake.release("gate-c")
+        await coordinator.shutdown()
+        await db_engine.dispose()
+
+
+async def test_failed_approval_commit_recovers_next_accept_and_retry(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A failed approval with no queue successor rolls back and stays retryable."""
+    app, fake, hub, coordinator, db_engine = await _build_coordinator()
+    approval_b: asyncio.Task[dict[str, object]] | None = None
+    disarm_commit: Callable[[], None] | None = None
+    try:
+        monkeypatch.setattr(coordinator, "_max_concurrent_turns", lambda: 1)
+        broadcasts = _record_broadcasts(monkeypatch, hub)
+        sessions = await _create_sessions(app, 3)
+        session_a, session_b, session_c = (session["id"] for session in sessions)
+        plan_a = await seed_pending_plan_async(session_a, "gate-a")
+        plan_b = await seed_pending_plan_async(session_b, "gate-b")
+        await coordinator.approve_plan(session_a, plan_a)
+        assert await asyncio.to_thread(fake.wait_started, "gate-a", 5.0)
+
+        commit_entered, commit_release, disarm_commit = _install_commit_failure(
+            monkeypatch,
+        )
+        approval_b = asyncio.create_task(
+            coordinator.approve_plan(session_b, plan_b),
+        )
+        await asyncio.wait_for(commit_entered.wait(), timeout=5.0)
+        turn_b = coordinator._queue[0]  # noqa: SLF001
+        assert turn_b.pending is True
+        commit_release.set()
+        with pytest.raises(ApiError) as exc_info:
+            await asyncio.wait_for(approval_b, timeout=5.0)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "internal_error"
+        assert coordinator._queue == deque()  # noqa: SLF001
+        assert turn_b.pending is False
+        assert session_b not in coordinator._active  # noqa: SLF001
+        assert session_a in coordinator._active  # noqa: SLF001
+        assert coordinator._generating_count == 1  # noqa: SLF001
+        assert [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ] == []
+        assert turn_b.task is None
+        assert _frames_for_session(broadcasts, session_b) == []
+        assert coordinator._accepting == 0  # noqa: SLF001
+        assert session_b not in coordinator._session_locks  # noqa: SLF001
+        assert session_b not in hub._session_locks  # noqa: SLF001
+        assert session_b not in hub._progress_snapshots  # noqa: SLF001
+        assert session_b not in hub._activity_snapshots  # noqa: SLF001
+        assert session_b not in hub._active_turn_ids  # noqa: SLF001
+        row_b = await get_session_row_async(session_b)
+        assert row_b["status"] == "awaiting_plan"
+        assert row_b["last_error"] is None
+        turns_b, messages_b = await _get_session_turns_and_messages(app, session_b)
+        assert [(turn["kind"], turn["status"]) for turn in turns_b] == [
+            ("planning", "completed"),
+        ]
+        assert turns_b[0]["plan"]["plan_id"] == plan_b
+        assert turns_b[0]["plan"]["status"] == "pending"
+        assert messages_b == []
+
+        # A next accept while A is still running queues behind the active slot.
+        assert await coordinator.handle_user_message(session_c, "gate-c", None) is None
+        turn_c = coordinator._active[session_c]  # noqa: SLF001
+        assert turn_c.state == "queued"
+        assert turn_c.pending is False
+        assert [
+            turn.session_id
+            for turn in coordinator._queue  # noqa: SLF001
+        ] == [session_c]
+        assert (await get_session_row_async(session_c))["status"] == "queued"
+        assert not await _wait_started(fake, "gate-c", timeout=0.1)
+
+        fake.release("gate-a")
+        await _wait_until(
+            lambda: (
+                session_a not in coordinator._active  # noqa: SLF001
+                and turn_c.state == "generating"
+            ),
+            timeout=5.0,
+        )
+        assert await asyncio.to_thread(fake.wait_started, "gate-c", 5.0)
+        runs_c = [
+            request for request in fake.run_requests if "gate-c" in request.prompt
+        ]
+        assert len(runs_c) == 1
+        fake.release("gate-c")
+        await _wait_until(
+            lambda: session_c not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+        assert (await get_session_row_async(session_c))["status"] == "awaiting_plan"
+        turns_c, messages_c = await _get_session_turns_and_messages(app, session_c)
+        assert [(turn["kind"], turn["status"]) for turn in turns_c] == [
+            ("planning", "completed"),
+        ]
+        assert [message["role"] for message in messages_c] == ["user", "assistant"]
+
+        # Retrying B's approval after the failure succeeds exactly once.
+        result_b = await coordinator.approve_plan(session_b, plan_b)
+        assert result_b["status"] == "generating"
+        assert await asyncio.to_thread(fake.wait_started, "gate-b", 5.0)
+        runs_b = [
+            request for request in fake.run_requests if "gate-b" in request.prompt
+        ]
+        assert len(runs_b) == 1
+        execution_turn_b = runs_b[0].turn_id
+        fake.release("gate-b")
+        await _wait_until(
+            lambda: session_b not in coordinator._active,  # noqa: SLF001
+            timeout=5.0,
+        )
+        assert (await get_session_row_async(session_b))["status"] == "idle"
+        turns_b, messages_b = await _get_session_turns_and_messages(app, session_b)
+        assert [(turn["kind"], turn["status"]) for turn in turns_b] == [
+            ("planning", "completed"),
+            ("execution", "completed"),
+        ]
+        assert turns_b[0]["plan"]["status"] == "approved"
+        assert [message["role"] for message in messages_b] == ["user", "assistant"]
+        assert turn_finished_count(broadcasts, execution_turn_b) == 1
+    finally:
+        if disarm_commit is not None:
+            disarm_commit()
+        if approval_b is not None and not approval_b.done():
+            approval_b.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await approval_b
+        fake.release("gate-a")
+        fake.release("gate-b")
+        fake.release("gate-c")
+        await coordinator.shutdown()
+        await db_engine.dispose()

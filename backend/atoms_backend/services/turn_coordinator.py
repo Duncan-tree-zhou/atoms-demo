@@ -707,6 +707,7 @@ class TurnCoordinator:
         """
         start_task: ActiveTurn | None = None
         reserved_generating = False
+        approval_failed = False
         try:
             async with (
                 self._session_lock_guard(session_id),
@@ -743,15 +744,25 @@ class TurnCoordinator:
                         session_id,
                         start_task,
                     )
+        except BaseException:
+            approval_failed = True
+            raise
         finally:
             self._evict_session_lock_if_idle(session_id)
-        if start_task is not None and not reserved_generating:
-            # The approval cleared pending while holding the session lock; if a
-            # slot freed during its pending/broadcast window the earlier
-            # scheduler pass skipped it. Run a pass now that the session/hub/
-            # admission locks are released (starting inside the session lock
-            # would deadlock against _start_queued_turn).
-            await self._schedule_queued()
+            if approval_failed or (start_task is not None and not reserved_generating):
+                # The approval cleared pending (or released a slot/queue entry
+                # on failure) while holding the session lock; if a slot freed
+                # or a pending head disappeared during that window the earlier
+                # scheduler pass could not start later queued work. Run a pass
+                # now that the session/hub/admission locks are released
+                # (starting inside the session lock would deadlock against
+                # _start_queued_turn).
+                try:
+                    await self._schedule_queued()
+                except Exception:
+                    if not approval_failed:
+                        raise
+                    logger.error("Failed to schedule queued turns after approval")
         return session_json
 
     async def _approve_plan_locked(  # noqa: C901, PLR0912, PLR0915
@@ -1021,6 +1032,13 @@ class TurnCoordinator:
                 ErrorCode.INTERNAL_ERROR,
                 "The plan could not be approved.",
             ) from exc
+        except BaseException:
+            await self._release_accept_reservation(
+                turn,
+                reserved_generating=reserved_generating,
+                queued_reserved=queued_reserved,
+            )
+            raise
 
     async def cancel(self, session_id: str) -> None:
         """Best-effort cancel this session's queued or generating turn."""
