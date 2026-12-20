@@ -1,5 +1,6 @@
 import { cn } from 'cn';
 import type { Message } from '../types';
+import { MarkdownContent } from './MarkdownContent';
 
 export function ChatMessage({ message }: { message: Message }) {
   const isUser = message.role === 'user';
@@ -24,9 +25,13 @@ export function ChatMessage({ message }: { message: Message }) {
         >
           {isUser ? 'You' : 'Aether'}
         </span>
-        <p className="leading-relaxed wrap-break-word whitespace-pre-wrap">
-          {message.content}
-        </p>
+        {isUser ? (
+          <p className="leading-relaxed wrap-break-word whitespace-pre-wrap">
+            {message.content}
+          </p>
+        ) : (
+          <MarkdownContent content={message.content} />
+        )}
       </div>
     </article>
   );
@@ -42,13 +47,15 @@ export function StreamingMessage({ text }: { text: string }) {
         <span className="text-xs font-medium text-muted-foreground">
           Aether
         </span>
-        <p className="leading-relaxed wrap-break-word whitespace-pre-wrap">
-          {text}
-          <span
-            aria-hidden="true"
-            className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 rounded-xs bg-primary motion-safe:animate-pulse"
-          />
-        </p>
+        <MarkdownContent
+          content={text}
+          trailing={
+            <span
+              aria-hidden="true"
+              className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 rounded-xs bg-primary motion-safe:animate-pulse"
+            />
+          }
+        />
       </div>
     </article>
   );
