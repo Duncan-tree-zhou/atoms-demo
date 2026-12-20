@@ -904,6 +904,7 @@ export function ChatView({
             onExpandedRecordsChange={setDataExpandedRecords}
             onSessionDeleted={onSessionDeleted}
             sessionId={sessionId}
+            sessionStatus={session.status}
           />
         )}
       </div>

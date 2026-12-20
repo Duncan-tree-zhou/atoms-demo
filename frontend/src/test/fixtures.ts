@@ -10,13 +10,20 @@ import type {
   DeleteProgress,
   JsonValue,
   Message,
+  NotificationAvailability,
+  NotificationEmailSettings,
+  NotificationTelegramSettings,
+  NotificationWebhook,
   Plan,
   ProgressSnapshot,
   ServerFrame,
   Session,
+  SessionNotifications,
   SiteDataCollection,
   SiteDataRecord,
   SiteDataResponse,
+  SiteDataStatsCollection,
+  SiteDataStatsResponse,
   TurnRecord,
 } from '@/features/console/types';
 import type { SiteShareKit, SiteShareUrl } from '@/features/share/share';
@@ -339,6 +346,93 @@ export function makeSiteDataResponse(
     total_records: 0,
     truncated: false,
     ...overrides,
+  };
+}
+
+export function makeSiteDataStatsCollection(
+  overrides: Partial<SiteDataStatsCollection> = {},
+): SiteDataStatsCollection {
+  const name = overrides.name ?? 'submissions';
+  const recordCount = overrides.record_count ?? 1;
+  return {
+    name,
+    record_count: recordCount,
+    size_bytes: overrides.size_bytes ?? 128,
+    last_submitted_at:
+      overrides.last_submitted_at !== undefined
+        ? overrides.last_submitted_at
+        : '2026-12-19T08:00:00Z',
+    last_24h: overrides.last_24h ?? 1,
+    last_7d: overrides.last_7d ?? 1,
+    ...overrides,
+  };
+}
+
+export function makeSiteDataStatsResponse(
+  overrides: Partial<SiteDataStatsResponse> = {},
+): SiteDataStatsResponse {
+  return {
+    session_id: SESSION_ID,
+    total_records: 0,
+    total_last_24h: 0,
+    total_last_7d: 0,
+    last_submitted_at: null,
+    collections: [],
+    ...overrides,
+  };
+}
+
+export function makeNotificationWebhook(
+  overrides: Partial<NotificationWebhook> = {},
+): NotificationWebhook {
+  return {
+    url: 'https://hooks.example.com/aether-submissions',
+    enabled: true,
+    ...overrides,
+  };
+}
+
+export function makeNotificationEmail(
+  overrides: Partial<NotificationEmailSettings> = {},
+): NotificationEmailSettings {
+  return {
+    enabled: false,
+    recipients: [],
+    ...overrides,
+  };
+}
+
+export function makeNotificationTelegram(
+  overrides: Partial<NotificationTelegramSettings> = {},
+): NotificationTelegramSettings {
+  return {
+    enabled: false,
+    chat_ids: [],
+    ...overrides,
+  };
+}
+
+export function makeNotificationAvailability(
+  overrides: Partial<NotificationAvailability> = {},
+): NotificationAvailability {
+  return {
+    webhook: true,
+    email: false,
+    telegram: false,
+    ...overrides,
+  };
+}
+
+export function makeSessionNotifications(
+  overrides: Partial<SessionNotifications> = {},
+): SessionNotifications {
+  const sessionId = overrides.session_id ?? SESSION_ID;
+  return {
+    session_id: sessionId,
+    webhooks: overrides.webhooks ?? [],
+    email: overrides.email ?? makeNotificationEmail(),
+    telegram: overrides.telegram ?? makeNotificationTelegram(),
+    available: overrides.available ?? makeNotificationAvailability(),
   };
 }
 

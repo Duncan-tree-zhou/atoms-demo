@@ -111,6 +111,59 @@ export interface SiteDataResponse {
   truncated: boolean;
 }
 
+export interface SiteDataStatsCollection {
+  name: string;
+  record_count: number;
+  size_bytes: number;
+  last_submitted_at: string | null;
+  last_24h: number;
+  last_7d: number;
+}
+
+export interface SiteDataStatsResponse {
+  session_id: string;
+  total_records: number;
+  total_last_24h: number;
+  total_last_7d: number;
+  last_submitted_at: string | null;
+  collections: SiteDataStatsCollection[];
+}
+
+export interface NotificationWebhook {
+  url: string;
+  enabled: boolean;
+}
+
+export interface NotificationEmailSettings {
+  enabled: boolean;
+  recipients: string[];
+}
+
+export interface NotificationTelegramSettings {
+  enabled: boolean;
+  chat_ids: string[];
+}
+
+export interface NotificationAvailability {
+  webhook: boolean;
+  email: boolean;
+  telegram: boolean;
+}
+
+export interface SessionNotifications {
+  session_id: string;
+  webhooks: NotificationWebhook[];
+  email: NotificationEmailSettings;
+  telegram: NotificationTelegramSettings;
+  available: NotificationAvailability;
+}
+
+export interface NotificationsPutBody {
+  webhooks: NotificationWebhook[];
+  email: NotificationEmailSettings;
+  telegram: NotificationTelegramSettings;
+}
+
 export type MessageRole = 'user' | 'assistant';
 
 export interface Message {

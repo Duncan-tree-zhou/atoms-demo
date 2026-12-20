@@ -20,7 +20,13 @@ import {
   isDataCollectionSlug,
   isValidDataLimit,
   parseSiteDataResponse,
+  parseSiteDataStats,
 } from './data';
+import {
+  buildDataExportCsvPath,
+  type ExportedSessionDataCsv,
+  resolveExportCsvFilename,
+} from './data-export';
 import {
   ConsoleApiError,
   errorFromEnvelope,
@@ -29,12 +35,16 @@ import {
   networkError,
 } from './errors';
 import { isMessage, isSession, isTurnRecord } from './frames';
+import { parseSessionNotifications } from './notifications';
 import {
   type Message,
+  type NotificationsPutBody,
   SESSION_LIMIT_DEFAULT,
   type Session,
   type SessionListResponse,
+  type SessionNotifications,
   type SiteDataResponse,
+  type SiteDataStatsResponse,
   type TurnRecord,
 } from './types';
 import { buildApiUrl } from './urls';
@@ -57,6 +67,11 @@ export interface GetSessionShareQrOptions {
   signal?: AbortSignal;
 }
 
+export interface ExportSessionDataCsvOptions {
+  collection?: string;
+  signal?: AbortSignal;
+}
+
 export interface ConsoleApi {
   listSessions: (signal?: AbortSignal) => Promise<SessionListResponse>;
   createSession: (signal?: AbortSignal) => Promise<Session>;
@@ -67,6 +82,23 @@ export interface ConsoleApi {
     id: string,
     options?: GetSessionDataOptions,
   ) => Promise<SiteDataResponse>;
+  getSessionDataStats: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<SiteDataStatsResponse>;
+  exportSessionDataCsv: (
+    id: string,
+    options?: ExportSessionDataCsvOptions,
+  ) => Promise<ExportedSessionDataCsv>;
+  getSessionNotifications: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<SessionNotifications>;
+  updateSessionNotifications: (
+    id: string,
+    body: NotificationsPutBody,
+    signal?: AbortSignal,
+  ) => Promise<SessionNotifications>;
   getUsageSessions: (signal?: AbortSignal) => Promise<UsageSessionsResponse>;
   getSessionConfig: (
     id: string,
@@ -251,6 +283,109 @@ export function createConsoleApi(
       }`;
       const payload = await request(path, { signal });
       const parsed = parseSiteDataResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getSessionDataStats(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/data/stats`,
+        { signal, cache: 'no-store' },
+      );
+      const parsed = parseSiteDataStats(payload, { sessionId: id });
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async exportSessionDataCsv(id, options = {}) {
+      const { collection, signal } = options;
+      if (collection !== undefined && !isDataCollectionSlug(collection)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      const requestEpoch = currentAuthEpoch();
+      const exportUrl = url(buildDataExportCsvPath(id, collection));
+      let response: Response;
+      try {
+        response = await fetchImpl(exportUrl, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Accept: 'text/csv' },
+          signal,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw networkError();
+      }
+
+      if (!response.ok) {
+        let payload: unknown = null;
+        try {
+          const text = await response.text();
+          if (text !== '') {
+            try {
+              payload = JSON.parse(text);
+            } catch {
+              payload = null;
+            }
+          }
+        } catch {
+          payload = null;
+        }
+        const error = errorFromEnvelope(payload, response.status);
+        if (response.status === 401) {
+          notifyUnauthorized(requestEpoch);
+        }
+        throw error;
+      }
+
+      const contentType = (
+        response.headers.get('Content-Type') ?? ''
+      ).toLowerCase();
+      if (contentType !== '' && !contentType.includes('text/csv')) {
+        throw malformedResponseError();
+      }
+      let blob: Blob;
+      try {
+        blob = await response.blob();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw malformedResponseError();
+      }
+      if (blob.size === 0) throw malformedResponseError();
+      const filename = resolveExportCsvFilename(
+        response.headers.get('Content-Disposition'),
+        id,
+        collection,
+      );
+      return { blob, filename };
+    },
+
+    async getSessionNotifications(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/notifications`,
+        { signal, cache: 'no-store' },
+      );
+      const parsed = parseSessionNotifications(payload, { sessionId: id });
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async updateSessionNotifications(id, body, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/notifications`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(body),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseSessionNotifications(payload, { sessionId: id });
       if (!parsed) throw malformedResponseError();
       return parsed;
     },

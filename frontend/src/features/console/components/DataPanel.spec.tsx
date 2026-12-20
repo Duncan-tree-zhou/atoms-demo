@@ -7,6 +7,7 @@ import {
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
+  makeSiteDataStatsResponse,
   SESSION_ID,
 } from '@/test/console-test-utils';
 import { type ConsoleApi, consoleApi } from '../api';
@@ -24,8 +25,18 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function mockApi(getSessionData: ConsoleApi['getSessionData']): ConsoleApi {
-  return { ...consoleApi, getSessionData };
+function mockApi(
+  getSessionData: ConsoleApi['getSessionData'],
+  overrides: Partial<ConsoleApi> = {},
+): ConsoleApi {
+  return {
+    ...consoleApi,
+    getSessionData,
+    getSessionDataStats: vi.fn(async () =>
+      makeSiteDataStatsResponse({ session_id: SESSION_ID }),
+    ),
+    ...overrides,
+  };
 }
 
 function renderPanel(props: Partial<DataPanelProps> = {}) {
@@ -1132,7 +1143,13 @@ describe('Data panel', () => {
     const buttonNames = within(panel)
       .getAllByRole('button')
       .map((button) => button.textContent);
-    expect(buttonNames).toEqual(['Refresh', 'Details', 'Details']);
+    expect(buttonNames).toEqual([
+      'Refresh',
+      'Export CSV',
+      'Notifications',
+      'Details',
+      'Details',
+    ]);
   });
 
   test('Should consume the default MSW data handler seeded through seedMockSession', async () => {

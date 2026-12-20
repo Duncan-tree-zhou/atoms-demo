@@ -30,13 +30,17 @@ import {
   isStructuredValue,
   prettyDataJson,
 } from '../data';
-import type { JsonValue, SiteDataRecord } from '../types';
+import type { JsonValue, SessionStatus, SiteDataRecord } from '../types';
+import { useDataExport } from '../useDataExport';
 import { useSessionData } from '../useSessionData';
+import { DataStatsSummary } from './DataStatsSummary';
 import { DatabaseIcon, RetryIcon } from './Icons';
+import { NotificationsSection } from './NotificationsSection';
 
 export interface DataPanelProps {
   sessionId: string;
   api?: ConsoleApi;
+  sessionStatus?: SessionStatus | null;
   onSessionDeleted?: (sessionId: string) => void;
   initialCollection?: string | null;
   onCollectionChange?: (collection: string | null) => void;
@@ -439,6 +443,7 @@ function DataCards({
 export function DataPanel({
   sessionId,
   api = consoleApi,
+  sessionStatus = null,
   onSessionDeleted,
   initialCollection = null,
   onCollectionChange,
@@ -447,12 +452,16 @@ export function DataPanel({
 }: DataPanelProps) {
   const {
     data,
+    stats,
     collection,
     setCollection,
     refresh,
+    retryStats,
     loading,
+    statsLoading,
     refreshing,
     error,
+    statsError,
     deletedMessage,
     documentVisible,
     lastUpdatedAt,
@@ -463,10 +472,18 @@ export function DataPanel({
     initialCollection,
     onCollectionChange,
   });
+  const csvExport = useDataExport({
+    sessionId,
+    collection,
+    api,
+    enabled: deletedMessage === null,
+  });
   const isDesktop = useMediaQuery('(min-width: 768px)');
   const selectId = useId();
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, '');
+  const notificationsPanelId = `${idPrefix}-notifications-panel`;
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [expandedRecords, setExpandedRecords] = useState<Set<string>>(
     () => new Set(initialExpandedRecords ?? []),
   );
@@ -644,24 +661,66 @@ export function DataPanel({
               </p>
               <p>{autoRefreshHint}</p>
             </div>
-            <Button
-              aria-busy={refreshing}
-              disabled={loading || refreshing || deletedMessage !== null}
-              onClick={refresh}
-              size="sm"
-              type="button"
-              variant="outline"
-            >
-              <RetryIcon
-                className={cn(
-                  'size-3.5',
-                  refreshing && 'motion-safe:animate-spin',
-                )}
-              />
-              {refreshing ? 'Refreshing…' : 'Refresh'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                aria-busy={refreshing}
+                disabled={loading || refreshing || deletedMessage !== null}
+                onClick={refresh}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                <RetryIcon
+                  className={cn(
+                    'size-3.5',
+                    refreshing && 'motion-safe:animate-spin',
+                  )}
+                />
+                {refreshing ? 'Refreshing…' : 'Refresh'}
+              </Button>
+              <Button
+                aria-busy={csvExport.exporting}
+                disabled={deletedMessage !== null || csvExport.exporting}
+                onClick={csvExport.exportCurrent}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {csvExport.exporting ? 'Exporting…' : 'Export CSV'}
+              </Button>
+              <Button
+                aria-controls={
+                  deletedMessage === null ? notificationsPanelId : undefined
+                }
+                aria-expanded={deletedMessage === null && notificationsOpen}
+                disabled={deletedMessage !== null}
+                onClick={() => setNotificationsOpen((current) => !current)}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                Notifications
+              </Button>
+            </div>
           </div>
         </div>
+        {csvExport.error !== null && (
+          <Alert variant="destructive">
+            <AlertTitle>Could not export CSV</AlertTitle>
+            <AlertDescription>{csvExport.error.message}</AlertDescription>
+            <AlertAction>
+              <Button
+                aria-label="Retry CSV export"
+                onClick={csvExport.retry}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                Retry
+              </Button>
+            </AlertAction>
+          </Alert>
+        )}
         <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
           <Label className="text-xs text-muted-foreground" htmlFor={selectId}>
             Collection
@@ -689,7 +748,28 @@ export function DataPanel({
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
-        {body}
+        <div className="flex min-w-0 flex-col gap-4">
+          {deletedMessage === null && (
+            <DataStatsSummary
+              error={statsError}
+              loading={statsLoading}
+              onRetry={retryStats}
+              refreshing={refreshing}
+              stats={stats}
+            />
+          )}
+          {body}
+          {deletedMessage === null && (
+            <NotificationsSection
+              api={api}
+              key={sessionId}
+              open={notificationsOpen}
+              panelId={notificationsPanelId}
+              sessionId={sessionId}
+              sessionStatus={sessionStatus}
+            />
+          )}
+        </div>
       </div>
     </section>
   );
