@@ -16,10 +16,13 @@ from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.published_aliases import (
+    ALIAS_CANCEL_WAIT_SECONDS,
     AliasSyncRollback,
     PublishedAliasConflictError,
     PublishedAliasError,
-    rollback_alias_sync,
+    await_task_cancellation_safe,
+    rollback_alias_changes_cancellation_safe,
+    rollback_session_cancellation_safe,
     sync_alias_mappings,
 )
 from atoms_backend.services.route_config import (
@@ -214,6 +217,9 @@ async def _apply_config_change(
     alias_rollback: AliasSyncRollback | None = None
     try:
         await replace_route_names(db_session, parsed, normalized_names)
+    except asyncio.CancelledError:
+        await rollback_session_cancellation_safe(db_session)
+        raise
     except RouteNameConflictError as exc:
         with contextlib.suppress(Exception):
             await db_session.rollback()
@@ -227,13 +233,16 @@ async def _apply_config_change(
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         ) from exc
-    try:
-        alias_rollback = await asyncio.to_thread(
+    sync_task: asyncio.Task[AliasSyncRollback] = asyncio.create_task(
+        asyncio.to_thread(
             sync_alias_mappings,
             workspace_service.published_root(),
             str(parsed),
             normalized_names,
-        )
+        ),
+    )
+    try:
+        alias_rollback = await asyncio.shield(sync_task)
     except PublishedAliasConflictError as exc:
         with contextlib.suppress(Exception):
             await db_session.rollback()
@@ -248,32 +257,34 @@ async def _apply_config_change(
             "Internal server error.",
         ) from exc
     except asyncio.CancelledError:
-        with contextlib.suppress(Exception):
-            await db_session.rollback()
+        completed, result = await await_task_cancellation_safe(
+            sync_task,
+            timeout_seconds=ALIAS_CANCEL_WAIT_SECONDS,
+            timeout_event=(
+                "Route config alias sync did not finish after cancellation: "
+                "event=alias_sync_cancel_timeout"
+            ),
+        )
+        await rollback_session_cancellation_safe(db_session)
+        if completed and isinstance(result, AliasSyncRollback):
+            await rollback_alias_changes_cancellation_safe(result)
         raise
     try:
         await db_session.commit()
     except asyncio.CancelledError:
-        with contextlib.suppress(Exception):
-            await db_session.rollback()
-        await _rollback_alias_change(alias_rollback)
+        await rollback_session_cancellation_safe(db_session)
+        await rollback_alias_changes_cancellation_safe(alias_rollback)
         raise
     except Exception as exc:
         with contextlib.suppress(Exception):
             await db_session.rollback()
-        await _rollback_alias_change(alias_rollback)
+        await rollback_alias_changes_cancellation_safe(alias_rollback)
         logger.error("Failed to commit session route config")
         raise ApiError(
             500,
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         ) from exc
-
-
-async def _rollback_alias_change(alias_rollback: AliasSyncRollback | None) -> None:
-    """Undo alias mapping changes off the event loop if any were made."""
-    if alias_rollback is not None and alias_rollback.operations:
-        await asyncio.to_thread(rollback_alias_sync, alias_rollback)
 
 
 @router.put("/sessions/{session_id}/config")

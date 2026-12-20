@@ -11,6 +11,8 @@ partial filesystem changes on error without clobbering another session's
 mapping.
 """
 
+import asyncio
+import contextlib
 import logging
 import os
 import stat
@@ -19,6 +21,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from atoms_backend.services.route_names import (
     is_canonical_session_id,
@@ -29,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 PUBLISHED_ROOT_DIR_MODE_BITS = 0o700
 SNAPSHOT_DIR_MODE_BITS = 0o700
+ALIAS_CANCEL_WAIT_SECONDS = 12.0
+ALIAS_ROLLBACK_CANCEL_WAIT_SECONDS = 12.0
 # Serializes every symlink mutation/cleanup under data/published/ in this
 # backend process. The backend runs one uvicorn worker per the deployment
 # baseline; alias operations are short, synchronous, and never hold this lock
@@ -423,11 +428,92 @@ def remove_alias_mappings(
             _unlink_symlink_if_target(path, canonical, euid=euid)
 
 
+ALIAS_CANCEL_WAIT_SECONDS = 12.0
+ALIAS_ROLLBACK_CANCEL_WAIT_SECONDS = 12.0
+
+
+async def await_task_cancellation_safe[T](
+    task: asyncio.Task[T],
+    *,
+    timeout_seconds: float,
+    timeout_event: str,
+) -> tuple[bool, T | None]:
+    """Await an in-flight cleanup task even if the caller is cancelled.
+
+    Returns ``(True, result)`` when the task completed successfully within the
+    bound, otherwise ``(False, None)`` after cancelling the waiting task on
+    timeout or when the underlying task raised/was cancelled. In-flight
+    ``asyncio.to_thread`` work cannot be killed by asyncio, so the wait is
+    bounded and a safe structured event is logged if it does not finish.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.error("%s", timeout_event)
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            return False, None
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        except asyncio.CancelledError:
+            continue
+        except TimeoutError:
+            continue
+        except Exception:
+            return False, None
+    if task.cancelled():
+        return False, None
+    try:
+        return True, task.result()
+    except Exception:
+        return False, None
+
+
+async def rollback_alias_changes_cancellation_safe(
+    alias_rollback: AliasSyncRollback | None,
+) -> None:
+    """Run alias filesystem rollback off-loop without losing it to cancel."""
+    if alias_rollback is None or not alias_rollback.operations:
+        return
+    task: asyncio.Task[None] = asyncio.create_task(
+        asyncio.to_thread(rollback_alias_sync, alias_rollback),
+    )
+    await await_task_cancellation_safe(
+        task,
+        timeout_seconds=ALIAS_ROLLBACK_CANCEL_WAIT_SECONDS,
+        timeout_event=(
+            "Published alias rollback timed out during cancellation: "
+            "event=alias_rollback_cancel_timeout"
+        ),
+    )
+
+
+async def rollback_session_cancellation_safe(db_session: Any) -> None:
+    """Roll back a request DB session even if cancellation arrives again."""
+    task: asyncio.Task[None] = asyncio.create_task(db_session.rollback())
+    await await_task_cancellation_safe(
+        task,
+        timeout_seconds=ALIAS_CANCEL_WAIT_SECONDS,
+        timeout_event=(
+            "Request DB rollback timed out during cancellation: "
+            "event=db_rollback_cancel_timeout"
+        ),
+    )
+
+
 __all__ = [
+    "ALIAS_CANCEL_WAIT_SECONDS",
+    "ALIAS_ROLLBACK_CANCEL_WAIT_SECONDS",
     "AliasSyncRollback",
     "PublishedAliasConflictError",
     "PublishedAliasError",
+    "await_task_cancellation_safe",
     "remove_alias_mappings",
+    "rollback_alias_changes_cancellation_safe",
     "rollback_alias_sync",
+    "rollback_session_cancellation_safe",
     "sync_alias_mappings",
 ]

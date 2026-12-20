@@ -3,7 +3,7 @@
 import asyncio
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from httpx import AsyncClient
@@ -43,6 +43,23 @@ def _make_published_root(tmp_path: Path) -> Path:
     root.mkdir()
     root.chmod(0o755)
     return root
+
+
+class _TrackingRLock:
+    """RLock wrapper that signals when another thread contends on the lock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> Self:
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._lock.release()
 
 
 @pytest.mark.anyio
@@ -147,13 +164,22 @@ async def test_claim_plan_paused_then_cleanup_keeps_claimer_alias(
             return plan
 
         monkeypatch.setattr(aliases_module, "_plan_alias_changes", _paused_plan)
-        a_cleanup_started = threading.Event()
+        tracking_lock = _TrackingRLock()
+        monkeypatch.setattr(
+            aliases_module,
+            "_ALIAS_MUTATION_LOCK",
+            tracking_lock,
+        )
+        a_cleanup_finished = threading.Event()
         original_remove = deletion_storage.remove_published_site
 
         def _observed_remove(*args: Any, **kwargs: Any) -> None:
-            if len(args) >= 2 and str(args[1]) == session_a:
-                a_cleanup_started.set()
-            return original_remove(*args, **kwargs)  # type: ignore[no-any-return]
+            is_session_a = len(args) >= 2 and str(args[1]) == session_a
+            try:
+                return original_remove(*args, **kwargs)  # type: ignore[no-any-return]
+            finally:
+                if is_session_a:
+                    a_cleanup_finished.set()
 
         monkeypatch.setattr(
             deletion_storage,
@@ -168,9 +194,15 @@ async def test_claim_plan_paused_then_cleanup_keeps_claimer_alias(
 
         delete_response = await client.post(f"/api/sessions/{session_a}/delete")
         assert delete_response.status_code == 202
-        await _wait_thread_event(a_cleanup_started)
+        cleanup_blocked = await asyncio.to_thread(
+            tracking_lock.contended.wait,
+            5.0,
+        )
+        cleanup_finished_while_held = a_cleanup_finished.is_set()
         release_b.set()
         claim = await claim_task
+        assert cleanup_blocked, "A cleanup must block on the alias mutation lock"
+        assert not cleanup_finished_while_held
         assert claim.status_code == 200
         assert claim.json()["route_names"] == ["ghost-old"]
         await poll_until_async(lambda: _session_ready(client, session_a))

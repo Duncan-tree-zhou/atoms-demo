@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import uuid
 from typing import Any
 
@@ -734,3 +735,91 @@ async def test_config_put_route_name_trim_matches_frontend_js_trim() -> None:
             assert (await client.get(f"/api/sessions/{session_id}/config")).json()[
                 "route_names"
             ] == ["keep-me"]
+
+
+@pytest.mark.anyio
+async def test_config_put_cancellation_rolls_back_inflight_alias_sync(
+    isolated_data_dir: Any,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancelling PUT during alias sync leaves DB and filesystem consistent."""
+    state: dict[str, Any] = {
+        "enabled": False,
+        "started": threading.Event(),
+        "release": threading.Event(),
+        "cancel_wait": threading.Event(),
+    }
+    original_sync = config_api.sync_alias_mappings
+
+    def _gated_sync(*args: Any, **kwargs: Any) -> Any:
+        if state["enabled"]:
+            state["started"].set()
+            assert state["release"].wait(timeout=10.0)
+        return original_sync(*args, **kwargs)
+
+    original_wait = config_api.await_task_cancellation_safe
+
+    async def _marked_wait(task: Any, **kwargs: Any) -> Any:
+        state["cancel_wait"].set()
+        return await original_wait(task, **kwargs)
+
+    monkeypatch.setattr(config_api, "sync_alias_mappings", _gated_sync)
+    monkeypatch.setattr(
+        config_api,
+        "await_task_cancellation_safe",
+        _marked_wait,
+    )
+    async with feature_client() as (_app, client, _publish):
+        for index, remove_mode in enumerate((False, True)):
+            shop_name = f"shop-{index}"
+            fresh_name = f"fresh-{index}"
+            new_names = [] if remove_mode else [fresh_name]
+            session_id = await _create_session(client)
+            await _seed_published_snapshot(isolated_data_dir, session_id)
+            initial = await client.put(
+                f"/api/sessions/{session_id}/config",
+                json={"route_names": [shop_name]},
+            )
+            assert initial.status_code == 200
+            root = isolated_data_dir / "published"
+            shop = root / shop_name
+            fresh = root / fresh_name
+            assert shop.is_symlink()
+            assert shop.readlink().as_posix() == session_id
+            assert not fresh.exists()
+
+            state["started"] = threading.Event()
+            state["release"] = threading.Event()
+            state["cancel_wait"] = threading.Event()
+            state["enabled"] = True
+            put_task = asyncio.create_task(
+                client.put(
+                    f"/api/sessions/{session_id}/config",
+                    json={"route_names": new_names},
+                ),
+            )
+            assert await asyncio.to_thread(state["started"].wait, 5.0)
+
+            def _release_after_cancel() -> None:
+                assert state["cancel_wait"].wait(timeout=5.0)
+                state["release"].set()
+
+            release_thread = threading.Thread(
+                target=_release_after_cancel,
+                daemon=True,
+            )
+            release_thread.start()
+            put_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await put_task
+            release_thread.join(timeout=5.0)
+            assert not release_thread.is_alive()
+            assert state["cancel_wait"].is_set()
+            state["enabled"] = False
+
+            config = await client.get(f"/api/sessions/{session_id}/config")
+            assert config.status_code == 200
+            assert config.json()["route_names"] == [shop_name]
+            assert shop.is_symlink()
+            assert shop.readlink().as_posix() == session_id
+            assert not fresh.exists()

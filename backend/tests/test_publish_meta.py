@@ -588,3 +588,110 @@ def test_inject_session_meta_html_raw_text_and_doctype_fallbacks() -> None:
     rendered_closing = inject_session_meta_html(closing_head_html, session_id)
     assert rendered_closing == f"<html><body>x{tag}</head></body></html>"
     assert rendered_closing.index(tag) < rendered_closing.index("</head>")
+
+
+def test_inject_session_meta_html_leading_comments_before_doctype() -> None:
+    """Leading comments/whitespace/BOM before a doctype never precede meta."""
+    session_id = "88888888-8888-4888-8888-888888888888"
+    tag = session_meta_tag(session_id)
+    comment_doctype = "<!-- c --><!doctype html><body>x</body>"
+    rendered = inject_session_meta_html(comment_doctype, session_id)
+    assert rendered == f"<!-- c --><!doctype html>{tag}<body>x</body>"
+    assert rendered.lower().index("<!doctype html>") < rendered.index(tag)
+    assert inject_session_meta_html(rendered, session_id) == rendered
+
+    multi_comment = "<!-- a --> \n <!-- b -->\n<!DOCTYPE html><body>x</body>"
+    rendered_multi = inject_session_meta_html(multi_comment, session_id)
+    assert rendered_multi == (
+        f"<!-- a --> \n <!-- b -->\n<!DOCTYPE html>{tag}<body>x</body>"
+    )
+    assert rendered_multi.lower().index("<!doctype html>") < rendered_multi.index(tag)
+
+    bom_comment = "\ufeff<!-- c -->\n<!doctype html><body>x</body>"
+    rendered_bom = inject_session_meta_html(bom_comment, session_id)
+    assert rendered_bom == (f"\ufeff<!-- c -->\n<!doctype html>{tag}<body>x</body>")
+    assert rendered_bom.lower().index("<!doctype html>") < rendered_bom.index(tag)
+
+    comment_html = "<!-- c --><!doctype html><html><body>x</body></html>"
+    rendered_html = inject_session_meta_html(comment_html, session_id)
+    assert rendered_html == (
+        f"<!-- c --><!doctype html><html>{tag}<body>x</body></html>"
+    )
+    assert rendered_html.lower().index("<!doctype html>") < rendered_html.index(tag)
+
+    fake_doctype_comment = "<!-- <!doctype html> --><body>x</body>"
+    rendered_fake = inject_session_meta_html(fake_doctype_comment, session_id)
+    assert rendered_fake == f"{tag}<!-- <!doctype html> --><body>x</body>"
+    assert rendered_fake.index(tag) < rendered_fake.index("<!--")
+
+
+def test_inject_session_meta_html_raw_text_elements_and_nested_templates() -> None:
+    """All HTML raw-text elements and nested template contents stay untouched."""
+    session_id = "99999999-9999-4999-8999-999999999999"
+    tag = session_meta_tag(session_id)
+    old_meta = '<meta name="atoms-session-id" content="old">'
+    for element in (
+        "script",
+        "style",
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+    ):
+        html = f"<html><body><{element}>{old_meta}</{element}></body></html>"
+        rendered = inject_session_meta_html(html, session_id)
+        assert rendered == (
+            f"<html>{tag}<body><{element}>{old_meta}</{element}></body></html>"
+        ), element
+        assert rendered.index(tag) < rendered.index(f"<{element}>")
+        assert inject_session_meta_html(rendered, session_id) == rendered
+
+    plaintext = f"<html><body><plaintext>{old_meta}"
+    rendered_plaintext = inject_session_meta_html(plaintext, session_id)
+    assert rendered_plaintext == f"<html>{tag}<body><plaintext>{old_meta}"
+    assert inject_session_meta_html(rendered_plaintext, session_id) == (
+        rendered_plaintext
+    )
+
+    for element in ("xmp", "iframe"):
+        html = f"<html><body><{element}></head></{element}></body></html>"
+        rendered = inject_session_meta_html(html, session_id)
+        assert rendered == (
+            f"<html>{tag}<body><{element}></head></{element}></body></html>"
+        )
+    rendered_plaintext_head = inject_session_meta_html(
+        "<html><body><plaintext></head>",
+        session_id,
+    )
+    assert rendered_plaintext_head == f"<html>{tag}<body><plaintext></head>"
+
+    nested_template = (
+        "<template><template>"
+        '<meta name="atoms-session-id" content="inner">'
+        "</template>"
+        '<meta name="atoms-session-id" content="outer">'
+        "</template><html><body>x</body></html>"
+    )
+    rendered_nested = inject_session_meta_html(nested_template, session_id)
+    assert rendered_nested == (
+        "<template><template>"
+        '<meta name="atoms-session-id" content="inner">'
+        "</template>"
+        '<meta name="atoms-session-id" content="outer">'
+        f"</template><html>{tag}<body>x</body></html>"
+    )
+    assert rendered_nested.index(tag) > rendered_nested.index("</template>")
+    assert inject_session_meta_html(rendered_nested, session_id) == rendered_nested
+
+    template_head = (
+        f"<template>{old_meta}</template>"
+        "<html><head><title>t</title></head><body>x</body></html>"
+    )
+    rendered_template_head = inject_session_meta_html(template_head, session_id)
+    assert rendered_template_head == (
+        f"<template>{old_meta}</template>"
+        f"<html><head>{tag}<title>t</title></head><body>x</body></html>"
+    )

@@ -14,7 +14,20 @@ from atoms_backend.constants import SESSION_META_NAME
 
 _TEMP_TOKEN_BYTES = 8
 _TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9:-]*")
-_RAW_TEXT_ELEMENTS = frozenset({"script", "style", "textarea", "title", "template"})
+_RAW_TEXT_ELEMENTS = frozenset(
+    {
+        "script",
+        "style",
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+    },
+)
+_RAW_TEXT_TO_EOF_ELEMENTS = frozenset({"plaintext"})
 
 
 class PublishMetaError(RuntimeError):
@@ -32,15 +45,18 @@ class _Tag:
     closing: bool
 
 
-def _iter_tags(text: str) -> Iterator[_Tag]:
-    """Yield HTML tags while skipping comments, doctype, and raw-text bodies.
+def _iter_tags(text: str) -> Iterator[_Tag]:  # noqa: C901, PLR0912, PLR0915
+    """Yield outer-document HTML tags while skipping inert text/template bodies.
 
-    ``script``/``style``/``textarea``/``title``/``template`` contents are
-    inert raw text for our purposes (a lookalike ``<meta>`` or ``</head>``
-    inside them must never be treated as real document markup).
+    Comments, CDATA, doctype/PI declarations, raw-text element contents
+    (``script``/``style``/``textarea``/``title``/``xmp``/``iframe``/
+    ``noembed``/``noframes``/``noscript``), ``plaintext`` to EOF, and the
+    entire (possibly nested) ``template`` element are skipped so lookalike
+    ``<meta>``/``</head>`` text there is never mistaken for real markup.
     """
     index = 0
     length = len(text)
+    template_depth = 0
     while index < length:
         start = text.find("<", index)
         if start < 0:
@@ -70,7 +86,7 @@ def _iter_tags(text: str) -> Iterator[_Tag]:
         tag_end = _find_tag_end(text, name_match.end())
         if tag_end < 0:
             return
-        yield _Tag(
+        tag = _Tag(
             start=start,
             end=tag_end + 1,
             name=name,
@@ -78,7 +94,23 @@ def _iter_tags(text: str) -> Iterator[_Tag]:
             closing=closing,
         )
         index = tag_end + 1
-        if not closing and name in _RAW_TEXT_ELEMENTS:
+        if closing:
+            if name == "template":
+                if template_depth > 0:
+                    template_depth -= 1
+                continue
+            if template_depth == 0:
+                yield tag
+            continue
+        if name == "template":
+            template_depth += 1
+            continue
+        if template_depth == 0:
+            yield tag
+        if name in _RAW_TEXT_TO_EOF_ELEMENTS:
+            index = length
+            continue
+        if name in _RAW_TEXT_ELEMENTS:
             closing_pattern = re.compile(rf"(?is)</{name}\s*>")
             closing_match = closing_pattern.search(text, index)
             index = length if closing_match is None else closing_match.start()
@@ -154,10 +186,23 @@ def session_meta_tag(session_id: str) -> str:
 
 
 def _leading_doctype_end(text: str) -> int | None:
-    """Return the end offset of a leading doctype declaration, if any."""
+    """Return the end offset of a leading doctype declaration, if any.
+
+    Leading BOM, whitespace, and HTML comments before the doctype are allowed
+    and kept before the inserted meta tag; comments are never mistaken for a
+    doctype or scanned for lookalike declarations.
+    """
     index = 1 if text.startswith("\ufeff") else 0
-    while index < len(text) and text[index].isspace():
-        index += 1
+    while index < len(text):
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if text.startswith("<!--", index):
+            comment_end = text.find("-->", index + 4)
+            if comment_end < 0:
+                return None
+            index = comment_end + 3
+            continue
+        break
     declaration = text[index : index + 9].lower()
     if declaration != "<!doctype":
         return None
@@ -179,8 +224,9 @@ def inject_session_meta_html(  # noqa: C901, PLR0912
     Existing matching meta tags (any attribute order/quoting/case) are
     normalized to one canonical tag; otherwise the tag is inserted into
     ``<head>`` (or before a tag-aware ``</head>`` / after ``<html>`` / after a
-    leading doctype / at the start), never inside comments, raw-text
-    elements, or before a leading doctype.
+    leading doctype even when comments/whitespace precede it / at the start),
+    never inside comments, inert raw-text/template elements, or before a
+    leading doctype.
     """
     canonical_tag = session_meta_tag(session_id)
     meta_spans: list[tuple[int, int]] = []
