@@ -1,10 +1,16 @@
 """Path classification helpers shared by auth middleware and error handlers."""
 
+import re
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import unquote
 
 _Scope = Mapping[str, Any]
+
+_SESSION_ID_PATTERN = re.compile(r"^/api/sessions/[^/]+/data$")
+_PUBLIC_DATA_PATTERN = re.compile(
+    r"^/api/public/sessions/[^/]+/data/[^/]+$",
+)
 
 
 def normalize_path_for_auth(path: str) -> str:
@@ -109,6 +115,39 @@ def is_api_scope(scope: _Scope) -> bool:
 def is_auth_namespace(scope: _Scope) -> bool:
     """Return whether responses must carry Cache-Control: no-store."""
     return any(_candidate_is_auth(candidate) for candidate in _path_candidates(scope))
+
+
+def _normalized_data_endpoint_path(path: str) -> str:
+    """Normalize duplicate/trailing slashes for data-endpoint matching."""
+    normalized = re.sub(r"/{2,}", "/", path)
+    return normalized.rstrip("/") or "/"
+
+
+def is_data_endpoint_path(path: str) -> bool:
+    """Return whether a route-relative path is a website-data endpoint."""
+    normalized = _normalized_data_endpoint_path(path)
+    return bool(
+        _SESSION_ID_PATTERN.match(normalized) or _PUBLIC_DATA_PATTERN.match(normalized),
+    )
+
+
+def is_public_data_submit_path(path: str) -> bool:
+    """Return whether a route-relative path is the public data submit endpoint."""
+    return bool(_PUBLIC_DATA_PATTERN.match(_normalized_data_endpoint_path(path)))
+
+
+def is_data_endpoint_scope(scope: _Scope) -> bool:
+    """Return whether any root_path-aware path variant targets a data endpoint."""
+    return any(
+        is_data_endpoint_path(candidate) for candidate in _path_candidates(scope)
+    )
+
+
+def is_public_data_submit_scope(scope: _Scope) -> bool:
+    """Return whether any path variant targets the public data submit endpoint."""
+    return any(
+        is_public_data_submit_path(candidate) for candidate in _path_candidates(scope)
+    )
 
 
 def canonical_route_path(scope: _Scope) -> str | None:

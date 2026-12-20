@@ -258,12 +258,27 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   `/opt/...`, `/tmp/...`, `/var/...`, `/srv/...`, `/mnt/...`, `/private/...`,
   `/workspace/...`, `/app/...`, training/etc.) become relative or `home/...`
   with usernames dropped; `.dsh-home` segments become `redacted`; `file://`
-  URLs become relative. Public URLs (`https://...`, `mailto:`), app routes
-  (`/p/<id>/`, `/api/...`, `/assets/...`), relative paths, markdown
-  links/images/code, and HTML entities are preserved; no HTML rendering or
-  protocol changes are introduced. Markdown link/image targets containing
-  absolute workspace paths are rewritten relative (`[App.jsx](/abs/app/src/App.jsx)`
-  -> `[App.jsx](app/src/App.jsx)`).
+  URLs become relative. Malformed `file://` authorities whose terminator is
+  followed by a segment-char path suffix (for example
+  `file://host;x/opt/atoms-demo/x`, `file://host]x/Users/alice/x`,
+  `file://host?x/opt/...`, `file://]x/Users/...`) no longer leave a literal
+  relative-looking `x/opt/...` fragment: when the suffix leads to a `/` the
+  path portion is rewritten as usual (`server/x`, `home/x`), and plain
+  prose/Markdown punctuation such as `[file://localhost](https://example.com)`
+  or `file://localhost). Next` stays intact. Public URLs (`https://...`,
+  `mailto:`), app routes (`/p/<id>/`, `/api/...`, `/assets/...`), relative
+  paths, markdown links/images/code, and HTML entities are preserved; no HTML
+  rendering or protocol changes are introduced. Markdown link/image targets
+  containing absolute workspace paths are rewritten relative
+  (`[App.jsx](/abs/app/src/App.jsx)` -> `[App.jsx](app/src/App.jsx)`). Closing
+  `_`/`__` emphasis before a rewritten path emits a punctuation-safe `./`
+  prefix (`__bold__/opt/atoms-demo/x` -> `__bold__./server/x`,
+  `_bold_/Users/alice/x` -> `_bold_./home/x`), which preserves CommonMark
+  right-flanking emphasis closure and is verified manually with
+  `markdown-it-py 4.3.0` outside the project (no new dependency; the in-suite
+  regression asserts the punctuation-safe output shape across all stream
+  splits). `~~`/`**`/`***` paths stay unchanged and segment-name `_`/`~`
+  adjacency remains relative.
 - `worker/harness_child.py` sanitizes streamed assistant deltas with the
   stateful sanitizer (including paths split across arbitrary chunks) and the
   final `result.final_text`; `worker/supervisor.py` applies defense-in-depth
@@ -289,12 +304,19 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   error fields keep the pre-existing `ActivitySanitizer`/error-message
   behavior and are not passed through the new assistant sanitizer. The prompt
   guidance only asks the model to avoid host paths; the server-side sanitizer
-  is the guarantee. Extremely long unresolved slash/segment runs use a bounded
-  fail-safe redaction and are not guaranteed byte-identical between batch and
-  streamed chunk boundaries. Idempotence is verified for canonical path outputs
-  and the reported continuation/emphasis cases; arbitrary malformed marker
+  is the guarantee. Path-segment-character boundaries before known roots (for
+  example `word./opt/atoms-demo/x`, `-/opt/...`, `+/opt/...`, `%/opt/...`, and
+  relative-looking paths such as `foo/opt/...`) remain preserved by design
+  because they are indistinguishable from relative paths; malformed `file://`
+  terminator+suffix forms that lead to a `/` are handled as above.
+  Extremely long unresolved slash/segment runs use a bounded fail-safe
+  redaction and are not guaranteed byte-identical between batch and streamed
+  chunk boundaries. Idempotence is verified for canonical path outputs and
+  the reported continuation/emphasis cases; arbitrary malformed marker
   combinations outside the known root list may not be idempotent on repeated
-  passes.
+  passes. CommonMark rendering is verified manually with
+  `markdown-it-py 4.3.0` (not a project dependency) plus the in-suite
+  delimiter/punctuation-safe output assertions.
 
 ### Session lifecycle and workspace
 
@@ -542,9 +564,17 @@ and migration details).
   and dist validation run off the event loop via worker threads (`asyncio.
   to_thread`/shield), reject symlinks/special files, and enforce a bounded
   output cap (`100 MiB`/`2000` files → `validation_error` "build output is too
-  large"); cancellation is rechecked after build exit, post-build reclaim, and
-  staging so a late cancel cleans staging and returns `cancelled` instead of
-  `succeeded`.
+  large"); cancellation is checked before/after off-loop config preparation and
+  immediately before build spawn, and rechecked after build exit, post-build
+  reclaim, and staging so an early/late cancel never spawns a build after the
+  request and instead cleans staging and returns `cancelled` instead of
+  `succeeded`. Off-loop config preparation computes the safe build config and
+  returns its config log line without touching the log handle; the event loop
+  writes that line (suppressing closed-handle errors), so cancelling the
+  publish task while config prep is still running can never write to a closed
+  log handle. FIFO/special-file publish regression tests run under hard
+  subprocess timeouts so a blocking regression fails fast instead of hanging
+  the suite.
 - **Known residuals for `app/` mode normalization:** every turn on an already
   session-owned workspace performs the temporary reclaim → normalize → handoff
   round-trip and `app/` walk even when modes are already writable (safe, no
@@ -552,10 +582,13 @@ and migration details).
   normalization raises after a successful reclaim chown, the workspace can
   remain supervisor-owned until the next prepare self-heals via the
   `owner == supervisor_uid` branch (no untrusted child runs in that state).
-  `ensure_app_tree_writable` uses `os.walk` without `onerror`, so unreadable
-  subdirectories would be skipped, and its path-based `lstat`→`chmod` sequence
-  assumes API-level turn/publish mutual exclusion keeps session-uid processes
-  from mutating `app/` concurrently.
+  `ensure_app_tree_writable` now uses deterministic `lstat`/`os.scandir`
+  traversal (no `os.walk`/silent skip): missing or non-directory/symlink root
+  `app/` paths are a no-op, while unreadable directories/files (including a
+  root `lstat` `PermissionError`) surface `OSError` to the caller. Its
+  path-based `lstat`→`chmod` sequence still assumes API-level turn/publish
+  mutual exclusion keeps session-uid processes from mutating `app/`
+  concurrently.
 - **Restart/shutdown/DB errors:** startup and graceful shutdown reconcile any
   `publishing` Session to `failed` with a short interruption error and bump
   `updated_at` (existing #16 reconciliation; startup also cleans stale staging
@@ -1093,12 +1126,18 @@ non-public `/api/*` HTTP/WebSocket route. Backend implementation:
     verification path as a known user with wrong password, using non-secret
     dummy salt/digest parameters matched to a configured credential's
     iterations/salt length/derived-key length (or the default 600000/16/32
-    policy for an empty users file). The result is always rejected, so login
-    timing no longer reveals username existence while status/body/headers,
-    rate-limit accounting, and no-secret logging stay identical. Timing tests
-    use alternating in-process and HTTP samples and assert a wide
-    `0.25..4.0x` unknown/known-wrong median ratio (and >=5 ms medians at the
-    API level); the old early return was `<0.1 ms`.
+    policy for an empty users file). For heterogeneous users files, the dummy
+    parameters come from the dominant `(iterations, salt length, derived-key
+    length)` tuple across entries (deterministic ties pick highest iterations
+    and lengths, independent of file order) rather than only the first entry;
+    one dummy verification cannot exactly match multiple distinct parameter
+    classes, so unknown-user cost tracks the dominant account class and the
+    current/seeded uniform 600000/16/32 file is unchanged. The result is always
+    rejected, so login timing no longer reveals username existence while
+    status/body/headers, rate-limit accounting, and no-secret logging stay
+    identical. Timing tests use alternating in-process and HTTP samples and
+    assert a wide `0.25..4.0x` unknown/known-wrong median ratio (and >=5 ms
+    medians at the API level); the old early return was `<0.1 ms`.
   - Iteration parsing is bounded before `int()`/PBKDF2: decimal digits only,
     max 7 digits, `MIN_PBKDF2_ITERATIONS=600000` and
     `MAX_PBKDF2_ITERATIONS=5000000` (current hashes use 600000; the 5M cap
@@ -1116,7 +1155,20 @@ non-public `/api/*` HTTP/WebSocket route. Backend implementation:
     `root_path` with Starlette's route-relative path semantics (both
     root-prefixed and already-stripped scope paths work; lookalikes,
     double-prefix, noncanonical/encoded variants stay fail-closed; HTTP and WS
-    behavior is unchanged for the frozen `root_path=""` deployment).
+    behavior is unchanged for the frozen `root_path=""` deployment). The shared
+    `web/request_paths.py` classifier now also makes data-endpoint
+    classification (`/api/sessions/<id>/data` and
+    `/api/public/sessions/<id>/data/<collection>`) `root_path`-aware for
+    `DataNoStoreMiddleware`, error-handler headers, and body-limit no-store/
+    public-submit classification; non-empty root_path data responses keep
+    `Cache-Control: no-store` with no auth/allowlist changes and the frozen
+    `root_path=""` deployment behavior is unchanged.
+  - Unhandled-500 tests assert application loggers emit no marker, secret,
+    password/hash/token, or handler traceback and that HTTP responses stay
+    generic/no-secret. Starlette `ServerErrorMiddleware` re-raises after
+    sending the generic handler response, so a live uvicorn server logs the
+    traceback at its own server layer (expected; the server log still carries
+    no credentials), which the test comment/clarity now documents explicitly.
 - **Ops deploy notes:** no DB migration/backup is required and no default
   compose/proxy/Caddyfile change is needed. The release image must contain the
   packaged `backend/auth_users.json` at `/app/backend/auth_users.json` (the Ops
@@ -1915,10 +1967,14 @@ and messages already render these fields as plain text (no XSS), but literal
   entity-only required-field handling, plan/progress sanitization, approval
   helper consistency, and prompt guidance. `tests/test_entity_decode_flows.py`
   covers live WS frames, raw DB rows, `GET /turns`/`GET /messages`, pending plan
-  and approved plan frames, derived approval message, revision superseded
-  frames/task context, execution task context, double-encoded consistency, and
-  entity-encoded secret/path redaction; assistant messages containing `&amp;`
-  remain unchanged. No migration, new dependency, or contract change.
+  and approved plan frames, connect pending-plan snapshot frames on a second
+  connection, a pre-existing legacy entity-looking `Plan` row staying literal
+  on read/approval (documented non-backfill/non-redecode), raw execution
+  `Turn.requirement_history` embedded plan fields being decoded, derived
+  approval message, revision superseded frames/task context, execution task
+  context, double-encoded consistency, and entity-encoded secret/path
+  redaction; assistant messages containing `&amp;` remain unchanged. No
+  migration, new dependency, or contract change.
 
 ### Persisted turn history, activity bounds, and snapshots
 
@@ -1998,9 +2054,13 @@ sanitization/bounds/freeze/cap rules as live frames.
      directories; the child's own workspace/planning-home prep applies the same
      lstat-guarded replacement. On the root owner==supervisor branch failure
      rollback removes setup-created replacement directories without recreating
-     replaced symlinks, restores pre-call workspace ownership/modes, and never
-     follows or modifies outside targets (replaced entries are logged only as
-     safe structured `event=harness_home_entry_replaced` without paths/secrets);
+     replaced non-directory entries (symlinks, regular files, FIFO/special
+     entries), restores pre-call workspace ownership/modes, and never follows
+     or modifies outside targets; a successful replacement is logged only
+     after the entry is unlinked and replaced by its real `0700` directory as
+     safe structured `event=harness_home_entry_replaced` without
+     paths/secrets, so a failed unlink/mkdir leaves no misleading replaced
+     event;
   4. recursively chowns the workspace to that uid (symlinks not followed) on
      the first turn and sets the workspace mode to `0700`; the workspaces root is
      chowned to the supervisor and `0711` so sessions can traverse only their own
@@ -2593,10 +2653,16 @@ with both planning guard and context guard loaded),
 `prepare_session_isolation` in dev fallback and both root branches, lstat-guarded
 `.dsh-home/tmp`/`.cache` replacement of outside/inside symlinks, dangling
 symlinks, file symlinks, regular files and FIFOs across root/dev branches,
-invalid symlinked/non-directory `.dsh-home` rejection, transactional root
-rollback/failure-injection setup/normalize/chown/rollback-safety with outside
-target modes/content/inodes unchanged and setup-created dirs removed, root
-owner==uid symlink safety, and child harness/planning-home prep replacement), and
+invalid symlinked/non-directory `.dsh-home` rejection, capability-aware
+ownership/chmod rollback model (no `CAP_FOWNER`/`CAP_DAC_OVERRIDE`; fails if
+supervisor re-chown ordering moves after directory chmod) covering
+setup/normalize/chown/rollback-safety, symlink-target preservation rollback,
+and `BaseException` propagation rollback, replacement-log-after-success
+failure ordering, root owner==uid symlink safety, and child
+harness/planning-home prep replacement), `tests/test_workspace.py` (direct
+`ensure_dsh_home` lstat/symlink/file/FIFO/socket rejection and creation-race
+re-lstat branches plus `ensure_app_tree_writable` root `PermissionError`
+surfacing/no-op cases), and
 `tests/test_worker_service.py` (completed/error/cancel spill cleanup,
 active-turn spill retention, pre-turn/sweep cleanup, supervisor oversized-state
 soft reset with safe log, and safe child stderr soft-reset event forwarding

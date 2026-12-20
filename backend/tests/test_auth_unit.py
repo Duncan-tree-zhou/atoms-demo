@@ -8,6 +8,7 @@ import secrets
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from redis.asyncio import ConnectionPool, Redis
@@ -39,11 +40,16 @@ from atoms_backend.services.auth import (
     verify_password,
 )
 from atoms_backend.settings import DEFAULT_AUTH_USERS_FILE, REPO_ROOT
+from atoms_backend.web.middleware import DataNoStoreMiddleware
 from atoms_backend.web.request_paths import (
     canonical_route_path,
     is_api_scope,
     is_auth_namespace,
     is_canonical_path,
+    is_data_endpoint_path,
+    is_data_endpoint_scope,
+    is_public_data_submit_path,
+    is_public_data_submit_scope,
 )
 from tests.conftest import TemporaryAuthAccount
 
@@ -204,6 +210,124 @@ def test_unknown_user_with_empty_users_uses_default_pbkdf2_policy(
     assert pbkdf2_calls == [(DEFAULT_PBKDF2_ITERATIONS, 32)]
 
 
+def test_unknown_user_dummy_parameters_follow_dominant_heterogeneous_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Heterogeneous users files select dominant parameters, not entry order."""
+    minority = ParsedPasswordHash(
+        iterations=700_000,
+        salt=b"m" * 20,
+        derived_key=b"k" * 40,
+    )
+    dominant = ParsedPasswordHash(
+        iterations=DEFAULT_PBKDF2_ITERATIONS,
+        salt=b"d" * 16,
+        derived_key=b"z" * 32,
+    )
+    users = {
+        "minority-first": minority,
+        "dominant-a": dominant,
+        "dominant-b": ParsedPasswordHash(
+            iterations=DEFAULT_PBKDF2_ITERATIONS,
+            salt=b"e" * 16,
+            derived_key=b"y" * 32,
+        ),
+    }
+    dummy = auth_module._dummy_password_hash(users)  # noqa: SLF001
+    assert dummy.iterations == dominant.iterations == DEFAULT_PBKDF2_ITERATIONS
+    assert len(dummy.salt) == len(dominant.salt) == 16
+    assert dummy.salt != dominant.salt
+    assert len(dummy.derived_key) == len(dominant.derived_key) == 32
+    assert dummy.derived_key == bytes(32)
+
+    # A tie is resolved deterministically toward the larger iteration config,
+    # independent of insertion order.
+    tied_a = {
+        "low": ParsedPasswordHash(
+            iterations=MIN_PBKDF2_ITERATIONS,
+            salt=b"a" * 16,
+            derived_key=bytes(32),
+        ),
+        "high": ParsedPasswordHash(
+            iterations=MAX_PBKDF2_ITERATIONS,
+            salt=b"b" * 16,
+            derived_key=bytes(32),
+        ),
+    }
+    tied_b = dict(reversed(list(tied_a.items())))
+    assert auth_module._dummy_password_hash(tied_a).iterations == (  # noqa: SLF001
+        MAX_PBKDF2_ITERATIONS
+    )
+    assert auth_module._dummy_password_hash(tied_b).iterations == (  # noqa: SLF001
+        MAX_PBKDF2_ITERATIONS
+    )
+
+    password = secrets.token_urlsafe(24)
+    pbkdf2_calls: list[tuple[bytes, int, int]] = []
+    compare_calls: list[tuple[bytes, bytes]] = []
+    original_compare = hmac.compare_digest
+
+    def pbkdf2_spy(
+        name: str,
+        candidate_bytes: bytes,
+        salt: bytes,
+        iterations: int,
+        dklen: int | None = None,
+    ) -> bytes:
+        del name, candidate_bytes
+        pbkdf2_calls.append((salt, iterations, int(dklen or 0)))
+        return b"Z" * int(dklen or 0)
+
+    def compare_spy(left: bytes, right: bytes) -> bool:
+        compare_calls.append((left, right))
+        return original_compare(left, right)
+
+    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
+    monkeypatch.setattr(auth_module.hmac, "compare_digest", compare_spy)
+    assert not authenticate_user(users, "unknown-" + secrets.token_hex(4), password)
+    assert pbkdf2_calls == [
+        (dummy.salt, DEFAULT_PBKDF2_ITERATIONS, 32),
+    ]
+    assert len(compare_calls) == 1
+    assert compare_calls[0][0] == b"Z" * 32
+    assert compare_calls[0][1] == bytes(32)
+    assert compare_calls[0][0] != dummy.derived_key
+
+
+def test_unknown_user_heterogeneous_timing_matches_dominant_tolerance(
+    auth_test_account: TemporaryAuthAccount,
+) -> None:
+    """Unknown-user timing tracks the dominant entry in a mixed users file."""
+    dominant = parse_password_hash(auth_test_account.password_hash)
+    minority = ParsedPasswordHash(
+        iterations=700_000,
+        salt=b"m" * 20,
+        derived_key=b"k" * 32,
+    )
+    users = {
+        "minority-first": minority,
+        "dominant-a": dominant,
+        "dominant-b": dominant,
+    }
+    wrong_password = secrets.token_urlsafe(24)
+    unknown = "unknown-" + secrets.token_hex(4)
+    unknown_times: list[int] = []
+    known_times: list[int] = []
+    for _ in range(5):
+        started = time.perf_counter_ns()
+        assert not authenticate_user(users, unknown, wrong_password)
+        unknown_times.append(time.perf_counter_ns() - started)
+        started = time.perf_counter_ns()
+        assert not authenticate_user(
+            users,
+            auth_test_account.username,
+            wrong_password,
+        )
+        known_times.append(time.perf_counter_ns() - started)
+    ratio = statistics.median(unknown_times) / statistics.median(known_times)
+    assert 0.25 <= ratio <= 4.0, f"heterogeneous timing ratio {ratio:.3f}"
+
+
 def test_unknown_user_dummy_verification_timing_tolerance(
     auth_test_account: TemporaryAuthAccount,
 ) -> None:
@@ -333,6 +457,109 @@ def test_users_file_with_huge_iteration_digits_is_safe_config_error(
     assert marker not in message
     assert digest_b64 not in message
     assert auth_test_account.password not in message
+
+
+def test_request_paths_data_endpoint_scope_is_root_path_aware() -> None:
+    """Data-endpoint classifiers strip root_path for prefixed and stripped paths."""
+    assert is_data_endpoint_path("/api/sessions/s1/data")
+    assert is_data_endpoint_path("/api/sessions/s1/data/")
+    assert is_data_endpoint_path("/api//sessions//s1//data")
+    assert is_data_endpoint_path("/api/public/sessions/s1/data/submissions")
+    assert is_public_data_submit_path("/api/public/sessions/s1/data/submissions")
+    assert not is_public_data_submit_path("/api/sessions/s1/data")
+    assert not is_data_endpoint_path("/api/sessions/s1/data/extra")
+    assert not is_data_endpoint_path("/api/health")
+
+    for scope in (
+        {
+            "root_path": "/prefix",
+            "path": "/prefix/api/sessions/s1/data",
+            "raw_path": b"/prefix/api/sessions/s1/data",
+        },
+        {
+            "root_path": "/prefix",
+            "path": "/api/sessions/s1/data",
+            "raw_path": b"/api/sessions/s1/data",
+        },
+    ):
+        assert is_data_endpoint_scope(scope)
+    public_scope = {
+        "root_path": "/prefix",
+        "path": "/prefix/api/public/sessions/s1/data/submissions",
+    }
+    assert is_data_endpoint_scope(public_scope)
+    assert is_public_data_submit_scope(public_scope)
+    assert not is_data_endpoint_scope(
+        {"root_path": "/prefix", "path": "/prefix/api/health"}
+    )
+    assert not is_public_data_submit_scope(
+        {"root_path": "/prefix", "path": "/prefix/api/sessions/s1/data"},
+    )
+    assert not is_data_endpoint_scope(
+        {"root_path": "/prefix", "path": "/prefix/api/sessions/s1/data/extra"},
+    )
+
+
+async def test_data_no_store_middleware_is_root_path_aware() -> None:
+    """DataNoStoreMiddleware adds no-store for root-prefixed data endpoints."""
+
+    async def downstream(
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+    ) -> None:
+        del scope, receive
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            },
+        )
+        await send({"type": "http.response.body", "body": b"{}", "more_body": False})
+
+    wrapped = DataNoStoreMiddleware(downstream)
+
+    async def _call(path: str, root_path: str) -> dict[str, str]:
+        messages: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            messages.append(dict(message))
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "root_path": root_path,
+            "headers": [],
+        }
+        await wrapped(scope, receive, send)
+        start = next(
+            message
+            for message in messages
+            if message.get("type") == "http.response.start"
+        )
+        return {
+            str(name.decode("latin-1")).lower(): str(value.decode("latin-1"))
+            for name, value in start["headers"]
+        }
+
+    assert (await _call("/prefix/api/sessions/s1/data", "/prefix")).get(
+        "cache-control",
+    ) == "no-store"
+    assert (await _call("/api/sessions/s1/data", "/prefix")).get(
+        "cache-control",
+    ) == "no-store"
+    assert (
+        await _call(
+            "/prefix/api/public/sessions/s1/data/submissions",
+            "/prefix",
+        )
+    ).get("cache-control") == "no-store"
+    assert "cache-control" not in await _call("/prefix/api/health", "/prefix")
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,6 @@
 """API error envelope helpers and exception handlers."""
 
 import enum
-import re
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -9,7 +8,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from atoms_backend.web.request_paths import is_auth_namespace
+from atoms_backend.web.request_paths import (
+    is_auth_namespace,
+    is_data_endpoint_scope,
+)
 
 
 class ErrorCode(enum.StrEnum):
@@ -87,30 +89,7 @@ def error_response(
     )
 
 
-_SESSION_ID_PATTERN = re.compile(r"^/api/sessions/[^/]+/data$")
-_PUBLIC_DATA_PATTERN = re.compile(
-    r"^/api/public/sessions/[^/]+/data/[^/]+$",
-)
 _INTERNAL_LLM_PREFIX = "/internal/llm"
-
-
-def _normalized_request_path(path: str) -> str:
-    """Normalize duplicate/trailing slashes for data-endpoint matching."""
-    normalized = re.sub(r"/{2,}", "/", path)
-    return normalized.rstrip("/") or "/"
-
-
-def is_data_endpoint_path(path: str) -> bool:
-    """Return whether a path is a website-data read/write endpoint."""
-    normalized = _normalized_request_path(path)
-    return bool(
-        _SESSION_ID_PATTERN.match(normalized) or _PUBLIC_DATA_PATTERN.match(normalized),
-    )
-
-
-def is_public_data_submit_path(path: str) -> bool:
-    """Return whether a path is the public website-data submit endpoint."""
-    return bool(_PUBLIC_DATA_PATTERN.match(_normalized_request_path(path)))
 
 
 def is_internal_llm_path(path: str) -> bool:
@@ -138,9 +117,7 @@ def data_endpoint_headers(
     headers: dict[str, str] | None,
 ) -> dict[str, str] | None:
     """Add ``Cache-Control: no-store`` for website-data and auth responses."""
-    if not (
-        is_data_endpoint_path(request.url.path) or is_auth_namespace(request.scope)
-    ):
+    if not (is_data_endpoint_scope(request.scope) or is_auth_namespace(request.scope)):
         return headers
     merged = dict(headers) if headers else {}
     if not any(key.lower() == "cache-control" for key in merged):

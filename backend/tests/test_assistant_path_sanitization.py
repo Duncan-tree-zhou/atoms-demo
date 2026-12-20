@@ -726,6 +726,39 @@ def test_closing_markdown_emphasis_before_paths_is_sanitized() -> None:
             _assert_stream_piece_safe(piece)
 
 
+def test_closing_emphasis_output_is_commonmark_punctuation_safe() -> None:
+    """Closing _/__ emphasis stays a valid CommonMark closer before a path.
+
+    ``markdown-it-py`` is not a project dependency (no new deps allowed), so
+    this locks the punctuation-safe output shape verified manually with
+    ``markdown-it-py 4.3.0`` outside the repo: a closing ``_``/``__`` run
+    preceded by alphanumeric text and followed by ``.`` is right-flanking and
+    remains a valid closer, while ``./`` prevents the delimiter from merging
+    with the path segment.
+    """
+    sanitizer = _sanitizer()
+    cases = {
+        "__bold__/opt/atoms-demo/x": ("__", "bold", "server/x"),
+        "_bold_/opt/atoms-demo/x": ("_", "bold", "server/x"),
+        "__bold__/Users/alice/x": ("__", "bold", "home/x"),
+        "__bold__/tmp/x": ("__", "bold", "tmp/x"),
+    }
+    for source, (delimiter, text, relative_path) in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        expected = f"{delimiter}{text}{delimiter}./{relative_path}"
+        assert cleaned == expected
+        assert cleaned.startswith(f"{delimiter}{text}{delimiter}./")
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
 def test_absolute_paths_after_closing_punctuation_are_sanitized() -> None:
     """Non-continuation paths after ) ] } # or links are sanitized like before."""
     sanitizer = _sanitizer()
@@ -865,6 +898,57 @@ def test_file_authority_ipv6_port_userinfo_and_malformed_shapes() -> None:
         cleaned = sanitizer.sanitize(source)
         assert cleaned == expected
         _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7, 13):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
+def test_malformed_file_authority_terminator_suffix_redacts_host_roots() -> None:
+    """Malformed file:// terminator+suffix must not leave a literal host root."""
+    sanitizer = _sanitizer()
+    cases = {
+        "file://host;x/opt/atoms-demo/x": "server/x",
+        "file://host;x/Users/alice/x": "home/x",
+        "file://host]x/opt/atoms-demo/x": "server/x",
+        "file://[::1]]x/opt/atoms-demo/x": "server/x",
+        "file://]x/Users/alice/x": "home/x",
+        "file://host?x/opt/atoms-demo/x": "server/x",
+        "file://host,x/opt/atoms-demo/x": "server/x",
+        "file://host!x/opt/atoms-demo/x": "server/x",
+        "file://host|x/opt/atoms-demo/x": "server/x",
+        "file://host#x/opt/atoms-demo/x": "server/x",
+        "file://host;x;y/opt/atoms-demo/x": "server/x",
+        "file://host;x/tmp/x": "tmp/x",
+        "file://host;x/opt/atoms-demo/(group)/x": "server/(group)/x",
+        "file://host;x/opt/atoms-demo/x).": "server/x).",
+        "file://host;x/opt/atoms-demo/x and /opt/atoms-demo/y": (
+            "server/x and server/y"
+        ),
+        "See [x](file://host;x/opt/atoms-demo/x) now": "See [x](server/x) now",
+        "file://host;x": "redacted;x",
+        "file://host;x/opt/atoms-demo/x".replace("file://", "FILE://"): "server/x",
+        # Valid file:// shapes and surrounding prose/markdown stay intact.
+        "See [x](file://localhost) for details.": ("See [x](redacted) for details."),
+        "Open file://localhost). Then check /tmp/foo now.": (
+            "Open redacted). Then check tmp/foo now."
+        ),
+        "file://localhost: next": "redacted: next",
+        "[file://localhost](https://example.com)": ("[redacted](https://example.com)"),
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected, source
+        _assert_no_host_paths(cleaned)
+        assert "/opt/atoms-demo" not in cleaned
+        assert "/Users/" not in cleaned
         for split in range(len(source) + 1):
             _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
         for size in (2, 3, 5, 7, 13):

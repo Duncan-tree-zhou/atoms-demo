@@ -1653,10 +1653,67 @@ async def test_unhandled_500_auth_has_no_store_and_generic_body(  # noqa: PLR091
         "not_authenticated",
         message="Authentication required.",
     )
+    # The app handlers log nothing containing the marker/credentials; a live
+    # uvicorn server additionally logs Starlette's re-raised traceback at the
+    # server layer (expected; outside these application loggers), while the
+    # HTTP response itself stays generic with no traceback/secrets.
+    app_log_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith("atoms_backend")
+    )
+    assert marker not in app_log_text
+    assert "Traceback" not in app_log_text
     assert marker not in caplog.text
-    assert "Traceback" not in caplog.text
     assert auth_test_account.password not in caplog.text
     assert auth_test_account.password_hash not in caplog.text
+    assert current_test_session_token() not in caplog.text
+    for error_response in (route_error, middleware_error, dependency_error):
+        assert marker not in error_response.text
+        assert "Traceback" not in error_response.text
+        assert auth_test_account.password not in error_response.text
+        assert auth_test_account.password_hash not in error_response.text
+        assert current_test_session_token() not in error_response.text
+
+
+async def test_root_path_public_data_endpoint_keeps_no_store(
+    fastapi_app: FastAPI,
+) -> None:
+    """Root-prefixed public data responses still carry Cache-Control: no-store."""
+    session_id = str(uuid.uuid4())
+    status, headers, body, _sent = await _raw_http(
+        fastapi_app,
+        "POST",
+        f"/prefix/api/public/sessions/{session_id}/data/submissions",
+        root_path="/prefix",
+        body=b'{"a":1}',
+    )
+    assert status == 404
+    assert json.loads(body)["error"]["code"] == "session_not_found"
+    assert headers.get("cache-control") == "no-store"
+    assert headers.get("content-type", "").startswith("application/json")
+
+    status, headers, _body, _sent = await _raw_http(
+        fastapi_app,
+        "GET",
+        f"/prefix/api/public/sessions/{session_id}/data/submissions",
+        root_path="/prefix",
+        headers={
+            "cookie": f"{SESSION_COOKIE_NAME}={current_test_session_token()}",
+        },
+    )
+    assert status == 405
+    assert headers.get("cache-control") == "no-store"
+
+    # Non-data root-prefixed paths do not inherit data no-store.
+    status, headers, _body, _sent = await _raw_http(
+        fastapi_app,
+        "GET",
+        "/prefix/api/health",
+        root_path="/prefix",
+    )
+    assert status == 200
+    assert "cache-control" not in headers
 
 
 async def test_root_path_api_scope_allowlist_and_lookalikes(

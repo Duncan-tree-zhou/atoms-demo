@@ -154,6 +154,7 @@ class _PublishBuildConfig:
     store_dir: str
     store_source: str = "session"
     store_status: str = "empty"
+    config_line: str = ""
 
 
 @dataclass(slots=True)
@@ -489,7 +490,7 @@ class PublishSupervisor:
             await self._cleanup_staging_async(parsed)
         return result
 
-    async def _execute_publish(
+    async def _execute_publish(  # noqa: PLR0911
         self,
         active: ActivePublish,
         metadata: PublishMetadata,
@@ -548,13 +549,19 @@ class PublishSupervisor:
             )
             if invalid_app is not None:
                 return invalid_app
+            if active.cancel_requested:
+                return _failure(
+                    metadata.session_id,
+                    "cancelled",
+                    "Publish failed: the build was cancelled (see logs).",
+                    log_name,
+                )
             try:
                 build_config = await asyncio.to_thread(
                     self._prepare_build_config,
                     context,
                     workspace,
                     build_home,
-                    log_handle,
                 )
             except _PublishSetupError as exc:
                 logger.warning("publish failed outcome=worker_error stage=setup")
@@ -562,6 +569,14 @@ class PublishSupervisor:
                     metadata.session_id,
                     "worker_error",
                     str(exc),
+                    log_name,
+                )
+            self._write_config_log(log_handle, build_config)
+            if active.cancel_requested:
+                return _failure(
+                    metadata.session_id,
+                    "cancelled",
+                    "Publish failed: the build was cancelled (see logs).",
                     log_name,
                 )
             await asyncio.to_thread(
@@ -607,6 +622,13 @@ class PublishSupervisor:
     ) -> dict[str, Any]:
         """Spawn the build script, wait for it, and stage a successful dist."""
         app_path = workspace / APP_DIRNAME
+        if active.cancel_requested:
+            return _failure(
+                metadata.session_id,
+                "cancelled",
+                "Publish failed: the build was cancelled (see logs).",
+                log_name,
+            )
         tracker = _BuildStageTracker(started_at=time.monotonic())
         try:
             process = await self._spawn_build(context, app_path, build_config)
@@ -704,9 +726,12 @@ class PublishSupervisor:
         context: IsolationContext,
         workspace: Path,
         build_home: Path,
-        log_handle: BinaryIO,
     ) -> _PublishBuildConfig:
-        """Build publish-only env config and classify store reuse safely."""
+        """Build publish-only env config and classify store reuse safely.
+
+        Runs in a worker thread and never touches the publish log handle, so a
+        cancelled publish task may close the log while this thread finishes.
+        """
         registry = settings.publish_npm_registry
         try:
             env = build_publish_env(
@@ -728,9 +753,6 @@ class PublishSupervisor:
             f"publish config registry_host={registry_host} store_source=session "
             f"store_status={store_status} timeout_seconds={timeout_text}\n"
         )
-        with contextlib.suppress(OSError):
-            log_handle.write(config_line.encode("utf-8"))
-            log_handle.flush()
         logger.info(
             "publish config registry_host=%s store_source=session "
             "store_status=%s timeout_seconds=%s",
@@ -745,7 +767,18 @@ class PublishSupervisor:
             store_dir=str(store_dir),
             store_source="session",
             store_status=store_status,
+            config_line=config_line,
         )
+
+    @staticmethod
+    def _write_config_log(
+        log_handle: BinaryIO,
+        build_config: _PublishBuildConfig,
+    ) -> None:
+        """Write the config line on the event loop, safe if the log closed."""
+        with contextlib.suppress(OSError, ValueError):
+            log_handle.write(build_config.config_line.encode("utf-8"))
+            log_handle.flush()
 
     def _slow_log_seconds(self) -> float:
         """Return the slow-build warning threshold in seconds."""
