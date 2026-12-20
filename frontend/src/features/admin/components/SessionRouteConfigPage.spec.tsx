@@ -453,16 +453,19 @@ describe('Session route configuration page', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
-    const sessionCard = (
-      await screen.findByRole('heading', { name: 'Saved app' })
-    ).closest('li');
-    expect(sessionCard).not.toBeNull();
-    if (!sessionCard) throw new Error('Missing session card');
+    const sessionsTable = await screen.findByRole('table', {
+      name: 'Retained sessions',
+    });
+    const sessionRow = within(sessionsTable)
+      .getByText('Saved app')
+      .closest('tr');
+    expect(sessionRow).not.toBeNull();
+    if (!sessionRow) throw new Error('Missing session row');
     expect(
-      await within(sessionCard).findByText('2 custom routes'),
+      await within(sessionRow).findByText('2 custom routes'),
     ).toBeInTheDocument();
-    expect(within(sessionCard).getByText('/p/my-shop/')).toBeInTheDocument();
-    expect(within(sessionCard).getByText('/p/landing/')).toBeInTheDocument();
+    expect(within(sessionRow).getByText('/p/my-shop/')).toBeInTheDocument();
+    expect(within(sessionRow).getByText('/p/landing/')).toBeInTheDocument();
   });
 
   test('Should allow removing all aliases to clear custom routes and reflect zero on admin', async () => {
@@ -491,16 +494,19 @@ describe('Session route configuration page', () => {
     await user.click(
       screen.getByRole('link', { name: 'Back to admin console' }),
     );
-    const sessionCard = (
-      await screen.findByRole('heading', { name: 'Clear app' })
-    ).closest('li');
-    expect(sessionCard).not.toBeNull();
-    if (!sessionCard) throw new Error('Missing session card');
+    const sessionsTable = await screen.findByRole('table', {
+      name: 'Retained sessions',
+    });
+    const sessionRow = within(sessionsTable)
+      .getByText('Clear app')
+      .closest('tr');
+    expect(sessionRow).not.toBeNull();
+    if (!sessionRow) throw new Error('Missing session row');
     expect(
-      await within(sessionCard).findByText('0 custom routes'),
+      await within(sessionRow).findByText('0 custom routes'),
     ).toBeInTheDocument();
     expect(
-      within(sessionCard).queryByText('/p/my-shop/'),
+      within(sessionRow).queryByText('/p/my-shop/'),
     ).not.toBeInTheDocument();
   });
 

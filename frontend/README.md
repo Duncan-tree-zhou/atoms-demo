@@ -348,7 +348,21 @@ the client.
 - **Admin console and route configuration** — `/admin` lists retained sessions
   (`GET /api/sessions`), per-session route configs (`GET /api/sessions/{id}/config`),
   and provider-aware token usage (`GET /api/usage/sessions`), with independent error
-  handling, Retry, manual Refresh, and ~10s auto-refresh while visible. The Token usage
+  handling, Retry, manual Refresh, and ~10s auto-refresh while visible. The Sessions
+  section is a compact semantic table (dense single-line rows, sticky header in a
+  horizontally scrollable container, truncated long titles/URLs/aliases with full
+  `title`/accessible text, short monospace session id plus the full UUID in
+  screen-reader text, `tabular-nums` UTC timestamps, safe external published links or
+  `Not published`, compact custom-route summaries preserving loading/load-error/
+  refresh-error/unavailable/zero/alias states, and a `Manage routes` link with encoded
+  id). Its default visible columns are the common fields (Session, Status, Published
+  site, Custom routes, Updated, Manage); optional Created and Last error columns are
+  off by default. Column definitions/defaults live in
+  `src/features/admin/session-columns.ts`, and a keyboard-accessible **Columns**
+  popover (`aria-label="Session columns"`, distinct from the Token usage
+  `aria-label="Token usage columns"` popover) keeps Session and Manage locked, offers
+  Reset to defaults, and persists the sanitized selection under the isolated versioned
+  key `atoms.admin.session-columns.v1`. The Token usage
   section is a compact semantic table with a sticky header inside a horizontally
   scrollable container, truncated session titles with full `title` tooltips,
   right-aligned `tabular-nums` cells, and a compact expandable per-session provider
@@ -369,7 +383,8 @@ the client.
   the other columns, keeps Session locked, offers Reset to defaults, and persists the
   sanitized selection under the versioned `localStorage` key
   `atoms.admin.usage-columns.v1` (invalid/stale/duplicate/unknown stored values fall back
-  safely). Refresh/auto-refresh never reset the selection. It keeps last good data
+  safely). Refresh/auto-refresh never reset either column selection, and toggling or
+  resetting one table's columns never changes the other's. It keeps last good data
   during refresh, pauses when hidden, aborts in-flight requests on unmount, and renders
   providers generically from the response (`deepseek` → `DeepSeek`).
   `/admin/sessions/:sessionId` shows the immutable default route URL (read-only,
@@ -478,9 +493,10 @@ src/
 │   └── components/          → LoginPage, AuthGate (RequireAuth/checking/error screens), AuthSpinner
 ├── features/admin/
 │   ├── admin-utils.ts, route-config.ts → provider labels/formatting, route validation/previews
+│   ├── usage-columns.ts, session-columns.ts → Token usage / Sessions column configs, sanitization and persisted localStorage keys
 │   ├── useAdminSessions.ts             → sessions + usage + per-session configs, 10s visibility-aware refresh
 │   ├── useRouteConfig.ts               → config load/save/cancel/error mapping
-│   └── components/                     → AdminShell, AdminPage, SessionRouteConfigPage
+│   └── components/                     → AdminShell, AdminPage, SessionsTable, UsageTable, ColumnsControl, SessionRouteConfigPage
 ├── features/console/
 │   ├── api.ts, admin-types.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
 │   ├── deletion.ts          → deletion view/fallback derivation helpers

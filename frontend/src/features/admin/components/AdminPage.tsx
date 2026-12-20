@@ -1,12 +1,9 @@
-import { type ReactNode, useCallback, useMemo, useState } from 'react';
-import { Link } from 'react-router';
+import { useCallback, useMemo, useState } from 'react';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
 import {
   ExternalLinkIcon,
   RetryIcon,
 } from '@/features/console/components/Icons';
-import { SessionStatusBadge } from '@/features/console/components/StatusBadge';
-import type { Session } from '@/features/console/types';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import {
@@ -17,8 +14,14 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
-import { formatUpdatedTime, providerLabel, safeHttpUrl } from '../admin-utils';
-import { routePathFor } from '../route-config';
+import { formatUpdatedTime, providerLabel } from '../admin-utils';
+import {
+  readStoredSessionColumns,
+  resetStoredSessionColumns,
+  type SessionColumnId,
+  toggleSessionColumn,
+  writeStoredSessionColumns,
+} from '../session-columns';
 import {
   readStoredUsageColumns,
   resetStoredUsageColumns,
@@ -26,11 +29,10 @@ import {
   type UsageColumnId,
   writeStoredUsageColumns,
 } from '../usage-columns';
-import {
-  type AdminSessionConfigState,
-  useAdminSessions,
-} from '../useAdminSessions';
+import { useAdminSessions } from '../useAdminSessions';
 import { AdminShell } from './AdminShell';
+import { SessionColumnsControl } from './SessionColumnsControl';
+import { SessionsTable } from './SessionsTable';
 import { UsageColumnsControl } from './UsageColumnsControl';
 import { UsageTable } from './UsageTable';
 
@@ -38,22 +40,17 @@ export interface AdminPageProps {
   api?: ConsoleApi;
 }
 
-const manageRoutesLinkClassName =
-  'inline-flex items-center gap-1 rounded-sm text-sm font-medium text-primary underline underline-offset-4 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/60';
-
 function SessionsSkeleton() {
   return (
-    <div aria-live="polite" className="flex flex-col gap-3" role="status">
+    <div
+      aria-live="polite"
+      className="flex flex-col gap-2 rounded-lg border border-border p-3"
+      data-admin-sessions-skeleton="true"
+      role="status"
+    >
       <span className="sr-only">Loading sessions…</span>
       {[0, 1, 2].map((item) => (
-        <div
-          className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-          key={item}
-        >
-          <Skeleton className="h-5 w-2/3" />
-          <Skeleton className="h-4 w-1/3" />
-          <Skeleton className="h-4 w-1/2" />
-        </div>
+        <Skeleton className="h-8 w-full" key={item} />
       ))}
     </div>
   );
@@ -105,138 +102,21 @@ function SectionError({
   );
 }
 
-function SessionRoutesSummary({
-  session,
-  entry,
-}: {
-  session: Session;
-  entry: AdminSessionConfigState | undefined;
-}) {
-  const title = session.title;
-  let content: ReactNode;
-  if (entry?.config) {
-    const names = entry.config.route_names;
-    const countLabel =
-      names.length === 1 ? '1 custom route' : `${names.length} custom routes`;
-    content = (
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <span className="text-sm text-foreground">{countLabel}</span>
-        {names.length > 0 && (
-          <ul
-            aria-label={`Custom route aliases for ${title}`}
-            className="flex min-w-0 flex-wrap gap-1.5"
-          >
-            {names.map((name) => (
-              <li key={name} className="min-w-0">
-                <code className="rounded bg-muted px-1.5 py-0.5 text-xs wrap-break-word text-foreground">
-                  {routePathFor(name)}
-                </code>
-              </li>
-            ))}
-          </ul>
-        )}
-        {entry.error !== null && (
-          <span className="text-xs text-destructive">
-            Could not refresh custom routes.
-          </span>
-        )}
-      </div>
-    );
-  } else if (entry === undefined || entry.loading) {
-    content = (
-      <span className="text-sm text-muted-foreground">
-        Loading custom routes…
-      </span>
-    );
-  } else if (entry.error !== null) {
-    content = (
-      <span className="text-sm text-destructive">
-        Could not load custom routes.
-      </span>
-    );
-  } else {
-    content = (
-      <span className="text-sm text-muted-foreground">
-        Custom routes unavailable.
-      </span>
-    );
-  }
-
-  return (
-    <div className="flex min-w-0 flex-col gap-1">
-      <dt className="text-xs font-medium text-muted-foreground">
-        Custom routes
-      </dt>
-      <dd className="flex min-w-0 flex-col gap-2">
-        {content}
-        <Link
-          aria-label={`Manage routes for ${title}`}
-          className={manageRoutesLinkClassName}
-          to={`/admin/sessions/${encodeURIComponent(session.id)}`}
-        >
-          Manage routes
-        </Link>
-      </dd>
-    </div>
-  );
-}
-
-function SessionCard({
-  session,
-  configEntry,
-}: {
-  session: Session;
-  configEntry: AdminSessionConfigState | undefined;
-}) {
-  const safePublishedUrl = safeHttpUrl(session.published_url);
-  return (
-    <li
-      className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4 shadow-xs"
-      data-admin-session={session.id}
-    >
-      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-1">
-          <h3 className="min-w-0 text-base leading-snug font-medium wrap-anywhere">
-            {session.title}
-          </h3>
-          <p className="min-w-0 font-mono text-xs wrap-anywhere text-muted-foreground">
-            {session.id}
-          </p>
-        </div>
-        <SessionStatusBadge status={session.status} />
-      </div>
-      <dl className="grid min-w-0 gap-4 sm:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-1">
-          <dt className="text-xs font-medium text-muted-foreground">
-            Published site
-          </dt>
-          <dd className="min-w-0 text-sm">
-            {safePublishedUrl !== null ? (
-              <a
-                aria-label={`Open published site for ${session.title} (opens in a new tab)`}
-                className="inline-flex min-w-0 items-center gap-1.5 rounded-sm text-primary underline underline-offset-4 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/60"
-                href={safePublishedUrl}
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                <ExternalLinkIcon className="size-3.5 shrink-0" />
-                <span className="min-w-0 wrap-anywhere">
-                  {session.published_url}
-                </span>
-              </a>
-            ) : (
-              <span className="text-muted-foreground">Not published</span>
-            )}
-          </dd>
-        </div>
-        <SessionRoutesSummary entry={configEntry} session={session} />
-      </dl>
-    </li>
-  );
-}
-
 function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
   const admin = useAdminSessions(api);
+  const [visibleSessionColumns, setVisibleSessionColumns] = useState<
+    SessionColumnId[]
+  >(() => readStoredSessionColumns());
+  const handleToggleSessionColumn = useCallback(
+    (id: SessionColumnId) => {
+      const next = toggleSessionColumn(visibleSessionColumns, id);
+      setVisibleSessionColumns(writeStoredSessionColumns(next));
+    },
+    [visibleSessionColumns],
+  );
+  const handleResetSessionColumns = useCallback(() => {
+    setVisibleSessionColumns(resetStoredSessionColumns());
+  }, []);
   const [visibleUsageColumns, setVisibleUsageColumns] = useState<
     UsageColumnId[]
   >(() => readStoredUsageColumns());
@@ -306,20 +186,27 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         className="flex min-w-0 flex-col gap-3"
         data-admin-sessions-section="true"
       >
-        <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-2">
-          <h2
-            className="text-lg font-semibold tracking-tight"
-            id="admin-sessions-heading"
-          >
-            Sessions
-          </h2>
-          {admin.sessionsState === 'ready' && (
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {admin.sessions.length === 1
-                ? '1 retained session'
-                : `${admin.sessions.length} retained sessions`}
-            </span>
-          )}
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h2
+              className="text-lg font-semibold tracking-tight"
+              id="admin-sessions-heading"
+            >
+              Sessions
+            </h2>
+            {admin.sessionsState === 'ready' && (
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {admin.sessions.length === 1
+                  ? '1 retained session'
+                  : `${admin.sessions.length} retained sessions`}
+              </span>
+            )}
+          </div>
+          <SessionColumnsControl
+            onReset={handleResetSessionColumns}
+            onToggle={handleToggleSessionColumn}
+            visibleColumns={visibleSessionColumns}
+          />
         </div>
 
         {admin.sessionsState === 'loading' && <SessionsSkeleton />}
@@ -357,18 +244,11 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         )}
 
         {admin.sessionsState === 'ready' && admin.sessions.length > 0 && (
-          <ul
-            className="flex min-w-0 flex-col gap-3"
-            aria-label="Retained sessions"
-          >
-            {admin.sessions.map((session) => (
-              <SessionCard
-                configEntry={admin.configs[session.id]}
-                key={session.id}
-                session={session}
-              />
-            ))}
-          </ul>
+          <SessionsTable
+            configs={admin.configs}
+            sessions={admin.sessions}
+            visibleColumns={visibleSessionColumns}
+          />
         )}
       </section>
 
