@@ -147,6 +147,11 @@
   * {
     @apply border-border outline-ring/50;
   }
+  html,
+  body {
+    /* Keep root overscroll from bouncing/canvas-blanking the app shell. */
+    overscroll-behavior-y: none;
+  }
   body {
     @apply bg-background text-foreground;
   }

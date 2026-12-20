@@ -430,7 +430,7 @@ export function DeleteDialog({
             finalPending ||
             refreshPending
           }
-          className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 sm:px-5"
+          className="relative flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-y-contain px-4 py-4 sm:px-5"
         >
           {refreshPending && (
             <div

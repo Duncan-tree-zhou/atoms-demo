@@ -275,7 +275,7 @@ export function SessionSidebar({
         {listState === 'ready' && sessions.length > 0 && (
           <nav
             aria-label="Sessions"
-            className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+            className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-2 py-2"
           >
             <ul className="flex flex-col gap-1">
               {sessions.map((session) => (

@@ -280,6 +280,17 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   skeletons, accessible labels/buttons, `aria-live` status/errors, visible focus states,
   Enter-to-send / Shift+Enter newline composer, and Aether branding. No external network
   assets/fonts, analytics, or secrets are used.
+- **Scroll containment** — the console shell is a viewport-height `h-dvh` container with
+  inner scroll containers (sidebar sessions, chat messages, Data/Notifications, Site
+  config, dialogs); `/admin` keeps document-level page scrolling for genuinely tall
+  content.
+  Inner scroll containers are positioned (`relative`) so absolute `sr-only` helpers stay
+  clipped by their scroller instead of extending the document scroll height, and inner
+  vertical scrollers use `overscroll-behavior-y: contain` with root vertical overscroll
+  disabled, so wheel/trackpad scrolling never pushes the functional page away into blank
+  space. `ConsoleScrollLayout.spec.tsx` and `AdminScrollLayout.spec.tsx` assert the
+  document stays within its content bounds while intended inner and short-viewport
+  scrolling remain reachable.
 
 ## Tech stack
 

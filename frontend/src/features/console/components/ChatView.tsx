@@ -173,7 +173,7 @@ function LoadingChat({ titleFallback }: { titleFallback?: string }) {
       </header>
       <div
         aria-live="polite"
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+        className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-6 sm:px-6"
         role="status"
       >
         <span className="sr-only">Loading session…</span>
@@ -879,7 +879,7 @@ export function ChatView({
         )}
 
         <div
-          className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+          className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-5 sm:px-6"
           ref={scrollRef}
         >
           {!hasChatContent ? (

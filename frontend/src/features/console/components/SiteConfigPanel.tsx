@@ -152,7 +152,7 @@ export function SiteConfigPanel({
       aria-label="Site configuration"
       className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+      <div className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-5 sm:px-6">
         <div className="mx-auto flex w-full max-w-3xl min-w-0 flex-col gap-4">
           <div className="flex min-w-0 flex-col gap-1">
             <h2 className="text-lg font-semibold tracking-tight">
