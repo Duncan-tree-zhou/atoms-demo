@@ -8,15 +8,17 @@ from typing import Any
 from atoms_backend.errors import (
     ErrorCode,
     error_payload,
-    is_data_endpoint_path,
     is_internal_llm_path,
-    is_public_data_submit_path,
 )
 from atoms_backend.internal_auth import (
     extract_internal_token_from_headers,
     tokens_match,
 )
 from atoms_backend.settings import settings
+from atoms_backend.web.request_paths import (
+    is_data_endpoint_scope,
+    is_public_data_submit_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +81,7 @@ class BodySizeLimitMiddleware:
         else:
             limit = settings.max_request_body_bytes
             request_scope = "public"
-        no_store = is_data_endpoint_path(path)
+        no_store = is_data_endpoint_scope(scope)
         content_length = self._content_length(scope)
         if content_length is not None and content_length > limit:
             await self._send_too_large(
@@ -97,7 +99,7 @@ class BodySizeLimitMiddleware:
         # Public website-data POSTs enforce their exact 16 KiB raw-body limit
         # with a bounded streaming read after strict processing-order checks,
         # so do not buffer 16 KiB..1 MiB bodies here.
-        if method.upper() == "POST" and is_public_data_submit_path(path):
+        if method.upper() == "POST" and is_public_data_submit_scope(scope):
             await self.app(scope, receive, send)
             return
 
@@ -308,9 +310,7 @@ class DataNoStoreMiddleware:
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
         """Wrap response-start messages for data paths/redirects/errors."""
-        if scope.get("type") != "http" or not is_data_endpoint_path(
-            str(scope.get("path", "")),
-        ):
+        if scope.get("type") != "http" or not is_data_endpoint_scope(scope):
             await self.app(scope, receive, send)
             return
 

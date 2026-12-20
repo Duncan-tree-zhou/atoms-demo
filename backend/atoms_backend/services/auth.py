@@ -192,17 +192,39 @@ def verify_password(password: str, parsed_hash: ParsedPasswordHash) -> bool:
 def _dummy_password_hash(
     users: Mapping[str, ParsedPasswordHash],
 ) -> ParsedPasswordHash:
-    """Return non-secret dummy parameters matching one configured credential."""
+    """Return non-secret dummy parameters matching the dominant credential.
+
+    A single dummy verification cannot exactly match every entry when a users
+    file mixes PBKDF2 parameters (iterations, salt length, derived-key length).
+    Select the most common (dominant) parameter tuple across configured
+    entries; deterministic ties pick the highest iteration count and lengths,
+    independent of mapping order. The seeded/current single-config users file
+    is uniform (600000/16/32), so behavior is unchanged there; heterogeneous
+    files normalize unknown-user timing to the dominant account class instead
+    of whichever account happens to be listed first.
+    """
+    counts: dict[tuple[int, int, int], int] = {}
     for parsed_hash in users.values():
-        return ParsedPasswordHash(
-            iterations=parsed_hash.iterations,
-            salt=DUMMY_PBKDF2_SALT.ljust(len(parsed_hash.salt), b"\x00"),
-            derived_key=bytes(len(parsed_hash.derived_key)),
+        key = (
+            parsed_hash.iterations,
+            len(parsed_hash.salt),
+            len(parsed_hash.derived_key),
         )
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return ParsedPasswordHash(
+            iterations=DEFAULT_PBKDF2_ITERATIONS,
+            salt=DUMMY_PBKDF2_SALT,
+            derived_key=bytes(MIN_DERIVED_KEY_BYTES),
+        )
+    iterations, salt_length, key_length = max(
+        counts,
+        key=lambda item: (counts[item], item[0], item[1], item[2]),
+    )
     return ParsedPasswordHash(
-        iterations=DEFAULT_PBKDF2_ITERATIONS,
-        salt=DUMMY_PBKDF2_SALT,
-        derived_key=bytes(MIN_DERIVED_KEY_BYTES),
+        iterations=iterations,
+        salt=DUMMY_PBKDF2_SALT[:salt_length].ljust(salt_length, b"\x00"),
+        derived_key=bytes(key_length),
     )
 
 

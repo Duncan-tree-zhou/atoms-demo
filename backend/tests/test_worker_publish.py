@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -326,7 +328,7 @@ def test_inspect_publish_store_status_variants(tmp_path: Path) -> None:
 def test_inspect_publish_store_status_fifo_returns_unknown_without_blocking(
     tmp_path: Path,
 ) -> None:
-    """A FIFO .modules.yaml is rejected before reading and cannot block."""
+    """A FIFO .modules.yaml returns unknown under a hard subprocess timeout."""
     service = _make_service(tmp_path)
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
@@ -335,42 +337,62 @@ def test_inspect_publish_store_status_fifo_returns_unknown_without_blocking(
     fifo = node_modules / ".modules.yaml"
     os.mkfifo(fifo)
     dsh_home = workspace / ".dsh-home"
-
-    started = time.monotonic()
-    status = publish_module.inspect_publish_store_status(workspace, dsh_home)
-    elapsed = time.monotonic() - started
-
-    assert status == "unknown"
-    assert elapsed < 1.0
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from atoms_backend.worker.publish import inspect_publish_store_status\n"
+        "print(inspect_publish_store_status(Path(sys.argv[1]), Path(sys.argv[2])))\n"
+    )
+    completed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script, str(workspace), str(dsh_home)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "unknown"
     assert stat.S_ISFIFO(fifo.lstat().st_mode)
 
 
 def test_read_publish_bytes_rejects_fifo_without_blocking(tmp_path: Path) -> None:
-    """A FIFO publish.json is rejected as invalid without blocking the loop."""
+    """A FIFO publish.json is rejected as invalid under a hard timeout."""
     service = _make_service(tmp_path)
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
     publish_path = workspace / "publish.json"
     publish_path.unlink()
     os.mkfifo(publish_path)
-
-    started = time.monotonic()
-    with pytest.raises(publish_module._PublishStageError) as exc_info:  # noqa: SLF001
-        PublishSupervisor._read_publish_bytes(workspace)  # noqa: SLF001
-    elapsed = time.monotonic() - started
-
-    assert exc_info.value.code == "metadata_error"
-    assert exc_info.value.message == (
-        "Publish failed: the publish metadata is invalid."
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from atoms_backend.worker.publish import PublishSupervisor\n"
+        "try:\n"
+        "    PublishSupervisor._read_publish_bytes(Path(sys.argv[1]))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'type': type(exc).__name__, "
+        "'code': getattr(exc, 'code', None), "
+        "'message': getattr(exc, 'message', None)}))\n"
     )
-    assert elapsed < 1.0
+    completed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script, str(workspace)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout.strip())
+    assert payload["type"] == "_PublishStageError"
+    assert payload["code"] == "metadata_error"
+    assert payload["message"] == "Publish failed: the publish metadata is invalid."
 
 
 async def test_fifo_modules_file_does_not_block_publish_or_heartbeat(
     tmp_path: Path,
     worker_settings: None,
 ) -> None:
-    """Full publish with a .modules.yaml FIFO returns and keeps event loop live."""
+    """Full publish with a .modules.yaml FIFO returns under a hard timeout."""
     service = _make_service(tmp_path)
     session_id = uuid.uuid4()
     workspace = service.create_session_workspace(session_id)
@@ -382,32 +404,65 @@ async def test_fifo_modules_file_does_not_block_publish_or_heartbeat(
         'cd -- "$1"\nsleep 0.3\nmkdir -p dist\n'
         "printf '<html>fifo-safe</html>' > dist/index.html\n"
     )
-    supervisor = PublishSupervisor(
-        service,
-        build_script=script,
-        timeout_seconds=5.0,
+    child_script = (
+        "import asyncio, contextlib, json, sys\n"
+        "from pathlib import Path\n"
+        "from atoms_backend.services.workspace import WorkspaceService\n"
+        "from atoms_backend.settings import DEFAULT_TEMPLATE_DIR\n"
+        "from atoms_backend.worker.publish import PublishMetadata, PublishSupervisor\n"
+        "\n"
+        "async def main():\n"
+        "    service = WorkspaceService(data_dir=Path(sys.argv[1]), "
+        "template_dir=Path(sys.argv[2]))\n"
+        "    session_id = sys.argv[3]\n"
+        "    supervisor = PublishSupervisor(\n"
+        "        service, build_script=sys.argv[4], timeout_seconds=5.0\n"
+        "    )\n"
+        "    ticks = 0\n"
+        "    async def heartbeat():\n"
+        "        nonlocal ticks\n"
+        "        while True:\n"
+        "            ticks += 1\n"
+        "            await asyncio.sleep(0.05)\n"
+        "    heartbeat_task = asyncio.create_task(heartbeat())\n"
+        "    try:\n"
+        "        result = await asyncio.wait_for(\n"
+        "            supervisor.publish(PublishMetadata(\n"
+        "                session_id=session_id,\n"
+        "                published_url=f'https://atoms.treezh.com/p/{session_id}/',\n"
+        "                published_at='2026-12-18T12:00:00.123456Z',\n"
+        "                version='20261218T120000Z',\n"
+        "            )),\n"
+        "            timeout=3.0,\n"
+        "        )\n"
+        "    finally:\n"
+        "        heartbeat_task.cancel()\n"
+        "        with contextlib.suppress(asyncio.CancelledError):\n"
+        "            await heartbeat_task\n"
+        "    print(json.dumps({'result': result, 'ticks': ticks}))\n"
+        "\n"
+        "asyncio.run(main())\n"
     )
-    heartbeat_ticks = 0
-
-    async def heartbeat() -> None:
-        nonlocal heartbeat_ticks
-        while True:
-            heartbeat_ticks += 1
-            await asyncio.sleep(0.05)
-
-    heartbeat_task = asyncio.create_task(heartbeat())
-    try:
-        result = await asyncio.wait_for(
-            supervisor.publish(_metadata(session_id)),
-            timeout=3.0,
-        )
-    finally:
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
-
+    completed = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-c",
+            child_script,
+            str(tmp_path / "data"),
+            str(DEFAULT_TEMPLATE_DIR),
+            str(session_id),
+            script,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=8.0,
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout.strip())
+    result = payload["result"]
     assert result["outcome"] == "succeeded"
-    assert heartbeat_ticks >= 2
+    assert payload["ticks"] >= 2
     log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
     assert "store_source=session store_status=unknown timeout_seconds=5" in log_text
     assert stat.S_ISFIFO(fifo.lstat().st_mode)
@@ -2414,6 +2469,190 @@ async def test_worker_cancel_during_staging_is_off_loop_and_cleans(
     assert result["code"] == "cancelled"
     assert not service.staging_path(session_id).exists()
     assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+
+
+async def test_worker_cancel_during_config_prep_does_not_spawn_build(
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancel landing during off-loop config prep returns before build spawn."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    initial_raw = (workspace / "publish.json").read_text(encoding="utf-8")
+    supervisor = PublishSupervisor(
+        service,
+        build_script=SUCCESS_SCRIPT,
+        timeout_seconds=20.0,
+        exit_grace_seconds=0.2,
+        kill_grace_seconds=0.2,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original_inspect = publish_module.inspect_publish_store_status
+
+    def gated_inspect(workspace_path: Path, dsh_home: Path) -> str:
+        entered.set()
+        assert release.wait(5.0)
+        return original_inspect(workspace_path, dsh_home)
+
+    spawn_calls: list[str] = []
+    original_spawn = supervisor._spawn_build  # noqa: SLF001
+
+    async def recording_spawn(
+        context: Any,
+        app_path: Path,
+        build_config: Any,
+    ) -> Any:
+        spawn_calls.append(str(app_path))
+        return await original_spawn(context, app_path, build_config)
+
+    monkeypatch.setattr(
+        publish_module,
+        "inspect_publish_store_status",
+        gated_inspect,
+    )
+    monkeypatch.setattr(supervisor, "_spawn_build", recording_spawn)
+    task = asyncio.create_task(supervisor.publish(_metadata(session_id)))
+    try:
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        assert await supervisor.cancel(str(session_id)) is True
+    finally:
+        release.set()
+    result = await asyncio.wait_for(task, timeout=5.0)
+    assert result["outcome"] == "failed"
+    assert result["code"] == "cancelled"
+    assert result["message"] == ("Publish failed: the build was cancelled (see logs).")
+    assert spawn_calls == []
+    assert not supervisor.is_building(str(session_id))
+    assert not service.staging_path(session_id).exists()
+    assert (workspace / "publish.json").read_text(encoding="utf-8") == initial_raw
+    log_text = (workspace / "logs" / result["log_file"]).read_text(encoding="utf-8")
+    assert "publish config registry_host=" in log_text
+    assert "publish timing" not in log_text
+    assert "publish finished" not in log_text
+
+
+async def test_worker_task_cancel_during_config_prep_closes_log_safely(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    worker_settings: None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Cancelling the publish task during config prep never writes closed log."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    supervisor = PublishSupervisor(
+        service,
+        build_script=SUCCESS_SCRIPT,
+        timeout_seconds=20.0,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    thread_done = threading.Event()
+    original_inspect = publish_module.inspect_publish_store_status
+
+    def gated_inspect(workspace_path: Path, dsh_home: Path) -> str:
+        entered.set()
+        assert release.wait(5.0)
+        return original_inspect(workspace_path, dsh_home)
+
+    class _TrackingLogHandle:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.closed = False
+            self.writes_after_close = 0
+            self.write_count = 0
+
+        def write(self, data: bytes) -> int:
+            if self.closed:
+                self.writes_after_close += 1
+                return len(data)
+            self.write_count += 1
+            return int(self.real.write(data))
+
+        def flush(self) -> None:
+            if self.closed:
+                self.writes_after_close += 1
+                return
+            self.real.flush()
+
+        def close(self) -> None:
+            if not self.closed:
+                self.closed = True
+                self.real.close()
+
+    handles: list[_TrackingLogHandle] = []
+    original_prepare_paths = supervisor._prepare_build_paths  # noqa: SLF001
+
+    def tracking_prepare_paths(
+        target_workspace: Path,
+        metadata: PublishMetadata,
+    ) -> tuple[Any, str, Path]:
+        real_handle, log_name, build_home = original_prepare_paths(
+            target_workspace,
+            metadata,
+        )
+        tracked = _TrackingLogHandle(real_handle)
+        handles.append(tracked)
+        return tracked, log_name, build_home
+
+    original_prepare_config = supervisor._prepare_build_config  # noqa: SLF001
+
+    def tracking_prepare_config(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return original_prepare_config(*args, **kwargs)
+        finally:
+            thread_done.set()
+
+    spawn_calls: list[str] = []
+    original_spawn = supervisor._spawn_build  # noqa: SLF001
+
+    async def recording_spawn(
+        context: Any,
+        app_path: Path,
+        build_config: Any,
+    ) -> Any:
+        spawn_calls.append(str(app_path))
+        return await original_spawn(context, app_path, build_config)
+
+    monkeypatch.setattr(
+        publish_module,
+        "inspect_publish_store_status",
+        gated_inspect,
+    )
+    monkeypatch.setattr(supervisor, "_prepare_build_paths", tracking_prepare_paths)
+    monkeypatch.setattr(supervisor, "_prepare_build_config", tracking_prepare_config)
+    monkeypatch.setattr(supervisor, "_spawn_build", recording_spawn)
+    task = asyncio.create_task(supervisor.publish(_metadata(session_id)))
+    try:
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert await asyncio.to_thread(thread_done.wait, 5.0)
+    await asyncio.sleep(0)
+    assert len(handles) == 1
+    assert handles[0].closed is True
+    assert handles[0].writes_after_close == 0
+    assert spawn_calls == []
+    assert not supervisor.is_building(str(session_id))
+    assert not service.staging_path(session_id).exists()
+    log_files = list((workspace / "logs").iterdir())
+    assert log_files
+    log_text = log_files[0].read_text(encoding="utf-8")
+    assert "publish start session=" in log_text
 
 
 async def test_worker_dist_size_cap_rejects_large_output(

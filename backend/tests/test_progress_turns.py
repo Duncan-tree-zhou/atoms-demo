@@ -1,9 +1,10 @@
 """WebSocket and coordinator tests for progress derivation and finalization."""
 
 import contextlib
+import uuid
 from typing import Any
 
-from pytest import MonkeyPatch
+from pytest import MonkeyPatch, raises
 
 from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.services.activity_sanitize import TRUNCATION_MARKER
@@ -95,6 +96,35 @@ def _assert_progress_frame_shape(
         if item["status"] == "in_progress":
             in_progress += 1
     assert in_progress <= 1
+
+
+def _is_canonical_uuid_text(value: str) -> bool:
+    """Return whether a frame string is a canonical random UUID value."""
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return str(parsed) == value
+
+
+def _assert_marker_in_no_frame_text(value: Any, marker: str) -> None:
+    """Assert marker is absent from all frame text except random UUID values.
+
+    Session/turn UUIDs are random hex and can legitimately contain a marker
+    such as ``bad``; skipping exact canonical UUID strings keeps the assertion
+    deterministic without weakening checks on progress/assistant/user payloads.
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _assert_marker_in_no_frame_text(key, marker)
+            _assert_marker_in_no_frame_text(child, marker)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _assert_marker_in_no_frame_text(child, marker)
+    elif isinstance(value, str):
+        if _is_canonical_uuid_text(value):
+            return
+        assert marker not in value, value
 
 
 def _assert_ordering(frames: list[dict[str, Any]]) -> None:
@@ -264,6 +294,36 @@ def test_derived_text_with_tool_call_after_building_reaches_checking() -> None:
             _assert_ordering(frames)
 
 
+def test_surrogate_marker_assertion_ignores_uuid_hex_only() -> None:
+    """A random UUID containing 'bad' is ignored; payload text still fails."""
+    bad_uuid_frame = {
+        "type": "progress",
+        "session_id": "00000000-0000-4000-8000-000000000bad",
+        "turn_id": "11111111-1111-4111-8111-111111111bad",
+        "progress": {"title": "Building", "detail": None},
+    }
+    _assert_marker_in_no_frame_text([bad_uuid_frame], "bad")
+    leaked = {
+        "type": "progress",
+        "session_id": "00000000-0000-4000-8000-000000000bad",
+        "progress": {"title": "badtitle"},
+    }
+    with raises(AssertionError):
+        _assert_marker_in_no_frame_text([leaked], "bad")
+    for leaked_value in (
+        {"badkey": "ok"},
+        {"outer": {"badkey": "ok"}},
+        ("ok", "baditem"),
+        {"tuple": ("ok", "baditem")},
+    ):
+        with raises(AssertionError):
+            _assert_marker_in_no_frame_text([leaked_value], "bad")
+    _assert_marker_in_no_frame_text(
+        [("00000000-0000-4000-8000-000000000bad",)],
+        "bad",
+    )
+
+
 def test_surrogate_model_progress_and_text_never_fail_turn() -> None:
     """Lone-surrogate progress is ignored; surrogate text is neutralized safely."""
     prepare_test_database()
@@ -284,7 +344,9 @@ def test_surrogate_model_progress_and_text_never_fail_turn() -> None:
             serialized = str(frames)
             assert high not in serialized
             assert low not in serialized
-            assert "bad" not in serialized
+            _assert_marker_in_no_frame_text(frames, "bad")
+            for progress_frame in progress:
+                assert "bad" not in str(progress_frame["progress"])
             _assert_ordering(frames)
 
             start_pending_execution(client, session["id"], "surrogate-text")

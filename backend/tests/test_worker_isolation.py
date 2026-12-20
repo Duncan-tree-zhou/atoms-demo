@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,16 @@ def _make_tree_removable(root: Path) -> None:
     _visit(root)
 
 
+def _walk_tree_no_follow(root: Path) -> list[Path]:
+    """Return root and all entries without descending into symlinks."""
+    paths = [root]
+    for current, dir_names, file_names in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        for name in sorted([*dir_names, *file_names]):
+            paths.append(current_path / name)
+    return paths
+
+
 def _seed_non_dir_dsh_entry(
     tmp_path: Path,
     workspace: Path,
@@ -190,6 +201,86 @@ def _track_fs_calls(
     monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
     monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
     return chmod_calls, unlink_calls
+
+
+class _CapabilityFs:
+    """Ownership/capability model for a root supervisor without DAC/FOWNER.
+
+    Real test files stay owned by the current (supervisor) uid; ``chown``
+    updates a logical owner map, and ``chmod`` is allowed only while the
+    logical owner is the supervisor (no ``CAP_FOWNER``). Descendant operations
+    fail when an ancestor directory is logically session-owned (no
+    ``CAP_DAC_OVERRIDE``). Real file modes are still changed on disk so mode
+    assertions verify actual permission bits.
+    """
+
+    def __init__(
+        self,
+        *,
+        supervisor_uid: int | None = None,
+        supervisor_gid: int | None = None,
+        initial_owners: dict[Path, tuple[int, int]] | None = None,
+    ) -> None:
+        self.supervisor_uid = os.geteuid() if supervisor_uid is None else supervisor_uid
+        self.supervisor_gid = os.getegid() if supervisor_gid is None else supervisor_gid
+        self.owners: dict[Path, tuple[int, int]] = dict(initial_owners or {})
+        self.chown_calls: list[tuple[str, int, int, bool]] = []
+        self.chmod_calls: list[tuple[str, int]] = []
+        self.before_chown: Callable[[Path, int, int, bool], None] | None = None
+        self.before_chmod: Callable[[Path, int], None] | None = None
+        self._real_chmod = os.chmod
+
+    def owner_of(self, path: Path) -> tuple[int, int]:
+        """Return the simulated owner, defaulting to the supervisor."""
+        return self.owners.get(path, (self.supervisor_uid, self.supervisor_gid))
+
+    def _check_ancestors(self, path: Path) -> None:
+        """Reject traversal through a logically session-owned ancestor."""
+        for ancestor in path.parents:
+            if ancestor == Path("/"):
+                continue
+            if self.owner_of(ancestor)[0] != self.supervisor_uid:
+                raise PermissionError(
+                    13,
+                    "Permission denied (supervisor cannot traverse)",
+                    str(path),
+                )
+
+    def chown(
+        self,
+        path: Any,
+        uid: int,
+        gid: int,
+        *,
+        follow_symlinks: bool = True,
+    ) -> None:
+        """Record a simulated lchown and update the logical owner."""
+        target = Path(path)
+        self.chown_calls.append((str(target), uid, gid, follow_symlinks))
+        self._check_ancestors(target)
+        if self.before_chown is not None:
+            self.before_chown(target, uid, gid, follow_symlinks)
+        self.owners[target] = (uid, gid)
+
+    def chmod(self, path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        """Apply chmod only when the supervisor logically owns the path."""
+        target = Path(path)
+        self.chmod_calls.append((str(target), mode))
+        self._check_ancestors(target)
+        if self.owner_of(target)[0] != self.supervisor_uid:
+            raise PermissionError(
+                13,
+                "Permission denied (CAP_FOWNER required)",
+                str(target),
+            )
+        if self.before_chmod is not None:
+            self.before_chmod(target, mode)
+        self._real_chmod(path, mode, *args, **kwargs)
+
+    def install(self, monkeypatch: MonkeyPatch) -> None:
+        """Patch the isolation module's os.chown/os.chmod with this model."""
+        monkeypatch.setattr(isolation_module.os, "chown", self.chown)
+        monkeypatch.setattr(isolation_module.os, "chmod", self.chmod)
 
 
 def test_build_harness_env_is_minimal_and_scrubs_secrets(
@@ -1432,38 +1523,20 @@ def test_prepare_session_isolation_root_supervisor_rolls_back_on_chmod_failure( 
     deep.chmod(0o000)
     failure_path = app_dir / failure_rel
     supervisor_uid = os.geteuid()
-    owners = dict(initial_owners)
-    calls: list[tuple[str, int, int, bool]] = []
-
-    def fake_chown(
-        path: Any,
-        uid: int,
-        gid: int,
-        *,
-        follow_symlinks: bool = True,
-    ) -> None:
-        target = Path(path)
-        owners[target] = (uid, gid)
-        calls.append((str(target), uid, gid, follow_symlinks))
-
-    real_chmod = os.chmod
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        initial_owners=initial_owners,
+    )
     failed = {"done": False}
 
-    def failing_chmod(
-        path: Any,
-        mode: int,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        target = Path(path)
+    def failing_chmod(target: Path, _mode: int) -> None:
         if target == failure_path and not failed["done"]:
             failed["done"] = True
             raise PermissionError(13, "simulated chmod failure", str(target))
-        real_chmod(path, mode, *args, **kwargs)
 
+    capability.before_chmod = failing_chmod
     monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
-    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
-    monkeypatch.setattr(isolation_module.os, "chmod", failing_chmod)
+    capability.install(monkeypatch)
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
 
     with pytest.raises(WorkspaceError) as exc_info:
@@ -1480,9 +1553,10 @@ def test_prepare_session_isolation_root_supervisor_rolls_back_on_chmod_failure( 
     assert file_mode(deep) == 0o000
     assert not (workspace / ".dsh-home").exists()
     for path in all_paths:
-        assert owners[path] == initial_owners[path], path
-    for call in calls:
+        assert capability.owners[path] == initial_owners[path], path
+    for call in capability.chown_calls:
         assert call[1] == supervisor_uid
+    assert all(call[3] is False for call in capability.chown_calls)
     deep.chmod(0o700)
     try:
         assert file_mode(inner) == 0o000
@@ -1520,35 +1594,20 @@ def test_prepare_session_isolation_root_supervisor_failure_restores_mode_000_dsh
         workspace: (workspace.lstat().st_uid, workspace.lstat().st_gid),
         dsh_home: (dsh_home.lstat().st_uid, dsh_home.lstat().st_gid),
     }
-
-    def fake_chown(
-        path: Any,
-        uid: int,
-        gid: int,
-        *,
-        follow_symlinks: bool = True,
-    ) -> None:
-        del follow_symlinks
-        owners[Path(path)] = (uid, gid)
-
-    real_chmod = os.chmod
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        initial_owners=owners,
+    )
     failed = {"done": False}
 
-    def failing_chmod(
-        path: Any,
-        mode: int,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        target = Path(path)
+    def failing_chmod(target: Path, _mode: int) -> None:
         if target == deep and not failed["done"]:
             failed["done"] = True
             raise PermissionError(13, "simulated chmod failure", str(target))
-        real_chmod(path, mode, *args, **kwargs)
 
+    capability.before_chmod = failing_chmod
     monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
-    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
-    monkeypatch.setattr(isolation_module.os, "chmod", failing_chmod)
+    capability.install(monkeypatch)
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
 
     with pytest.raises(WorkspaceError):
@@ -1559,8 +1618,8 @@ def test_prepare_session_isolation_root_supervisor_failure_restores_mode_000_dsh
         )
     assert failed["done"]
     assert "event=session_workspace_rollback_failed" not in caplog.text
-    assert owners[workspace][0] == supervisor_uid
-    assert owners[dsh_home][0] == supervisor_uid
+    assert capability.owners[workspace][0] == supervisor_uid
+    assert capability.owners[dsh_home][0] == supervisor_uid
     assert file_mode(workspace) == 0o700
     assert file_mode(dsh_home) == 0o000
     dsh_home.chmod(0o700)
@@ -1612,26 +1671,26 @@ def test_prepare_session_isolation_root_supervisor_rolls_back_partial_chown(  # 
     blocked.chmod(0o000)
     supervisor_uid = os.geteuid()
     supervisor_gid = os.getegid()
-    owners = dict(initial_owners)
-    calls: list[tuple[str, int, int, bool]] = []
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        supervisor_gid=supervisor_gid,
+        initial_owners=initial_owners,
+    )
     failed = {"done": False}
 
-    def fake_chown(
-        path: Any,
+    def failing_chown(
+        target: Path,
         uid: int,
-        gid: int,
-        *,
-        follow_symlinks: bool = True,
+        _gid: int,
+        _follow_symlinks: bool,
     ) -> None:
-        target = Path(path)
-        calls.append((str(target), uid, gid, follow_symlinks))
         if target == deep and uid != supervisor_uid and not failed["done"]:
             failed["done"] = True
             raise PermissionError(13, "simulated chown failure", str(target))
-        owners[target] = (uid, gid)
 
+    capability.before_chown = failing_chown
     monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
-    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    capability.install(monkeypatch)
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
 
     with pytest.raises(WorkspaceError) as exc_info:
@@ -1644,13 +1703,14 @@ def test_prepare_session_isolation_root_supervisor_rolls_back_partial_chown(  # 
     assert failed["done"]
     assert "event=session_workspace_rollback_failed" not in caplog.text
     for path in all_paths:
-        assert owners[path] == initial_owners[path], path
-    assert calls[-1] == (
+        assert capability.owners[path] == initial_owners[path], path
+    assert capability.chown_calls[-1] == (
         str(workspace),
         initial_owners[workspace][0],
         initial_owners[workspace][1],
         False,
     )
+    assert all(call[3] is False for call in capability.chown_calls)
     assert file_mode(workspace) == 0o700
     assert file_mode(dsh_home) == 0o700
     assert file_mode(dsh_home / "tmp") == 0o700
@@ -1703,17 +1763,18 @@ def test_prepare_session_isolation_root_supervisor_logs_safe_rollback_failure(  
     inner.chmod(0o000)
     deep.chmod(0o000)
     supervisor_uid = os.geteuid()
-    owners = dict(initial_owners)
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        initial_owners=initial_owners,
+    )
     failed = {"forward": False, "rollback": False}
 
-    def fake_chown(
-        path: Any,
+    def failing_chown(
+        target: Path,
         uid: int,
-        gid: int,
-        *,
-        follow_symlinks: bool = True,
+        _gid: int,
+        _follow_symlinks: bool,
     ) -> None:
-        target = Path(path)
         if target == deep:
             if uid != supervisor_uid and not failed["forward"]:
                 failed["forward"] = True
@@ -1727,10 +1788,10 @@ def test_prepare_session_isolation_root_supervisor_logs_safe_rollback_failure(  
                     "simulated rollback chown failure",
                     str(target),
                 )
-        owners[target] = (uid, gid)
 
+    capability.before_chown = failing_chown
     monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
-    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
+    capability.install(monkeypatch)
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
 
     with pytest.raises(WorkspaceError):
@@ -1743,7 +1804,7 @@ def test_prepare_session_isolation_root_supervisor_logs_safe_rollback_failure(  
     assert failed["rollback"]
     assert "event=session_workspace_rollback_failed" in caplog.text
     assert "simulated" not in caplog.text
-    assert owners[workspace] == initial_owners[workspace]
+    assert capability.owners[workspace] == initial_owners[workspace]
     assert file_mode(workspace) == 0o700
     assert file_mode(app_dir) == 0o755
     assert file_mode(deep) == 0o000
@@ -2123,22 +2184,38 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback(  # noqa: C9
     dsh_home.chmod(0o000)
     supervisor_uid = os.geteuid()
     supervisor_gid = os.getegid()
-    owners = dict(initial_owners)
-    calls: list[tuple[str, int, int, bool]] = []
-    chmod_calls: list[str] = []
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        supervisor_gid=supervisor_gid,
+        initial_owners=initial_owners,
+    )
     unlink_calls: list[str] = []
     failed = {"done": False}
-    real_chmod = os.chmod
     real_unlink = os.unlink
     real_mkdir = os.mkdir
 
-    def tracking_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
-        target = Path(path)
-        chmod_calls.append(str(target))
+    def failing_chmod(target: Path, _mode: int) -> None:
         if failure_stage == "normalize_chmod" and target == deep and not failed["done"]:
             failed["done"] = True
             raise PermissionError(13, "simulated chmod failure", str(target))
-        real_chmod(path, mode, *args, **kwargs)
+
+    def failing_chown(
+        target: Path,
+        uid: int,
+        _gid: int,
+        _follow_symlinks: bool,
+    ) -> None:
+        if (
+            failure_stage == "handoff_chown"
+            and target == deep
+            and uid != supervisor_uid
+            and not failed["done"]
+        ):
+            failed["done"] = True
+            raise PermissionError(13, "simulated chown failure", str(target))
+
+    capability.before_chmod = failing_chmod
+    capability.before_chown = failing_chown
 
     def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
         unlink_calls.append(str(path))
@@ -2160,28 +2237,8 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback(  # noqa: C9
             raise PermissionError(13, "simulated mkdir failure", str(target))
         return real_mkdir(path, mode, *args, **kwargs)
 
-    def fake_chown(
-        path: Any,
-        uid: int,
-        gid: int,
-        *,
-        follow_symlinks: bool = True,
-    ) -> None:
-        target = Path(path)
-        calls.append((str(target), uid, gid, follow_symlinks))
-        if (
-            failure_stage == "handoff_chown"
-            and target == deep
-            and uid != supervisor_uid
-            and not failed["done"]
-        ):
-            failed["done"] = True
-            raise PermissionError(13, "simulated chown failure", str(target))
-        owners[target] = (uid, gid)
-
     monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
-    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
-    monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
+    capability.install(monkeypatch)
     monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
     monkeypatch.setattr(isolation_module.os, "mkdir", tracking_mkdir)
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
@@ -2197,9 +2254,9 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback(  # noqa: C9
         for path_text, state in outside_before.items():
             assert _path_state(Path(path_text)) == state, path_text
         blocked = set(outside_before)
-        assert blocked.isdisjoint(chmod_calls)
+        assert blocked.isdisjoint(call[0] for call in capability.chmod_calls)
         assert blocked.isdisjoint(unlink_calls)
-        assert blocked.isdisjoint(call[0] for call in calls)
+        assert blocked.isdisjoint(call[0] for call in capability.chown_calls)
         assert blocked.isdisjoint(record.getMessage() for record in caplog.records)
         for name in ("tmp", ".cache"):
             assert not os.path.lexists(dsh_home / name)
@@ -2209,18 +2266,18 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback(  # noqa: C9
         app_dir.chmod(0o700)
         assert file_mode(deep) == 0o000
         for path in pre_paths:
-            assert owners[path] == initial_owners[path], path
-        assert all(call[3] is False for call in calls)
+            assert capability.owners[path] == initial_owners[path], path
+        assert all(call[3] is False for call in capability.chown_calls)
         assert (
-            calls[-1][0] == str(workspace)
-            and calls[-1][1] == supervisor_uid
-            and calls[-1][2] == supervisor_gid
+            capability.chown_calls[-1][0] == str(workspace)
+            and capability.chown_calls[-1][1] == supervisor_uid
+            and capability.chown_calls[-1][2] == supervisor_gid
         )
     finally:
         _make_tree_removable(workspace)
 
 
-def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe(  # noqa: C901, PLR0915
+def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -2267,31 +2324,21 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe
     deep.chmod(0o000)
     supervisor_uid = os.geteuid()
     supervisor_gid = os.getegid()
-    owners = dict(initial_owners)
-    calls: list[tuple[str, int, int, bool]] = []
-    chmod_calls: list[str] = []
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        supervisor_gid=supervisor_gid,
+        initial_owners=initial_owners,
+    )
     unlink_calls: list[str] = []
     failed = {"forward": False, "rollback": False}
-    real_chmod = os.chmod
     real_unlink = os.unlink
 
-    def tracking_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
-        chmod_calls.append(str(path))
-        real_chmod(path, mode, *args, **kwargs)
-
-    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
-        unlink_calls.append(str(path))
-        return real_unlink(path, *args, **kwargs)
-
-    def fake_chown(
-        path: Any,
+    def failing_chown(
+        target: Path,
         uid: int,
-        gid: int,
-        *,
-        follow_symlinks: bool = True,
+        _gid: int,
+        _follow_symlinks: bool,
     ) -> None:
-        target = Path(path)
-        calls.append((str(target), uid, gid, follow_symlinks))
         if target == deep:
             if uid != supervisor_uid and not failed["forward"]:
                 failed["forward"] = True
@@ -2307,11 +2354,15 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe
                     "simulated rollback chown failure",
                     str(target),
                 )
-        owners[target] = (uid, gid)
+
+    capability.before_chown = failing_chown
+
+    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        unlink_calls.append(str(path))
+        return real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
-    monkeypatch.setattr(isolation_module.os, "chown", fake_chown)
-    monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
+    capability.install(monkeypatch)
     monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
     caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
     try:
@@ -2330,9 +2381,9 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe
         for path_text, state in outside_before.items():
             assert _path_state(Path(path_text)) == state, path_text
         blocked = set(outside_before)
-        assert blocked.isdisjoint(chmod_calls)
+        assert blocked.isdisjoint(call[0] for call in capability.chmod_calls)
         assert blocked.isdisjoint(unlink_calls)
-        assert blocked.isdisjoint(call[0] for call in calls)
+        assert blocked.isdisjoint(call[0] for call in capability.chown_calls)
         for name in ("tmp", ".cache"):
             assert not os.path.lexists(dsh_home / name)
         assert file_mode(workspace) == 0o700
@@ -2342,21 +2393,244 @@ def test_prepare_session_isolation_root_supervisor_symlink_rollback_failure_safe
         inner.chmod(0o700)
         assert file_mode(keep) == 0o444
         for path in pre_paths:
-            assert owners[path] == initial_owners[path], path
-        assert all(call[3] is False for call in calls)
+            assert capability.owners[path] == initial_owners[path], path
+        assert all(call[3] is False for call in capability.chown_calls)
         assert (
-            calls[-1][0] == str(workspace)
-            and calls[-1][1] == supervisor_uid
-            and calls[-1][2] == supervisor_gid
+            capability.chown_calls[-1][0] == str(workspace)
+            and capability.chown_calls[-1][1] == supervisor_uid
+            and capability.chown_calls[-1][2] == supervisor_gid
         )
     finally:
         _make_tree_removable(workspace)
+
+
+def test_prepare_session_isolation_root_supervisor_rollback_preserves_symlink_targets(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Capability-aware rollback restores symlink ownership without touching targets."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir(mode=0o750)
+    outside_nested = outside_dir / "nested"
+    outside_nested.mkdir(mode=0o700)
+    outside_file = outside_dir / "outside.txt"
+    outside_file.write_text("outside", encoding="utf-8")
+    outside_file.chmod(0o640)
+    outside_before = {
+        str(path): _path_state(path)
+        for path in (outside_dir, outside_nested, outside_file)
+    }
+    app_dir = workspace / "app"
+    deep = app_dir / "deep"
+    inner = deep / "inner"
+    inner.mkdir(parents=True)
+    keep = inner / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    dsh_home = workspace / ".dsh-home"
+    sessions = dsh_home / "sessions"
+    sessions.mkdir(parents=True)
+    sessions_file = sessions / "keep.txt"
+    sessions_file.write_text("durable", encoding="utf-8")
+    link_file = app_dir / "link-file"
+    link_dir = app_dir / "link-dir"
+    deep_link = deep / "escape"
+    session_link = sessions / "outside-link"
+    link_file.symlink_to(outside_file)
+    link_dir.symlink_to(outside_dir, target_is_directory=True)
+    deep_link.symlink_to(outside_dir, target_is_directory=True)
+    session_link.symlink_to(outside_file)
+    links = [link_file, link_dir, deep_link, session_link]
+    all_paths = _walk_tree_no_follow(workspace)
+    initial_owners = {
+        path: (path.lstat().st_uid, path.lstat().st_gid) for path in all_paths
+    }
+    keep.chmod(0o444)
+    inner.chmod(0o000)
+    deep.chmod(0o000)
+    app_dir.chmod(0o000)
+    dsh_home.chmod(0o000)
+    supervisor_uid = os.geteuid()
+    supervisor_gid = os.getegid()
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        supervisor_gid=supervisor_gid,
+        initial_owners=initial_owners,
+    )
+    failed = {"done": False}
+
+    def failing_chown(
+        target: Path,
+        uid: int,
+        _gid: int,
+        _follow_symlinks: bool,
+    ) -> None:
+        if target == deep and uid != supervisor_uid and not failed["done"]:
+            failed["done"] = True
+            raise PermissionError(13, "simulated chown failure", str(target))
+
+    capability.before_chown = failing_chown
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    capability.install(monkeypatch)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+    try:
+        with pytest.raises(WorkspaceError):
+            prepare_session_isolation(
+                service,
+                str(session_id),
+                ensure_app_writable=True,
+            )
+        assert failed["done"]
+        assert "event=session_workspace_rollback_failed" not in caplog.text
+        for path_text, state in outside_before.items():
+            assert _path_state(Path(path_text)) == state, path_text
+        blocked = set(outside_before)
+        assert blocked.isdisjoint(call[0] for call in capability.chmod_calls)
+        assert blocked.isdisjoint(call[0] for call in capability.chown_calls)
+        chmod_paths = {call[0] for call in capability.chmod_calls}
+        chown_paths = {call[0] for call in capability.chown_calls}
+        assert all(call[3] is False for call in capability.chown_calls)
+        assert str(workspace) in chown_paths
+        assert file_mode(workspace) == 0o700
+        assert file_mode(dsh_home) == 0o000
+        assert file_mode(app_dir) == 0o000
+        app_dir.chmod(0o700)
+        assert file_mode(deep) == 0o000
+        _make_tree_removable(workspace)
+        for link in links:
+            assert link.is_symlink()
+            assert str(link) not in chmod_paths
+            matching = [call for call in capability.chown_calls if call[0] == str(link)]
+            assert matching, link
+            assert matching[-1][1:] == (
+                initial_owners[link][0],
+                initial_owners[link][1],
+                False,
+            )
+            assert all(call[3] is False for call in matching)
+        for path in all_paths:
+            assert capability.owners[path] == initial_owners[path], path
+        assert capability.chown_calls[-1] == (
+            str(workspace),
+            supervisor_uid,
+            supervisor_gid,
+            False,
+        )
+    finally:
+        _make_tree_removable(workspace)
+
+
+@pytest.mark.parametrize("failure_phase", ["normalize_chmod", "handoff_chown"])
+def test_prepare_session_isolation_root_supervisor_rolls_back_on_base_exception(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_phase: str,
+) -> None:
+    """A BaseException during setup rolls back capability-safely and propagates."""
+
+    class _AbortSetup(BaseException):
+        """Synthetic non-Exception interruption for rollback coverage."""
+
+    abort = _AbortSetup("stop setup")
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    workspace = service.create_session_workspace(session_id)
+    app_dir = workspace / "app"
+    deep = app_dir / "deep"
+    inner = deep / "inner"
+    inner.mkdir(parents=True)
+    keep = inner / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    all_paths = [workspace, *sorted(workspace.rglob("*"))]
+    initial_owners = {
+        path: (path.lstat().st_uid, path.lstat().st_gid) for path in all_paths
+    }
+    keep.chmod(0o444)
+    inner.chmod(0o000)
+    deep.chmod(0o000)
+    app_dir.chmod(0o750)
+    supervisor_uid = os.geteuid()
+    capability = _CapabilityFs(
+        supervisor_uid=supervisor_uid,
+        initial_owners=initial_owners,
+    )
+    injected = {"done": False}
+
+    def inject_chmod(target: Path, _mode: int) -> None:
+        if (
+            failure_phase == "normalize_chmod"
+            and target == deep
+            and not injected["done"]
+        ):
+            injected["done"] = True
+            raise abort
+
+    def inject_chown(
+        target: Path,
+        uid: int,
+        _gid: int,
+        _follow_symlinks: bool,
+    ) -> None:
+        if (
+            failure_phase == "handoff_chown"
+            and target == deep
+            and uid != supervisor_uid
+            and not injected["done"]
+        ):
+            injected["done"] = True
+            raise abort
+
+    capability.before_chmod = inject_chmod
+    capability.before_chown = inject_chown
+    monkeypatch.setattr(isolation_module, "is_privileged_supervisor", lambda: True)
+    capability.install(monkeypatch)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
+
+    with pytest.raises(_AbortSetup) as exc_info:
+        prepare_session_isolation(
+            service,
+            str(session_id),
+            ensure_app_writable=True,
+        )
+    assert exc_info.value is abort
+    assert injected["done"]
+    assert "event=session_workspace_rollback_failed" not in caplog.text
+    assert not (workspace / ".dsh-home").exists()
+    assert file_mode(workspace) == 0o700
+    assert file_mode(app_dir) == 0o750
+    assert file_mode(deep) == 0o000
+    for path in all_paths:
+        assert capability.owners[path] == initial_owners[path], path
+    assert all(call[3] is False for call in capability.chown_calls)
+    assert capability.chown_calls[-1] == (
+        str(workspace),
+        initial_owners[workspace][0],
+        initial_owners[workspace][1],
+        False,
+    )
+    deep.chmod(0o700)
+    try:
+        assert file_mode(inner) == 0o000
+        inner.chmod(0o700)
+        try:
+            assert file_mode(keep) == 0o444
+            assert keep.read_text(encoding="utf-8") == "keep"
+        finally:
+            inner.chmod(0o700)
+    finally:
+        deep.chmod(0o700)
+        app_dir.chmod(0o755)
 
 
 @pytest.mark.parametrize("failure_at", ["unlink_cache", "mkdir_cache"])
 def test_prepare_session_isolation_dev_fallback_replacement_failure_is_safe(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     failure_at: str,
 ) -> None:
     """Dev-branch replacement failures raise safely without touching outside targets."""
@@ -2424,6 +2698,7 @@ def test_prepare_session_isolation_dev_fallback_replacement_failure_is_safe(  # 
     monkeypatch.setattr(isolation_module.os, "chmod", tracking_chmod)
     monkeypatch.setattr(isolation_module.os, "unlink", tracking_unlink)
     monkeypatch.setattr(isolation_module.os, "mkdir", tracking_mkdir)
+    caplog.set_level(logging.WARNING, logger="atoms_backend.worker.isolation")
 
     with pytest.raises(WorkspaceError) as exc_info:
         prepare_session_isolation(
@@ -2445,6 +2720,10 @@ def test_prepare_session_isolation_dev_fallback_replacement_failure_is_safe(  # 
     else:
         assert not os.path.lexists(cache_link)
     assert file_mode(dsh_home) == 0o700
+    # Only the successful tmp replacement is logged; the failed .cache
+    # replacement must not emit a misleading replaced event.
+    assert caplog.text.count("event=harness_home_entry_replaced") == 1
+    assert "simulated" not in caplog.text
     _make_tree_removable(workspace)
 
 

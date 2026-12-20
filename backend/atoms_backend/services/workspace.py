@@ -45,7 +45,7 @@ def ensure_app_tree_writable(app_dir: Path) -> None:  # noqa: C901
     """
     try:
         root_info = app_dir.lstat()
-    except OSError:
+    except FileNotFoundError:
         return
     if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
         return

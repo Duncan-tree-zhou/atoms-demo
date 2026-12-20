@@ -25,6 +25,8 @@ from tests.ws_helpers import (
     make_ws_app,
     prepare_test_database,
     recv_status,
+    recv_until,
+    seed_pending_plan,
     start_pending_execution,
 )
 
@@ -188,6 +190,7 @@ async def _raw_rows(session_id: str) -> dict[str, list[dict[str, Any]]]:
                         "turn_id": str(turn.turn_id),
                         "kind": turn.kind.value,
                         "status": turn.status.value,
+                        "requirement_history": turn.requirement_history,
                     }
                     for turn in turns
                 ],
@@ -428,6 +431,162 @@ def test_plan_and_approval_message_entities_decoded_across_ws_db_and_api() -> No
         assert execution_data["approved_plan"]["title"] == PLAN_ENTITY_TITLE
         assert execution_data["approved_plan"]["summary"] == PLAN_ENTITY_SUMMARY
         assert execution_data["approved_plan"]["steps"] == PLAN_ENTITY_STEPS
+
+
+def test_connect_pending_plan_snapshot_uses_decoded_stored_plan() -> None:
+    """A second connection's awaiting_plan snapshot exposes decoded plan text."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with authenticated_test_client(app) as client:
+        session = create_ws_session(client)
+        sid = session["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as first_ws:
+            first_ws.receive_json()
+            first_ws.send_json({"type": "user_message", "text": "plan-entities"})
+            recv_status(first_ws, "awaiting_plan")
+            with client.websocket_connect(f"/api/sessions/{sid}/ws") as snapshot_ws:
+                snapshot_frames = recv_until(
+                    snapshot_ws,
+                    lambda frame: frame.get("type") == "plan",
+                )
+    ready = snapshot_frames[0]
+    assert ready["type"] == "ready"
+    assert ready["session"]["status"] == "awaiting_plan"
+    plan = _pending_plan(snapshot_frames)
+    assert plan["status"] == "pending"
+    assert plan["title"] == PLAN_ENTITY_TITLE
+    assert plan["summary"] == PLAN_ENTITY_SUMMARY
+    assert plan["steps"] == PLAN_ENTITY_STEPS
+    snapshot_json = json.dumps(plan, ensure_ascii=False)
+    for raw_entity in RAW_PLAN_ENTITIES:
+        assert raw_entity not in snapshot_json
+    assert "&amp;" not in plan["title"]
+    assert "&lt;script&gt;" not in plan["summary"]
+
+
+def test_legacy_plan_row_is_not_redecoded_on_read_or_approval() -> None:  # noqa: PLR0915
+    """Pre-existing entity-looking Plan rows stay literal on read/approval."""
+    prepare_test_database()
+    app, fake = make_ws_app()
+    legacy_title = "Legacy &amp; Plan"
+    legacy_summary = "Legacy &lt;summary&gt; &amp; more"
+    legacy_steps = [
+        {
+            "id": "step",
+            "title": "Keep &amp; literal &quot;title&quot;",
+            "detail": "Detail &#39;as stored&#39;",
+        },
+    ]
+    with authenticated_test_client(app) as client:
+        sid = create_ws_session(client)["id"]
+        legacy_requirement = "legacy &amp; requirement"
+        plan_id = seed_pending_plan(
+            sid,
+            legacy_requirement,
+            title=legacy_title,
+            summary=legacy_summary,
+            steps=legacy_steps,
+        )
+        turns = _get_turns(client, sid)
+        assert turns[0]["kind"] == "planning"
+        assert turns[0]["plan"]["title"] == legacy_title
+        assert turns[0]["plan"]["summary"] == legacy_summary
+        assert turns[0]["plan"]["steps"] == legacy_steps
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            ws.receive_json()
+            approval = client.post(f"/api/sessions/{sid}/plans/{plan_id}/approve")
+            assert approval.status_code == 202
+            execution_frames = recv_status(ws, "idle")
+        plan_frames = [
+            frame["plan"] for frame in execution_frames if frame.get("type") == "plan"
+        ]
+        assert plan_frames[0]["status"] == "pending"
+        assert plan_frames[0]["title"] == legacy_title
+        assert plan_frames[0]["summary"] == legacy_summary
+        assert plan_frames[0]["steps"] == legacy_steps
+        approved_plan = next(
+            plan_frame
+            for plan_frame in plan_frames
+            if plan_frame["status"] == "approved"
+        )
+        assert approved_plan["title"] == legacy_title
+        assert approved_plan["summary"] == legacy_summary
+        assert approved_plan["steps"] == legacy_steps
+        approval_user_frame = next(
+            frame for frame in execution_frames if frame.get("type") == "user_message"
+        )
+        expected_approval = f"Approve plan: {legacy_title}"
+        assert expected_approval == "Approve plan: Legacy &amp; Plan"
+        assert approval_user_frame["message"]["content"] == expected_approval
+
+        turns = _get_turns(client, sid)
+        assert turns[0]["plan"]["status"] == "approved"
+        assert turns[0]["plan"]["title"] == legacy_title
+        assert turns[0]["plan"]["summary"] == legacy_summary
+        assert turns[0]["plan"]["steps"] == legacy_steps
+        messages = get_messages(client, sid)
+        approval_message = next(
+            message
+            for message in messages
+            if message["role"] == "user"
+            and message["content"].startswith("Approve plan:")
+        )
+        assert approval_message["content"] == expected_approval
+        assert "&amp;" in approval_message["content"]
+        assert len(fake.run_requests) == 1
+        execution_data = _task_data(fake.run_requests[0].prompt)
+        assert execution_data["turn_kind"] == "execution"
+        assert execution_data["approved_plan"]["title"] == legacy_title
+        assert execution_data["approved_plan"]["summary"] == legacy_summary
+        assert execution_data["approved_plan"]["steps"] == legacy_steps
+        assert execution_data["requirement_history"] == [
+            {"index": 0, "text": legacy_requirement},
+        ]
+
+        raw = asyncio.run(_raw_rows(sid))
+        assert raw["plans"][0]["title"] == legacy_title
+        assert raw["plans"][0]["summary"] == legacy_summary
+        assert raw["plans"][0]["steps"] == legacy_steps
+        raw_approval = next(
+            message
+            for message in raw["messages"]
+            if message["role"] == "user"
+            and message["content"].startswith("Approve plan:")
+        )
+        assert raw_approval["content"] == expected_approval
+
+
+def test_raw_execution_turn_requirement_history_plan_fields_are_decoded() -> None:
+    """Raw DB execution Turn.requirement_history embeds the decoded plan."""
+    prepare_test_database()
+    app, _fake = make_ws_app()
+    with authenticated_test_client(app) as client:
+        sid = create_ws_session(client)["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "user_message", "text": "plan-entities"})
+            planning_frames = recv_status(ws, "awaiting_plan")
+            plan = _pending_plan(planning_frames)
+            approval = client.post(
+                f"/api/sessions/{sid}/plans/{plan['plan_id']}/approve",
+            )
+            assert approval.status_code == 202
+            recv_status(ws, "idle")
+        raw = asyncio.run(_raw_rows(sid))
+        execution_turn = next(
+            turn for turn in raw["turns"] if turn["kind"] == "execution"
+        )
+        history = execution_turn["requirement_history"]
+        assert isinstance(history, dict)
+        assert history["requirement_history"] == ["plan-entities"]
+        stored_plan = history["plan"]
+        assert stored_plan["title"] == PLAN_ENTITY_TITLE
+        assert stored_plan["summary"] == PLAN_ENTITY_SUMMARY
+        assert stored_plan["steps"] == PLAN_ENTITY_STEPS
+        raw_history_json = json.dumps(history, ensure_ascii=False)
+        for raw_entity in RAW_PLAN_ENTITIES:
+            assert raw_entity not in raw_history_json
+        assert "&amp;" not in raw_history_json
 
 
 def test_revision_supersedes_decoded_plan_and_uses_plain_pending_plan() -> None:

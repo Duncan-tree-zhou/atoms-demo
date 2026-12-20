@@ -465,7 +465,7 @@ def _record_created_dir(created_dirs: list[Path] | None, path: Path) -> None:
         created_dirs.append(path)
 
 
-def _ensure_real_directory(  # noqa: C901
+def _ensure_real_directory(  # noqa: C901, PLR0912
     path: Path,
     *,
     replace_non_dir: bool,
@@ -505,16 +505,15 @@ def _ensure_real_directory(  # noqa: C901
             return
         if not replace_non_dir:
             raise WorkspaceError("The Harness home path is invalid.")
-        logger.warning(
-            "Replaced non-directory session Harness home entry: "
-            "event=harness_home_entry_replaced",
-        )
+        replaced_entry = True
         try:
             path.unlink()
         except OSError as exc:
             raise WorkspaceError(
                 "Could not replace the Harness home entry.",
             ) from exc
+    else:
+        replaced_entry = False
     try:
         path.mkdir(mode=SUPERVISOR_ONLY_MODE, exist_ok=False)
     except FileExistsError as exc:
@@ -526,6 +525,11 @@ def _ensure_real_directory(  # noqa: C901
         path.chmod(SUPERVISOR_ONLY_MODE)
     except OSError as exc:
         raise WorkspaceError("Could not prepare the Harness home directory.") from exc
+    if replaced_entry:
+        logger.warning(
+            "Replaced non-directory session Harness home entry: "
+            "event=harness_home_entry_replaced",
+        )
 
 
 def _ensure_workspace_dsh_dirs(
