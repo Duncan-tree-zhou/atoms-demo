@@ -89,7 +89,9 @@ describe('Admin routes, auth gate and navigation', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
-    expect(await screen.findByText('Deep link app')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Deep link app' }),
+    ).toBeInTheDocument();
     expect(adminView.router.state.location.pathname).toBe('/admin');
     adminView.unmount();
 

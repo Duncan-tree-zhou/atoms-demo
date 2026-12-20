@@ -348,9 +348,20 @@ the client.
 - **Admin console and route configuration** — `/admin` lists retained sessions
   (`GET /api/sessions`), per-session route configs (`GET /api/sessions/{id}/config`),
   and provider-aware token usage (`GET /api/usage/sessions`), with independent error
-  handling, Retry, manual Refresh, and ~10s auto-refresh while visible. It keeps last
-  good data during refresh, pauses when hidden, aborts in-flight requests on unmount,
-  and renders providers generically from the response (`deepseek` → `DeepSeek`).
+  handling, Retry, manual Refresh, and ~10s auto-refresh while visible. The Token usage
+  section is a compact semantic table with a sticky header inside a horizontally
+  scrollable container, truncated session titles with full `title` tooltips, grouped
+  right-aligned `tabular-nums` counts, and a compact expandable per-session provider
+  breakdown (empty breakdowns keep `No token usage yet`). Default visible columns are
+  the common fields (Session, Total tokens, Input tokens, Output tokens, Requests, Last
+  used); column definitions/defaults live in `src/features/admin/usage-columns.ts`, and
+  a keyboard-accessible **Columns** popover toggles Cached input tokens, Providers and
+  the other columns, keeps Session locked, offers Reset to defaults, and persists the
+  sanitized selection under the versioned `localStorage` key
+  `atoms.admin.usage-columns.v1` (invalid/stale/duplicate/unknown stored values fall back
+  safely). Refresh/auto-refresh never reset the selection. It keeps last good data
+  during refresh, pauses when hidden, aborts in-flight requests on unmount, and renders
+  providers generically from the response (`deepseek` → `DeepSeek`).
   `/admin/sessions/:sessionId` shows the immutable default route URL (read-only,
   copyable), edits 0–5 custom route names with trim/ASCII-lowercase, pattern, UUID,
   max-5 and duplicate validation, route URL previews, Save/Cancel, polite success

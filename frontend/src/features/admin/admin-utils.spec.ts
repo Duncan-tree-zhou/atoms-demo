@@ -5,6 +5,7 @@ import {
   NEVER_USED_LABEL,
   providerLabel,
   safeHttpUrl,
+  shortSessionId,
 } from './admin-utils';
 import {
   asciiLowercase,
@@ -35,6 +36,18 @@ describe('Admin formatting helpers', () => {
     expect(formatTokenCount(1000)).toBe('1,000');
     expect(formatTokenCount(1250)).toBe('1,250');
     expect(formatTokenCount(1_234_567)).toBe('1,234,567');
+  });
+
+  test('Should shorten readable session ids while keeping short values intact', () => {
+    expect(shortSessionId('11111111-1111-4111-8111-111111111111')).toBe(
+      '11111111…',
+    );
+    expect(shortSessionId('  a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d  ')).toBe(
+      'a1b2c3d4…',
+    );
+    expect(shortSessionId('session-1234')).toBe('session-1234');
+    expect(shortSessionId('session-1234567890')).toBe('session-…7890');
+    expect(shortSessionId('   ')).toBe('Unknown session');
   });
 
   test('Should format last-used timestamps plainly and handle never/invalid values', () => {
