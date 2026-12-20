@@ -231,18 +231,18 @@ describe('Admin console page', () => {
       SESSION_ID,
     );
     const totalValue = within(shopRow).getByText('2M');
-    expect(totalValue).toHaveAttribute('title', '2,000,075 tokens');
+    expect(totalValue).not.toHaveAttribute('title');
     expect(totalValue).toHaveAttribute('aria-label', '2M (2,000,075 tokens)');
     expect(totalValue).toHaveAttribute('tabindex', '0');
-    expect(within(shopRow).getByText('2,000,075 tokens')).toHaveClass(
-      'sr-only',
-    );
+    expect(
+      within(shopRow).getByText('Exact value: 2,000,075 tokens'),
+    ).toHaveClass('sr-only');
     const inputValue = within(shopRow).getByText('1.3M');
-    expect(inputValue).toHaveAttribute('title', '1,250,050 tokens');
-    expect(within(shopRow).getByText('750k')).toHaveAttribute(
-      'title',
-      '750,025 tokens',
-    );
+    expect(inputValue).not.toHaveAttribute('title');
+    expect(inputValue).toHaveAttribute('aria-label', '1.3M (1,250,050 tokens)');
+    const outputValue = within(shopRow).getByText('750k');
+    expect(outputValue).not.toHaveAttribute('title');
+    expect(outputValue).toHaveAttribute('aria-label', '750k (750,025 tokens)');
     expect(within(shopRow).getByText('1,236')).toBeInTheDocument();
     expect(within(shopRow).queryByText('400k')).not.toBeInTheDocument();
     expect(
@@ -309,19 +309,26 @@ describe('Admin console page', () => {
     expect(deepseekRow).not.toBeNull();
     if (!deepseekRow) throw new Error('Missing DeepSeek row');
     const providerTotal = within(deepseekRow).getByText('2M');
-    expect(providerTotal).toHaveAttribute('title', '2,000,000 tokens');
+    expect(providerTotal).not.toHaveAttribute('title');
+    expect(providerTotal).toHaveAttribute(
+      'aria-label',
+      '2M (2,000,000 tokens)',
+    );
     expect(providerTotal).toHaveAttribute('tabindex', '0');
+    expect(within(deepseekRow).getByText('1.3M')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('1.3M')).toHaveAttribute(
-      'title',
-      '1,250,000 tokens',
+      'aria-label',
+      '1.3M (1,250,000 tokens)',
     );
+    expect(within(deepseekRow).getByText('750k')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('750k')).toHaveAttribute(
-      'title',
-      '750,000 tokens',
+      'aria-label',
+      '750k (750,000 tokens)',
     );
+    expect(within(deepseekRow).getByText('400k')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('400k')).toHaveAttribute(
-      'title',
-      '400,000 tokens',
+      'aria-label',
+      '400k (400,000 tokens)',
     );
     expect(within(deepseekRow).getByText('1,234')).toBeInTheDocument();
     const futureRow = within(providerTable)
@@ -396,17 +403,20 @@ describe('Admin console page', () => {
     await screen.findByRole('table', { name: 'Token usage by session' });
     expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
     const row = await waitFor(() => usageRowFor('Optional columns app'));
+    expect(within(row).getByText('1M')).not.toHaveAttribute('title');
     expect(within(row).getByText('1M')).toHaveAttribute(
-      'title',
-      '999,950 tokens',
+      'aria-label',
+      '1M (999,950 tokens)',
     );
+    expect(within(row).getByText('1.3M')).not.toHaveAttribute('title');
     expect(within(row).getByText('1.3M')).toHaveAttribute(
-      'title',
-      '1,250,000 tokens',
+      'aria-label',
+      '1.3M (1,250,000 tokens)',
     );
+    expect(within(row).getByText('133.6k')).not.toHaveAttribute('title');
     expect(within(row).getByText('133.6k')).toHaveAttribute(
-      'title',
-      '133,624 tokens',
+      'aria-label',
+      '133.6k (133,624 tokens)',
     );
     expect(within(row).getByText('999,950')).toBeInTheDocument();
     expect(within(row).queryByText('1.2k')).not.toBeInTheDocument();
@@ -430,11 +440,11 @@ describe('Admin console page', () => {
     ]);
     const rowWithOptionalColumns = usageRowFor('Optional columns app');
     const cached = within(rowWithOptionalColumns).getByText('1.2k');
-    expect(cached).toHaveAttribute('title', '1,234 tokens');
+    expect(cached).not.toHaveAttribute('title');
     expect(cached).toHaveAttribute('aria-label', '1.2k (1,234 tokens)');
     expect(cached).toHaveAttribute('tabindex', '0');
     expect(
-      within(rowWithOptionalColumns).getByText('1,234 tokens'),
+      within(rowWithOptionalColumns).getByText('Exact value: 1,234 tokens'),
     ).toHaveClass('sr-only');
     const providersCell = within(rowWithOptionalColumns).getByText(
       'DeepSeek, Future-provider',
@@ -459,23 +469,130 @@ describe('Admin console page', () => {
       .getByText('DeepSeek')
       .closest('tr');
     if (!deepseekRow) throw new Error('Missing DeepSeek provider row');
+    expect(within(deepseekRow).getByText('1M')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('1M')).toHaveAttribute(
-      'title',
-      '999,950 tokens',
+      'aria-label',
+      '1M (999,950 tokens)',
     );
+    expect(within(deepseekRow).getByText('1.3M')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('1.3M')).toHaveAttribute(
+      'aria-label',
+      '1.3M (1,250,000 tokens)',
+    );
+    expect(within(deepseekRow).getByText('133.6k')).not.toHaveAttribute(
       'title',
-      '1,250,000 tokens',
     );
     expect(within(deepseekRow).getByText('133.6k')).toHaveAttribute(
-      'title',
-      '133,624 tokens',
+      'aria-label',
+      '133.6k (133,624 tokens)',
     );
+    expect(within(deepseekRow).getByText('1.2k')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('1.2k')).toHaveAttribute(
-      'title',
-      '1,234 tokens',
+      'aria-label',
+      '1.2k (1,234 tokens)',
     );
     expect(within(deepseekRow).getByText('2,000,000,000')).toBeInTheDocument();
+  });
+
+  test('Should render huge finite token counts compactly with exact accessible values', async () => {
+    const maxExact = new Intl.NumberFormat('en-US').format(Number.MAX_VALUE);
+    const session = makeSession({ id: SESSION_ID, title: 'Huge tokens app' });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 1e21,
+        input_tokens: 1e24,
+        output_tokens: 1e30,
+        cached_input_tokens: Number.MAX_VALUE,
+        request_count: 1234,
+        last_used_at: '2026-12-20T08:00:00Z',
+        by_provider: [
+          makeProviderUsage({
+            provider: 'deepseek',
+            total_tokens: Number.MAX_VALUE,
+            input_tokens: 1e30,
+            output_tokens: 1e21,
+            cached_input_tokens: 1e24,
+            request_count: 5,
+            last_used_at: '2026-12-20T08:00:00Z',
+          }),
+        ],
+      },
+    });
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/admin' });
+    await screen.findByRole('table', { name: 'Token usage by session' });
+    const row = await waitFor(() => usageRowFor('Huge tokens app'));
+    expect(row.textContent).not.toMatch(/[eE][+-]|Infinity|NaN/);
+
+    const visibleHuge = within(row).getAllByText('1000000B+');
+    expect(visibleHuge).toHaveLength(3);
+    for (const cell of visibleHuge) {
+      expect(cell).not.toHaveAttribute('title');
+      expect(cell).toHaveAttribute('tabindex', '0');
+      expect(cell.getAttribute('aria-label')).toMatch(
+        /^1000000B\+ \(.+ tokens\)$/,
+      );
+    }
+    const oneE21Exact = '1,000,000,000,000,000,000,000';
+    const oneE21Trigger = within(row).getByRole('button', {
+      name: `1000000B+ (${oneE21Exact} tokens)`,
+    });
+    expect(
+      within(row).getByText(`Exact value: ${oneE21Exact} tokens`),
+    ).toHaveClass('sr-only');
+    await user.hover(oneE21Trigger);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent(`${oneE21Exact} tokens`);
+    expect(document.querySelectorAll('[role="tooltip"]')).toHaveLength(1);
+    await user.unhover(oneE21Trigger);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Token usage columns' }),
+    );
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Cached input tokens' }),
+    );
+    await user.click(screen.getByRole('checkbox', { name: 'Providers' }));
+    const rowWithOptionalColumns = usageRowFor('Huge tokens app');
+    expect(rowWithOptionalColumns.textContent).not.toMatch(
+      /[eE][+-]|Infinity|NaN/,
+    );
+    expect(
+      within(rowWithOptionalColumns).getAllByText('1000000B+'),
+    ).toHaveLength(4);
+    expect(
+      within(rowWithOptionalColumns).getByText('DeepSeek'),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(rowWithOptionalColumns).getByRole('button', {
+        name: 'Show provider breakdown for Huge tokens app',
+      }),
+    );
+    const providerTable = screen.getByRole('table', {
+      name: 'Token usage by provider for Huge tokens app',
+    });
+    const providerRow = within(providerTable)
+      .getByText('DeepSeek')
+      .closest('tr');
+    if (!providerRow) throw new Error('Missing provider row');
+    expect(providerTable.textContent).not.toMatch(/[eE][+-]|Infinity|NaN/);
+    expect(within(providerRow).getAllByText('1000000B+')).toHaveLength(4);
+    const maxTrigger = within(providerRow).getByRole('button', {
+      name: `1000000B+ (${maxExact} tokens)`,
+    });
+    expect(maxTrigger).not.toHaveAttribute('title');
+    expect(
+      within(providerRow).getByText(`Exact value: ${maxExact} tokens`),
+    ).toHaveClass('sr-only');
+    await user.hover(maxTrigger);
+    const maxTooltip = await screen.findByRole('tooltip');
+    expect(maxTooltip).toHaveTextContent(`${maxExact} tokens`);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
   });
 
   test('Should render a compact semantic table with sticky header, truncated title and tabular numbers', async () => {
@@ -535,7 +652,7 @@ describe('Admin console page', () => {
     );
 
     const totalValue = within(row).getByText('1.2M');
-    expect(totalValue).toHaveAttribute('title', '1,234,567 tokens');
+    expect(totalValue).not.toHaveAttribute('title');
     expect(totalValue).toHaveAttribute('aria-label', '1.2M (1,234,567 tokens)');
     expect(totalValue).toHaveAttribute('tabindex', '0');
     const totalCell = totalValue.closest('td');
@@ -543,13 +660,15 @@ describe('Admin console page', () => {
     expect(totalCell?.getAttribute('data-usage-column')).toBe('total_tokens');
     expect(totalCell?.className).toContain('text-right');
     expect(totalCell?.className).toContain('tabular-nums');
+    expect(within(row).getByText('1M')).not.toHaveAttribute('title');
     expect(within(row).getByText('1M')).toHaveAttribute(
-      'title',
-      '1,000,000 tokens',
+      'aria-label',
+      '1M (1,000,000 tokens)',
     );
+    expect(within(row).getByText('234.6k')).not.toHaveAttribute('title');
     expect(within(row).getByText('234.6k')).toHaveAttribute(
-      'title',
-      '234,567 tokens',
+      'aria-label',
+      '234.6k (234,567 tokens)',
     );
     expect(within(row).getByText('12,345')).toBeInTheDocument();
     expect(
@@ -648,7 +767,7 @@ describe('Admin console page', () => {
       within(table).getByRole('columnheader', { name: 'Total tokens' }),
     ).toBeInTheDocument();
     const restoredTotal = within(usageRowFor('Columns app')).getByText('1k');
-    expect(restoredTotal).toHaveAttribute('title', '1,000 tokens');
+    expect(restoredTotal).not.toHaveAttribute('title');
     expect(restoredTotal).toHaveAttribute('aria-label', '1k (1,000 tokens)');
     expect(restoredTotal).toHaveAttribute('tabindex', '0');
 
@@ -872,7 +991,10 @@ describe('Admin console page', () => {
     expect((await screen.findAllByText('1k')).length).toBeGreaterThan(0);
     expect(
       within(usageRowFor('Refresh columns app')).getByText('1k'),
-    ).toHaveAttribute('title', '1,000 tokens');
+    ).not.toHaveAttribute('title');
+    expect(
+      within(usageRowFor('Refresh columns app')).getByText('1k'),
+    ).toHaveAttribute('aria-label', '1k (1,000 tokens)');
 
     const trigger = screen.getByRole('button', { name: 'Token usage columns' });
     await act(async () => {
@@ -901,7 +1023,10 @@ describe('Admin console page', () => {
     expect((await screen.findAllByText('2k')).length).toBeGreaterThan(0);
     expect(
       within(usageRowFor('Refresh columns app')).getByText('2k'),
-    ).toHaveAttribute('title', '2,000 tokens');
+    ).not.toHaveAttribute('title');
+    expect(
+      within(usageRowFor('Refresh columns app')).getByText('2k'),
+    ).toHaveAttribute('aria-label', '2k (2,000 tokens)');
     expect(usageHeaders()).toContain('Cached input tokens');
     expect(usageHeaders()).not.toContain('Requests');
 
@@ -911,7 +1036,10 @@ describe('Admin console page', () => {
     expect((await screen.findAllByText('3k')).length).toBeGreaterThan(0);
     expect(
       within(usageRowFor('Refresh columns app')).getByText('3k'),
-    ).toHaveAttribute('title', '3,000 tokens');
+    ).not.toHaveAttribute('title');
+    expect(
+      within(usageRowFor('Refresh columns app')).getByText('3k'),
+    ).toHaveAttribute('aria-label', '3k (3,000 tokens)');
     expect(usageHeaders()).toContain('Cached input tokens');
     expect(usageHeaders()).not.toContain('Requests');
     expect(getSessionConfig).not.toHaveBeenCalled();
