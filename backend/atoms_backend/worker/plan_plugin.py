@@ -20,7 +20,7 @@ PLUGIN_ASSET_PATH = (
     Path(__file__).resolve().parent / "assets" / "propose_plan" / "plugin.mjs"
 )
 PINNED_PLUGIN_SHA256 = (
-    "c9a1af41322d149d23f6f2088184c18aadecec0770c6fee0912e5a148aaabf9c"
+    "188dd40406284eff53cd215ef9481e1c4fc93bd6159cc41d1d94f55cb587a0ea"
 )
 SUPPORTED_SDK_VERSIONS = frozenset({"0.3.0rc2"})
 _MAX_PLUGIN_BYTES = 1_048_576

@@ -15,6 +15,10 @@ from atoms_backend.services.activity_sanitize import (
     has_unpaired_surrogate,
     truncate_with_marker,
 )
+from atoms_backend.services.html_entities import (
+    JS_WHITESPACE_CHARS,
+    decode_html_entities,
+)
 
 PROGRESS_STAGES = (
     "analyzing",
@@ -35,12 +39,8 @@ PLAN_ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 CONTROL_TOOL_NAME = "report_progress"
 
 # ECMAScript WhiteSpace + LineTerminator characters matched by JS ``/\s/``
-# (used by the worker plugin and console frontend) so normalization agrees.
-JS_WHITESPACE_CHARS = (
-    "\t\n\x0b\x0c\r \u00a0\u1680"
-    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-    "\u2028\u2029\u202f\u205f\u3000\ufeff"
-)
+# (imported from html_entities; used by the worker plugin and console frontend
+# so normalization agrees).
 _JS_WHITESPACE_RE = re.compile("[" + re.escape(JS_WHITESPACE_CHARS) + "]+")
 
 QUEUED_PROGRESS_TITLE = "Waiting to start"
@@ -105,6 +105,29 @@ class ProgressPayload:
 def normalize_progress_text(value: str) -> str:
     """Trim and collapse ECMAScript whitespace runs to single plain spaces."""
     return _JS_WHITESPACE_RE.sub(" ", value).strip(JS_WHITESPACE_CHARS)
+
+
+def finalize_model_plain_text(
+    text: str,
+    sanitizer: ActivitySanitizer,
+    limit: int,
+) -> str:
+    """Sanitize, decode, revalidate, normalize, and bound model plain text.
+
+    Order (issue #72): existing sanitizer/redaction (known secrets + server
+    paths) first, then one-pass HTML-entity decoding, then a defense-in-depth
+    re-run of the same sanitizer so entity-encoded secrets/paths cannot bypass
+    redaction or path replacement, then single-line whitespace/control
+    normalization, and finally the existing code-point bound with the
+    truncation marker counting inside the limit. Decoding maps every supported
+    entity to at most one safe character, so it never expands the text; the
+    final bound still covers any expansion from the post-decode sanitizer pass.
+    """
+    cleaned = sanitizer.clean(text)
+    decoded = decode_html_entities(cleaned)
+    revalidated = sanitizer.clean(decoded)
+    normalized = normalize_progress_text(revalidated)
+    return truncate_with_marker(normalized, limit)
 
 
 class _ProgressValidationError(Exception):
@@ -233,38 +256,51 @@ def sanitize_progress_payload(
     raw: object,
     sanitizer: ActivitySanitizer,
 ) -> dict[str, object] | None:
-    """Return sanitized and post-sanitization-bounded progress fields.
+    """Return sanitized, decoded, and post-sanitization-bounded progress fields.
 
     Invalid raw internal events return ``None`` (ignored safely). Sanitization
-    applies known-secret redaction and path replacement first, then bounds each
-    string with the truncation marker counting inside its limit.
+    applies known-secret redaction and path replacement first, then decodes
+    common HTML entities to plain characters, revalidates redaction/paths on the
+    decoded text, and bounds each string with the truncation marker counting
+    inside its limit. Fields that become empty after decoding (for example an
+    entity-only title or label) are handled as invalid/omitted, never stored
+    blank.
     """
     payload, reason = normalize_and_validate_progress(raw)
     if reason is not None or payload is None:
         return None
-    title = truncate_with_marker(
-        sanitizer.clean(payload.title),
+    title = finalize_model_plain_text(
+        payload.title,
+        sanitizer,
         MAX_PROGRESS_TITLE_CHARS,
     )
+    if not title:
+        return None
     detail: str | None = None
     if payload.detail is not None:
-        cleaned_detail = sanitizer.clean(payload.detail)
+        cleaned_detail = finalize_model_plain_text(
+            payload.detail,
+            sanitizer,
+            MAX_PROGRESS_DETAIL_CHARS,
+        )
         if cleaned_detail:
-            detail = truncate_with_marker(
-                cleaned_detail,
-                MAX_PROGRESS_DETAIL_CHARS,
-            )
-    plan = [
-        {
-            "id": item["id"],
-            "label": truncate_with_marker(
-                sanitizer.clean(item["label"]),
-                MAX_PROGRESS_LABEL_CHARS,
-            ),
-            "status": item["status"],
-        }
-        for item in payload.plan
-    ]
+            detail = cleaned_detail
+    plan: list[dict[str, str]] = []
+    for item in payload.plan:
+        label = finalize_model_plain_text(
+            item["label"],
+            sanitizer,
+            MAX_PROGRESS_LABEL_CHARS,
+        )
+        if not label:
+            return None
+        plan.append(
+            {
+                "id": item["id"],
+                "label": label,
+                "status": item["status"],
+            },
+        )
     return {
         "stage": payload.stage,
         "title": title,

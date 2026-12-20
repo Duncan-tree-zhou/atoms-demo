@@ -142,7 +142,7 @@ class FakeEngine:
                 cancel_event.set()
             return self._started.setdefault(key, threading.Event())
 
-    def _select_script(  # noqa: PLR0911
+    def _select_script(  # noqa: C901, PLR0911
         self,
         request: TurnRequest,
         release_event: asyncio.Event,
@@ -177,6 +177,7 @@ class FakeEngine:
             "progress-text-write": self._script_progress_text_write,
             "progress-text-check": self._script_progress_text_check,
             "progress-model": self._script_progress_model,
+            "progress-entities": self._script_progress_entities,
             "progress-invalid": self._script_progress_invalid,
             "progress-repeat": self._script_progress_repeat,
             "progress-control-tool": self._script_progress_control_tool,
@@ -201,6 +202,8 @@ class FakeEngine:
             return self._script_gate(prompt, release_event, cancel_event)
         if prompt == "progress-model-sensitive":
             return self._script_progress_model_sensitive(request)
+        if prompt == "progress-entities-sensitive":
+            return self._script_progress_entities_sensitive(request)
         if prompt == "progress-model-expansion":
             return self._script_progress_model_expansion()
         if prompt.startswith("gate-"):
@@ -556,6 +559,48 @@ class FakeEngine:
         )
         yield EngineCompleted("Model final")
 
+    async def _script_progress_entities(self) -> AsyncIterator[EngineEvent]:
+        """Emit model progress containing HTML entities and injection text."""
+        yield EngineProgress(
+            stage="building",
+            title=("Building Chapter &amp; Chat &lt;script&gt;alert(1)&lt;/script&gt;"),
+            detail=("Linking &#39;Petal &amp; Pine&#39; &#8212; &#x2019;shop&#x27;"),
+            plan=[
+                {
+                    "id": "review",
+                    "label": "Review &amp; polish Chapter &amp; Chat",
+                    "status": "done",
+                },
+                {
+                    "id": "verify",
+                    "label": "Verify &lt;b&gt;safe&lt;/b&gt; &#x26; numeric",
+                    "status": "in_progress",
+                },
+            ],
+        )
+        yield EngineCompleted("Assistant says &amp; stays untouched")
+
+    async def _script_progress_entities_sensitive(
+        self,
+        request: TurnRequest,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit entity-encoded secret/server-path model progress."""
+        workspace_path = settings.data_dir / "workspaces" / request.session_id / "app"
+        workspace = "&#47;" + str(workspace_path).lstrip("/")
+        yield EngineProgress(
+            stage="building",
+            title="Use &#83;3CR3T and &lt;S3C&#82;3T&gt;",
+            detail=f"Open {workspace}",
+            plan=[
+                {
+                    "id": "clean",
+                    "label": "Remove &#83;3CR3T",
+                    "status": "in_progress",
+                },
+            ],
+        )
+        yield EngineCompleted("Sensitive entity final")
+
     async def _script_progress_invalid(self) -> AsyncIterator[EngineEvent]:
         """Emit only invalid model progress; derived progress must still apply."""
         yield EngineProgress(stage="bad", title="Bad")
@@ -780,6 +825,8 @@ class FakeEngine:
         """Select the script generator for a planning turn."""
         planning_exact: dict[str, Callable[[], AsyncIterator[EngineEvent]]] = {
             "plan-happy": self._script_plan_happy,
+            "plan-entities": self._script_plan_entities,
+            "plan-double-entity": self._script_plan_double_entity,
             "plan-two": self._script_plan_two,
             "plan-revised": self._script_plan_revised,
             "plan-then-cancel": lambda: self._script_plan_then_gate(
@@ -875,6 +922,59 @@ class FakeEngine:
             ],
         )
         yield EngineCompleted("Plan ready")
+
+    async def _script_plan_entities(self) -> AsyncIterator[EngineEvent]:
+        """Emit progress and plan fields containing entities/injection text."""
+        yield EngineProgress(
+            stage="planning",
+            title="Planning Chapter &amp; Chat",
+            detail="Drafting &lt;script&gt;alert(1)&lt;/script&gt;",
+            plan=[
+                {
+                    "id": "draft",
+                    "label": "Review &amp; plan",
+                    "status": "in_progress",
+                },
+            ],
+        )
+        yield EnginePlan(
+            title="Chapter &amp; Chat neighborhood book club page",
+            summary=(
+                "A cozy page for &#39;Chapter &amp; Chat&#39; "
+                "&lt;script&gt;alert(1)&lt;/script&gt;."
+            ),
+            steps=[
+                {
+                    "id": "inspect",
+                    "title": "Review Chapter &amp; Chat notes",
+                    "detail": (
+                        "Check &lt;img src=x onerror=&quot;alert(1)&quot;&gt; "
+                        "and &#x2019;quotes&#x2019;"
+                    ),
+                },
+                {
+                    "id": "build",
+                    "title": "Build &amp; verify &#x26; page",
+                    "detail": "Use plain &#39;characters&#39;",
+                },
+            ],
+        )
+        yield EngineCompleted("Plan says &amp; untouched in assistant")
+
+    async def _script_plan_double_entity(self) -> AsyncIterator[EngineEvent]:
+        """Emit double-encoded entities to prove one-pass/derived consistency."""
+        yield EnginePlan(
+            title="Double &amp;amp; entity plan",
+            summary="Stored once-decoded &amp; kept literal.",
+            steps=[
+                {
+                    "id": "step",
+                    "title": "Keep &amp;amp; literal",
+                    "detail": "One pass only: &amp;amp;.",
+                },
+            ],
+        )
+        yield EngineCompleted("Double entity plan ready")
 
     async def _script_plan_two(self) -> AsyncIterator[EngineEvent]:
         """Emit two accepted plans; the latest replaces the earlier one."""

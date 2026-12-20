@@ -72,6 +72,7 @@ from atoms_backend.services.plan import (
     PLAN_MISSING_MESSAGE,
     PLANNING_GUARD_UNAVAILABLE_MESSAGE,
     PLANNING_TOOL_ALLOWLIST,
+    build_approval_message_content,
     sanitize_plan_payload,
 )
 from atoms_backend.services.progress import (
@@ -890,7 +891,7 @@ class TurnCoordinator:
                     id=uuid.uuid4(),
                     session_id=session.id,
                     role=MessageRole.USER,
-                    content=f"Approve plan: {plan.title}",
+                    content=build_approval_message_content(plan.title),
                     turn_id=exec_turn_uuid,
                     created_at=next_after(last_at, now),
                 )

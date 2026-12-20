@@ -334,6 +334,12 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
     assert PROGRESS_GUIDANCE_MARKER in system
     assert PLAN_GUIDANCE_MARKER in system
     assert PLAN_EXAMPLE_MARKER in system
+    assert "Write titles, details, and plan labels with plain characters" in system
+    assert (
+        "Write plan titles, summaries, step titles, and details with plain characters"
+        in system
+    )
+    assert "never emit HTML entities or HTML markup" in system
     user_blocks = first["messages"][0]["content"]
     rendered = "\n".join(
         block["text"]
@@ -357,6 +363,12 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
         "`/home/...`",
         "`.dsh-home` paths",
         "`[App.jsx](app/src/App.jsx)`",
+        "Always write user-facing progress and plan text as plain characters",
+        "use `&`, `<`, `>`, `\"`, and `'` directly",
+        "write `Chapter & Chat`, not `Chapter &amp; Chat`",
+        "never emit `&lt;`, `&gt;`, `&quot;`, `&#39;`, or numeric entities",
+        "Write plan titles, summaries, and steps with plain characters",
+        "never output HTML entities or HTML markup",
     ):
         assert expected in rendered
     assert "Write files incrementally and modularly" not in rendered
@@ -371,6 +383,8 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
     )
     description = plan_tool["description"]
     assert "Propose an implementation plan" in description
+    assert "plain characters" in description
+    assert "never emit HTML entities or HTML markup" in description
     schema = plan_tool["input_schema"]
     assert schema["required"] == ["title", "summary", "steps"]
     assert set(schema["properties"]) == {"title", "summary", "steps"}
@@ -470,6 +484,15 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
         assert PLAN_GUIDANCE_MARKER in revision_system
         assert PLAN_EXAMPLE_MARKER in revision_system
         assert PROGRESS_GUIDANCE_MARKER in revision_system
+        assert (
+            "Write plan titles, summaries, step titles, and details "
+            "with plain characters"
+        ) in revision_system
+        assert (
+            "Write titles, details, and plan labels with plain characters"
+            in revision_system
+        )
+        assert "never emit HTML entities or HTML markup" in revision_system
         revision_user = "\n".join(
             block["text"]
             for block in revision_body["messages"][0]["content"]
@@ -503,6 +526,11 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "`/home/...`",
             "`.dsh-home` paths",
             "`[App.jsx](app/src/App.jsx)`",
+            "Always write user-facing progress and plan text as plain characters",
+            "use `&`, `<`, `>`, `\"`, and `'` directly",
+            "write `Chapter & Chat`, not `Chapter &amp; Chat`",
+            "Write plan titles, summaries, and steps with plain characters",
+            "never output HTML entities or HTML markup",
         ):
             assert expected in revision_user
         assert "Write files incrementally and modularly" not in revision_user
@@ -514,6 +542,11 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
         ]
         assert len(revision_tools) == 1
         assert PLAN_EXAMPLE_MARKER in revision_tools[0]["description"]
+        assert "plain characters" in revision_tools[0]["description"]
+        assert (
+            "never emit HTML entities or HTML markup"
+            in (revision_tools[0]["description"])
+        )
 
         # Execution prompt capture and execution propose_plan rejection.
         execution_prompt = build_harness_prompt(
@@ -568,6 +601,11 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
         assert isinstance(exec_system, str)
         assert PLAN_GUIDANCE_MARKER not in exec_system
         assert PROGRESS_GUIDANCE_MARKER in exec_system
+        assert (
+            "Write titles, details, and plan labels with plain characters"
+            in exec_system
+        )
+        assert "never emit HTML entities or HTML markup" in exec_system
         exec_user = "\n".join(
             block["text"]
             for block in exec_body["messages"][0]["content"]
@@ -607,11 +645,20 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "`/home/...`",
             "`.dsh-home` paths",
             "`[App.jsx](app/src/App.jsx)`",
+            "Always write user-facing progress and plan text as plain characters",
+            "use `&`, `<`, `>`, `\"`, and `'` directly",
+            "write `Chapter & Chat`, not `Chapter &amp; Chat`",
+            "never emit `&lt;`, `&gt;`, `&quot;`, `&#39;`, or numeric entities",
+            "approval messages",
         ):
             assert expected in exec_user
         assert "Atoms" not in exec_user
         assert "read-only planning mode" not in exec_user
         assert "before attempting any implementation" not in exec_user
+        assert (
+            "Write plan titles, summaries, and steps with plain characters"
+            not in exec_user
+        )
         assert "propose_plan" not in exec_user
         assert "MUST call `propose_plan`" not in exec_user
         assert len(exec_requests) == 2

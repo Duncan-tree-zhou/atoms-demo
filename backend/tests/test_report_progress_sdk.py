@@ -298,6 +298,8 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "commands, file paths, internal errors, raw chain-of-thought, or secrets",
         "never claim a build or publish is done or published",
         "(publishing is user-triggered).",
+        "Write titles, details, and plan labels with plain characters",
+        "never emit HTML entities or HTML markup",
     ):
         assert expected in system
     assert PROGRESS_EXAMPLE_MARKER in system[guidance_index:]
@@ -343,6 +345,11 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "internal errors, or secrets",
         "never claim a build or publish is done before it is actually complete",
         "(publishing is user-triggered)",
+        "Always write user-facing progress and plan text as plain characters",
+        "use `&`, `<`, `>`, `\"`, and `'` directly",
+        "write `Chapter & Chat`, not `Chapter &amp; Chat`",
+        "never emit `&lt;`, `&gt;`, `&quot;`, `&#39;`, or numeric entities",
+        "approval messages",
         "src/lib/atomsData.js",
         "submitFormData(collection, data)",
         "/api/public/sessions/<session-id>/data/<collection>",
@@ -392,9 +399,12 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "Example first call: " + PROGRESS_EXAMPLE_MARKER,
         "never skip the initial call",
         "commands, file paths, internal errors, raw chain-of-thought, or secrets",
+        "publishing is user-triggered.",
+        "Write titles, details, and plan labels with plain characters",
+        "never emit HTML entities or HTML markup",
     ):
         assert expected in description
-    assert description.endswith("publishing is user-triggered.")
+    assert description.endswith("never emit HTML entities or HTML markup.")
     schema = report_tool.get("input_schema")
     assert isinstance(schema, dict)
     assert schema.get("required") == ["stage", "title"]
@@ -411,7 +421,7 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
     assert properties["plan"]["maxItems"] == 6
 
 
-def test_real_sdk_report_progress_success_and_invalid_via_fake_sse(
+def test_real_sdk_report_progress_success_and_invalid_via_fake_sse(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -495,7 +505,10 @@ def test_real_sdk_report_progress_success_and_invalid_via_fake_sse(
         for tool in tools
         if isinstance(tool, dict) and tool.get("name") == "report_progress"
     )
-    assert DESCRIPTION_MARKER in str(report_tool.get("description"))
+    description = str(report_tool.get("description"))
+    assert DESCRIPTION_MARKER in description
+    assert "plain characters" in description
+    assert "never emit HTML entities or HTML markup" in description
     schema = report_tool.get("input_schema")
     assert isinstance(schema, dict)
     properties = schema.get("properties")
@@ -511,6 +524,8 @@ def test_real_sdk_report_progress_success_and_invalid_via_fake_sse(
     assert GUIDANCE_MARKER in system_text
     assert "3-5 step plan" in system_text
     assert "never claim a build or publish" in system_text.lower()
+    assert "Write titles, details, and plan labels with plain characters" in system_text
+    assert "never emit HTML entities or HTML markup" in system_text
     assert FAKE_TOKEN not in json.dumps(first_body)
 
     expected_results = [
@@ -1022,6 +1037,10 @@ def test_real_harness_child_emits_progress_and_suppresses_tool_frames(  # noqa: 
     assert GUIDANCE_MARKER in first_system
     assert "Before using any other tool or writing any answer" in first_system
     assert PROGRESS_EXAMPLE_MARKER in first_system
+    assert (
+        "Write titles, details, and plan labels with plain characters" in first_system
+    )
+    assert "never emit HTML entities or HTML markup" in first_system
     first_user_blocks = first_body["messages"][0]["content"]
     assert any(
         isinstance(block, dict)
