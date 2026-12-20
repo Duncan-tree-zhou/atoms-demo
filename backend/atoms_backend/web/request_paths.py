@@ -13,6 +13,7 @@ _PUBLIC_DATA_PATTERN = re.compile(
 )
 _USAGE_SESSIONS_PATTERN = re.compile(r"^/api/usage/sessions$")
 _SESSION_CONFIG_PATTERN = re.compile(r"^/api/sessions/[^/]+/config$")
+_SESSION_SHARE_PATTERN = re.compile(r"^/api/sessions/[^/]+/share(?:/qr)?$")
 
 
 def normalize_path_for_auth(path: str) -> str:
@@ -136,7 +137,8 @@ def is_data_endpoint_path(path: str) -> bool:
         _SESSION_ID_PATTERN.match(normalized)
         or _PUBLIC_DATA_PATTERN.match(normalized)
         or _USAGE_SESSIONS_PATTERN.match(normalized)
-        or _SESSION_CONFIG_PATTERN.match(normalized),
+        or _SESSION_CONFIG_PATTERN.match(normalized)
+        or _SESSION_SHARE_PATTERN.match(normalized),
     )
 
 

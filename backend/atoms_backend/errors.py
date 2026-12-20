@@ -29,6 +29,7 @@ class ErrorCode(enum.StrEnum):
     SESSION_LIMIT_REACHED = "session_limit_reached"
     SESSION_DELETING = "session_deleting"
     ROUTE_NAME_CONFLICT = "route_name_conflict"
+    SHARE_UNAVAILABLE = "share_unavailable"
     DELETE_IN_PROGRESS = "delete_in_progress"
     CLEANUP_REQUIRED = "cleanup_required"
     CLEANUP_ALREADY_COMPLETE = "cleanup_already_complete"

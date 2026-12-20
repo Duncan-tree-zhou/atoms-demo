@@ -112,6 +112,7 @@ class _PreviousPublication:
 
     published_url: str | None
     published_at: datetime | None
+    session_title: str
 
 
 @dataclass(slots=True)
@@ -768,13 +769,18 @@ class PublishCoordinator:
             raise _PublishFailureError(
                 "Publish failed: the built site is missing index.html (see logs).",
             ) from exc
+        previous = await self._load_previous_publication(session_id)
         try:
-            inject_session_meta_file(staging_path / "index.html", session_id)
+            inject_session_meta_file(
+                staging_path / "index.html",
+                session_id,
+                session_title=previous.session_title,
+                public_origin=settings.public_origin_normalized,
+            )
         except PublishMetaError as exc:
             raise _PublishFailureError(
                 "Publish failed: the published site could not be updated.",
             ) from exc
-        previous = await self._load_previous_publication(session_id)
         route_names = await self._load_route_names(session_id)
         try:
             swap = replace_published_from_staging(
@@ -948,6 +954,7 @@ class PublishCoordinator:
                 return _PreviousPublication(
                     published_url=session.published_url,
                     published_at=session.published_at,
+                    session_title=session.title,
                 )
         except _PublishFailureError:
             raise
