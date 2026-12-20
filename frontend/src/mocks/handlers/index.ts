@@ -18,10 +18,13 @@ export {
   setMockAuthUser,
 } from './auth';
 export {
+  configureMockAdmin,
   configureMockSessions,
+  type MockAdminConfig,
   type MockSessionDataSeed,
   type MockSessionSeed,
   type MockSessionsConfig,
+  type MockSessionUsageSeed,
   resetMockStore,
   seedMockSession,
 } from './sessions';

@@ -4,6 +4,12 @@ import {
 } from '@/features/auth/auth-session';
 import { env } from '@/shared/config/env';
 import {
+  parseSessionRouteConfig,
+  parseUsageSessionsResponse,
+  type SessionRouteConfig,
+  type UsageSessionsResponse,
+} from './admin-types';
+import {
   isDataCollectionSlug,
   isValidDataLimit,
   parseSiteDataResponse,
@@ -42,6 +48,16 @@ export interface ConsoleApi {
     id: string,
     options?: GetSessionDataOptions,
   ) => Promise<SiteDataResponse>;
+  getUsageSessions: (signal?: AbortSignal) => Promise<UsageSessionsResponse>;
+  getSessionConfig: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<SessionRouteConfig>;
+  updateSessionConfig: (
+    id: string,
+    routeNames: string[],
+    signal?: AbortSignal,
+  ) => Promise<SessionRouteConfig>;
   approvePlan: (
     sessionId: string,
     planId: string,
@@ -127,7 +143,10 @@ export function createConsoleApi(
 
   return {
     async listSessions(signal) {
-      const payload = await request('/sessions', { signal });
+      const payload = await request('/sessions', {
+        signal,
+        cache: 'no-store',
+      });
       if (!isRecord(payload) || !Array.isArray(payload.sessions)) {
         throw malformedResponseError();
       }
@@ -205,6 +224,44 @@ export function createConsoleApi(
       }`;
       const payload = await request(path, { signal });
       const parsed = parseSiteDataResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getUsageSessions(signal) {
+      const payload = await request('/usage/sessions', {
+        signal,
+        cache: 'no-store',
+      });
+      const parsed = parseUsageSessionsResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getSessionConfig(id, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/config`,
+        {
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseSessionRouteConfig(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async updateSessionConfig(id, routeNames, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/config`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ route_names: routeNames }),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseSessionRouteConfig(payload);
       if (!parsed) throw malformedResponseError();
       return parsed;
     },

@@ -1,4 +1,11 @@
 import type {
+  ProviderUsage,
+  SessionRoute,
+  SessionRouteConfig,
+  SessionUsage,
+  UsageSessionsResponse,
+} from '@/features/console/admin-types';
+import type {
   ActivityItem,
   DeleteProgress,
   JsonValue,
@@ -330,6 +337,89 @@ export function makeSiteDataResponse(
     records: [],
     total_records: 0,
     truncated: false,
+    ...overrides,
+  };
+}
+
+export function makeProviderUsage(
+  overrides: Partial<ProviderUsage> = {},
+): ProviderUsage {
+  const input = overrides.input_tokens ?? 1000;
+  const output = overrides.output_tokens ?? 250;
+  return {
+    provider: 'deepseek',
+    input_tokens: input,
+    output_tokens: output,
+    cached_input_tokens: overrides.cached_input_tokens ?? 400,
+    total_tokens: overrides.total_tokens ?? input + output,
+    request_count: overrides.request_count ?? 3,
+    last_used_at: overrides.last_used_at ?? '2026-12-20T08:00:00Z',
+    ...overrides,
+  };
+}
+
+export function makeSessionUsage(
+  overrides: Partial<SessionUsage> = {},
+): SessionUsage {
+  const byProvider = overrides.by_provider ?? [];
+  const sum = (pick: (item: ProviderUsage) => number): number =>
+    byProvider.reduce((total, item) => total + pick(item), 0);
+  const lastUsed = byProvider
+    .map((item) => item.last_used_at)
+    .filter((value): value is string => typeof value === 'string')
+    .sort((a, b) => b.localeCompare(a))[0];
+  return {
+    session_id: SESSION_ID,
+    input_tokens: sum((item) => item.input_tokens),
+    output_tokens: sum((item) => item.output_tokens),
+    cached_input_tokens: sum((item) => item.cached_input_tokens),
+    total_tokens: sum((item) => item.total_tokens),
+    request_count: sum((item) => item.request_count),
+    last_used_at: lastUsed ?? null,
+    by_provider: byProvider,
+    ...overrides,
+  };
+}
+
+export function makeUsageSessionsResponse(
+  overrides: Partial<UsageSessionsResponse> = {},
+): UsageSessionsResponse {
+  return {
+    providers: ['deepseek'],
+    sessions: [],
+    ...overrides,
+  };
+}
+
+function routeOrigin(defaultUrl: string): string {
+  try {
+    return new URL(defaultUrl).origin;
+  } catch {
+    return 'https://atoms.treezh.com';
+  }
+}
+
+export function makeSessionRouteConfig(
+  overrides: Partial<SessionRouteConfig> = {},
+): SessionRouteConfig {
+  const sessionId = overrides.session_id ?? SESSION_ID;
+  const defaultUrl = overrides.default_url ?? publishedUrl(sessionId);
+  const routeNames = overrides.route_names ?? [];
+  const origin = routeOrigin(defaultUrl);
+  const routes: SessionRoute[] = overrides.routes ?? [
+    ...routeNames.map((name) => ({
+      name,
+      url: `${origin}/p/${name}/`,
+      is_default: false,
+    })),
+    { name: sessionId, url: defaultUrl, is_default: true },
+  ];
+  return {
+    session_id: sessionId,
+    route_names: routeNames,
+    default_route_name: sessionId,
+    default_url: defaultUrl,
+    routes,
     ...overrides,
   };
 }

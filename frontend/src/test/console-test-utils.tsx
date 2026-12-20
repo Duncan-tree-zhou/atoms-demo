@@ -21,8 +21,11 @@ import {
   makePlanFrame,
   makeProgress,
   makeProgressFrame,
+  makeProviderUsage,
   makeSession,
   makeSessionDeletedFrame,
+  makeSessionRouteConfig,
+  makeSessionUsage,
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
@@ -31,6 +34,7 @@ import {
   makeToolCall,
   makeToolResult,
   makeTurnRecord,
+  makeUsageSessionsResponse,
   OTHER_SESSION_ID,
   PLAN_ID,
   publishedUrl,
@@ -54,8 +58,11 @@ export {
   makePlanFrame,
   makeProgress,
   makeProgressFrame,
+  makeProviderUsage,
   makeSession,
   makeSessionDeletedFrame,
+  makeSessionRouteConfig,
+  makeSessionUsage,
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
@@ -64,6 +71,7 @@ export {
   makeToolCall,
   makeToolResult,
   makeTurnRecord,
+  makeUsageSessionsResponse,
   OTHER_SESSION_ID,
   PLAN_ID,
   publishedUrl,
@@ -80,6 +88,9 @@ export const turnsUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/turns`;
 export const dataUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/data`;
+export const usageUrl = `${env.API_URL}/usage/sessions`;
+export const configUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/config`;
 export const approvePlanUrl = (planId: string, id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/plans/${planId}/approve`;
 export const publishUrl = (id = SESSION_ID) =>

@@ -1,4 +1,11 @@
 import { HttpResponse, http } from 'msw';
+import type {
+  ProviderUsage,
+  SessionRoute,
+  SessionRouteConfig,
+  SessionUsage,
+  UsageSessionsResponse,
+} from '@/features/console/admin-types';
 import {
   DATA_LIMIT_DEFAULT,
   isDataCollectionSlug,
@@ -27,11 +34,14 @@ interface MockSessionData {
   records: SiteDataRecord[];
 }
 
-interface MockSessionRecord {
-  session: Session;
-  messages: Message[];
-  turns: TurnRecord[];
-  data: MockSessionData;
+export interface MockSessionUsageSeed {
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_input_tokens?: number;
+  total_tokens?: number;
+  request_count?: number;
+  last_used_at?: string | null;
+  by_provider?: ProviderUsage[];
 }
 
 export interface MockSessionSeed {
@@ -39,7 +49,36 @@ export interface MockSessionSeed {
   messages?: Message[];
   turns?: TurnRecord[];
   data?: MockSessionDataSeed;
+  routeNames?: string[];
+  usage?: MockSessionUsageSeed;
 }
+
+interface MockSessionRecord {
+  session: Session;
+  messages: Message[];
+  turns: TurnRecord[];
+  data: MockSessionData;
+  routeNames: string[];
+  usage: SessionUsage;
+}
+
+export interface MockAdminConfig {
+  /** Configured provider ids returned by GET /api/usage/sessions. */
+  providers?: string[];
+  /** Public origin used to build route config default/custom URLs. */
+  publicOrigin?: string;
+}
+
+const DEFAULT_PROVIDERS = ['deepseek'];
+const DEFAULT_PUBLIC_ORIGIN = 'https://atoms.treezh.com';
+const ROUTE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const ROUTE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ROUTE_CONFLICT_MESSAGE = 'Route name is already in use.';
+const noStoreHeaders = { 'Cache-Control': 'no-store' };
+
+let mockProviders = [...DEFAULT_PROVIDERS];
+let mockPublicOrigin = DEFAULT_PUBLIC_ORIGIN;
 
 export interface MockSessionsConfig {
   /** Enforced retained-session limit for GET and POST. */
@@ -81,6 +120,17 @@ export function resetMockStore() {
   sessionResponseLimit = undefined;
   includeSessionLimit = true;
   forceSessionLimitReached = false;
+  mockProviders = [...DEFAULT_PROVIDERS];
+  mockPublicOrigin = DEFAULT_PUBLIC_ORIGIN;
+}
+
+export function configureMockAdmin(config: MockAdminConfig = {}) {
+  if (config.providers !== undefined) {
+    mockProviders = [...config.providers];
+  }
+  if (config.publicOrigin !== undefined) {
+    mockPublicOrigin = config.publicOrigin;
+  }
 }
 
 function cloneSiteDataCollection(
@@ -131,6 +181,38 @@ function normalizeMockData(seed?: MockSessionDataSeed): MockSessionData {
   return { collections, records };
 }
 
+function cloneProviderUsage(usage: ProviderUsage): ProviderUsage {
+  return { ...usage };
+}
+
+function normalizeMockUsage(
+  sessionId: string,
+  seed?: MockSessionUsageSeed,
+): SessionUsage {
+  const byProvider = (seed?.by_provider ?? []).map(cloneProviderUsage);
+  const sum = (pick: (item: ProviderUsage) => number): number =>
+    byProvider.reduce((total, item) => total + pick(item), 0);
+  const latestProviderUse = byProvider
+    .map((item) => item.last_used_at)
+    .filter((value): value is string => typeof value === 'string')
+    .sort((a, b) => b.localeCompare(a))[0];
+  const lastUsedAt =
+    seed?.last_used_at !== undefined
+      ? seed.last_used_at
+      : (latestProviderUse ?? null);
+  return {
+    session_id: sessionId,
+    input_tokens: seed?.input_tokens ?? sum((item) => item.input_tokens),
+    output_tokens: seed?.output_tokens ?? sum((item) => item.output_tokens),
+    cached_input_tokens:
+      seed?.cached_input_tokens ?? sum((item) => item.cached_input_tokens),
+    total_tokens: seed?.total_tokens ?? sum((item) => item.total_tokens),
+    request_count: seed?.request_count ?? sum((item) => item.request_count),
+    last_used_at: lastUsedAt,
+    by_provider: byProvider,
+  };
+}
+
 /** Seeds a session record so the default MSW handlers can serve its history. */
 export function seedMockSession(seed: MockSessionSeed) {
   store.set(seed.session.id, {
@@ -138,7 +220,71 @@ export function seedMockSession(seed: MockSessionSeed) {
     messages: (seed.messages ?? []).map((message) => ({ ...message })),
     turns: (seed.turns ?? []).map(cloneTurn),
     data: normalizeMockData(seed.data),
+    routeNames: [...(seed.routeNames ?? [])],
+    usage: normalizeMockUsage(seed.session.id, seed.usage),
   });
+}
+
+function buildRouteConfig(record: MockSessionRecord): SessionRouteConfig {
+  const sessionId = record.session.id;
+  const defaultUrl = `${mockPublicOrigin}/p/${sessionId}/`;
+  const customRoutes: SessionRoute[] = record.routeNames.map((name) => ({
+    name,
+    url: `${mockPublicOrigin}/p/${name}/`,
+    is_default: false,
+  }));
+  return {
+    session_id: sessionId,
+    route_names: [...record.routeNames],
+    default_route_name: sessionId,
+    default_url: defaultUrl,
+    routes: [
+      ...customRoutes,
+      { name: sessionId, url: defaultUrl, is_default: true },
+    ],
+  };
+}
+
+function normalizeRouteName(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function parseRouteNamesBody(
+  body: unknown,
+): { ok: true; names: string[] } | { ok: false; message: string } {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { ok: false, message: 'Body must be a JSON object.' };
+  }
+  const rawNames = (body as { route_names?: unknown }).route_names;
+  if (!Array.isArray(rawNames)) {
+    return { ok: false, message: 'route_names must be an array of strings.' };
+  }
+  if (rawNames.length > 5) {
+    return { ok: false, message: 'At most 5 custom route names are allowed.' };
+  }
+  const names: string[] = [];
+  for (const item of rawNames) {
+    if (typeof item !== 'string') {
+      return { ok: false, message: 'route_names must contain strings only.' };
+    }
+    const normalized = normalizeRouteName(item);
+    if (!ROUTE_NAME_PATTERN.test(normalized)) {
+      return {
+        ok: false,
+        message:
+          'Route names must be 1-64 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.',
+      };
+    }
+    if (ROUTE_UUID_PATTERN.test(normalized)) {
+      return {
+        ok: false,
+        message:
+          'Route names cannot use UUID format; UUID paths are reserved for default session routes.',
+      };
+    }
+    names.push(normalized);
+  }
+  return { ok: true, names };
 }
 
 function nextUuid(prefix: string): string {
@@ -181,7 +327,10 @@ function cloneMessage(message: Message): Message {
 }
 
 function errorResponse(status: number, code: string, message: string) {
-  return HttpResponse.json({ error: { code, message } }, { status });
+  return HttpResponse.json(
+    { error: { code, message } },
+    { status, headers: { 'Cache-Control': 'no-store' } },
+  );
 }
 
 function findRecord(id: string): MockSessionRecord | undefined {
@@ -210,12 +359,32 @@ export const sessionsHandlers = [
       .map((record) => ({ ...record.session }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     if (!includeSessionLimit) {
-      return HttpResponse.json({ sessions });
+      return HttpResponse.json({ sessions }, { headers: noStoreHeaders });
     }
-    return HttpResponse.json({
+    return HttpResponse.json(
+      {
+        sessions,
+        limit: sessionResponseLimit ?? sessionLimit,
+      },
+      { headers: noStoreHeaders },
+    );
+  }),
+
+  http.get(`${env.API_URL}/usage/sessions`, () => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const sessions = [...store.values()]
+      .slice()
+      .sort((a, b) => b.session.updated_at.localeCompare(a.session.updated_at))
+      .map((record) => ({
+        ...record.usage,
+        by_provider: record.usage.by_provider.map(cloneProviderUsage),
+      }));
+    const response: UsageSessionsResponse = {
+      providers: [...mockProviders],
       sessions,
-      limit: sessionResponseLimit ?? sessionLimit,
-    });
+    };
+    return HttpResponse.json(response, { headers: noStoreHeaders });
   }),
 
   http.post(sessionsUrl, async ({ request }) => {
@@ -274,6 +443,8 @@ export const sessionsHandlers = [
       messages: [],
       turns: [],
       data: { collections: [], records: [] },
+      routeNames: [],
+      usage: normalizeMockUsage(session.id),
     });
     return HttpResponse.json(session, { status: 201 });
   }),
@@ -284,6 +455,65 @@ export const sessionsHandlers = [
     const record = findRecord(String(params.id));
     if (!record) return sessionNotFound();
     return HttpResponse.json({ ...record.session });
+  }),
+
+  http.get(`${sessionsUrl}/:id/config`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    return HttpResponse.json(buildRouteConfig(record), {
+      headers: noStoreHeaders,
+    });
+  }),
+
+  http.put(`${sessionsUrl}/:id/config`, async ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    if (isDeletionStatus(record.session.status)) {
+      return errorResponse(
+        409,
+        'session_deleting',
+        'Session is in deletion; route configuration cannot be changed.',
+      );
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorResponse(400, 'invalid_request', 'Malformed JSON body.');
+    }
+    const parsed = parseRouteNamesBody(body);
+    if (!parsed.ok) {
+      return errorResponse(400, 'invalid_request', parsed.message);
+    }
+    const seen = new Set<string>();
+    for (const name of parsed.names) {
+      if (seen.has(name)) {
+        return errorResponse(
+          409,
+          'route_name_conflict',
+          ROUTE_CONFLICT_MESSAGE,
+        );
+      }
+      seen.add(name);
+    }
+    for (const other of store.values()) {
+      if (other.session.id === record.session.id) continue;
+      if (other.routeNames.some((name) => seen.has(name))) {
+        return errorResponse(
+          409,
+          'route_name_conflict',
+          ROUTE_CONFLICT_MESSAGE,
+        );
+      }
+    }
+    record.routeNames = parsed.names;
+    return HttpResponse.json(buildRouteConfig(record), {
+      headers: noStoreHeaders,
+    });
   }),
 
   http.get(`${sessionsUrl}/:id/messages`, ({ params }) => {

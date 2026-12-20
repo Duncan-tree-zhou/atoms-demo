@@ -23,6 +23,7 @@ registerHooks({
 
 const MODULE_URL = new URL('../src/lib/atomsData.js', import.meta.url).href
 const SESSION_ID = '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f'
+const OTHER_SESSION_ID = '11111111-2222-4333-8444-555555555555'
 
 async function loadHelper({ viteSessionId = null } = {}) {
   const url =
@@ -43,6 +44,31 @@ function jsonResponse(status, payload) {
 
 function setPathname(pathname) {
   globalThis.window = { location: { pathname } }
+}
+
+function installMetaTags(t, contents) {
+  const selectorCalls = []
+  const metas = contents.map((content) => ({
+    getAttribute(name) {
+      return name === 'content' ? content : null
+    },
+    get innerHTML() {
+      throw new Error('meta innerHTML must never be read')
+    },
+    set innerHTML(_value) {
+      throw new Error('meta innerHTML must never be written')
+    },
+  }))
+  globalThis.document = {
+    querySelectorAll(selector) {
+      selectorCalls.push(selector)
+      return selector === 'meta[name="atoms-session-id"]' ? metas : []
+    },
+  }
+  t.after(() => {
+    delete globalThis.document
+  })
+  return selectorCalls
 }
 
 function installFetch(t, impl) {
@@ -135,6 +161,107 @@ test('matches nested paths under /p/<uuid>/ but rejects non-exact paths', async 
     () => submitFormData('submissions', { ok: true }),
     (error) => error.code === 'session_id_unavailable',
   )
+})
+
+test('prefers the atoms-session-id meta tag under custom alias paths and over pathname UUIDs', async (t) => {
+  const { resolveSessionId, submitFormData } = await loadHelper()
+  const selectorCalls = installMetaTags(t, [SESSION_ID])
+  setPathname('/p/my-shop/')
+  const calls = installFetch(t, () =>
+    Promise.resolve(
+      jsonResponse(201, {
+        ok: true,
+        id: 'alias-record',
+        collection: 'submissions',
+        submitted_at: '2026-12-19T08:00:00Z',
+      }),
+    ),
+  )
+
+  const result = await submitFormData('submissions', { name: 'Alias' })
+  assert.equal(result.id, 'alias-record')
+  assert.equal(
+    calls[0][0],
+    `/api/public/sessions/${SESSION_ID}/data/submissions`,
+  )
+  assert.ok(calls[0][0].startsWith('/api/'))
+  assert.deepEqual(selectorCalls, ['meta[name="atoms-session-id"]'])
+
+  // Meta content wins even when the pathname itself carries another UUID.
+  assert.equal(
+    resolveSessionId(`/p/${OTHER_SESSION_ID}/`, ''),
+    SESSION_ID,
+  )
+})
+
+test('reads meta content safely as attributes, tolerates whitespace and picks the first valid tag', async (t) => {
+  const { readMetaSessionId, resolveSessionId } = await loadHelper()
+  installMetaTags(t, [
+    '',
+    '   ',
+    '<img src=x onerror=alert(1)>',
+    `"${SESSION_ID}"`,
+    `  ${OTHER_SESSION_ID.toUpperCase()}  `,
+    SESSION_ID,
+  ])
+
+  assert.equal(readMetaSessionId(), OTHER_SESSION_ID)
+  assert.equal(resolveSessionId('/p/my-shop/', ''), OTHER_SESSION_ID)
+  assert.equal(
+    resolveSessionId('/p/my-shop/', '', `  ${SESSION_ID}  `),
+    SESSION_ID,
+  )
+})
+
+test('ignores malformed meta tags and falls through to pathname and env', async (t) => {
+  const { resolveSessionId } = await loadHelper()
+  installMetaTags(t, [
+    '',
+    'not-a-uuid',
+    `<meta name="atoms-session-id" content="${SESSION_ID}">`,
+    `${SESSION_ID}/extra`,
+  ])
+  assert.equal(
+    resolveSessionId(`/p/${SESSION_ID}/thank-you`, ''),
+    SESSION_ID,
+  )
+
+  const withEnv = await loadHelper({ viteSessionId: OTHER_SESSION_ID })
+  assert.equal(
+    withEnv.resolveSessionId('/p/my-shop/'),
+    OTHER_SESSION_ID,
+  )
+  assert.throws(
+    () => withEnv.resolveSessionId('/p/my-shop/', '', ''),
+    /Could not determine the Aether session id/,
+  )
+})
+
+test('treats an unreadable document or meta query failure as no meta tag', async () => {
+  const { readMetaSessionId, resolveSessionId } = await loadHelper()
+  assert.equal(readMetaSessionId(null), '')
+  assert.equal(
+    readMetaSessionId({
+      querySelectorAll() {
+        throw new Error('DOM unavailable')
+      },
+    }),
+    '',
+  )
+  globalThis.document = {
+    querySelectorAll() {
+      return [{ getAttribute() { throw new Error('blocked') } }, null]
+    },
+  }
+  try {
+    assert.equal(readMetaSessionId(), '')
+    assert.equal(
+      resolveSessionId(`/p/${SESSION_ID}/`, ''),
+      SESSION_ID,
+    )
+  } finally {
+    delete globalThis.document
+  }
 })
 
 test('uses VITE_SESSION_ID dev fallback when the pathname is not /p/<uuid>/', async (t) => {
