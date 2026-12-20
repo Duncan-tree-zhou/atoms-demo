@@ -28,6 +28,10 @@ from atoms_backend.services.model_errors import (
     is_model_request_too_large,
     normalize_model_failure,
 )
+from atoms_backend.services.path_sanitizer import (
+    AssistantPathSanitizer,
+    StreamingAssistantPathSanitizer,
+)
 from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -737,6 +741,22 @@ class TurnSupervisor:
         finally:
             await self._cleanup(active, terminal_emitted)
 
+    def _assistant_path_sanitizer(
+        self,
+        active: ActiveWorkerTurn,
+    ) -> AssistantPathSanitizer:
+        """Build defense-in-depth assistant path rules for an active turn."""
+        workspace_path: Path | None = None
+        with contextlib.suppress(Exception):
+            workspace_path = self._workspace_service.workspace_path(
+                uuid.UUID(active.session_id),
+            )
+        return AssistantPathSanitizer.for_workspace(
+            workspace_path=workspace_path,
+            session_id=active.session_id,
+            data_dir=self._workspace_service.data_dir,
+        )
+
     async def _iter_child_frames(  # noqa: C901, PLR0912
         self,
         active: ActiveWorkerTurn,
@@ -749,9 +769,14 @@ class TurnSupervisor:
                 "The Harness process has no output.",
             )
             return
+        assistant_sanitizer = self._assistant_path_sanitizer(active)
+        assistant_stream = StreamingAssistantPathSanitizer(assistant_sanitizer)
         while True:
             raw_line = await stdout.readline()
             if not raw_line:
+                flushed = assistant_stream.flush()
+                if flushed:
+                    yield {"type": "delta", "text": flushed}
                 return
             data = self._decode_child_line(raw_line)
             if data is None:
@@ -760,7 +785,9 @@ class TurnSupervisor:
             if frame_type == "delta":
                 text = data.get("text")
                 if isinstance(text, str) and text:
-                    yield {"type": "delta", "text": sanitize_text_encoding(text)}
+                    emitted = assistant_stream.feed(sanitize_text_encoding(text))
+                    if emitted:
+                        yield {"type": "delta", "text": emitted}
             elif frame_type in {
                 "thinking_delta",
                 "thinking_end",
@@ -779,7 +806,14 @@ class TurnSupervisor:
                 if plan is not None:
                     yield plan
             elif frame_type == "result":
-                yield self._normalize_result(data, active)
+                flushed = assistant_stream.flush()
+                if flushed:
+                    yield {"type": "delta", "text": flushed}
+                yield self._normalize_result(
+                    data,
+                    active,
+                    assistant_sanitizer=assistant_sanitizer,
+                )
                 return
 
     @staticmethod
@@ -962,6 +996,8 @@ class TurnSupervisor:
         self,
         data: dict[str, Any],
         active: ActiveWorkerTurn,
+        *,
+        assistant_sanitizer: AssistantPathSanitizer | None = None,
     ) -> dict[str, Any]:
         """Normalize a child result line into the worker result protocol."""
         outcome = data.get("outcome")
@@ -969,14 +1005,17 @@ class TurnSupervisor:
             return {"type": "result", "outcome": "cancelled"}
         if outcome == "completed":
             final_text = data.get("final_text")
+            normalized = (
+                sanitize_text_encoding(final_text)
+                if isinstance(final_text, str)
+                else ""
+            )
+            if assistant_sanitizer is not None:
+                normalized = assistant_sanitizer.sanitize(normalized)
             return {
                 "type": "result",
                 "outcome": "completed",
-                "final_text": (
-                    sanitize_text_encoding(final_text)
-                    if isinstance(final_text, str)
-                    else ""
-                ),
+                "final_text": normalized,
             }
         if outcome == "cancelled":
             return {"type": "result", "outcome": "cancelled"}

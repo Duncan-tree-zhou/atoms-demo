@@ -92,6 +92,14 @@ DATA_STORAGE_GUIDANCE = (
     "store data, do not add storage. Mention in the final answer that "
     "submissions are viewable in the console Data tab.\n"
 )
+RELATIVE_PATH_GUIDANCE = (
+    "- Always refer to workspace files by workspace-relative paths only, for "
+    "example `app/src/App.jsx` and `requirements.md`. Never write absolute "
+    "server, workspace, or host paths (such as `/opt/atoms-demo/...`, "
+    "`/Users/...`, `/home/...`, or `.dsh-home` paths) in chat prose, code, or "
+    "markdown links/images; use relative markdown targets such as "
+    "`[App.jsx](app/src/App.jsx)`.\n"
+)
 AGENT_INSTRUCTION_PREFIX = (
     "You are building a website for this Aether session inside the current "
     "workspace directory.\n"
@@ -117,6 +125,7 @@ AGENT_INSTRUCTION_PREFIX = (
     + LISTING_SCOPE_GUIDANCE
     + EXECUTION_WRITE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
+    + RELATIVE_PATH_GUIDANCE
     + "\n"
     "User request:\n"
 )
@@ -155,6 +164,7 @@ PLANNING_INSTRUCTION_PREFIX = (
     'menu, hours."},{"id":"build","title":"Build the page","detail":null}]})\n'
     + LISTING_SCOPE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
+    + RELATIVE_PATH_GUIDANCE
     + "- Include the data-storage approach in the plan when the requirements "
     "need it, and name the console Data tab as where submissions can be "
     "viewed.\n"

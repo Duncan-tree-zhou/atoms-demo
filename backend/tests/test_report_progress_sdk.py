@@ -360,6 +360,13 @@ def test_real_sdk_prompt_capture_frontloads_progress_guidance_and_example(  # no
         "Write files incrementally and modularly",
         "avoid giant whole-file payloads in one `write`, `edit`, or `apply_patch`",
         "If the shell is unavailable or fails, avoid massive inline edits",
+        "Always refer to workspace files by workspace-relative paths only",
+        "Never write absolute server, workspace, or host paths",
+        "`/opt/atoms-demo/...`",
+        "`/Users/...`",
+        "`/home/...`",
+        "`.dsh-home` paths",
+        "`[App.jsx](app/src/App.jsx)`",
     ):
         assert expected in rendered_prompt
     assert rendered_prompt.endswith(f"User request:\n{prompt}")

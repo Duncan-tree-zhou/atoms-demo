@@ -811,6 +811,10 @@ class FakeEngine:
             "activity-sanitize": lambda: self._script_activity_sanitize(
                 request,
             ),
+            "assistant-paths": lambda: self._script_assistant_paths(request),
+            "assistant-paths-error": lambda: self._script_assistant_paths_error(
+                request,
+            ),
         }
         if prompt in planning_exact:
             return planning_exact[prompt]()
@@ -819,6 +823,46 @@ class FakeEngine:
         if prompt.startswith("gate-"):
             return self._script_planning_gate(prompt, release_event, cancel_event)
         return self._script_planning_default(prompt)
+
+    @staticmethod
+    def _assistant_path_text(session_id: str) -> str:
+        """Build an assistant reply containing workspace and host paths."""
+        workspace = settings.data_dir / "workspaces" / session_id
+        return (
+            f"Created [App.jsx]({workspace}/app/src/App.jsx) and updated "
+            f"`{workspace}/requirements.md`. Checked {workspace}/app/src/App.jsx "
+            f"and /opt/atoms-demo/data/staging/{session_id}/preview.html. "
+            f"Kept https://aether.treezh.com/p/{session_id}/, /p/{session_id}/, "
+            "/api/health, app/src/App.jsx, and requirements.md."
+        )
+
+    async def _script_assistant_paths(
+        self,
+        request: TurnRequest,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit assistant text with absolute paths split across deltas."""
+        yield EnginePlan(
+            title="Path check plan",
+            summary="A plan whose text stays unchanged by assistant sanitization.",
+            steps=[
+                {"id": "inspect", "title": "Inspect files", "detail": None},
+            ],
+        )
+        full_text = self._assistant_path_text(request.session_id)
+        for start in range(0, len(full_text), 7):
+            yield EngineDelta(full_text[start : start + 7])
+        yield EngineCompleted(full_text)
+
+    async def _script_assistant_paths_error(
+        self,
+        request: TurnRequest,
+    ) -> AsyncIterator[EngineEvent]:
+        """Emit partial absolute-path deltas then a terminal error."""
+        workspace = settings.data_dir / "workspaces" / request.session_id
+        yield EngineDelta(f"Partial [App.jsx]({workspace}")
+        yield EngineDelta("/app/src/App.jsx")
+        yield EngineDelta(f" trailing {workspace}/")
+        yield EngineError("model_error", "Assistant path failure")
 
     async def _script_plan_happy(self) -> AsyncIterator[EngineEvent]:
         """Emit one valid accepted plan then a short completed answer."""
