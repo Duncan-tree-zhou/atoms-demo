@@ -23,6 +23,7 @@ DATA_ROOT_RELATIVE = "data"
 SERVER_ROOT_RELATIVE = "server"
 WORKSPACES_ROOT_RELATIVE = "workspaces"
 MAX_STREAM_HOLDBACK = 1024
+_MALFORMED_LOOKAHEAD_CHARS = 512
 _BOUNDARY_SENTINEL = "\x00"
 
 _PATH_SEGMENT_CHARS = frozenset(string.ascii_letters + string.digits + "._~%+-")
@@ -731,7 +732,77 @@ class StreamingAssistantPathSanitizer:
         marker = ".dsh-home"
         return text.startswith(marker) or marker.startswith(text)
 
-    def _consume_malformed_file_suffix(  # noqa: C901, PLR0911, PLR0912
+    @staticmethod
+    def _standalone_file_scheme_terminator(
+        text: str,
+        index: int,
+        final: bool,
+    ) -> bool | _NeedMoreType:
+        """Return whether ``file://`` at index ends standalone (e.g. code)."""
+        char = text[index]
+        if char not in "`\"'":
+            return False
+        if index + 1 >= len(text):
+            return True if final else _NEED_MORE
+        next_char = text[index + 1]
+        return next_char.isspace() or next_char in ")]},.;:!?|\\"
+
+    @staticmethod
+    def _malformed_pathlike_follows(  # noqa: C901, PLR0911, PLR0912
+        text: str,
+        index: int,
+        final: bool,
+    ) -> bool | _NeedMoreType:
+        """Return whether punctuation at index continues a path-like suffix.
+
+        A structural/terminator character continues the malformed token only
+        when the following characters form a path-like continuation containing
+        a non-URL slash before whitespace/markdown close/public URL scheme.
+        Otherwise the character is a normal delimiter and is preserved.
+        """
+        probe = index + 1
+        scanned = 0
+        brackets = [text[index]] if text[index] in "([{" else []
+        while probe < len(text) and scanned < _MALFORMED_LOOKAHEAD_CHARS:
+            char = text[probe]
+            if char.isspace():
+                return False
+            if text.startswith("](", probe):
+                return False
+            if char in "([{":
+                brackets.append(char)
+                probe += 1
+                scanned += 1
+                continue
+            if char in ")]}":
+                if brackets and _BRACKET_PAIRS[brackets[-1]] == char:
+                    brackets.pop()
+                elif char == ")" and not brackets:
+                    return False
+                probe += 1
+                scanned += 1
+                continue
+            if text[probe : probe + 7].lower() == "mailto:":
+                return False
+            if char == ":":
+                if probe + 1 >= len(text):
+                    return False if final else _NEED_MORE
+                if text[probe + 1] == "/":
+                    return False
+                probe += 1
+                scanned += 1
+                continue
+            if char == "/":
+                if probe + 1 >= len(text):
+                    return True if final else _NEED_MORE
+                return text[probe + 1] != "/"
+            probe += 1
+            scanned += 1
+        if probe >= len(text) and not final:
+            return _NEED_MORE
+        return False
+
+    def _consume_malformed_file_suffix(  # noqa: C901, PLR0911, PLR0912, PLR0915
         self,
         final: bool,
     ) -> bool:
@@ -747,9 +818,18 @@ class StreamingAssistantPathSanitizer:
                 self._malformed_brackets.clear()
                 return True
             if char in "([{":
-                self._malformed_brackets.append(char)
-                index += 1
-                continue
+                decision = self._malformed_pathlike_follows(text, index, final)
+                if isinstance(decision, _NeedMoreType):
+                    self._pending = text[index:]
+                    return False
+                if decision:
+                    self._malformed_brackets.append(char)
+                    index += 1
+                    continue
+                self._pending = text[index:]
+                self._malformed_file_mode = False
+                self._malformed_brackets.clear()
+                return True
             if char in ")]}":
                 if (
                     self._malformed_brackets
@@ -758,80 +838,42 @@ class StreamingAssistantPathSanitizer:
                     self._malformed_brackets.pop()
                     index += 1
                     continue
-            elif char == ".":
-                if index + 1 == length and not final:
+                if char == ")" or (
+                    char == "]" and index + 1 < length and text[index + 1] == "("
+                ):
+                    self._pending = text[index:]
+                    self._malformed_file_mode = False
+                    self._malformed_brackets.clear()
+                    return True
+                decision = self._malformed_pathlike_follows(text, index, final)
+                if isinstance(decision, _NeedMoreType):
                     self._pending = text[index:]
                     return False
-                if index + 2 >= length and not final and text[index + 1] == ".":
-                    self._pending = text[index:]
-                    return False
-                if self._malformed_structural_continues(text, index):
+                if decision:
                     index += 1
                     continue
                 self._pending = text[index:]
                 self._malformed_file_mode = False
                 self._malformed_brackets.clear()
                 return True
-            elif _is_segment_char(char) or char == "/":
-                index += 1
-                continue
-            if index + 1 == length and not final:
+            if char == "." or not (_is_segment_char(char) or char == "/"):
+                decision = self._malformed_pathlike_follows(text, index, final)
+                if isinstance(decision, _NeedMoreType):
+                    self._pending = text[index:]
+                    return False
+                if decision:
+                    index += 1
+                    continue
                 self._pending = text[index:]
-                return False
-            if index + 2 >= length and not final and text[index + 1] == ".":
-                self._pending = text[index:]
-                return False
-            if self._malformed_structural_continues(text, index):
-                index += 1
-                continue
-            self._pending = text[index:]
-            self._malformed_file_mode = False
-            self._malformed_brackets.clear()
-            return True
+                self._malformed_file_mode = False
+                self._malformed_brackets.clear()
+                return True
+            index += 1
         self._pending = ""
         if final:
             self._malformed_file_mode = False
             self._malformed_brackets.clear()
         return False
-
-    @staticmethod
-    def _malformed_structural_continues(text: str, index: int) -> bool:
-        """Return whether a structural char at index continues the suffix."""
-        next_index = index + 1
-        if next_index >= len(text):
-            return False
-        char = text[next_index]
-        if char in _PATH_SEGMENT_CHARS:
-            if char != ".":
-                return True
-            after = next_index + 1
-            return after < len(text) and (
-                text[after] in _PATH_SEGMENT_CHARS or text[after] == "/"
-            )
-        if char in "([{" and text[index] not in ")]}":
-            return True
-        return char == "/"
-
-    def _malformed_suffix_starts(
-        self,
-        text: str,
-        index: int,
-        final: bool,
-    ) -> bool | _NeedMoreType:
-        """Return whether a non-authority char at index starts malformed suffix."""
-        char = text[index]
-        if char.isspace():
-            return False
-        if index + 1 >= len(text):
-            return False if final else _NEED_MORE
-        next_char = text[index + 1]
-        if next_char.isspace():
-            return False
-        if next_char == ".":
-            return False
-        if next_char in "([{" and char not in ")]}":
-            return True
-        return bool(next_char in _PATH_SEGMENT_CHARS or next_char in "/@%#&=+~_-")
 
     def _emit_replacement(
         self,
@@ -1311,7 +1353,11 @@ class StreamingAssistantPathSanitizer:
             return _NEED_MORE
         if authority_end is None:
             return None
-        if authority_end < len(text) and text[authority_end] == "/":
+        if (
+            not self._malformed_file_mode
+            and authority_end < len(text)
+            and text[authority_end] == "/"
+        ):
             result = self._match_file_path(text, authority_end, final)
             return self._finish_file_match(result, final)
         return self._finish_file_match(
@@ -1327,15 +1373,19 @@ class StreamingAssistantPathSanitizer:
         """Keep long unresolved file:// matches identical in batch/stream."""
         if not isinstance(result, _Match):
             return result
-        if not final and result.consumed > MAX_STREAM_HOLDBACK:
+        if not final and result.consumed >= MAX_STREAM_HOLDBACK:
             self._malformed_file_mode = True
             self._malformed_brackets.clear()
             self._start_file_followup = True
             return _Match(INTERNAL_REDACTED, len("file://"))
-        self._start_file_followup = True
+        if self._malformed_file_mode:
+            self._start_file_followup = True
+        else:
+            self._start_file_followup = False
+            self._clear_file_followup()
         return result
 
-    def _scan_file_authority(  # noqa: C901
+    def _scan_file_authority(  # noqa: C901, PLR0911, PLR0912
         self,
         text: str,
         start: int,
@@ -1344,6 +1394,7 @@ class StreamingAssistantPathSanitizer:
         """Scan one file:// authority token (userinfo, host/IPv6, port)."""
         end = start
         bracket_depth = 0
+        unbalanced_bracket = False
         while end < len(text):
             char = text[end]
             if char == "[":
@@ -1362,17 +1413,36 @@ class StreamingAssistantPathSanitizer:
             break
         if end == len(text) and not final:
             return _NEED_MORE
+        if bracket_depth > 0:
+            unbalanced_bracket = True
         if end < len(text):
             char = text[end]
-            if char == "/":
+            if char == "/" and not unbalanced_bracket:
                 return end
-            malformed = self._malformed_suffix_starts(text, end, final)
-            if isinstance(malformed, _NeedMoreType):
-                return _NEED_MORE
-            if malformed:
-                self._malformed_file_mode = True
-                self._malformed_brackets.clear()
-                return end
+            if not char.isspace():
+                malformed = True
+                if end == start:
+                    standalone = self._standalone_file_scheme_terminator(
+                        text,
+                        end,
+                        final,
+                    )
+                    if isinstance(standalone, _NeedMoreType):
+                        return _NEED_MORE
+                    malformed = not standalone
+                elif char in ")]}" and not unbalanced_bracket:
+                    decision = self._malformed_pathlike_follows(text, end, final)
+                    if isinstance(decision, _NeedMoreType):
+                        return _NEED_MORE
+                    malformed = bool(decision)
+                if malformed:
+                    self._malformed_file_mode = True
+                    self._malformed_brackets.clear()
+                    return end
+        if unbalanced_bracket:
+            self._malformed_file_mode = True
+            self._malformed_brackets.clear()
+            return end
         if end == start:
             return None
         while end > start and text[end - 1] in ".~:":

@@ -861,13 +861,13 @@ def test_malformed_file_url_authority_suffix_redacts_whole_token() -> None:  # n
     cases = {
         "file://host;x/opt/atoms-demo/x": "redacted",
         "file://host;x/Users/alice/x": "redacted",
-        "file://host;x": "redacted",
+        "file://host;x": "redacted;x",
         "file://host;x/opt/atoms-demo/x.": "redacted.",
         "file://host;x/opt/atoms-demo/x).": "redacted).",
         "file://host;x/opt/atoms-demo/(group)/x": "redacted",
         "See [x](file://host;x/opt/atoms-demo/x) now": "See [x](redacted) now",
         "![img](file://host;x/Users/alice/x)": "![img](redacted)",
-        "[file://host;x](https://example.com)": "[redacted](https://example.com)",
+        "[file://host;x](https://example.com)": "[redacted;x](https://example.com)",
         "file://host;x/opt/atoms-demo/x and /opt/atoms-demo/y": (
             "redacted and server/y"
         ),
@@ -878,10 +878,12 @@ def test_malformed_file_url_authority_suffix_redacts_whole_token() -> None:  # n
         "file://host;x]y/opt/atoms-demo/x": "redacted",
         "file://host(x/Users/alice/x": "redacted",
         "file://host{x/Users/alice/x": "redacted",
-        "file://host;x y/opt/atoms-demo/x": "redacted yserver/x",
+        "file://host[x/y/opt/atoms-demo/x": "redacted",
+        "file://host;x y/opt/atoms-demo/x": "redacted;x yserver/x",
         "file://host; x/opt/atoms-demo/x": "redacted; xserver/x",
-        "file://host\nx/opt/atoms-demo/x": "redacted\nxserver/x",
-        "file://host x/opt/atoms-demo/x": "redacted xserver/x",
+        "file://host\n/opt/atoms-demo/x": "redacted\nserver/x",
+        "file://host /opt/atoms-demo/x": "redacted server/x",
+        "file://host\nfrontend/app/x": "redacted\nfrontend/app/x",
         # Valid file:// shapes and surrounding markdown/prose stay intact.
         "file:///opt/atoms-demo/x": "server/x",
         f"file://localhost{WORKSPACE}/app/src/App.jsx": "app/src/App.jsx",
@@ -891,6 +893,7 @@ def test_malformed_file_url_authority_suffix_redacts_whole_token() -> None:  # n
         "Open `file://` URLs, then read /tmp/foo.": (
             "Open `file://` URLs, then read tmp/foo."
         ),
+        'See "file://" now': 'See "file://" now',
         "file://host/tmp/x#/opt/atoms-demo/x": "tmp/x#server/x",
     }
     for source, expected in cases.items():
@@ -953,7 +956,91 @@ def test_malformed_file_url_authority_suffix_redacts_whole_token() -> None:  # n
                             assert token not in piece, (source, piece)
 
 
-def test_long_malformed_file_suffix_tokens_never_expose_roots() -> None:
+def test_empty_or_trimmed_file_authority_malformed_suffix_no_leaks() -> None:  # noqa: C901, PLR0912
+    """Empty/trimmed file:// authority suffix tokens never leak roots."""
+    sanitizer = _sanitizer()
+    cases = {
+        "file://;./opt/atoms-demo/x": "redacted",
+        "file://;./Users/alice/x": "redacted",
+        "file://#;y/Users/alice/x": "redacted",
+        "file://.;./opt/atoms-demo/x": "redacted",
+        "file://\x00;y/opt/atoms-demo/x": "redacted",
+        "See [x](file://;.y/opt/atoms-demo/x) now": "See [x](redacted) now",
+        "file://": "file://",
+        "Open `file://` URLs, then read /tmp/foo.": (
+            "Open `file://` URLs, then read tmp/foo."
+        ),
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected, source
+        assert sanitizer.sanitize(cleaned) == cleaned
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 7, 13):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+    forbidden = (
+        "/opt/atoms-demo",
+        "/Users/",
+        "/home/",
+        OTHER_SESSION_ID,
+        WORKSPACE,
+        ".dsh-home",
+    )
+    prefixes = (
+        "file://",
+        "file://.",
+        "file://..",
+        "file://~",
+        "file://:",
+        "file://.;",
+        "file://...",
+    )
+    terminators = ";,.#:?&=@%('\"`<>)]}\\x00"
+    roots = (
+        "/opt/atoms-demo/x",
+        "/Users/alice/x",
+        "/home/bob/x",
+        WORKSPACE + "/x",
+        "/opt/atoms-demo/data/staging/x",
+        "/.dsh-home/tmp/x",
+    )
+    for prefix in prefixes:
+        for terminator in terminators:
+            for root in roots:
+                for separator in ("", " ", "\n"):
+                    source = (
+                        f"{prefix}{terminator}"
+                        f"{'x' if not separator else ''}{separator}{root}"
+                    )
+                    cleaned = sanitizer.sanitize(source)
+                    assert sanitizer.sanitize(cleaned) == cleaned, source
+                    for token in forbidden:
+                        assert token not in cleaned, (source, cleaned)
+                    for size in (1, 7, 64):
+                        stream = StreamingAssistantPathSanitizer(sanitizer)
+                        pieces = []
+                        for index in range(0, len(source), size):
+                            pieces.append(stream.feed(source[index : index + size]))
+                            assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+                        pieces.append(stream.flush())
+                        assert "".join(pieces) == cleaned, (source, size)
+                        for piece in pieces:
+                            _assert_stream_piece_safe(piece)
+                            for token in forbidden:
+                                assert token not in piece, (source, piece)
+
+
+def test_long_malformed_file_suffix_tokens_never_expose_roots() -> None:  # noqa: C901, PLR0912
     """Long malformed file:// suffix tokens never leak concrete roots/parity."""
     sanitizer = _sanitizer()
     roots = (
@@ -977,7 +1064,7 @@ def test_long_malformed_file_suffix_tokens_never_expose_roots() -> None:
         for root in roots:
             source = "file://host;x " + ("a" * length) + root
             cleaned = sanitizer.sanitize(source)
-            assert cleaned.startswith("redacted ")
+            assert cleaned.startswith("redacted;x ")
             assert "a" * length in cleaned
             assert sanitizer.sanitize(cleaned) == cleaned
             for token in forbidden:
@@ -994,9 +1081,26 @@ def test_long_malformed_file_suffix_tokens_never_expose_roots() -> None:
                     _assert_stream_piece_safe(piece)
                     for token in forbidden:
                         assert token not in piece, (length, root, size, piece)
-            # Attached suffix path is part of the malformed token and redacted.
+            # Attached suffix path is part of the malformed token and redacted
+            # while within the bounded lookahead; very long attached suffixes
+            # are still root-free and preserve stream parity.
             attached = "file://host;x" + ("a" * length) + root
-            assert sanitizer.sanitize(attached) == "redacted"
+            attached_cleaned = sanitizer.sanitize(attached)
+            assert sanitizer.sanitize(attached_cleaned) == attached_cleaned
+            for token in forbidden:
+                assert token not in attached_cleaned, (length, root, attached_cleaned)
+            if length <= 300:
+                assert attached_cleaned == "redacted"
+            else:
+                assert "a" * length in attached_cleaned
+                for size in (1, 7, 64):
+                    stream = StreamingAssistantPathSanitizer(sanitizer)
+                    pieces = []
+                    for index in range(0, len(attached), size):
+                        pieces.append(stream.feed(attached[index : index + size]))
+                        assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+                    pieces.append(stream.flush())
+                    assert "".join(pieces) == attached_cleaned, (length, root, size)
 
     custom = AssistantPathSanitizer.for_workspace(
         workspace_path="/srv/custom/ws-1",
@@ -1022,6 +1126,192 @@ def test_long_malformed_file_suffix_tokens_never_expose_roots() -> None:
             assert "/Users/" not in piece
 
 
+def test_file_url_exact_holdback_boundary_batch_stream_parity() -> None:  # noqa: C901, PLR0912
+    """Exact MAX_STREAM_HOLDBACK boundary keeps batch==stream parity."""
+    sanitizer = _sanitizer()
+    exact_cases = {
+        "file://" + ("a" * 1001) + "/opt/atoms-demo/x": "redacted",
+        "file://localhost" + ("a" * 1007) + "/x": "redacted",
+        "file://host" + ("a" * 1003) + "/.dsh-home/x": "redacted",
+        "file://" + ("a" * 1015) + " and more": "redacted and more",
+    }
+    for source, expected in exact_cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected, (len(source), cleaned)
+        assert sanitizer.sanitize(cleaned) == cleaned
+        for size in (1, 7, 64):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            pieces = []
+            for index in range(0, len(source), size):
+                pieces.append(stream.feed(source[index : index + size]))
+                assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+            pieces.append(stream.flush())
+            assert "".join(pieces) == expected, (size, len(source))
+
+    roots = (
+        "/opt/atoms-demo/x",
+        "/Users/alice/x",
+        "/home/bob/x",
+        WORKSPACE + "/x",
+        f"/opt/atoms-demo/data/workspaces/{OTHER_SESSION_ID}/x",
+        "/.dsh-home/x",
+    )
+    forbidden = (
+        "/opt/atoms-demo",
+        "/Users/",
+        "/home/",
+        OTHER_SESSION_ID,
+        WORKSPACE,
+        ".dsh-home",
+    )
+    for prefix in ("file://", "file://localhost", "file://host", "file://u@h:1"):
+        for root in roots:
+            for offset in range(-3, 4):
+                length = max(0, 1024 - len(prefix) - len(root) + offset)
+                for suffix in ("", " and more"):
+                    source = prefix + ("a" * length) + root + suffix
+                    cleaned = sanitizer.sanitize(source)
+                    assert sanitizer.sanitize(cleaned) == cleaned
+                    for token in forbidden:
+                        assert token not in cleaned, (source[:40], token, cleaned)
+                    if suffix:
+                        assert cleaned.endswith(suffix), (source[:40], cleaned)
+                    for size in (1, 7, 64):
+                        stream = StreamingAssistantPathSanitizer(sanitizer)
+                        pieces = []
+                        for index in range(0, len(source), size):
+                            pieces.append(stream.feed(source[index : index + size]))
+                            assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+                        pieces.append(stream.flush())
+                        joined = "".join(pieces)
+                        assert joined == cleaned, (
+                            prefix,
+                            len(root),
+                            offset,
+                            suffix,
+                            size,
+                        )
+                        for piece in pieces:
+                            _assert_stream_piece_safe(piece)
+                            for token in forbidden:
+                                assert token not in piece, (
+                                    prefix,
+                                    len(root),
+                                    offset,
+                                    suffix,
+                                    size,
+                                    piece,
+                                )
+
+
+def test_malformed_file_suffix_preserves_following_prose_markdown_and_urls() -> None:
+    """Malformed suffix redaction stops at delimiters and preserves prose."""
+    sanitizer = _sanitizer()
+    cases = {
+        "[x](file://host;x/opt/atoms-demo/x)hello": "[x](redacted)hello",
+        "[x](file://host;x/opt/atoms-demo/x).Next": "[x](redacted).Next",
+        "file://host;x/opt/atoms-demo/x,next sentence": "redacted,next sentence",
+        "file://host;x/opt/atoms-demo/x.Next sentence": "redacted.Next sentence",
+        "file://host;x/opt/atoms-demo/x,https://example.com/a": (
+            "redacted,https://example.com/a"
+        ),
+        "file://host;x/opt/atoms-demo/x). Next": "redacted). Next",
+        "[x](file://host;x/opt/atoms-demo/x) and more": "[x](redacted) and more",
+        "file://host;x/opt/atoms-demo/x]next": "redacted]next",
+        "file://host;x/opt/atoms-demo/x]y/opt/atoms-demo/x": "redacted",
+        "file://host;x/opt/atoms-demo/x!please": "redacted!please",
+        "file://host;x/opt/atoms-demo/x;next": "redacted;next",
+        "file://host;x/opt/atoms-demo/x,next/opt/atoms-demo/x": "redacted",
+    }
+    forbidden = (
+        "/opt/atoms-demo",
+        "/Users/",
+        "/home/",
+        OTHER_SESSION_ID,
+        WORKSPACE,
+        ".dsh-home",
+    )
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected, source
+        assert sanitizer.sanitize(cleaned) == cleaned
+        for token in forbidden:
+            assert token not in cleaned, (source, cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 7, 13):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+    for punctuation in ",.;!?)]}":
+        for tail in ("next sentence", "https://example.com/a"):
+            source = f"file://host;x/opt/atoms-demo/x{punctuation}{tail}"
+            cleaned = sanitizer.sanitize(source)
+            assert sanitizer.sanitize(cleaned) == cleaned
+            assert tail in cleaned, (source, cleaned)
+            for token in forbidden:
+                assert token not in cleaned, (source, cleaned)
+            for size in (1, 7, 64):
+                stream = StreamingAssistantPathSanitizer(sanitizer)
+                pieces = [
+                    stream.feed(source[index : index + size])
+                    for index in range(0, len(source), size)
+                ]
+                pieces.append(stream.flush())
+                assert "".join(pieces) == cleaned, (source, size)
+
+
+def test_valid_file_url_followed_by_relative_paths_and_markdown_preserved() -> None:
+    """Valid file:// URLs leave following relative paths/links intact."""
+    sanitizer = _sanitizer()
+    cases = {
+        "file:///opt/atoms-demo/x docs/Users/alice": "server/x docs/Users/alice",
+        "file:///opt/atoms-demo/x [doc](foo/Users/alice/x)": (
+            "server/x [doc](foo/Users/alice/x)"
+        ),
+        "file://localhost docs/Users/alice/x": "redacted docs/Users/alice/x",
+        "file://host/opt/atoms-demo/x foo/home/bob/x": ("server/x foo/home/bob/x"),
+        "file://host/opt/atoms-demo/x foo/.dsh-home/tmp": ("server/x foo/redacted/tmp"),
+        "file:///opt/atoms-demo/x docs/opt/atoms-demo/x": (
+            "server/x docs/opt/atoms-demo/x"
+        ),
+        "file://localhost [doc](foo/Users/alice/x)": (
+            "redacted [doc](foo/Users/alice/x)"
+        ),
+        "file://host/opt/atoms-demo/x docs/Users/alice": ("server/x docs/Users/alice"),
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected, source
+        assert sanitizer.sanitize(cleaned) == cleaned
+        for split in range(len(source) + 1):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            pieces = [
+                stream.feed(source[:split]),
+                stream.feed(source[split:]),
+                stream.flush(),
+            ]
+            assert "".join(pieces) == expected, source
+        for size in (2, 3, 7, 13):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            pieces = [
+                stream.feed(source[index : index + size])
+                for index in range(0, len(source), size)
+            ]
+            pieces.append(stream.flush())
+            assert "".join(pieces) == expected, source
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+
+
 def test_long_unresolved_file_url_tokens_preserve_text_and_parity() -> None:
     """Long legitimate tokens/URLs after file:// stay intact and batch==stream."""
     sanitizer = _sanitizer()
@@ -1029,7 +1319,7 @@ def test_long_unresolved_file_url_tokens_preserve_text_and_parity() -> None:
     long_markdown_label = "[" + ("a" * 1100) + "](https://example.com/x)"
     cases = {
         "file://localhost " + ("a" * 1007): "redacted " + ("a" * 1007),
-        "file://host;x " + ("a" * 1100): "redacted " + ("a" * 1100),
+        "file://host;x " + ("a" * 1100): "redacted;x " + ("a" * 1100),
         "file://localhost " + long_relative: "redacted " + long_relative,
         "file://localhost " + ("a" * 1100) + " and more": (
             "redacted " + ("a" * 1100) + " and more"

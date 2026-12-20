@@ -264,24 +264,40 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   protocol changes are introduced. Markdown link/image targets containing a
   configured workspace/server path are rewritten relative (a target under the
   session workspace becomes `app/src/App.jsx`).
-- Malformed `file://` URLs: when a `file://` authority is terminated by a
-  non-authority character followed by segment/path characters (for example
-  `file://host;x/opt/atoms-demo/x`, `file://host;x/Users/alice/x`,
-  bracket/quote/query/fragment/semicolon suffixes, or `file://]x/...`), the
-  sanitizer redacts the whole malformed token through the next token delimiter
-  (whitespace, markdown close, or structural delimiter), preserving safe
-  trailing punctuation such as `).`/`.` while never leaving concrete host or
-  root paths. Concrete roots (configured workspace/data/server prefixes,
-  default `/opt/atoms-demo` roots, `/Users`, `/home`, `/root`, `.dsh-home`)
-  embedded in the first two tokens after a `file://` URL are also
-  rewritten/redacted, so long suffix tokens cannot hide a root attached after
-  path-segment characters (for example `file://host;x ` + long token +
-  `/opt/atoms-demo/x`). This is stateful and bounded in streaming with no
-  fixed token-length cap: arbitrarily long suffix tokens keep batch==stream
-  parity, holdback stays at or below `MAX_STREAM_HOLDBACK`, and outputs are
-  idempotent. Valid `file://` shapes (`file:///...`, host/IPv6/userinfo/port
-  authorities, paths, case-insensitive scheme, trailing punctuation, and
-  markdown wrappers) stay intact.
+- Malformed `file://` URLs: non-whitespace non-authority content after
+  `file://` (including empty or `.~:`-trimmed authorities, control characters,
+  backslashes, bracket/quote/query/fragment/semicolon suffixes, and unbalanced
+  bracket authorities) enters malformed-token redaction instead of being
+  preserved literally: `file://host;x/opt/atoms-demo/x`,
+  `file://;./Users/alice/x`, `file://#;y/Users/alice/x`,
+  `file://.;./opt/atoms-demo/x`, `file://\x00;y/opt/atoms-demo/x` redact to
+  `redacted`, and `See [x](file://;.y/opt/atoms-demo/x) now` becomes
+  `See [x](redacted) now`, while standalone literal `file://` in
+  backticks/quotes and valid
+  `file://` shapes (`file:///...`, host/IPv6/userinfo/port authorities, paths,
+  case-insensitive scheme, trailing punctuation, markdown wrappers) stay
+  intact. Malformed redaction continues across punctuation only for path-like
+  continuations (a non-URL slash before whitespace, markdown close, or public
+  URL scheme); it stops at unmatched `)`/`]`/`}` markdown closes and structural
+  delimiters followed by ordinary prose or public URLs, so
+  `[x](file://host;x/opt/atoms-demo/x)hello` -> `[x](redacted)hello`,
+  `file://host;x/opt/atoms-demo/x,next sentence` ->
+  `redacted,next sentence`, `file://host;x/opt/atoms-demo/x,https://example.com/a`
+  preserves `,https://example.com/a`, and safe trailing `.`/`).` punctuation is
+  kept. In malformed or overlong file-token contexts only, concrete roots
+  (configured workspace/data/server prefixes, default `/opt/atoms-demo` roots,
+  `/Users`, `/home`, `/root`, `.dsh-home`) attached after path-segment
+  characters in the first two following tokens are rewritten/redacted, so long
+  suffix tokens cannot hide a root (for example `file://host;x ` + long token +
+  `/opt/atoms-demo/x`); valid `file://` URLs are not followed by this
+  embedded-root rewriting, so following relative paths/markdown targets remain
+  intact (`file:///opt/atoms-demo/x docs/Users/alice` ->
+  `server/x docs/Users/alice`, `file://host/opt/atoms-demo/x foo/home/bob/x` ->
+  `server/x foo/home/bob/x`; relative `foo/.dsh-home/tmp` keeps its separator
+  and becomes `foo/redacted/tmp` under existing `.dsh-home` segment rules).
+  Malformed lookahead is bounded (no fixed 256-char token cap) and streaming
+  is stateful with holdback at or below `MAX_STREAM_HOLDBACK`, batch==stream
+  parity across arbitrary chunking, and idempotent outputs.
 - CommonMark emphasis: closing `_`/`__` runs before a rewritten path keep a
   punctuation-safe closer (`__bold__/opt/atoms-demo/x` ->
   `__bold__./server/x`, `_bold_/opt/atoms-demo/x` -> `_bold_./server/x`,
@@ -318,18 +334,29 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   is the guarantee. Legitimate long tokens after `file://` URLs (unbroken
   tokens, long relative paths, long Markdown link labels, and >1024-char public
   URLs) are preserved without truncation and with batch==stream parity across
-  arbitrary chunking; overlong unresolved `file://` authority tokens beyond
-  `MAX_STREAM_HOLDBACK` redact that token through its delimiter while
-  preserving following delimited text. Overtly long unresolved slash/segment
-  runs outside `file://` contexts still use the bounded fail-safe redaction and
-  are not guaranteed byte-identical between batch and streamed chunk
-  boundaries. Idempotence is verified for canonical path outputs, malformed
-  `file://` outputs, and reported continuation/emphasis cases; arbitrary
-  malformed marker combinations outside the known root list/structural rules
-  may not be idempotent on repeated passes. Tests cover malformed
-  authority/terminator matrices, terminator-plus-suffix shapes, long-suffix
-  boundary sweeps, batch/stream chunk parity, idempotence, CommonMark output
-  shape, and valid `file://` shapes.
+  arbitrary chunking. Overlong unresolved `file://` authority tokens at or
+  above `MAX_STREAM_HOLDBACK` redact that token through its delimiter while
+  preserving following whitespace-delimited text (`file://` + 1015 `a` chars +
+  ` and more` -> `redacted and more`); the exact 1024/1025/1026 boundary uses
+  the same `>= MAX_STREAM_HOLDBACK` decision in batch and streamed output.
+  `file://host;x ` followed by a long token without an attached path (for
+  example 1100 `a` chars) preserves the long token (`redacted;x ` + long
+  token). Overtly long unresolved slash/segment runs outside `file://`
+  contexts still use the bounded fail-safe redaction and are not guaranteed
+  byte-identical between batch and streamed chunk boundaries. Idempotence is
+  verified for canonical path outputs, malformed `file://` outputs, and
+  reported continuation/emphasis cases; arbitrary malformed marker
+  combinations outside the documented structural rules may not be idempotent
+  on repeated passes. Generic non-configured relative-looking leftovers after
+  a valid `file://` path (for example `file://host:x/y/home/bob/x` ->
+  `y/home/bob/x` or `file://host/foo/tmp/x` -> `foo/tmp/x`) retain relative
+  path behavior; unbalanced bracket-form authorities are redacted as
+  malformed. Tests cover malformed authority/terminator matrices including
+  empty/trimmed authorities, terminator-plus-suffix shapes, punctuation+prose
+  and public-URL preservation, valid-URL+relative-path/markdown preservation,
+  exact `MAX_STREAM_HOLDBACK` boundary sweeps, long-suffix sweeps,
+  batch/stream chunk parity, idempotence, CommonMark output shape, and valid
+  `file://` shapes.
 
 ### Session lifecycle and workspace
 
