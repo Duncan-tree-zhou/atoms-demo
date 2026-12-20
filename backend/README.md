@@ -261,9 +261,35 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   URLs become relative. Public URLs (`https://...`, `mailto:`), app routes
   (`/p/<id>/`, `/api/...`, `/assets/...`), relative paths, markdown
   links/images/code, and HTML entities are preserved; no HTML rendering or
-  protocol changes are introduced. Markdown link/image targets containing
-  absolute workspace paths are rewritten relative (`[App.jsx](/abs/app/src/App.jsx)`
-  -> `[App.jsx](app/src/App.jsx)`).
+  protocol changes are introduced. Markdown link/image targets containing a
+  configured workspace/server path are rewritten relative (a target under the
+  session workspace becomes `app/src/App.jsx`).
+- Malformed `file://` URLs: when a `file://` authority is terminated by a
+  non-authority character followed by segment/path characters (for example
+  `file://host;x/opt/atoms-demo/x`, `file://host;x/Users/alice/x`,
+  bracket/quote/query/fragment/semicolon suffixes, or `file://]x/...`), the
+  sanitizer redacts the whole malformed token through the next token delimiter
+  (whitespace, markdown close, or structural delimiter), preserving safe
+  trailing punctuation such as `).`/`.` while never leaving concrete host or
+  root paths. Concrete roots (configured workspace/data/server prefixes,
+  default `/opt/atoms-demo` roots, `/Users`, `/home`, `/root`, `.dsh-home`)
+  embedded in the first two tokens after a `file://` URL are also
+  rewritten/redacted, so long suffix tokens cannot hide a root attached after
+  path-segment characters (for example `file://host;x ` + long token +
+  `/opt/atoms-demo/x`). This is stateful and bounded in streaming with no
+  fixed token-length cap: arbitrarily long suffix tokens keep batch==stream
+  parity, holdback stays at or below `MAX_STREAM_HOLDBACK`, and outputs are
+  idempotent. Valid `file://` shapes (`file:///...`, host/IPv6/userinfo/port
+  authorities, paths, case-insensitive scheme, trailing punctuation, and
+  markdown wrappers) stay intact.
+- CommonMark emphasis: closing `_`/`__` runs before a rewritten path keep a
+  punctuation-safe closer (`__bold__/opt/atoms-demo/x` ->
+  `__bold__./server/x`, `_bold_/opt/atoms-demo/x` -> `_bold_./server/x`,
+  `__bold__/Users/alice/x` -> `__bold__./home/x`). `markdown-it-py` is not a
+  project dependency and no dependency was added; an in-suite regression test
+  locks this output shape, and the rendered HTML was verified manually outside
+  the repo with `markdown-it-py 4.3.0`
+  (`<strong>bold</strong>./server/x`, `<em>bold</em>./server/x`).
 - `worker/harness_child.py` sanitizes streamed assistant deltas with the
   stateful sanitizer (including paths split across arbitrary chunks) and the
   final `result.final_text`; `worker/supervisor.py` applies defense-in-depth
@@ -289,12 +315,21 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   error fields keep the pre-existing `ActivitySanitizer`/error-message
   behavior and are not passed through the new assistant sanitizer. The prompt
   guidance only asks the model to avoid host paths; the server-side sanitizer
-  is the guarantee. Extremely long unresolved slash/segment runs use a bounded
-  fail-safe redaction and are not guaranteed byte-identical between batch and
-  streamed chunk boundaries. Idempotence is verified for canonical path outputs
-  and the reported continuation/emphasis cases; arbitrary malformed marker
-  combinations outside the known root list may not be idempotent on repeated
-  passes.
+  is the guarantee. Legitimate long tokens after `file://` URLs (unbroken
+  tokens, long relative paths, long Markdown link labels, and >1024-char public
+  URLs) are preserved without truncation and with batch==stream parity across
+  arbitrary chunking; overlong unresolved `file://` authority tokens beyond
+  `MAX_STREAM_HOLDBACK` redact that token through its delimiter while
+  preserving following delimited text. Overtly long unresolved slash/segment
+  runs outside `file://` contexts still use the bounded fail-safe redaction and
+  are not guaranteed byte-identical between batch and streamed chunk
+  boundaries. Idempotence is verified for canonical path outputs, malformed
+  `file://` outputs, and reported continuation/emphasis cases; arbitrary
+  malformed marker combinations outside the known root list/structural rules
+  may not be idempotent on repeated passes. Tests cover malformed
+  authority/terminator matrices, terminator-plus-suffix shapes, long-suffix
+  boundary sweeps, batch/stream chunk parity, idempotence, CommonMark output
+  shape, and valid `file://` shapes.
 
 ### Session lifecycle and workspace
 
