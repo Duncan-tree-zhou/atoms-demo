@@ -63,6 +63,10 @@ from atoms_backend.services.model_errors import (
     MODEL_REQUEST_TOO_LARGE_MESSAGE,
     is_model_request_too_large,
 )
+from atoms_backend.services.path_sanitizer import (
+    AssistantPathSanitizer,
+    StreamingAssistantPathSanitizer,
+)
 from atoms_backend.services.plan import (
     CONTROL_TOOL_NAMES,
     PLAN_MISSING_MESSAGE,
@@ -1363,10 +1367,19 @@ class TurnCoordinator:
         )
         raw = _RawEngineResult()
         sanitizer = self._activity_sanitizer(turn)
+        assistant_stream = StreamingAssistantPathSanitizer(
+            self._assistant_path_sanitizer(turn),
+        )
         try:
             async with asyncio.timeout(settings.turn_timeout_seconds):
                 async for event in engine.run_turn(request):
-                    await self._handle_engine_event(turn, raw, event, sanitizer)
+                    await self._handle_engine_event(
+                        turn,
+                        raw,
+                        event,
+                        sanitizer,
+                        assistant_stream,
+                    )
         except TimeoutError:
             raw.timed_out = True
             await self._safe_cancel(engine, turn.turn_id)
@@ -1379,6 +1392,7 @@ class TurnCoordinator:
                 ErrorCode.INTERNAL_ERROR.value,
                 "The agent turn failed unexpectedly.",
             )
+        await self._flush_assistant_deltas(turn, assistant_stream)
         return self._normalize_outcome(raw, turn)
 
     def _activity_sanitizer(self, turn: ActiveTurn) -> ActivitySanitizer:
@@ -1403,6 +1417,40 @@ class TurnCoordinator:
                 session_id=turn.session_id,
                 data_dir=self._workspace.data_dir,
             ),
+        )
+
+    def _assistant_path_sanitizer(
+        self,
+        turn: ActiveTurn,
+    ) -> AssistantPathSanitizer:
+        """Build assistant chat text path rules for one session turn."""
+        workspace_path: Path | None = None
+        with contextlib.suppress(Exception):
+            workspace_path = self._workspace.workspace_path(
+                uuid.UUID(turn.session_id),
+            )
+        return AssistantPathSanitizer.for_workspace(
+            workspace_path=workspace_path,
+            session_id=turn.session_id,
+            data_dir=self._workspace.data_dir,
+        )
+
+    async def _flush_assistant_deltas(
+        self,
+        turn: ActiveTurn,
+        assistant_stream: StreamingAssistantPathSanitizer,
+    ) -> None:
+        """Broadcast any assistant suffix held back by the stream sanitizer."""
+        emitted = assistant_stream.flush()
+        if not emitted:
+            return
+        await self._hub.broadcast(
+            turn.session_id,
+            {
+                "type": "assistant_delta",
+                "turn_id": turn.turn_id,
+                "text": emitted,
+            },
         )
 
     @staticmethod
@@ -1874,24 +1922,29 @@ class TurnCoordinator:
         if trigger is not None:
             await self._emit_derived_progress(turn, trigger)
 
-    async def _handle_engine_event(
+    async def _handle_engine_event(  # noqa: C901
         self,
         turn: ActiveTurn,
         raw: _RawEngineResult,
         event: object,
         sanitizer: ActivitySanitizer,
+        assistant_stream: StreamingAssistantPathSanitizer,
     ) -> None:
         """Broadcast deltas/activity and record terminal engine signals."""
         if isinstance(event, EngineDelta):
             if event.text:
-                await self._hub.broadcast(
-                    turn.session_id,
-                    {
-                        "type": "assistant_delta",
-                        "turn_id": turn.turn_id,
-                        "text": event.text,
-                    },
+                emitted = assistant_stream.feed(
+                    sanitize_text_encoding(event.text),
                 )
+                if emitted:
+                    await self._hub.broadcast(
+                        turn.session_id,
+                        {
+                            "type": "assistant_delta",
+                            "turn_id": turn.turn_id,
+                            "text": emitted,
+                        },
+                    )
             return
         if isinstance(event, EngineProgress):
             await self._handle_model_progress(turn, event, sanitizer)
@@ -1911,6 +1964,7 @@ class TurnCoordinator:
             await self._handle_activity_event(turn, event, sanitizer)
             return
         if isinstance(event, EngineCompleted):
+            await self._flush_assistant_deltas(turn, assistant_stream)
             raw.completed = event
             if not turn.cancel_requested:
                 await self._emit_derived_progress(turn, "wrapping_up")
@@ -2463,6 +2517,8 @@ class TurnCoordinator:
         """Persist a completed turn (assistant row only for non-empty text)."""
         now = utc_now()
         final_text = sanitize_text_encoding(final_text)
+        assistant_sanitizer = self._assistant_path_sanitizer(turn)
+        final_text = assistant_sanitizer.sanitize(final_text)
         assistant_json: dict[str, object] | None = None
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(turn.session_id))
@@ -2486,7 +2542,10 @@ class TurnCoordinator:
                     created_at=next_after(last_at, now),
                 )
                 db.add(assistant_message)
-                assistant_json = serialize_message(assistant_message)
+                assistant_json = serialize_message(
+                    assistant_message,
+                    assistant_path_sanitizer=assistant_sanitizer,
+                )
             if turn.kind == "planning":
                 pending_plan = await db.scalar(
                     select(Plan).where(

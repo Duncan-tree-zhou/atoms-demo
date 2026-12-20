@@ -1,8 +1,10 @@
 """Session REST endpoints."""
 
+import contextlib
 import json
 import shutil
 import uuid
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -28,6 +30,7 @@ from atoms_backend.db.models.session_model import (
     TurnProgress,
 )
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.path_sanitizer import AssistantPathSanitizer
 from atoms_backend.services.serialization import (
     serialize_message,
     serialize_session,
@@ -203,6 +206,7 @@ async def get_session(
 async def list_session_messages(
     session_id: str,
     db_session: AsyncSession = Depends(get_db_session),
+    workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> dict[str, object]:
     """Return a session's message history oldest first."""
     parsed = _parse_session_id_or_404(session_id)
@@ -215,7 +219,23 @@ async def list_session_messages(
         .order_by(Message.created_at.asc(), Message.id.asc()),
     )
     messages = list(rows.scalars().fetchall())
-    return {"messages": [serialize_message(message) for message in messages]}
+    workspace_path: Path | None = None
+    with contextlib.suppress(Exception):
+        workspace_path = workspace_service.workspace_path(parsed)
+    assistant_sanitizer = AssistantPathSanitizer.for_workspace(
+        workspace_path=workspace_path,
+        session_id=str(parsed),
+        data_dir=workspace_service.data_dir,
+    )
+    return {
+        "messages": [
+            serialize_message(
+                message,
+                assistant_path_sanitizer=assistant_sanitizer,
+            )
+            for message in messages
+        ],
+    }
 
 
 @router.get("/sessions/{session_id}/turns")

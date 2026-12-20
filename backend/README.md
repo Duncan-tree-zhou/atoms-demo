@@ -241,6 +241,61 @@ The internal API is intentionally not part of the public frontend contract.
   `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES`). Deploy in the Ops batch after
   merge and coordinate recovery of session `16912c04`; #94 is queued next.
 
+### Assistant message path sanitization (issue #29)
+
+Assistant chat text is sanitized at the worker child, worker supervisor, and
+backend coordinator/persistence/read boundaries so stored, streamed, and API
+assistant messages never expose absolute server/workspace paths (contrary to
+ARCHITECTURE's "do not expose filesystem paths" rule):
+
+- `services/path_sanitizer.py` provides pure `AssistantPathSanitizer` rules and
+  a stateful `StreamingAssistantPathSanitizer` (bounded holdback; flushing on
+  completion/error/cancel stays safe). The session workspace prefix and any
+  known `workspaces/<id>` root become relative paths (`app/src/App.jsx`,
+  `requirements.md`); data-root paths (`staging/`, `published/`,
+  `session-storage/`, `backups/`) become `data/...`; server-root paths become
+  `server/...`; generic host roots (`/Users/...`, `/home/...`, `/root/...`,
+  `/opt/...`, `/tmp/...`, `/var/...`, `/srv/...`, `/mnt/...`, `/private/...`,
+  `/workspace/...`, `/app/...`, training/etc.) become relative or `home/...`
+  with usernames dropped; `.dsh-home` segments become `redacted`; `file://`
+  URLs become relative. Public URLs (`https://...`, `mailto:`), app routes
+  (`/p/<id>/`, `/api/...`, `/assets/...`), relative paths, markdown
+  links/images/code, and HTML entities are preserved; no HTML rendering or
+  protocol changes are introduced. Markdown link/image targets containing
+  absolute workspace paths are rewritten relative (`[App.jsx](/abs/app/src/App.jsx)`
+  -> `[App.jsx](app/src/App.jsx)`).
+- `worker/harness_child.py` sanitizes streamed assistant deltas with the
+  stateful sanitizer (including paths split across arbitrary chunks) and the
+  final `result.final_text`; `worker/supervisor.py` applies defense-in-depth
+  before relaying delta/result frames (flushing held text before the terminal
+  result). `services/turn_coordinator.py` sanitizes `assistant_delta` frames
+  and persisted `assistant_message` text (DB + WS consistent) using the
+  session workspace path, and `GET /api/sessions/{id}/messages` sanitizes
+  assistant rows on read for legacy history while leaving user messages and
+  approval/plan/progress/error/activity/system text behavior unchanged. #72
+  HTML-entity decoding for progress/plan/approval remains out of scope; no
+  frontend/ops edits, new deps, or migrations.
+- `worker/isolation.py` adds `RELATIVE_PATH_GUIDANCE` to both execution and
+  planning prompt prefixes (ordinary prompts use the execution prefix):
+  always reference workspace files by relative paths and never write absolute
+  server/workspace/host or `.dsh-home` paths in chat prose or markdown
+  links/images. Existing #57/#53/#62/#91/#93 guidance and tests remain intact.
+- **Limitations / residual notes:** HTML-entity-encoded and percent-encoded
+  path spellings, Windows/backslash paths, and arbitrary absolute paths
+  outside the known root list are not rewritten (entity decoding for
+  progress/plan/approval text is #72 and is not included here). Legacy
+  assistant DB rows are sanitized on read only and are not backfilled; raw DB
+  rows remain unchanged for direct DB access. Activity/thinking/plan/progress/
+  error fields keep the pre-existing `ActivitySanitizer`/error-message
+  behavior and are not passed through the new assistant sanitizer. The prompt
+  guidance only asks the model to avoid host paths; the server-side sanitizer
+  is the guarantee. Extremely long unresolved slash/segment runs use a bounded
+  fail-safe redaction and are not guaranteed byte-identical between batch and
+  streamed chunk boundaries. Idempotence is verified for canonical path outputs
+  and the reported continuation/emphasis cases; arbitrary malformed marker
+  combinations outside the known root list may not be idempotent on repeated
+  passes.
+
 ### Session lifecycle and workspace
 
 - `POST /api/sessions` accepts an absent/empty body, `{}` or `{"title":"..."}`
@@ -2331,9 +2386,11 @@ output is bounded and the model-visible listing is filtered/capped.
 `glob`/`grep`/`read` to `app/` or specific paths; avoid `glob *` / `**/*` from
 the workspace root; never list/search/read `.dsh-home`, `node_modules`, `.git`,
 `logs`, build/dist/cache or package caches/stores; narrow patterns/paths or use
-`read` offset/limit) and `EXECUTION_WRITE_GUIDANCE` to the execution prefix
-(prefer `bash`/`pnpm build`/test commands when available; write files
-incrementally/modularly; avoid huge whole-file `write`/`edit`/`apply_patch`
+`read` offset/limit), `RELATIVE_PATH_GUIDANCE` to both prefixes (use
+workspace-relative paths only, never absolute server/workspace/host or
+`.dsh-home` paths in chat/markdown links), and `EXECUTION_WRITE_GUIDANCE` to the
+execution prefix (prefer `bash`/`pnpm build`/test commands when available; write
+files incrementally/modularly; avoid huge whole-file `write`/`edit`/`apply_patch`
 payloads; if shell is unavailable or fails, make smaller incremental changes
 and report what remains). Existing #57 plan-first/read-only guard,
 propose_plan, report_progress/#53, data-storage/#62, Aether brand/#91, and

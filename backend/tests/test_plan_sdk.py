@@ -350,6 +350,13 @@ def test_real_sdk_planning_guard_blocks_mutation_and_prompt_reaches_model(  # no
         "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
         "Tool results exclude internal/cache paths",
         "concise truncation summary",
+        "Always refer to workspace files by workspace-relative paths only",
+        "Never write absolute server, workspace, or host paths",
+        "`/opt/atoms-demo/...`",
+        "`/Users/...`",
+        "`/home/...`",
+        "`.dsh-home` paths",
+        "`[App.jsx](app/src/App.jsx)`",
     ):
         assert expected in rendered
     assert "Write files incrementally and modularly" not in rendered
@@ -489,6 +496,13 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "never list, search, or read `.dsh-home`, `node_modules`, `.git`, `logs`",
             "Tool results exclude internal/cache paths",
             "concise truncation summary",
+            "Always refer to workspace files by workspace-relative paths only",
+            "Never write absolute server, workspace, or host paths",
+            "`/opt/atoms-demo/...`",
+            "`/Users/...`",
+            "`/home/...`",
+            "`.dsh-home` paths",
+            "`[App.jsx](app/src/App.jsx)`",
         ):
             assert expected in revision_user
         assert "Write files incrementally and modularly" not in revision_user
@@ -586,6 +600,13 @@ def test_real_sdk_revision_and_execution_prompts_and_execution_rejection(  # noq
             "avoid giant whole-file payloads in one `write`, `edit`, or `apply_patch`",
             "If the shell is unavailable or fails, avoid massive inline edits",
             "make smaller incremental changes and report what still needs to be done",
+            "Always refer to workspace files by workspace-relative paths only",
+            "Never write absolute server, workspace, or host paths",
+            "`/opt/atoms-demo/...`",
+            "`/Users/...`",
+            "`/home/...`",
+            "`.dsh-home` paths",
+            "`[App.jsx](app/src/App.jsx)`",
         ):
             assert expected in exec_user
         assert "Atoms" not in exec_user

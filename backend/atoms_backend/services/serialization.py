@@ -5,11 +5,13 @@ from typing import Any
 
 from atoms_backend.db.models.session_model import (
     Message,
+    MessageRole,
     Plan,
     Session,
     Turn,
     TurnStatus,
 )
+from atoms_backend.services.path_sanitizer import AssistantPathSanitizer
 from atoms_backend.services.progress import derived_final_fallback_text
 from atoms_backend.time_utils import format_iso_utc, utc_now
 
@@ -32,12 +34,19 @@ def serialize_session(session: Session) -> dict[str, Any]:
     }
 
 
-def serialize_message(message: Message) -> dict[str, Any]:
+def serialize_message(
+    message: Message,
+    *,
+    assistant_path_sanitizer: AssistantPathSanitizer | None = None,
+) -> dict[str, Any]:
     """Serialize a Message model to the frozen API contract shape."""
+    content = message.content
+    if assistant_path_sanitizer is not None and message.role == MessageRole.ASSISTANT:
+        content = assistant_path_sanitizer.sanitize(content)
     return {
         "id": str(message.id),
         "role": message.role.value,
-        "content": message.content,
+        "content": content,
         "turn_id": str(message.turn_id) if message.turn_id is not None else None,
         "created_at": format_iso_utc(message.created_at),
     }

@@ -33,6 +33,10 @@ from atoms_backend.services.model_errors import (
     exception_is_model_too_large,
     is_model_request_too_large,
 )
+from atoms_backend.services.path_sanitizer import (
+    AssistantPathSanitizer,
+    StreamingAssistantPathSanitizer,
+)
 from atoms_backend.services.plan import (
     CONTROL_TOOL_NAMES,
     PLANNING_GUARD_UNAVAILABLE_MESSAGE,
@@ -199,10 +203,37 @@ class HarnessActivityMapper:
                 session_id=session_id,
             ),
         )
+        self._assistant_sanitizer = AssistantPathSanitizer.for_workspace(
+            workspace_path=workspace_path,
+            session_id=session_id,
+            data_dir=settings.data_dir,
+        )
+        self._delta_stream = StreamingAssistantPathSanitizer(
+            self._assistant_sanitizer,
+        )
         self._tool_names: dict[str, str] = {}
         self._suppressed_call_ids: set[str] = set()
         self._session_id = session_id
         self._planning_mode = turn_kind == "planning"
+
+    @property
+    def assistant_sanitizer(self) -> AssistantPathSanitizer:
+        """Return the assistant chat text path sanitizer for this turn."""
+        return self._assistant_sanitizer
+
+    def _delta_lines(self, texts: list[str]) -> list[dict[str, object]]:
+        """Sanitize streamed assistant text chunks into delta lines."""
+        lines: list[dict[str, object]] = []
+        for text in texts:
+            emitted = self._delta_stream.feed(text)
+            if emitted:
+                lines.append({"type": "delta", "text": emitted})
+        return lines
+
+    def flush_deltas(self) -> list[dict[str, object]]:
+        """Flush any held-back suffix as final streamed delta lines."""
+        emitted = self._delta_stream.flush()
+        return [{"type": "delta", "text": emitted}] if emitted else []
 
     def lines_for(
         self,
@@ -241,7 +272,7 @@ class HarnessActivityMapper:
         event_type = event.get("type")
         if event_type in {"assistant/delta", "assistant/text-delta"}:
             texts = extract_delta_texts(method, payload)
-            return [{"type": "delta", "text": text} for text in texts]
+            return self._delta_lines(texts)
         handlers = {
             "assistant/message": self._assistant_message_lines,
             "tool/call": self._tool_call_lines,
@@ -378,8 +409,7 @@ class HarnessActivityMapper:
                 )
             if frames:
                 lines.append({"type": "thinking_end", "step": step})
-        for text in _assistant_message_texts(data):
-            lines.append({"type": "delta", "text": text})
+        lines.extend(self._delta_lines(_assistant_message_texts(data)))
         return lines
 
     def _tool_call_lines(  # noqa: C901, PLR0911, PLR0912
@@ -570,17 +600,21 @@ def result_from_run(
     events: list[dict[str, Any]],
     *,
     secrets: tuple[str, ...] = (),
+    assistant_path_sanitizer: AssistantPathSanitizer | None = None,
 ) -> dict[str, object]:
     """Map SDK run metadata to the worker child result line."""
     if finish_reason == "completed":
+        final_text = (
+            sanitize_text_encoding(final_response)
+            if isinstance(final_response, str)
+            else ""
+        )
+        if assistant_path_sanitizer is not None:
+            final_text = assistant_path_sanitizer.sanitize(final_text)
         return {
             "type": "result",
             "outcome": "completed",
-            "final_text": (
-                sanitize_text_encoding(final_response)
-                if isinstance(final_response, str)
-                else ""
-            ),
+            "final_text": final_text,
         }
     if finish_reason in {"aborted", "cancelled"}:
         return {"type": "result", "outcome": "cancelled"}
@@ -1175,6 +1209,18 @@ def _optional_patch_combos(
     return [with_guard, *combos]
 
 
+def _emit_mapper_flush(activity_mapper: HarnessActivityMapper | None) -> None:
+    """Emit any streamed assistant text held back by the path sanitizer."""
+    if activity_mapper is None:
+        return
+    try:
+        lines = activity_mapper.flush_deltas()
+    except Exception:
+        return
+    for line in lines:
+        emit_line(line)
+
+
 def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
     *,
     config: ChildConfig,
@@ -1194,6 +1240,8 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
     guard_patch_path: Path | None = None,
     owns_guard_patch: bool = False,
     guard_nonce: str | None = None,
+    activity_mapper: HarnessActivityMapper | None = None,
+    assistant_path_sanitizer: AssistantPathSanitizer | None = None,
 ) -> dict[str, object]:
     """Run one turn, retrying without optional plugin patches on startup failure.
 
@@ -1263,6 +1311,7 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
                         "Optional worker plugin runtime startup failed; "
                         "retrying without it",
                     )
+                    _emit_mapper_flush(activity_mapper)
                     continue
                 done_event.set()
                 if cancel_event.is_set():
@@ -1290,6 +1339,7 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
                         result.finish_reason,
                         result.events,
                         secrets=secrets,
+                        assistant_path_sanitizer=assistant_path_sanitizer,
                     )
             except BaseException as exc:
                 done_event.set()
@@ -1302,6 +1352,7 @@ def _run_harness_attempts(  # noqa: C901, PLR0912, PLR0915
             break
     finally:
         done_event.set()
+        _emit_mapper_flush(activity_mapper)
         closer.close()
         if owns_patch:
             cleanup_progress_patch(patch_path)
@@ -1443,6 +1494,8 @@ def _run_child(config: ChildConfig) -> int:  # noqa: C901, PLR0912, PLR0915
             guard_patch_path=guard_patch,
             owns_guard_patch=owns_guard,
             guard_nonce=config.guard_nonce,
+            activity_mapper=activity_mapper,
+            assistant_path_sanitizer=activity_mapper.assistant_sanitizer,
         )
         if (
             turn_kind == "planning"
