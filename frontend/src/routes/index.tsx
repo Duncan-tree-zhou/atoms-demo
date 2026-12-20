@@ -1,9 +1,9 @@
 import { createBrowserRouter, type RouteObject } from 'react-router';
 import AdminPage from '@/features/admin/components/AdminPage';
-import SessionRouteConfigPage from '@/features/admin/components/SessionRouteConfigPage';
 import { RequireAuth } from '@/features/auth/components/AuthGate';
 import { LoginPage } from '@/features/auth/components/LoginPage';
 import ConsolePage from '@/features/console/components/ConsolePage';
+import { LegacySessionRedirect } from '@/features/console/components/LegacySessionRedirect';
 import { ErrorFallback } from '@/UI/Elements/ErrorFallback';
 import NotFoundPage from './NotFound/NotFoundPage';
 
@@ -29,7 +29,7 @@ export function createRoutes(): RouteObject[] {
         },
         {
           path: 'admin/sessions/:sessionId',
-          Component: SessionRouteConfigPage,
+          Component: LegacySessionRedirect,
         },
         {
           path: '*',

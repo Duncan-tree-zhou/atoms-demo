@@ -17,8 +17,8 @@ const sectionClassName =
   'flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4 shadow-xs';
 
 /**
- * Admin config-page share kit section: exposes the reusable Share & QR dialog
- * so custom route aliases can be shared right after configuring them.
+ * Session Site config Share & QR section: exposes the reusable Share & QR
+ * dialog so custom route aliases can be shared right after configuring them.
  */
 export function ShareKitSection({
   sessionId,

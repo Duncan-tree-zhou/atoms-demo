@@ -78,6 +78,7 @@ describe('Chat | Data tabs mobile layout', () => {
     expect(tabs.scrollWidth).toBeLessThanOrEqual(tabs.clientWidth + 1);
     expect(screen.getByRole('tab', { name: 'Chat' })).toBeVisible();
     expect(screen.getByRole('tab', { name: 'Data' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: 'Site config' })).toBeVisible();
     expect(
       screen.queryByRole('complementary', { name: 'Session sidebar' }),
     ).not.toBeInTheDocument();
@@ -106,6 +107,19 @@ describe('Chat | Data tabs mobile layout', () => {
     );
     expect(within(card).getByText(/"city": "Paris"/)).toBeInTheDocument();
     expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
+
+    await user.click(screen.getByRole('tab', { name: 'Site config' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Site configuration' }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Default route' }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Add route name' }));
+    expect(screen.getByLabelText('Route name 1')).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
 
     await user.click(screen.getByRole('tab', { name: 'Chat' }));
     expect(

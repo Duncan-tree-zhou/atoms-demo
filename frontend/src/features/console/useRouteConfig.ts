@@ -37,6 +37,15 @@ export interface RouteSaveError {
   message: string;
 }
 
+export interface UseRouteConfigOptions {
+  /**
+   * Live session metadata from the console (selected session/chat state).
+   * When provided it takes precedence over the best-effort metadata fetch so
+   * title/status stay in sync with the open session (e.g. deletion status).
+   */
+  session?: Session | null;
+}
+
 export interface UseRouteConfigResult {
   state: RouteConfigLoadState;
   config: SessionRouteConfig | null;
@@ -96,10 +105,12 @@ export function mapRouteSaveError(error: unknown): RouteSaveError {
 export function useRouteConfig(
   sessionId: string,
   api: ConsoleApi = consoleApi,
+  options: UseRouteConfigOptions = {},
 ): UseRouteConfigResult {
+  const providedSession = options.session ?? null;
   const [state, setState] = useState<RouteConfigLoadState>('loading');
   const [config, setConfig] = useState<SessionRouteConfig | null>(null);
-  const [session, setSession] = useState<Session | null>(null);
+  const [fetchedSession, setFetchedSession] = useState<Session | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rows, setRows] = useState<RouteNameRow[]>([]);
   const [savedNames, setSavedNames] = useState<string[]>([]);
@@ -139,7 +150,7 @@ export function useRouteConfig(
     setState('loading');
     setLoadError(null);
     setConfig(null);
-    setSession(null);
+    setFetchedSession(null);
     setRows([]);
     setSavedNames([]);
     setSaving(false);
@@ -152,7 +163,7 @@ export function useRouteConfig(
         if (!mountedRef.current || cycle !== loadCycleRef.current) {
           return;
         }
-        setSession(fetched);
+        setFetchedSession(fetched);
       },
       () => {
         // Session metadata (title/status) is best-effort and non-blocking.
@@ -210,6 +221,7 @@ export function useRouteConfig(
     };
   }, [load]);
 
+  const session = providedSession ?? fetchedSession;
   const deletionStatus: SessionStatus | null =
     session && isDeletionStatus(session.status)
       ? session.status

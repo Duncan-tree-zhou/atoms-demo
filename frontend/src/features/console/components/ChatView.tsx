@@ -53,6 +53,7 @@ import {
   ChatIcon,
   CloseIcon,
   DatabaseIcon,
+  GlobeIcon,
   RetryIcon,
   SparkleIcon,
   TrashIcon,
@@ -61,6 +62,7 @@ import {
 import { PlanCard } from './PlanCard';
 import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
+import { SiteConfigPanel } from './SiteConfigPanel';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
 import { TechnicalDetailsSwitch } from './TechnicalDetailsSwitch';
 
@@ -88,6 +90,12 @@ type ChatViewProps = {
   activeTab: ConsoleTab;
   onTabChange: (tab: ConsoleTab) => void;
 };
+
+const CONSOLE_TAB_ORDER: readonly ConsoleTab[] = [
+  'chat',
+  'data',
+  'site-config',
+];
 
 const statusBannerConfig: Record<
   Exclude<SessionStatus, 'failed' | 'delete_failed'>,
@@ -244,6 +252,7 @@ export function ChatView({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatTabRef = useRef<HTMLButtonElement | null>(null);
   const dataTabRef = useRef<HTMLButtonElement | null>(null);
+  const siteConfigTabRef = useRef<HTMLButtonElement | null>(null);
 
   const handleTabKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>, current: ConsoleTab) => {
@@ -254,16 +263,26 @@ export function ChatView({
       }
       let next: ConsoleTab | null = null;
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-        next = current === 'chat' ? 'data' : 'chat';
+        const currentIndex = CONSOLE_TAB_ORDER.indexOf(current);
+        const delta = event.key === 'ArrowRight' ? 1 : -1;
+        const nextIndex =
+          (currentIndex + delta + CONSOLE_TAB_ORDER.length) %
+          CONSOLE_TAB_ORDER.length;
+        next = CONSOLE_TAB_ORDER[nextIndex] ?? null;
       } else if (event.key === 'Home') {
         next = 'chat';
       } else if (event.key === 'End') {
-        next = 'data';
+        next = 'site-config';
       }
       if (next === null) return;
       event.preventDefault();
       onTabChange(next);
-      const target = next === 'chat' ? chatTabRef.current : dataTabRef.current;
+      const target =
+        next === 'chat'
+          ? chatTabRef.current
+          : next === 'data'
+            ? dataTabRef.current
+            : siteConfigTabRef.current;
       target?.focus();
     },
     [onTabChange],
@@ -744,6 +763,26 @@ export function ChatView({
           <DatabaseIcon className="size-4" />
           Data
         </button>
+        <button
+          aria-controls="console-panel-site-config"
+          aria-selected={activeTab === 'site-config'}
+          className={cn(
+            'inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            activeTab === 'site-config'
+              ? 'border-primary text-foreground'
+              : 'border-transparent text-muted-foreground hover:text-foreground',
+          )}
+          id="console-tab-site-config"
+          onClick={() => onTabChange('site-config')}
+          onKeyDown={(event) => handleTabKeyDown(event, 'site-config')}
+          ref={siteConfigTabRef}
+          role="tab"
+          tabIndex={activeTab === 'site-config' ? 0 : -1}
+          type="button"
+        >
+          <GlobeIcon className="size-4" />
+          Site config
+        </button>
       </div>
 
       <div
@@ -905,6 +944,25 @@ export function ChatView({
             onSessionDeleted={onSessionDeleted}
             sessionId={sessionId}
             sessionStatus={session.status}
+          />
+        )}
+      </div>
+
+      <div
+        aria-labelledby="console-tab-site-config"
+        className={cn(
+          'min-h-0 min-w-0 flex-1 flex-col outline-none',
+          activeTab === 'site-config' ? 'flex' : 'hidden',
+        )}
+        hidden={activeTab !== 'site-config'}
+        id="console-panel-site-config"
+        role="tabpanel"
+      >
+        {activeTab === 'site-config' && (
+          <SiteConfigPanel
+            onBackToChat={() => onTabChange('chat')}
+            session={session}
+            sessionId={sessionId}
           />
         )}
       </div>

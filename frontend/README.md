@@ -28,7 +28,7 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   retry. On boot (for `/`, console routes and unknown paths, and while `/login` resolves)
   the app calls `GET /api/auth/me` with same-origin credentials before rendering the
   console, sidebar,
-  chat, Data tab, or calling any session API, showing a lightweight accessible
+  chat, Data tab, Site config tab, or calling any session API, showing a lightweight accessible
   "Checking your session…" state with no console flash. A `200` renders the console with
   the signed-in username and an accessible **Sign out** control in the desktop sidebar
   and mobile header; a `401` redirects to `/login?next=<urlencoded current path+search>`
@@ -229,14 +229,14 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   previous published URL visible.
 - **Share and distribution kit** — the published-site panel (`PublishPanel`) shows a
   keyboard-accessible **Share & QR** action only when the session has a `published_url`
-  and is not in a deletion status (`deleting`/`delete_ready`/`delete_failed`); the admin
-  per-session config page (`/admin/sessions/:sessionId`) exposes the same reusable
-  `ShareKitDialog` from a **Share & QR** section (hidden/unavailable during deletion
-  statuses), so saved custom aliases can be shared immediately after configuring them.
-  Opening the dialog loads `GET /api/sessions/{id}/share` (same-origin credentials,
-  `cache: 'no-store'`, abort signal, runtime-401 redirect) and re-fetches on reopen,
-  manual **Refresh**, session switches, and when admin aliases are saved; in-flight
-  requests are aborted and stale responses ignored. The robust share-kit parser falls
+  and is not in a deletion status (`deleting`/`delete_ready`/`delete_failed`); the
+  session **Site config** tab exposes the same reusable `ShareKitSection`/`ShareKitDialog`
+  from a **Share & QR** section (hidden/unavailable during deletion statuses), so saved
+  custom aliases can be shared immediately after configuring them. Opening the dialog
+  loads `GET /api/sessions/{id}/share` (same-origin credentials, `cache: 'no-store'`,
+  abort signal, runtime-401 redirect) and re-fetches on reopen, manual **Refresh**,
+  session switches, and when route aliases are saved in Site config; in-flight requests
+  are aborted and stale responses ignored. The robust share-kit parser falls
   back for titles/session ids, treats unpublished/non-boolean payloads as offline with no
   aliases, drops malformed or unsafe URLs (`image_url`/`favicon_url`/`urls` must be
   absolute `http(s)` via `safeHttpUrl`), keeps custom aliases in saved order with the
@@ -338,17 +338,38 @@ is `${ws|wss}://<location.host>/api/sessions/<id>/ws`; an absolute `http(s)` API
 converted to `ws(s)` with `/sessions/<id>/ws` appended. No localhost URL is hardcoded in
 the client.
 
-- **Chat | Data tabs and website data viewer** — the main right pane has accessible
-  top-level **Chat** (default) and **Data** tabs (`role="tablist"`/`tab`/`tabpanel`,
-  `aria-selected`, `aria-controls`, roving tabindex, Left/Right arrows with wrap, Home/End,
-  Enter/Space activation). Tab selection lives in `ConsolePage` state for the page
+- **Chat | Data | Site config tabs and website data viewer** — the main right pane has
+  accessible top-level **Chat** (default), **Data**, and **Site config** tabs
+  (`role="tablist"`/`tab`/`tabpanel`, `aria-selected`, `aria-controls`, ids and
+  `aria-labelledby`, roving tabindex, Left/Right arrows with wrap, Home/End, Enter/Space
+  activation, visible focus). Tab selection lives in `ConsolePage` state for the page
   session: it persists across session switches, is never written to `localStorage`, and
   resets to Chat on full reload, welcome/no selected session, and when the selected
-  session is deleted (`session_deleted`, 404 or final delete). Switching to Data keeps
-  the selected session's single WebSocket/chat state alive, and chat/progress/plan/activity
-  updates continue in the background; switching back preserves messages, hydrated
+  session is deleted (`session_deleted`, 404 or final delete). The console also accepts
+  optional deep-link query params `?session=<id>&tab=site-config` (or `tab=data`): the
+  retired `/admin/sessions/:sessionId` bookmark redirects to
+  `/?session=<id>&tab=site-config` (with history replace) and falls back to the console
+  welcome screen if that session no longer exists. Switching to Data keeps the selected
+  session's single WebSocket/chat state alive, and chat/progress/plan/activity updates
+  continue in the background; switching back preserves messages, hydrated
   progress/plans, Technical details state/panels and the composer draft. The header
-  (status, Technical details switch, Publish, Delete) remains available on both tabs.
+  (title/status, Technical details switch, Publish, Delete) remains available on all
+  tabs. **Site config** lazily mounts the per-session route configuration and Share & QR
+  section for the selected session (remounted/reset on session switch, with abort/stale
+  guards): it shows the immutable default route URL (read-only, copyable with polite
+  copied status and relative path), edits 0–5 custom route names with trim/ASCII-lowercase
+  comparison, pattern/UUID/max-5/case-insensitive duplicate validation, route URL previews
+  (`/p/<name>/` plus absolute URL when available), Save pending-disabled state and ordered
+  full `PUT /api/sessions/{id}/config` `{route_names}` body, response-driven updates,
+  polite saved status and a Saved routes list (custom aliases + Default), Cancel/Revert,
+  clearing all aliases, exact inline `role="alert"` `Route name is already in use.` 409
+  conflict plus 400/404/409 `session_deleting`/network errors that preserve edits,
+  deletion-status read-only notes/disabled editing, loading/error+Retry/not-found states,
+  runtime-401 handling, and session metadata (title/status) shared with the header,
+  deletion notes and Share & QR. Switching between Chat/Data/Site config keeps the
+  existing Data semantics: leaving Data unmounts the panel and stops its 5s polling,
+  returning re-fetches data while preserving the ChatView collection filter/expanded rows,
+  and Site config requests never touch Data/notifications endpoints or state.
   The **Data** tab loads `GET /api/sessions/{id}/data` (optional validated `collection`
   slug and `limit` 1–500; strict response validation; 400/404/500/network/abort mapping),
   re-fetches on open/session switch/manual **Refresh**/visibility return, and auto-refreshes
@@ -437,54 +458,38 @@ the client.
   **Cancel/Revert** restores the last saved baseline and clears dirty/errors/status.
   Untrusted values render as plain React text (never `innerHTML`) and no
   recipients/webhooks/chat ids are logged.
-- **Admin console and route configuration** — `/admin` lists retained sessions
-  (`GET /api/sessions`), per-session route configs (`GET /api/sessions/{id}/config`),
-  and provider-aware token usage (`GET /api/usage/sessions`), with independent error
-  handling, Retry, manual Refresh, and ~10s auto-refresh while visible. The Sessions
-  section is a compact semantic table (dense single-line rows, sticky header in a
-  horizontally scrollable container, truncated long titles/URLs/aliases with full
-  `title`/accessible text, short monospace session id plus the full UUID in
-  screen-reader text, `tabular-nums` UTC timestamps, safe external published links or
-  `Not published`, compact custom-route summaries preserving loading/load-error/
-  refresh-error/unavailable/zero/alias states, and a `Manage routes` link with encoded
-  id). Its default visible columns are the common fields (Session, Status, Published
-  site, Custom routes, Updated, Manage); optional Created and Last error columns are
-  off by default. Column definitions/defaults live in
-  `src/features/admin/session-columns.ts`, and a keyboard-accessible **Columns**
-  popover (`aria-label="Session columns"`, distinct from the Token usage
-  `aria-label="Token usage columns"` popover) keeps Session and Manage locked, offers
-  Reset to defaults, and persists the sanitized selection under the isolated versioned
-  key `atoms.admin.session-columns.v1`. The Token usage
-  section is a compact semantic table with a sticky header inside a horizontally
-  scrollable container, truncated session titles with full `title` tooltips,
+- **Admin console (Token usage monitoring)** — `/admin` is a token-usage-only
+  monitoring page with no Sessions table, session column config, Manage routes links, or
+  route configuration page. It keeps provider-aware token usage
+  (`GET /api/usage/sessions`) as a compact semantic table with a sticky header inside a
+  horizontally scrollable container, truncated session titles with full `title` tooltips,
   right-aligned `tabular-nums` cells, and a compact expandable per-session provider
-  breakdown (empty breakdowns keep `No token usage yet`). Token counts use one
-  centralized compact formatter (`admin-utils.ts`: `<1,000` plain, then `k`/`M`/`B`
-  with at most one decimal, trailing `.0` trimmed and clean unit rollover such as
-  `999,950` → `1M` and `999,950,000` → `1B`; non-finite/missing values render `—`),
-  while Requests, session counts and dates keep their existing full/grouped/date
+  breakdown (empty breakdowns keep `No token usage yet`). `GET /api/sessions` is fetched
+  in parallel only to resolve friendly session titles for usage rows (best-effort; its
+  failure never blocks or breaks usage monitoring and rows fall back to the session id).
+  Token counts use one centralized compact formatter (`admin-utils.ts`: `<1,000` plain,
+  then `k`/`M`/`B` with at most one decimal, trailing `.0` trimmed and clean unit rollover
+  such as `999,950` → `1M` and `999,950,000` → `1B`; non-finite/missing values render
+  `—`), while Requests, session counts and dates keep their existing full/grouped/date
   formatting. Every abbreviated token cell (session Total/Input/Output/Cached columns
   and all provider-breakdown token metrics) is a keyboard-focusable trigger that keeps
   the exact grouped value (`999,950 tokens`) in its `title`, `aria-label` and
   screen-reader text and shows it in an accessible `role="tooltip"` on hover/focus
   (portalled to the viewport so it never changes table layout or causes page overflow;
-  Escape/blur closes it). Default visible columns are
-  the common fields (Session, Total tokens, Input tokens, Output tokens, Requests, Last
-  used); column definitions/defaults live in `src/features/admin/usage-columns.ts`, and
-  a keyboard-accessible **Columns** popover toggles Cached input tokens, Providers and
-  the other columns, keeps Session locked, offers Reset to defaults, and persists the
-  sanitized selection under the versioned `localStorage` key
-  `atoms.admin.usage-columns.v1` (invalid/stale/duplicate/unknown stored values fall back
-  safely). Refresh/auto-refresh never reset either column selection, and toggling or
-  resetting one table's columns never changes the other's. It keeps last good data
-  during refresh, pauses when hidden, aborts in-flight requests on unmount, and renders
-  providers generically from the response (`deepseek` → `DeepSeek`).
-  `/admin/sessions/:sessionId` shows the immutable default route URL (read-only,
-  copyable), edits 0–5 custom route names with trim/ASCII-lowercase, pattern, UUID,
-  max-5 and duplicate validation, route URL previews, Save/Cancel, polite success
-  status, exact conflict/error alerts that preserve unsaved edits, deletion-status
-  read-only notes, and not-found state. Both routes live behind `RequireAuth` with the
-  same runtime-401 flow; the chat console chrome links to `/admin` on desktop and
+  Escape/blur closes it). Default visible columns are the common fields (Session, Total
+  tokens, Input tokens, Output tokens, Requests, Last used); column definitions/defaults
+  live in `src/features/admin/usage-columns.ts`, and a keyboard-accessible **Columns**
+  popover toggles Cached input tokens, Providers and the other columns, keeps Session
+  locked, offers Reset to defaults, and persists the sanitized selection under the
+  versioned `localStorage` key `atoms.admin.usage-columns.v1` (invalid/stale/duplicate/
+  unknown stored values fall back safely). Refresh/auto-refresh never resets the column
+  selection; the page keeps last good data during refresh, shows load/refresh errors with
+  Retry, keeps the empty state, pauses auto-refresh when hidden, aborts in-flight requests
+  on unmount, and renders providers generically from the response (`deepseek` →
+  `DeepSeek`). The subtitle/copy only describe token-usage monitoring. The Admin chrome
+  keeps the **Chat console** ↔ **Admin console** navigation and sign-out; `/admin` and
+  the legacy `/admin/sessions/:sessionId` redirect route live behind `RequireAuth` with
+  the same runtime-401 flow; the chat console chrome links to `/admin` on desktop and
   mobile. Mock admin handlers live in `src/mocks/handlers/sessions.ts`
   (`seedMockSession({ routeNames, usage })`, `configureMockAdmin({ providers })`).
 
@@ -587,28 +592,30 @@ src/
 │   ├── share.ts             → Site share kit types/parser/fallbacks, route selection, QR URL/filename/alt/share-text helpers
 │   ├── useShareKit.ts       → share kit load/refresh/selection with abort + stale-response guards
 │   ├── useShareQr.ts        → authenticated QR preview blob/object URL lifecycle
-│   └── components/          → reusable ShareKitDialog/Content, admin ShareKitSection
+│   └── components/          → reusable ShareKitDialog/Content, Site config ShareKitSection
 ├── features/admin/
-│   ├── admin-utils.ts, route-config.ts → provider labels/formatting, route validation/previews
-│   ├── usage-columns.ts, session-columns.ts → Token usage / Sessions column configs, sanitization and persisted localStorage keys
-│   ├── useAdminSessions.ts             → sessions + usage + per-session configs, 10s visibility-aware refresh
-│   ├── useRouteConfig.ts               → config load/save/cancel/error mapping
-│   └── components/                     → AdminShell, AdminPage, SessionsTable, UsageTable, ColumnsControl, SessionRouteConfigPage
+│   ├── admin-utils.ts       → token/provider labels, compact/exact number and date formatting
+│   ├── usage-columns.ts     → Token usage column config, sanitization and persisted localStorage key
+│   ├── useAdminUsage.ts     → usage + best-effort session titles, 10s visibility-aware refresh
+│   └── components/          → AdminShell, AdminPage, UsageTable, ColumnsControl, UsageColumnsControl, TokenCountValue
 ├── features/console/
 │   ├── api.ts, admin-types.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts, data-export.ts, notifications.ts
+│   ├── console-link.ts      → console deep-link parsing and Site config URL helper
+│   ├── route-config.ts      → route name validation, normalization, previews and messages
 │   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
 │   ├── markdown.ts          → safe dependency-free assistant Markdown parser/link classifier
 │   ├── sessions-state.ts    → pure session list helpers
 │   ├── useSessions.ts       → session list/create/poll/focus hook
 │   ├── useSessionChat.ts    → session load/WebSocket/reconnect/auth-check/publish hook
+│   ├── useRouteConfig.ts    → route config load/save/cancel/error mapping
 │   ├── useSessionData.ts    → Data tab records+stats fetch/auto-refresh/abort hook
 │   ├── useDataExport.ts     → CSV blob download/busy/error/Retry hook
 │   ├── useSessionNotifications.ts → notification settings load/save/validation/dirty hook
 │   ├── useTargetDeletionSocket.ts → non-selected deletion WebSocket with auth-check reconnect
-│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, MarkdownContent, DataPanel, DataStatsSummary, NotificationsSection, Composer, PublishPanel, DeleteDialog…
-├── routes/                  → `/login` public; `/`, `/admin`, `/admin/sessions/:sessionId` + `*` NotFound behind `RequireAuth`
-├── mocks/                   → MSW auth, session, usage, and route-config handlers, browser worker
+│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, SiteConfigPanel, DataPanel, DataStatsSummary, NotificationsSection, Composer, PublishPanel, DeleteDialog, LegacySessionRedirect…
+├── routes/                  → `/login` public; `/`, `/admin`, legacy `/admin/sessions/:sessionId` redirect + `*` NotFound behind `RequireAuth`
+├── mocks/                   → MSW auth, session, usage, route-config, share and data handlers, browser worker
 ├── shared/                  → config env, API URL helper, preload error helper
 ├── UI/                      → shadcn/ui Base, Elements (Container, ErrorFallback, Text)
 └── test/                    → Vitest setup, render helpers (auth modes), MSW unhandled check, mock WebSocket, fixtures

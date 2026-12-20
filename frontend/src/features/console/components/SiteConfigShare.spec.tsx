@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
@@ -6,10 +6,14 @@ import { consoleApi } from '@/features/console/api';
 import { seedMockSession } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
+  connectSocket,
+  installMockWebSocket,
+  latestSocket,
   makeSession,
   publishedUrl,
   SESSION_ID,
 } from '@/test/console-test-utils';
+import { MockWebSocket } from '@/test/mock-websocket';
 import { renderRoutes } from '@/test/render';
 
 function seedSession(
@@ -42,10 +46,24 @@ function seedSession(
   return session;
 }
 
-function renderConfigRoute() {
-  return renderRoutes(createRoutes, {
-    route: `/admin/sessions/${SESSION_ID}`,
-  });
+async function openSiteConfig(
+  user: ReturnType<typeof userEvent.setup>,
+  session: ReturnType<typeof makeSession>,
+) {
+  const beforeSockets = MockWebSocket.instances.length;
+  renderRoutes(createRoutes, { route: '/' });
+  await user.click(
+    await screen.findByRole('button', {
+      name: new RegExp(`^${session.title}`),
+    }),
+  );
+  await waitFor(() =>
+    expect(MockWebSocket.instances.length).toBe(beforeSockets + 1),
+  );
+  await connectSocket(latestSocket(), session);
+  expect(await screen.findByText('Connected')).toBeInTheDocument();
+  await user.click(screen.getByRole('tab', { name: 'Site config' }));
+  await screen.findByRole('heading', { name: 'Default route' });
 }
 
 function shareSection(): HTMLElement {
@@ -56,6 +74,7 @@ function shareSection(): HTMLElement {
 }
 
 beforeEach(async () => {
+  installMockWebSocket();
   await page.viewport(1280, 900);
 });
 
@@ -63,12 +82,11 @@ afterAll(async () => {
   await page.viewport(1280, 800);
 });
 
-describe('Session route config page share kit integration', () => {
+describe('Site config Share & QR integration', () => {
   test('Should expose the Share & QR section and open the reusable dialog for published sessions', async () => {
-    seedSession({}, ['petal-pine']);
+    const session = seedSession({}, ['petal-pine']);
     const user = userEvent.setup();
-    renderConfigRoute();
-    await screen.findByRole('heading', { name: 'Default route' });
+    await openSiteConfig(user, session);
 
     const section = shareSection();
     const trigger = within(section).getByRole('button', { name: 'Share & QR' });
@@ -105,10 +123,11 @@ describe('Session route config page share kit integration', () => {
   });
 
   test('Should show Publish your site first for unpublished config sessions with no aliases or controls', async () => {
-    seedSession({ published_url: null, published_at: null }, ['draft-alias']);
+    const session = seedSession({ published_url: null, published_at: null }, [
+      'draft-alias',
+    ]);
     const user = userEvent.setup();
-    renderConfigRoute();
-    await screen.findByRole('heading', { name: 'Default route' });
+    await openSiteConfig(user, session);
     const section = shareSection();
     await user.click(
       within(section).getByRole('button', { name: 'Share & QR' }),
@@ -133,9 +152,9 @@ describe('Session route config page share kit integration', () => {
       'delete_ready',
       'delete_failed',
     ] as const) {
-      seedSession({ status }, ['petal-pine']);
-      const view = renderConfigRoute();
-      await screen.findByRole('heading', { name: 'Default route' });
+      const session = seedSession({ status }, ['petal-pine']);
+      const user = userEvent.setup();
+      await openSiteConfig(user, session);
       const section = shareSection();
       expect(
         within(section).getByText(
@@ -148,16 +167,15 @@ describe('Session route config page share kit integration', () => {
       expect(
         screen.queryByRole('dialog', { name: 'Share & QR' }),
       ).not.toBeInTheDocument();
-      view.unmount();
+      cleanup();
     }
   });
 
-  test('Should reflect saved aliases in the share kit after Save and re-fetch on reopen', async () => {
-    seedSession({}, []);
+  test('Should reflect saved aliases in the share kit after Save, update QR selection and re-fetch on reopen', async () => {
+    const session = seedSession({}, []);
     const shareSpy = vi.spyOn(consoleApi, 'getSessionShare');
     const user = userEvent.setup();
-    renderConfigRoute();
-    await screen.findByRole('heading', { name: 'Default route' });
+    await openSiteConfig(user, session);
     const section = shareSection();
     await user.click(
       within(section).getByRole('button', { name: 'Share & QR' }),
@@ -191,5 +209,17 @@ describe('Session route config page share kit integration', () => {
     ).toEqual(['my-shop', SESSION_ID]);
     expect(secondSelect.value).toBe(SESSION_ID);
     expect(shareSpy).toHaveBeenCalledTimes(2);
+
+    await user.selectOptions(secondSelect, 'my-shop');
+    expect(
+      await screen.findByRole('img', {
+        name: /QR code for route my-shop \(https:\/\/atoms\.treezh\.com\/p\/my-shop\/\)/,
+      }),
+    ).toBeInTheDocument();
+    expect(secondSelect.value).toBe('my-shop');
+    expect(
+      screen.getAllByText('https://atoms.treezh.com/p/my-shop/').length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: 'Download PNG' })).toBeEnabled();
   });
 });

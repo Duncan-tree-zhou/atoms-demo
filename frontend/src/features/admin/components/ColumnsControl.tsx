@@ -21,8 +21,8 @@ export interface ColumnsControlProps<Id extends string> {
 }
 
 /**
- * Shared keyboard-accessible "Columns" popover used by the Token usage and
- * Sessions tables on /admin.
+ * Shared keyboard-accessible "Columns" popover used by the Token usage table
+ * on /admin.
  *
  * Each trigger and dialog gets a distinct accessible name via props so screen
  * readers and automation can target them uniquely. Locked columns are shown as

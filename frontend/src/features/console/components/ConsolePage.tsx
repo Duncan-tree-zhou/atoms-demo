@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useLocation } from 'react-router';
 import { useAuth } from '@/features/auth/AuthProvider';
 import {
   authApi,
@@ -10,6 +10,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { consoleApi } from '../api';
 import type { ChatState, ConnectionState } from '../chat-state';
+import { parseConsoleDeepLink } from '../console-link';
 import {
   ConsoleApiError,
   describeConsoleError,
@@ -85,6 +86,10 @@ function useIsDesktop() {
 }
 
 function ConsolePage() {
+  const location = useLocation();
+  const [initialDeepLink] = useState(() =>
+    parseConsoleDeepLink(location.search),
+  );
   const auth = useAuth();
   const { signOutSucceeded } = auth;
   const username = auth.user?.username ?? '';
@@ -110,8 +115,10 @@ function ConsolePage() {
     applyDeleteProgress,
     removeSession,
   } = useSessions();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ConsoleTab>('chat');
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialDeepLink.sessionId,
+  );
+  const [activeTab, setActiveTab] = useState<ConsoleTab>(initialDeepLink.tab);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [limitMessageTarget, setLimitMessageTarget] = useState<
     'sidebar' | 'welcome'

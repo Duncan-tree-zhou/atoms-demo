@@ -1,27 +1,16 @@
 import { useCallback, useMemo, useState } from 'react';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
-import {
-  ExternalLinkIcon,
-  RetryIcon,
-} from '@/features/console/components/Icons';
+import { RetryIcon } from '@/features/console/components/Icons';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import {
   Empty,
   EmptyDescription,
   EmptyHeader,
-  EmptyMedia,
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
 import { formatUpdatedTime, providerLabel } from '../admin-utils';
-import {
-  readStoredSessionColumns,
-  resetStoredSessionColumns,
-  type SessionColumnId,
-  toggleSessionColumn,
-  writeStoredSessionColumns,
-} from '../session-columns';
 import {
   readStoredUsageColumns,
   resetStoredUsageColumns,
@@ -29,31 +18,13 @@ import {
   type UsageColumnId,
   writeStoredUsageColumns,
 } from '../usage-columns';
-import { useAdminSessions } from '../useAdminSessions';
+import { useAdminUsage } from '../useAdminUsage';
 import { AdminShell } from './AdminShell';
-import { SessionColumnsControl } from './SessionColumnsControl';
-import { SessionsTable } from './SessionsTable';
 import { UsageColumnsControl } from './UsageColumnsControl';
 import { UsageTable } from './UsageTable';
 
 export interface AdminPageProps {
   api?: ConsoleApi;
-}
-
-function SessionsSkeleton() {
-  return (
-    <div
-      aria-live="polite"
-      className="flex flex-col gap-2 rounded-lg border border-border p-3"
-      data-admin-sessions-skeleton="true"
-      role="status"
-    >
-      <span className="sr-only">Loading sessions…</span>
-      {[0, 1, 2].map((item) => (
-        <Skeleton className="h-8 w-full" key={item} />
-      ))}
-    </div>
-  );
 }
 
 function UsageSkeleton() {
@@ -103,20 +74,7 @@ function SectionError({
 }
 
 function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
-  const admin = useAdminSessions(api);
-  const [visibleSessionColumns, setVisibleSessionColumns] = useState<
-    SessionColumnId[]
-  >(() => readStoredSessionColumns());
-  const handleToggleSessionColumn = useCallback(
-    (id: SessionColumnId) => {
-      const next = toggleSessionColumn(visibleSessionColumns, id);
-      setVisibleSessionColumns(writeStoredSessionColumns(next));
-    },
-    [visibleSessionColumns],
-  );
-  const handleResetSessionColumns = useCallback(() => {
-    setVisibleSessionColumns(resetStoredSessionColumns());
-  }, []);
+  const admin = useAdminUsage(api);
   const [visibleUsageColumns, setVisibleUsageColumns] = useState<
     UsageColumnId[]
   >(() => readStoredUsageColumns());
@@ -134,13 +92,12 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
     () => new Map(admin.sessions.map((session) => [session.id, session])),
     [admin.sessions],
   );
-  const hasLoadedAny =
-    admin.sessionsState !== 'loading' || admin.usageState !== 'loading';
+  const hasLoadedUsage = admin.usageState !== 'loading';
   const updatedTime = formatUpdatedTime(admin.lastUpdatedAt);
   const usage = admin.usage;
 
   return (
-    <AdminShell active="admin">
+    <AdminShell>
       <title>Admin console | Aether</title>
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
@@ -148,12 +105,12 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
             Admin console
           </h1>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            Manage retained sessions, configure published-site routes, and
-            monitor token usage across providers.
+            Monitor token usage across providers for sessions created in the
+            chat console.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {admin.refreshing && hasLoadedAny && (
+          {admin.refreshing && hasLoadedUsage && (
             <span
               aria-live="polite"
               className="text-xs text-muted-foreground"
@@ -180,77 +137,6 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         {admin.documentVisible ? '' : ' Auto-refresh paused while hidden.'}
         {updatedTime === null ? '' : ` Last updated ${updatedTime} UTC.`}
       </p>
-
-      <section
-        aria-labelledby="admin-sessions-heading"
-        className="flex min-w-0 flex-col gap-3"
-        data-admin-sessions-section="true"
-      >
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h2
-              className="text-lg font-semibold tracking-tight"
-              id="admin-sessions-heading"
-            >
-              Sessions
-            </h2>
-            {admin.sessionsState === 'ready' && (
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {admin.sessions.length === 1
-                  ? '1 retained session'
-                  : `${admin.sessions.length} retained sessions`}
-              </span>
-            )}
-          </div>
-          <SessionColumnsControl
-            onReset={handleResetSessionColumns}
-            onToggle={handleToggleSessionColumn}
-            visibleColumns={visibleSessionColumns}
-          />
-        </div>
-
-        {admin.sessionsState === 'loading' && <SessionsSkeleton />}
-
-        {admin.sessionsState === 'error' && (
-          <SectionError
-            message={admin.sessionsError}
-            onRetry={admin.refresh}
-            retryLabel="Retry loading sessions"
-            title="Could not load sessions"
-          />
-        )}
-
-        {admin.sessionsState === 'ready' && admin.sessionsError !== null && (
-          <SectionError
-            message={admin.sessionsError}
-            onRetry={admin.refresh}
-            retryLabel="Retry refreshing sessions"
-            title="Could not refresh sessions"
-          />
-        )}
-
-        {admin.sessionsState === 'ready' && admin.sessions.length === 0 && (
-          <Empty className="border bg-card p-6">
-            <EmptyHeader className="gap-2">
-              <EmptyMedia className="mb-0" variant="icon">
-                <ExternalLinkIcon className="size-5" />
-              </EmptyMedia>
-              <EmptyTitle className="text-base">No sessions yet</EmptyTitle>
-              <EmptyDescription>
-                Create a session in the chat console to manage it here.
-              </EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        )}
-
-        {admin.sessionsState === 'ready' && admin.sessions.length > 0 && (
-          <SessionsTable
-            configs={admin.configs}
-            sessions={admin.sessions}
-            visibleColumns={visibleSessionColumns}
-          />
-        )}
-      </section>
 
       <section
         aria-labelledby="admin-usage-heading"

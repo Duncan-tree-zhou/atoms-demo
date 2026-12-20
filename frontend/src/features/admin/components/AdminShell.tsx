@@ -15,18 +15,10 @@ import {
 import { AccountControls } from '@/features/console/components/AccountControls';
 import { AtomsWordmark } from '@/features/console/components/AtomsLogo';
 
-export type AdminNavSection = 'admin' | 'config';
-
 const navLinkClassName =
   'rounded-md px-2.5 py-1.5 text-sm font-medium text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 aria-[current=page]:bg-muted aria-[current=page]:text-foreground';
 
-export function AdminShell({
-  active,
-  children,
-}: {
-  active: AdminNavSection;
-  children: ReactNode;
-}) {
+export function AdminShell({ children }: { children: ReactNode }) {
   const auth = useAuth();
   const { signOutSucceeded } = auth;
   const username = auth.user?.username ?? '';
@@ -74,9 +66,7 @@ export function AdminShell({
                 Chat console
               </Link>
               <Link
-                aria-current={
-                  active === 'admin' || active === 'config' ? 'page' : undefined
-                }
+                aria-current="page"
                 className={navLinkClassName}
                 to="/admin"
               >
