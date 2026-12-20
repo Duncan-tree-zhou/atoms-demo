@@ -21,10 +21,12 @@ import { Label } from '@/UI/Base/label';
 import { Skeleton } from '@/UI/Base/skeleton';
 import {
   buildShareText,
+  SHARE_DOWNLOAD_URL_REVOKE_DELAY_MS,
   SHARE_QR_SIZE,
   type ShareQrFormat,
   shareQrAltText,
   shareQrFilename,
+  shareRouteOptionLabel,
 } from '../share';
 import { useShareKit } from '../useShareKit';
 import { useShareQrPreview } from '../useShareQr';
@@ -44,7 +46,7 @@ type CopyFeedback = {
 } | null;
 
 const sectionClassName =
-  'flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4';
+  'flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5 sm:p-4';
 const subsectionHeadingClassName = 'text-base font-semibold tracking-tight';
 const selectClassName =
   'h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs transition-shadow outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-60';
@@ -156,6 +158,7 @@ export function ShareKitContent({
 
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyGenerationRef = useRef(0);
   const [downloading, setDownloading] = useState<ShareQrFormat | null>(null);
   const [downloadError, setDownloadError] = useState<{
     format: ShareQrFormat;
@@ -189,11 +192,16 @@ export function ShareKitContent({
   // Clear copy/download transient state and release timers/resources when the
   // selected route or session changes or the panel unmounts.
   const selectedUrl = selectedRoute?.url ?? null;
+  const currentSelectionRef = useRef<{
+    selectedUrl: string | null;
+    sessionId: string;
+  }>({ selectedUrl, sessionId });
   const lastSelectionRef = useRef<{
     selectedUrl: string | null;
     sessionId: string;
   }>({ selectedUrl, sessionId });
   useEffect(() => {
+    currentSelectionRef.current = { selectedUrl, sessionId };
     if (
       lastSelectionRef.current.selectedUrl === selectedUrl &&
       lastSelectionRef.current.sessionId === sessionId
@@ -201,6 +209,7 @@ export function ShareKitContent({
       return;
     }
     lastSelectionRef.current = { selectedUrl, sessionId };
+    copyGenerationRef.current += 1;
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -218,6 +227,7 @@ export function ShareKitContent({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      copyGenerationRef.current += 1;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -230,13 +240,27 @@ export function ShareKitContent({
     };
   }, [revokePendingDownloadUrls]);
 
+  const refreshShareKit = kit.refresh;
+  const handleRefresh = useCallback(() => {
+    setFailedShareImageUrl(null);
+    setFailedFaviconUrl(null);
+    refreshShareKit();
+  }, [refreshShareKit]);
+
   const handleCopy = useCallback(
     async (kind: CopyKind) => {
       if (!share?.published || !selectedRoute) return;
+      const targetSessionId = sessionId;
+      const targetUrl = selectedRoute.url;
       const value =
-        kind === 'link'
-          ? selectedRoute.url
-          : buildShareText(share.title, selectedRoute.url);
+        kind === 'link' ? targetUrl : buildShareText(share.title, targetUrl);
+      const copyGeneration = copyGenerationRef.current + 1;
+      copyGenerationRef.current = copyGeneration;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      setCopyFeedback(null);
       let status: 'copied' | 'failed';
       try {
         if (
@@ -251,17 +275,26 @@ export function ShareKitContent({
       } catch {
         status = 'failed';
       }
-      if (!mountedRef.current) return;
-      setCopyFeedback({ kind, status });
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
+      if (
+        !mountedRef.current ||
+        copyGeneration !== copyGenerationRef.current ||
+        currentSelectionRef.current.sessionId !== targetSessionId ||
+        currentSelectionRef.current.selectedUrl !== targetUrl
+      ) {
+        return;
       }
+      setCopyFeedback({ kind, status });
       copyTimerRef.current = setTimeout(() => {
         copyTimerRef.current = null;
-        if (mountedRef.current) setCopyFeedback(null);
+        if (
+          mountedRef.current &&
+          copyGeneration === copyGenerationRef.current
+        ) {
+          setCopyFeedback(null);
+        }
       }, timing.copiedFeedbackMs);
     },
-    [selectedRoute, share],
+    [selectedRoute, sessionId, share],
   );
 
   const startDownload = useCallback(
@@ -324,7 +357,7 @@ export function ShareKitContent({
             } catch {
               // Ignore environments without object URL support.
             }
-          }, 0);
+          }, SHARE_DOWNLOAD_URL_REVOKE_DELAY_MS);
           pendingDownloadUrlsRef.current.set(timer, objectUrl);
         }
         downloadingRef.current = null;
@@ -381,7 +414,7 @@ export function ShareKitContent({
     shareImageUrl !== null && failedShareImageUrl === shareImageUrl;
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-3">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="min-w-0 text-xs wrap-break-word text-muted-foreground">
           {publishedAtLabel ??
@@ -391,7 +424,7 @@ export function ShareKitContent({
           aria-busy={kit.refreshing}
           aria-label="Refresh share kit"
           disabled={kit.refreshing}
-          onClick={kit.refresh}
+          onClick={handleRefresh}
           size="sm"
           type="button"
           variant="outline"
@@ -429,303 +462,327 @@ export function ShareKitContent({
           </p>
         </section>
       ) : (
-        <>
-          <section aria-labelledby={linkHeadingId} className={sectionClassName}>
-            <div className="flex min-w-0 flex-col gap-1">
-              <h3 className={subsectionHeadingClassName} id={linkHeadingId}>
-                Share link
-              </h3>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                Choose a share route, then copy the link or share text.
-              </p>
-            </div>
-            <div className="flex min-w-0 flex-col gap-1.5">
-              <Label htmlFor={selectId}>Share link route</Label>
-              <select
-                className={selectClassName}
-                id={selectId}
-                onChange={(event) => kit.selectRoute(event.target.value)}
-                value={selectedRoute.name}
-              >
-                {share.urls.map((route) => (
-                  <option key={route.name} value={route.name}>
-                    {route.is_default
-                      ? `${route.name} (default)`
-                      : `${route.name} (custom alias)`}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="flex min-w-0 flex-col gap-1">
-              <span className="text-xs font-medium text-muted-foreground">
-                Selected URL
-              </span>
-              <p className="min-w-0 text-sm break-all text-foreground">
-                {selectedRoute.url}
-              </p>
-            </div>
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Button
-                onClick={() => {
-                  void handleCopy('link');
-                }}
-                size="sm"
-                type="button"
-                variant="outline"
-              >
-                <CopyIcon className="size-3.5" />
-                Copy link
-              </Button>
-              <Button
-                onClick={() => {
-                  void handleCopy('text');
-                }}
-                size="sm"
-                type="button"
-                variant="outline"
-              >
-                <CopyIcon className="size-3.5" />
-                Copy share text
-              </Button>
-            </div>
-            <p
-              aria-live="polite"
-              className="min-h-4 text-xs wrap-break-word text-muted-foreground"
-              role="status"
+        <div className="grid min-w-0 gap-3 md:grid-cols-2 md:items-start">
+          <div className="flex min-w-0 flex-col gap-3">
+            <section
+              aria-labelledby={linkHeadingId}
+              className={sectionClassName}
             >
-              {copyFeedbackMessage(copyFeedback)}
-            </p>
-          </section>
-
-          <section aria-labelledby={qrHeadingId} className={sectionClassName}>
-            <div className="flex min-w-0 flex-col gap-1">
-              <h3 className={subsectionHeadingClassName} id={qrHeadingId}>
-                QR code
-              </h3>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                Scanning the code opens the selected share link.
-              </p>
-            </div>
-            <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-start">
-              <div className="flex min-w-0 flex-col items-start gap-2">
-                {qr.state === 'loading' && (
-                  <div
-                    aria-live="polite"
-                    className="flex h-40 w-40 max-w-full items-center justify-center rounded-lg border border-border bg-muted/40 p-3 text-center text-xs text-muted-foreground"
-                    role="status"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="mr-1.5 size-4 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
-                    />
-                    Generating QR code…
-                  </div>
-                )}
-                {qr.state === 'ready' &&
-                  qr.objectUrl !== null &&
-                  selectedRoute !== null && (
-                    <img
-                      alt={shareQrAltText(selectedRoute)}
-                      className="h-40 w-40 max-w-full rounded-lg border border-border bg-background object-contain"
-                      src={qr.objectUrl}
-                    />
-                  )}
-                {qr.state === 'error' && (
-                  <div className="flex w-full min-w-0 flex-col items-start gap-2">
-                    <Alert variant="destructive">
-                      <AlertTitle>Could not load QR code</AlertTitle>
-                      <AlertDescription>
-                        {qr.errorMessage ?? 'Please try again.'}
-                      </AlertDescription>
-                    </Alert>
-                    <Button
-                      onClick={qr.retry}
-                      size="sm"
-                      type="button"
-                      variant="outline"
-                    >
-                      <RetryIcon className="size-3.5" />
-                      Retry QR code
-                    </Button>
-                  </div>
-                )}
+              <div className="flex min-w-0 flex-col gap-1">
+                <h3 className={subsectionHeadingClassName} id={linkHeadingId}>
+                  Share link
+                </h3>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  Choose a share route, then copy the link or share text.
+                </p>
               </div>
-              <div className="flex min-w-0 flex-1 flex-col gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    aria-busy={downloading === 'png'}
-                    disabled={downloading !== null}
-                    onClick={() => {
-                      void startDownload('png');
-                    }}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                  >
-                    {downloading === 'png' ? (
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <Label htmlFor={selectId}>Share link route</Label>
+                <select
+                  className={selectClassName}
+                  id={selectId}
+                  onChange={(event) => kit.selectRoute(event.target.value)}
+                  title={
+                    selectedRoute.is_default
+                      ? `${selectedRoute.name} (default route)`
+                      : `${selectedRoute.name} (custom alias)`
+                  }
+                  value={selectedRoute.name}
+                >
+                  {share.urls.map((route) => (
+                    <option
+                      key={route.name}
+                      title={
+                        route.is_default
+                          ? `${route.name} (default route)`
+                          : `${route.name} (custom alias)`
+                      }
+                      value={route.name}
+                    >
+                      {shareRouteOptionLabel(route)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex min-w-0 flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Selected URL
+                </span>
+                <p className="min-w-0 text-sm break-all text-foreground">
+                  {selectedRoute.url}
+                </p>
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Button
+                  onClick={() => {
+                    void handleCopy('link');
+                  }}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
+                  <CopyIcon className="size-3.5" />
+                  Copy link
+                </Button>
+                <Button
+                  onClick={() => {
+                    void handleCopy('text');
+                  }}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
+                  <CopyIcon className="size-3.5" />
+                  Copy share text
+                </Button>
+              </div>
+              <p
+                aria-live="polite"
+                className="min-h-4 text-xs wrap-break-word text-muted-foreground"
+                role="status"
+              >
+                {copyFeedbackMessage(copyFeedback)}
+              </p>
+            </section>
+
+            <section aria-labelledby={qrHeadingId} className={sectionClassName}>
+              <div className="flex min-w-0 flex-col gap-1">
+                <h3 className={subsectionHeadingClassName} id={qrHeadingId}>
+                  QR code
+                </h3>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  Scanning the code opens the selected share link.
+                </p>
+              </div>
+              <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-start">
+                <div className="flex min-w-0 flex-col items-start gap-2">
+                  {qr.state === 'loading' && (
+                    <div
+                      aria-live="polite"
+                      className="flex h-40 w-40 max-w-full items-center justify-center rounded-lg border border-border bg-muted/40 p-3 text-center text-xs text-muted-foreground"
+                      role="status"
+                    >
                       <span
                         aria-hidden="true"
-                        className="size-3.5 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
+                        className="mr-1.5 size-4 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
                       />
-                    ) : (
-                      <DownloadIcon className="size-3.5" />
-                    )}
-                    {downloading === 'png'
-                      ? 'Downloading PNG…'
-                      : 'Download PNG'}
-                  </Button>
-                  <Button
-                    aria-busy={downloading === 'svg'}
-                    disabled={downloading !== null}
-                    onClick={() => {
-                      void startDownload('svg');
-                    }}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                  >
-                    {downloading === 'svg' ? (
-                      <span
-                        aria-hidden="true"
-                        className="size-3.5 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
+                      Generating QR code…
+                    </div>
+                  )}
+                  {qr.state === 'ready' &&
+                    qr.objectUrl !== null &&
+                    selectedRoute !== null && (
+                      <img
+                        alt={shareQrAltText(selectedRoute)}
+                        className="h-40 w-40 max-w-full rounded-lg border border-border bg-background object-contain"
+                        src={qr.objectUrl}
                       />
-                    ) : (
-                      <DownloadIcon className="size-3.5" />
                     )}
-                    {downloading === 'svg'
-                      ? 'Downloading SVG…'
-                      : 'Download SVG'}
-                  </Button>
+                  {qr.state === 'error' && (
+                    <div className="flex w-full min-w-0 flex-col items-start gap-2">
+                      <Alert variant="destructive">
+                        <AlertTitle>Could not load QR code</AlertTitle>
+                        <AlertDescription>
+                          {qr.errorMessage ?? 'Please try again.'}
+                        </AlertDescription>
+                      </Alert>
+                      <Button
+                        onClick={qr.retry}
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        <RetryIcon className="size-3.5" />
+                        Retry QR code
+                      </Button>
+                    </div>
+                  )}
                 </div>
-                {downloadError !== null && (
-                  <div className="flex min-w-0 flex-col items-start gap-2">
-                    <Alert variant="destructive">
-                      <AlertTitle>Could not download QR code</AlertTitle>
-                      <AlertDescription>
-                        {downloadError.message}
-                      </AlertDescription>
-                    </Alert>
+                <div className="flex min-w-0 flex-1 flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button
+                      aria-busy={downloading === 'png'}
+                      disabled={downloading !== null}
                       onClick={() => {
-                        void startDownload(downloadError.format);
+                        void startDownload('png');
                       }}
                       size="sm"
                       type="button"
                       variant="outline"
                     >
-                      <RetryIcon className="size-3.5" />
-                      {`Retry ${
-                        downloadError.format === 'png' ? 'PNG' : 'SVG'
-                      } download`}
+                      {downloading === 'png' ? (
+                        <span
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
+                        />
+                      ) : (
+                        <DownloadIcon className="size-3.5" />
+                      )}
+                      {downloading === 'png'
+                        ? 'Downloading PNG…'
+                        : 'Download PNG'}
+                    </Button>
+                    <Button
+                      aria-busy={downloading === 'svg'}
+                      disabled={downloading !== null}
+                      onClick={() => {
+                        void startDownload('svg');
+                      }}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      {downloading === 'svg' ? (
+                        <span
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
+                        />
+                      ) : (
+                        <DownloadIcon className="size-3.5" />
+                      )}
+                      {downloading === 'svg'
+                        ? 'Downloading SVG…'
+                        : 'Download SVG'}
                     </Button>
                   </div>
-                )}
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Downloads are saved as qr-&lt;route&gt;.png or
-                  qr-&lt;route&gt;.svg.
-                </p>
+                  {downloadError !== null && (
+                    <div className="flex min-w-0 flex-col items-start gap-2">
+                      <Alert variant="destructive">
+                        <AlertTitle>Could not download QR code</AlertTitle>
+                        <AlertDescription>
+                          {downloadError.message}
+                        </AlertDescription>
+                      </Alert>
+                      <Button
+                        onClick={() => {
+                          void startDownload(downloadError.format);
+                        }}
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        <RetryIcon className="size-3.5" />
+                        {`Retry ${
+                          downloadError.format === 'png' ? 'PNG' : 'SVG'
+                        } download`}
+                      </Button>
+                    </div>
+                  )}
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Downloads are saved as qr-&lt;route&gt;.png or
+                    qr-&lt;route&gt;.svg.
+                  </p>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          </div>
 
-          <section aria-labelledby={cardHeadingId} className={sectionClassName}>
-            <div className="flex min-w-0 flex-col gap-1">
-              <h3 className={subsectionHeadingClassName} id={cardHeadingId}>
-                Share card preview
-              </h3>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                How this link previews in social and chat apps.
-              </p>
-            </div>
-            <article
-              aria-label="Share card preview"
-              className="flex w-full max-w-md min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background"
+          <div className="flex min-w-0 flex-col gap-3">
+            <section
+              aria-labelledby={cardHeadingId}
+              className={sectionClassName}
             >
-              <div className="flex aspect-[1200/630] w-full items-center justify-center overflow-hidden border-b border-border bg-muted">
-                {shareImageSrc !== null ? (
-                  <img
-                    alt={`Share preview for ${share.title}`}
-                    className="h-full w-full object-cover"
-                    onError={() => setFailedShareImageUrl(shareImageUrl)}
-                    src={shareImageSrc}
-                  />
-                ) : (
-                  <div className="flex flex-col items-center gap-1.5 px-4 py-6 text-center text-muted-foreground">
-                    <ImageIcon className="size-6" />
-                    <span className="text-xs">
-                      {shareImageFailed
-                        ? 'Share image unavailable'
-                        : 'No share image'}
-                    </span>
-                  </div>
-                )}
-              </div>
-              <div className="flex min-w-0 flex-col gap-1 p-3">
-                <p className="line-clamp-2 min-w-0 text-sm leading-snug font-semibold wrap-break-word text-foreground">
-                  {share.title}
-                </p>
-                {share.description !== null ? (
-                  <p className="line-clamp-3 min-w-0 text-xs leading-relaxed wrap-break-word text-muted-foreground">
-                    {share.description}
-                  </p>
-                ) : (
-                  <p className="min-w-0 text-xs text-muted-foreground italic">
-                    No description
-                  </p>
-                )}
-                <p className="min-w-0 text-xs break-all text-muted-foreground">
-                  {selectedRoute.url}
+              <div className="flex min-w-0 flex-col gap-1">
+                <h3 className={subsectionHeadingClassName} id={cardHeadingId}>
+                  Share card preview
+                </h3>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  How this link previews in social and chat apps.
                 </p>
               </div>
-            </article>
-          </section>
+              <article
+                aria-label="Share card preview"
+                className="flex w-full max-w-md min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background"
+              >
+                <div className="flex aspect-[1200/630] w-full items-center justify-center overflow-hidden border-b border-border bg-muted">
+                  {shareImageSrc !== null ? (
+                    <img
+                      alt={`Share preview for ${share.title}`}
+                      className="h-full w-full object-cover"
+                      onError={() => setFailedShareImageUrl(shareImageUrl)}
+                      src={shareImageSrc}
+                    />
+                  ) : (
+                    <div className="flex flex-col items-center gap-1.5 px-4 py-6 text-center text-muted-foreground">
+                      <ImageIcon className="size-6" />
+                      <span className="text-xs">
+                        {shareImageFailed
+                          ? 'Share image unavailable'
+                          : 'No share image'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+                <div className="flex min-w-0 flex-col gap-1 p-3">
+                  <p className="line-clamp-2 min-w-0 text-sm leading-snug font-semibold wrap-break-word text-foreground">
+                    {share.title}
+                  </p>
+                  {share.description !== null ? (
+                    <p className="line-clamp-3 min-w-0 text-xs leading-relaxed wrap-break-word text-muted-foreground">
+                      {share.description}
+                    </p>
+                  ) : (
+                    <p className="min-w-0 text-xs text-muted-foreground italic">
+                      No description
+                    </p>
+                  )}
+                  <p className="min-w-0 text-xs break-all text-muted-foreground">
+                    {selectedRoute.url}
+                  </p>
+                </div>
+              </article>
+            </section>
 
-          <section aria-labelledby={seoHeadingId} className={sectionClassName}>
-            <div className="flex min-w-0 flex-col gap-1">
-              <h3 className={subsectionHeadingClassName} id={seoHeadingId}>
-                SEO &amp; metadata
-              </h3>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                These values come from the published page. Ask your agent to
-                change them, then Publish again.
-              </p>
-            </div>
-            <dl className="grid min-w-0 grid-cols-1 gap-2 text-sm sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-x-4">
-              <dt className="text-xs font-medium text-muted-foreground sm:pt-0.5">
-                Title
-              </dt>
-              <dd className="min-w-0 wrap-break-word text-foreground">
-                {share.title}
-              </dd>
-              <dt className="text-xs font-medium text-muted-foreground sm:pt-0.5">
-                Description
-              </dt>
-              <dd className="min-w-0 wrap-break-word text-foreground">
-                {share.description ?? 'No description'}
-              </dd>
-              <dt className="text-xs font-medium text-muted-foreground sm:pt-0.5">
-                Favicon
-              </dt>
-              <dd className="flex min-w-0 items-center gap-2 text-foreground">
-                {faviconSrc !== null ? (
-                  <img
-                    alt={`Favicon for ${share.title}`}
-                    className="size-6 shrink-0 rounded border border-border bg-background object-contain"
-                    onError={() => setFailedFaviconUrl(faviconUrl)}
-                    src={faviconSrc}
-                  />
-                ) : (
-                  <span className="inline-flex size-6 shrink-0 items-center justify-center rounded border border-border bg-muted text-muted-foreground">
-                    <ImageIcon className="size-3.5" />
+            <section
+              aria-labelledby={seoHeadingId}
+              className={sectionClassName}
+            >
+              <div className="flex min-w-0 flex-col gap-1">
+                <h3 className={subsectionHeadingClassName} id={seoHeadingId}>
+                  SEO &amp; metadata
+                </h3>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  These values come from the published page. Ask your agent to
+                  change them, then Publish again.
+                </p>
+              </div>
+              <dl className="grid min-w-0 grid-cols-1 gap-2 text-sm sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-x-4">
+                <dt className="text-xs font-medium text-muted-foreground sm:pt-0.5">
+                  Title
+                </dt>
+                <dd className="min-w-0 wrap-break-word text-foreground">
+                  {share.title}
+                </dd>
+                <dt className="text-xs font-medium text-muted-foreground sm:pt-0.5">
+                  Description
+                </dt>
+                <dd className="min-w-0 wrap-break-word text-foreground">
+                  {share.description ?? 'No description'}
+                </dd>
+                <dt className="text-xs font-medium text-muted-foreground sm:pt-0.5">
+                  Favicon
+                </dt>
+                <dd className="flex min-w-0 items-center gap-2 text-foreground">
+                  {faviconSrc !== null ? (
+                    <img
+                      alt={`Favicon for ${share.title}`}
+                      className="size-6 shrink-0 rounded border border-border bg-background object-contain"
+                      onError={() => setFailedFaviconUrl(faviconUrl)}
+                      src={faviconSrc}
+                    />
+                  ) : (
+                    <span className="inline-flex size-6 shrink-0 items-center justify-center rounded border border-border bg-muted text-muted-foreground">
+                      <ImageIcon className="size-3.5" />
+                    </span>
+                  )}
+                  <span className="min-w-0 wrap-break-word">
+                    {faviconSrc !== null ? 'Custom favicon' : 'Default favicon'}
                   </span>
-                )}
-                <span className="min-w-0 wrap-break-word">
-                  {faviconSrc !== null ? 'Custom favicon' : 'Default favicon'}
-                </span>
-              </dd>
-            </dl>
-          </section>
-        </>
+                </dd>
+              </dl>
+            </section>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -5,10 +5,13 @@ import {
   findShareUrlByName,
   parseSiteShareKit,
   resolveShareSelection,
+  SHARE_DOWNLOAD_URL_REVOKE_DELAY_MS,
   type SiteShareKit,
   sanitizeShareQrName,
   shareQrAltText,
   shareQrFilename,
+  shareRouteOptionLabel,
+  shortShareRouteName,
 } from './share';
 
 const SESSION_ID = '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f';
@@ -387,6 +390,41 @@ describe('Share QR URL and download helpers', () => {
     expect(shareQrAltText(defaultRoute)).toBe(
       `QR code for default route ${SESSION_ID} (${defaultRoute.url})`,
     );
+  });
+
+  test('builds concise route select labels while keeping real route names for values', () => {
+    const custom = {
+      name: 'petal-pine',
+      url: 'https://aether.treezh.com/p/petal-pine/',
+      is_default: false,
+    };
+    const defaultRoute = {
+      name: SESSION_ID,
+      url: `https://aether.treezh.com/p/${SESSION_ID}/`,
+      is_default: true,
+    };
+    expect(shareRouteOptionLabel(defaultRoute)).toBe(
+      'Default route (8d0c9f0e…)',
+    );
+    expect(shareRouteOptionLabel(custom)).toBe('petal-pine (custom alias)');
+    expect(shareRouteOptionLabel({ name: '  ', is_default: false })).toBe(
+      'Custom alias',
+    );
+    expect(shareRouteOptionLabel({ name: 'short-id', is_default: true })).toBe(
+      'Default route (short-id)',
+    );
+    expect(shareRouteOptionLabel({ name: '', is_default: true })).toBe(
+      'Default route',
+    );
+    expect(defaultRoute.name).toBe(SESSION_ID);
+    expect(custom.name).toBe('petal-pine');
+    expect(shortShareRouteName(SESSION_ID)).toBe('8d0c9f0e…');
+    expect(shortShareRouteName('  short-id  ')).toBe('short-id');
+    expect(shortShareRouteName('')).toBe('');
+    expect(shortShareRouteName('abcdefgh', 4)).toBe('abcd…');
+    expect(shortShareRouteName('abcdefgh', 0)).toBe('a…');
+    expect(SHARE_DOWNLOAD_URL_REVOKE_DELAY_MS).toBeGreaterThanOrEqual(500);
+    expect(SHARE_DOWNLOAD_URL_REVOKE_DELAY_MS).toBeLessThanOrEqual(1000);
   });
 
   test('keeps the printed published share kit type stable for callers', () => {

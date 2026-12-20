@@ -4,6 +4,9 @@ import { buildApiUrl } from '@/features/console/urls';
 
 export const SHARE_QR_SIZE = 512;
 export const SHARE_QR_FORMATS = ['png', 'svg'] as const;
+/** Keep download blob URLs alive long enough for the browser to start saving. */
+export const SHARE_DOWNLOAD_URL_REVOKE_DELAY_MS = 1000;
+export const SHARE_ROUTE_SHORT_NAME_LENGTH = 8;
 
 export type ShareQrFormat = (typeof SHARE_QR_FORMATS)[number];
 
@@ -209,4 +212,30 @@ export function shareQrAltText(route: SiteShareUrl): string {
     ? `default route ${route.name}`
     : `route ${route.name}`;
   return `QR code for ${label} (${route.url})`;
+}
+
+export function shortShareRouteName(
+  name: string,
+  maxLength: number = SHARE_ROUTE_SHORT_NAME_LENGTH,
+): string {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (trimmed === '') return '';
+  const limit = Math.max(1, maxLength);
+  if (trimmed.length <= limit) return trimmed;
+  return `${trimmed.slice(0, limit)}…`;
+}
+
+/**
+ * Concise select label while the option value keeps the real route name
+ * (session UUID for the default route, alias name for custom routes).
+ */
+export function shareRouteOptionLabel(
+  route: Pick<SiteShareUrl, 'name' | 'is_default'>,
+): string {
+  if (route.is_default) {
+    const shortName = shortShareRouteName(route.name);
+    return shortName === '' ? 'Default route' : `Default route (${shortName})`;
+  }
+  const name = route.name.trim();
+  return name === '' ? 'Custom alias' : `${name} (custom alias)`;
 }

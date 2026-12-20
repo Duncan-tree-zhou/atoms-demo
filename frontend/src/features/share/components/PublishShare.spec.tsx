@@ -177,6 +177,7 @@ describe('PublishPanel Share & QR entry point', () => {
     await user.click(trigger);
     const dialog = await screen.findByRole('dialog', { name: 'Share & QR' });
     expect(dialog).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Share & QR' })).toHaveFocus();
     expect(
       await screen.findByRole('heading', { name: 'Share link' }),
     ).toBeInTheDocument();

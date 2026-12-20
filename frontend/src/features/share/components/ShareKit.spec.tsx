@@ -191,8 +191,13 @@ describe('ShareKit dialog states and content', () => {
     ]);
     expect(
       Array.from(select.options).map((option) => option.textContent),
-    ).toEqual(['petal-pine (custom alias)', `${SESSION_ID} (default)`]);
+    ).toEqual(['petal-pine (custom alias)', 'Default route (11111111…)']);
     expect(select.value).toBe(SESSION_ID);
+    expect(select).toHaveAttribute('title', `${SESSION_ID} (default route)`);
+    expect(select.options[1]).toHaveAttribute(
+      'title',
+      `${SESSION_ID} (default route)`,
+    );
 
     const linkSection = sectionByHeading('Share link');
     expect(
@@ -425,6 +430,10 @@ describe('ShareKit route selection, copy, QR preview and downloads', () => {
       within(linkSection).getByText('https://atoms.treezh.com/p/petal-pine/'),
     ).toBeInTheDocument();
     expect(select.value).toBe('petal-pine');
+    expect(select).toHaveAttribute('title', 'petal-pine (custom alias)');
+    expect(
+      Array.from(select.options).map((option) => option.textContent),
+    ).toEqual(['petal-pine (custom alias)', 'Default route (11111111…)']);
     await waitFor(() => expect(qrRequests.length).toBeGreaterThanOrEqual(2));
     expect(qrRequests.some((url) => url.includes('route=petal-pine'))).toBe(
       true,
@@ -624,7 +633,13 @@ describe('ShareKit route selection, copy, QR preview and downloads', () => {
       ).toBeEnabled(),
     );
     const pngDownloadUrl = clicks[0]?.href;
-    await waitFor(() => expect(revokeSpy).toHaveBeenCalledWith(pngDownloadUrl));
+    expect(revokeSpy).not.toHaveBeenCalledWith(pngDownloadUrl);
+    await waitFor(
+      () => expect(revokeSpy).toHaveBeenCalledWith(pngDownloadUrl),
+      {
+        timeout: 3000,
+      },
+    );
 
     await user.click(
       within(qrSection).getByRole('button', { name: 'Download SVG' }),
@@ -632,8 +647,12 @@ describe('ShareKit route selection, copy, QR preview and downloads', () => {
     await waitFor(() => expect(clicks).toHaveLength(2));
     expect(clicks[1]?.download).toBe('qr-petal-pine.svg');
     expect(createSpy).toHaveBeenCalled();
-    await waitFor(() =>
-      expect(revokeSpy).toHaveBeenCalledWith(clicks[1]?.href),
+    expect(revokeSpy).not.toHaveBeenCalledWith(clicks[1]?.href);
+    await waitFor(
+      () => expect(revokeSpy).toHaveBeenCalledWith(clicks[1]?.href),
+      {
+        timeout: 3000,
+      },
     );
     expect(qrRequests.filter((url) => url.includes('format=svg'))[0]).toContain(
       'route=petal-pine',
@@ -767,6 +786,103 @@ describe('ShareKit route selection, copy, QR preview and downloads', () => {
     ).toBeInTheDocument();
   });
 
+  test('Should clear a failed share image marker on Refresh and retry the image', async () => {
+    const imageUrl = 'https://cdn.example.test/flaky-card.png';
+    let attempts = 0;
+    worker.use(
+      http.get(imageUrl, () => {
+        attempts += 1;
+        if (attempts <= 2) {
+          return HttpResponse.text('not found', {
+            status: 404,
+            headers: { 'Cache-Control': 'no-store' },
+          });
+        }
+        return new HttpResponse(PNG_BYTES, {
+          status: 200,
+          headers: {
+            'Cache-Control': 'no-store',
+            'Content-Type': 'image/png',
+          },
+        });
+      }),
+    );
+    seedPublished({ image_url: imageUrl, favicon_url: null });
+    const user = userEvent.setup();
+    renderRoutes(() => [{ path: '*', element: <ShareKitHarness /> }]);
+    const card = await screen.findByRole('article', {
+      name: 'Share card preview',
+    });
+    expect(
+      await within(card).findByText('Share image unavailable'),
+    ).toBeInTheDocument();
+    expect(attempts).toBe(1);
+
+    const refresh = screen.getByRole('button', { name: 'Refresh share kit' });
+    await user.click(refresh);
+    await waitFor(() => expect(attempts).toBe(2));
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(
+      await within(card).findByText('Share image unavailable'),
+    ).toBeInTheDocument();
+
+    await user.click(refresh);
+    await waitFor(() => expect(attempts).toBe(3));
+    expect(
+      await within(card).findByRole('img', {
+        name: 'Share preview for Petal & Pine',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByText('Share image unavailable'),
+    ).not.toBeInTheDocument();
+  });
+
+  test('Should clear a failed favicon marker on Refresh and retry the favicon', async () => {
+    const faviconUrl = 'https://cdn.example.test/flaky-favicon.svg';
+    let attempts = 0;
+    worker.use(
+      http.get(faviconUrl, () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return HttpResponse.text('not found', {
+            status: 404,
+            headers: { 'Cache-Control': 'no-store' },
+          });
+        }
+        return new HttpResponse(SVG_TEXT, {
+          status: 200,
+          headers: {
+            'Cache-Control': 'no-store',
+            'Content-Type': 'image/svg+xml',
+          },
+        });
+      }),
+    );
+    seedPublished({ image_url: null, favicon_url: faviconUrl });
+    const user = userEvent.setup();
+    renderRoutes(() => [{ path: '*', element: <ShareKitHarness /> }]);
+    await screen.findByRole('heading', { name: 'Share link' });
+    const seoSection = sectionByHeading('SEO & metadata');
+    expect(
+      await within(seoSection).findByText('Default favicon'),
+    ).toBeInTheDocument();
+    expect(attempts).toBe(1);
+    expect(within(seoSection).queryByRole('img')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Refresh share kit' }));
+    await waitFor(() => expect(attempts).toBe(2));
+    expect(
+      await within(seoSection).findByRole('img', {
+        name: 'Favicon for Petal & Pine',
+      }),
+    ).toBeInTheDocument();
+    expect(within(seoSection).getByText('Custom favicon')).toBeInTheDocument();
+    expect(
+      within(seoSection).queryByText('Default favicon'),
+    ).not.toBeInTheDocument();
+  });
+
   test('Should render a present safe share image and favicon thumbnail', async () => {
     seedPublished({
       image_url: 'https://cdn.example.test/share-card.png',
@@ -862,6 +978,59 @@ describe('ShareKit safe rendering, accessibility and mobile layout', () => {
     view.unmount();
   });
 
+  test('Should show the share card preview above the fold on desktop and stack safely on mobile', async () => {
+    seedPublished({ image_url: null, favicon_url: null });
+    const view = renderRoutes(() => [
+      { path: '*', element: <ShareKitHarness /> },
+    ]);
+    await screen.findByRole('heading', { name: 'Share link' });
+    const dialog = screen.getByRole('dialog', { name: 'Share & QR' });
+    const card = await screen.findByRole('article', {
+      name: 'Share card preview',
+    });
+    const dialogRect = dialog.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    expect(cardRect.top).toBeGreaterThanOrEqual(dialogRect.top);
+    expect(cardRect.top).toBeLessThan(window.innerHeight);
+    expect(cardRect.bottom).toBeLessThanOrEqual(dialogRect.bottom + 1);
+    expect(dialog.scrollWidth <= dialog.clientWidth + 1).toBe(true);
+    view.unmount();
+
+    await page.viewport(390, 844);
+    const mobileView = renderRoutes(() => [
+      { path: '*', element: <ShareKitHarness /> },
+    ]);
+    await screen.findByRole('heading', { name: 'Share link' });
+    const mobileSelect = screen.getByLabelText(
+      'Share link route',
+    ) as HTMLSelectElement;
+    expect(
+      Array.from(mobileSelect.options).map((option) => option.value),
+    ).toEqual(['petal-pine', SESSION_ID]);
+    expect(
+      Array.from(mobileSelect.options).map((option) => option.textContent),
+    ).toEqual(['petal-pine (custom alias)', 'Default route (11111111…)']);
+    expect(mobileSelect.value).toBe(SESSION_ID);
+    const linkSection = sectionByHeading('Share link');
+    expect(
+      within(linkSection).getByText(publishedUrl(SESSION_ID)),
+    ).toBeInTheDocument();
+    const qrSection = sectionByHeading('QR code');
+    const cardSection = sectionByHeading('Share card preview');
+    expect(qrSection.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      linkSection.getBoundingClientRect().top,
+    );
+    expect(cardSection.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      qrSection.getBoundingClientRect().top,
+    );
+    expect(document.documentElement.scrollWidth <= window.innerWidth).toBe(
+      true,
+    );
+    const mobileDialog = screen.getByRole('dialog', { name: 'Share & QR' });
+    expect(mobileDialog.scrollWidth <= mobileDialog.clientWidth + 1).toBe(true);
+    mobileView.unmount();
+  });
+
   test('Should expose accessible dialog controls, trap focus and close on Escape restoring focus', async () => {
     seedPublished();
     const user = userEvent.setup();
@@ -873,9 +1042,17 @@ describe('ShareKit safe rendering, accessibility and mobile layout', () => {
     await user.click(trigger);
     const dialog = await screen.findByRole('dialog', { name: 'Share & QR' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
-    expect(dialog.contains(document.activeElement)).toBe(true);
+    const heading = screen.getByRole('heading', { name: 'Share & QR' });
+    expect(heading).toHaveAttribute('tabindex', '-1');
+    expect(heading).toHaveFocus();
+    expect(
+      screen.getByRole('button', { name: 'Close share dialog' }),
+    ).not.toHaveFocus();
     await screen.findByLabelText('Share link route');
 
+    await user.tab({ shift: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(heading).not.toHaveFocus();
     for (let index = 0; index < 12; index += 1) {
       await user.tab();
       expect(dialog.contains(document.activeElement)).toBe(true);
@@ -889,6 +1066,7 @@ describe('ShareKit safe rendering, accessibility and mobile layout', () => {
 
     await user.click(trigger);
     await screen.findByRole('dialog', { name: 'Share & QR' });
+    expect(screen.getByRole('heading', { name: 'Share & QR' })).toHaveFocus();
     await user.click(
       screen.getByRole('button', { name: 'Close share dialog' }),
     );
