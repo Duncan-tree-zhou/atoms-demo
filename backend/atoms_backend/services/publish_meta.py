@@ -36,8 +36,16 @@ _RAW_TEXT_ELEMENTS = frozenset(
     },
 )
 _RAW_TEXT_TO_EOF_ELEMENTS = frozenset({"plaintext"})
+# HTML5 end-tag delimiter: ASCII whitespace (tab, LF, FF, CR, space) or `/`/`>`.
+# Unicode whitespace (NBSP U+00A0, U+2000-U+200A, U+2028/U+2029, ...) and
+# vertical tab U+000B are not valid raw-text end-tag delimiters.
+_RAW_TEXT_END_TAG_LOOKAHEAD = r"[\t\n\f\r />]"
 _RAW_TEXT_CLOSING_START_PATTERNS = {
-    name: re.compile(rf"(?is)</{name}(?=[\s/>])") for name in _RAW_TEXT_ELEMENTS
+    name: re.compile(
+        rf"</{name}(?={_RAW_TEXT_END_TAG_LOOKAHEAD})",
+        re.IGNORECASE | re.ASCII,
+    )
+    for name in _RAW_TEXT_ELEMENTS
 }
 
 
