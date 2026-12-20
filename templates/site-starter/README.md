@@ -104,9 +104,11 @@ async function handleSubmit(event) {
 - Call `submitFormData(collection, data)` from a real form submit handler with a
   stable lowercase slug (for example `submissions`, `contact`, `signup`). It is
   the only platform API a generated site may call.
-- The helper derives the session UUID from `window.location.pathname` matching
-  `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/`. In
-  local development (`pnpm dev`, pathname `/`), set
+- The helper derives the session UUID in this order: (1) the published page's
+  `<meta name="atoms-session-id" content="<session-id>">` tag (works under
+  custom `/p/<route-name>/` aliases), (2) `window.location.pathname` matching
+  `^/p/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/`, (3)
+  `VITE_SESSION_ID`. In local development (`pnpm dev`, pathname `/`), set
   `VITE_SESSION_ID=<session-id>` in the dev environment; otherwise it throws a
   clear error instead of posting to a guessed URL.
 - It sends one root-relative `POST /api/public/sessions/<session-id>/data/<collection>`
