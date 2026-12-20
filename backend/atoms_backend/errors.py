@@ -9,6 +9,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from atoms_backend.web.request_paths import is_auth_namespace
+
 
 class ErrorCode(enum.StrEnum):
     """Stable API error codes from docs/API_CONTRACT.md."""
@@ -135,8 +137,10 @@ def data_endpoint_headers(
     request: Request,
     headers: dict[str, str] | None,
 ) -> dict[str, str] | None:
-    """Add ``Cache-Control: no-store`` for website-data responses."""
-    if not is_data_endpoint_path(request.url.path):
+    """Add ``Cache-Control: no-store`` for website-data and auth responses."""
+    if not (
+        is_data_endpoint_path(request.url.path) or is_auth_namespace(request.scope)
+    ):
         return headers
     merged = dict(headers) if headers else {}
     if not any(key.lower() == "cache-control" for key in merged):

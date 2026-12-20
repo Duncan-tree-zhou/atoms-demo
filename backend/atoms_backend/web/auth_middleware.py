@@ -6,7 +6,6 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
-from urllib.parse import unquote
 
 from atoms_backend.errors import ErrorCode, error_payload
 from atoms_backend.services.auth import (
@@ -15,6 +14,11 @@ from atoms_backend.services.auth import (
     get_auth_session_username,
 )
 from atoms_backend.web.middleware import ASGIApp
+from atoms_backend.web.request_paths import (
+    canonical_route_path,
+    is_api_scope,
+    is_auth_namespace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,129 +36,21 @@ _HTTP_ALLOWLIST = frozenset(
 )
 
 
-def normalize_path_for_auth(path: str) -> str:
-    """Collapse slashes and resolve dot segments for security decisions."""
-    candidate = path if path.startswith("/") else f"/{path}"
-    segments: list[str] = []
-    for segment in candidate.split("/"):
-        if segment in {"", "."}:
-            continue
-        if segment == "..":
-            if segments:
-                segments.pop()
-            continue
-        segments.append(segment)
-    return "/" + "/".join(segments)
-
-
-def _is_canonical_path(path: str) -> bool:
-    """Return whether path is exact, normalized, and free of encoded tricks."""
-    if not isinstance(path, str) or not path.startswith("/"):
-        return False
-    if path != "/" and path.endswith("/"):
-        return False
-    if "//" in path or "\\" in path or "%" in path:
-        return False
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in path):
-        return False
-    return normalize_path_for_auth(path) == path
-
-
-def _path_candidates(scope: dict[str, Any]) -> list[str]:
-    """Return decoded and raw/unquoted path variants for fail-closed checks."""
-    candidates: list[str] = []
-    path = scope.get("path")
-    if isinstance(path, str):
-        candidates.append(path)
-    raw_path = scope.get("raw_path")
-    raw_text: str | None = None
-    if isinstance(raw_path, bytes | bytearray) and raw_path:
-        raw_text = bytes(raw_path).decode("latin-1", errors="replace")
-        candidates.append(raw_text)
-    if raw_text is not None:
-        decoded = raw_text
-        for _ in range(2):
-            next_value = unquote(decoded, errors="replace")
-            if next_value == decoded:
-                break
-            candidates.append(next_value)
-            decoded = next_value
-    if isinstance(path, str):
-        decoded = path
-        for _ in range(2):
-            next_value = unquote(decoded, errors="replace")
-            if next_value == decoded:
-                break
-            candidates.append(next_value)
-            decoded = next_value
-    return candidates
-
-
-def _candidate_is_api(candidate: str) -> bool:
-    """Return whether one path variant falls in the protected /api namespace."""
-    for variant in (candidate, candidate.replace("\\", "/")):
-        normalized_input = variant if variant.startswith("/") else f"/{variant}"
-        lower = normalized_input.lower()
-        if lower == "/api" or lower.startswith("/api/"):
-            return True
-        normalized = normalize_path_for_auth(normalized_input).lower()
-        if normalized == "/api" or normalized.startswith("/api/"):
-            return True
-    return False
-
-
-def _is_api_scope(scope: dict[str, Any]) -> bool:
-    """Return whether any path variant targets the /api namespace."""
-    return any(_candidate_is_api(candidate) for candidate in _path_candidates(scope))
-
-
-def _candidate_is_auth(candidate: str) -> bool:
-    """Return whether any path variant targets the /api/auth namespace."""
-    for variant in (candidate, candidate.replace("\\", "/")):
-        normalized_input = variant if variant.startswith("/") else f"/{variant}"
-        lower = normalized_input.lower()
-        if lower == "/api/auth" or lower.startswith("/api/auth/"):
-            return True
-        normalized = normalize_path_for_auth(normalized_input).lower()
-        if normalized == "/api/auth" or normalized.startswith("/api/auth/"):
-            return True
-    return False
-
-
-def _is_auth_namespace(scope: dict[str, Any]) -> bool:
-    """Return whether responses must carry Cache-Control: no-store."""
-    return any(_candidate_is_auth(candidate) for candidate in _path_candidates(scope))
-
-
-def _is_canonical_request_path(scope: dict[str, Any]) -> bool:
-    """Return whether the decoded path equals the raw path and is canonical."""
-    path = scope.get("path")
-    if not isinstance(path, str) or not _is_canonical_path(path):
-        return False
-    raw_path = scope.get("raw_path")
-    if isinstance(raw_path, bytes | bytearray) and raw_path:
-        try:
-            raw_text = bytes(raw_path).decode("ascii")
-        except UnicodeDecodeError:
-            return False
-        if raw_text != path:
-            return False
-    return True
-
-
 def is_public_allowlisted(scope: dict[str, Any]) -> bool:
     """Return whether an HTTP request exactly matches the public allowlist."""
     if scope.get("type") != "http":
         return False
-    if not _is_canonical_request_path(scope):
+    route_path = canonical_route_path(scope)
+    if route_path is None:
         return False
     method = scope.get("method")
-    path = scope.get("path")
-    if not isinstance(method, str) or not isinstance(path, str):
+    if not isinstance(method, str):
         return False
-    if (method, path) in _HTTP_ALLOWLIST:
+    if (method, route_path) in _HTTP_ALLOWLIST:
         return True
-    return method == "POST" and PUBLIC_DATA_PATH_PATTERN.fullmatch(path) is not None
+    return (
+        method == "POST" and PUBLIC_DATA_PATH_PATTERN.fullmatch(route_path) is not None
+    )
 
 
 def _single_session_token(scope: dict[str, Any]) -> str | None:
@@ -276,10 +172,10 @@ class AuthMiddleware:
     ) -> None:
         """Allow only exact public routes or requests with a valid session."""
         scope_type = scope.get("type")
-        if scope_type not in {"http", "websocket"} or not _is_api_scope(scope):
+        if scope_type not in {"http", "websocket"} or not is_api_scope(scope):
             await self.app(scope, receive, send)
             return
-        add_no_store = _is_auth_namespace(scope)
+        add_no_store = is_auth_namespace(scope)
         response_send = _no_store_send(send) if add_no_store else send
 
         if scope_type == "http" and is_public_allowlisted(scope):

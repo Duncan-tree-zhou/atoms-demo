@@ -36,10 +36,18 @@ AUTH_RATE_LIMIT_KEY_TTL_SECONDS = 2 * AUTH_RATE_LIMIT_WINDOW_SECONDS
 PBKDF2_SCHEME = "pbkdf2_sha256"
 DEFAULT_PBKDF2_ITERATIONS = 600_000
 MIN_PBKDF2_ITERATIONS = 600_000
+# Hard upper bound on PBKDF2 iteration counts. The current contract hash uses
+# 600k iterations; 5M leaves hardening headroom (~0.5 s single-threaded) while
+# ensuring a malformed/typo'd users file cannot pin the event loop.
+MAX_PBKDF2_ITERATIONS = 5_000_000
+MAX_PBKDF2_ITERATION_DIGITS = len(str(MAX_PBKDF2_ITERATIONS))
 MIN_SALT_BYTES = 16
 MIN_DERIVED_KEY_BYTES = 32
 MAX_USERNAME_LENGTH = 128
 MAX_PASSWORD_LENGTH = 256
+# Fixed, non-secret dummy parameters used only to equalize unknown-user login
+# timing. They are never accepted as credentials.
+DUMMY_PBKDF2_SALT = b"atoms-demo-dummy"
 
 _AUTH_RATE_LIMIT_LUA = """
 local count = redis.call('INCR', KEYS[1])
@@ -107,6 +115,8 @@ def hash_password(
         raise TypeError("password must be a string")
     if iterations < MIN_PBKDF2_ITERATIONS:
         raise ValueError("iterations below supported minimum")
+    if iterations > MAX_PBKDF2_ITERATIONS:
+        raise ValueError("iterations above supported maximum")
     salt_bytes = secrets.token_bytes(MIN_SALT_BYTES) if salt is None else salt
     if len(salt_bytes) < MIN_SALT_BYTES:
         raise ValueError("salt too short")
@@ -122,6 +132,23 @@ def hash_password(
     return f"{PBKDF2_SCHEME}${iterations}${salt_b64}${hash_b64}"
 
 
+def _parse_iterations(iterations_text: str) -> int:
+    """Validate decimal iteration digits/bounds before any int conversion DoS."""
+    if not iterations_text:
+        raise AuthConfigError("invalid_password_hash")
+    if len(iterations_text) > MAX_PBKDF2_ITERATION_DIGITS:
+        raise AuthConfigError("unsupported_password_hash_parameters")
+    if not iterations_text.isascii() or not iterations_text.isdigit():
+        raise AuthConfigError("invalid_password_hash")
+    try:
+        iterations = int(iterations_text)
+    except (ValueError, OverflowError) as exc:
+        raise AuthConfigError("invalid_password_hash") from exc
+    if iterations < MIN_PBKDF2_ITERATIONS or iterations > MAX_PBKDF2_ITERATIONS:
+        raise AuthConfigError("unsupported_password_hash_parameters")
+    return iterations
+
+
 def parse_password_hash(password_hash: str) -> ParsedPasswordHash:
     """Validate and parse one contract password-hash string."""
     if not isinstance(password_hash, str):
@@ -132,15 +159,7 @@ def parse_password_hash(password_hash: str) -> ParsedPasswordHash:
     scheme, iterations_text, salt_text, hash_text = parts
     if scheme != PBKDF2_SCHEME:
         raise AuthConfigError("unsupported_password_hash_scheme")
-    if (
-        not iterations_text
-        or not iterations_text.isascii()
-        or not iterations_text.isdigit()
-    ):
-        raise AuthConfigError("invalid_password_hash")
-    iterations = int(iterations_text)
-    if iterations < MIN_PBKDF2_ITERATIONS:
-        raise AuthConfigError("unsupported_password_hash_parameters")
+    iterations = _parse_iterations(iterations_text)
     salt = _decode_standard_base64(salt_text)
     derived_key = _decode_standard_base64(hash_text)
     if salt is None or derived_key is None:
@@ -170,14 +189,37 @@ def verify_password(password: str, parsed_hash: ParsedPasswordHash) -> bool:
     return hmac.compare_digest(derived_key, parsed_hash.derived_key)
 
 
+def _dummy_password_hash(
+    users: Mapping[str, ParsedPasswordHash],
+) -> ParsedPasswordHash:
+    """Return non-secret dummy parameters matching one configured credential."""
+    for parsed_hash in users.values():
+        return ParsedPasswordHash(
+            iterations=parsed_hash.iterations,
+            salt=DUMMY_PBKDF2_SALT.ljust(len(parsed_hash.salt), b"\x00"),
+            derived_key=bytes(len(parsed_hash.derived_key)),
+        )
+    return ParsedPasswordHash(
+        iterations=DEFAULT_PBKDF2_ITERATIONS,
+        salt=DUMMY_PBKDF2_SALT,
+        derived_key=bytes(MIN_DERIVED_KEY_BYTES),
+    )
+
+
 def authenticate_user(
     users: Mapping[str, ParsedPasswordHash],
     username: str,
     password: str,
 ) -> bool:
-    """Return whether username/password matches one loaded users entry."""
+    """Return whether username/password matches one loaded users entry.
+
+    Unknown usernames still run a dummy PBKDF2 verification with configured
+    parameters and ``hmac.compare_digest`` so login timing does not reveal
+    whether a username exists; the result is always rejected.
+    """
     parsed_hash = users.get(username)
     if parsed_hash is None:
+        verify_password(password, _dummy_password_hash(users))
         return False
     return verify_password(password, parsed_hash)
 
