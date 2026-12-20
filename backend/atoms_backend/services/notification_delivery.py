@@ -62,6 +62,7 @@ NOTIFICATION_SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
 _HTTP_STATUS_LINE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:\s+.*)?$")
 _NETWORK_MAX_HEADER_BYTES = 65536
 _TELEGRAM_MAX_RESPONSE_BYTES = 262144
+_DEPRECATED_SPECIAL_USE_IPV4 = ipaddress.IPv4Network("192.88.99.0/24")
 _DELETION_STATUSES = frozenset(
     {
         SessionStatus.DELETING,
@@ -245,6 +246,11 @@ def is_public_ip(address: str) -> bool:
     if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
         parsed = parsed.ipv4_mapped
     if isinstance(parsed, ipaddress.IPv6Address) and parsed.is_site_local:
+        return False
+    if (
+        isinstance(parsed, ipaddress.IPv4Address)
+        and parsed in _DEPRECATED_SPECIAL_USE_IPV4
+    ):
         return False
     if not parsed.is_global:
         return False

@@ -393,6 +393,8 @@ async def test_webhook_ssrf_blocks_unsafe_ipv4_ipv6_and_mapped(
         "ff02::1",
         "fec0::1",
         "fec0:ffff::1",
+        "192.88.99.1",
+        "192.88.99.2",
         "::",
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",

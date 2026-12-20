@@ -985,6 +985,107 @@ async def test_put_rejects_unpaired_surrogates_with_400_and_previous_unchanged(
         ).json() == accepted_json
 
 
+def _deep_extra_body(depth: int, kind: str) -> bytes:
+    """Build valid JSON with a deeply nested ignored extra field."""
+    if kind == "arrays":
+        nested = "[" * depth + "]" * depth
+    else:
+        nested = '{"a":' * depth + "1" + "}" * depth
+    base = json.dumps(_valid_payload())[:-1]
+    return (base + ',"deep_extra":' + nested + "}").encode("utf-8")
+
+
+def _deep_known_body(field: str, depth: int, kind: str) -> bytes:
+    """Build valid JSON with a deeply nested known channel field."""
+    if kind == "arrays":
+        nested = "[" * depth + "]" * depth
+    else:
+        nested = '{"a":' * depth + "1" + "}" * depth
+    fields = {
+        "webhooks": "[]",
+        "email": '{"enabled":false,"recipients":[]}',
+        "telegram": '{"enabled":false,"chat_ids":[]}',
+    }
+    fields[field] = nested
+    body_fields = ",".join(f'"{name}":{value}' for name, value in fields.items())
+    template = "{" + body_fields + "}"
+    return template.encode("utf-8")
+
+
+async def test_put_deeply_nested_json_never_500_and_previous_state_safe(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Deeply nested valid JSON returns deterministic 200/400, never 500."""
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    monkeypatch.setattr(settings, "telegram_bot_token", "")
+    async with feature_client() as (_app, client, _publish):
+        session_id = await _create_session(client)
+        seeded = await _put(client, session_id, _valid_payload())
+        assert seeded.status_code == 200, seeded.text
+        seeded_json = seeded.json()
+        path = f"/api/sessions/{session_id}/notifications"
+
+        # Deeply nested ignored extra fields: accepted (200) and never 500.
+        for kind in ("arrays", "dicts"):
+            for depth in (960, 970, 1000, 1200, 2000):
+                response = await _put(
+                    client,
+                    session_id,
+                    raw=_deep_extra_body(depth, kind),
+                )
+                assert response.status_code == 200, (
+                    kind,
+                    depth,
+                    response.status_code,
+                    response.text[:200],
+                )
+                assert response.json() == seeded_json
+                assert (await client.get(path)).json() == seeded_json
+
+        # Deeply nested known channel fields: invalid types -> 400, never 500.
+        for field in ("webhooks", "email", "telegram"):
+            for kind in ("arrays", "dicts"):
+                for depth in (960, 1000, 1200, 2000):
+                    response = await _put(
+                        client,
+                        session_id,
+                        raw=_deep_known_body(field, depth, kind),
+                    )
+                    _assert_error(response, 400, "invalid_request")
+                    assert response.json()["error"]["message"] == (
+                        "The request is invalid."
+                    )
+                    assert (await client.get(path)).json() == seeded_json
+
+
+def test_parse_deeply_nested_json_iterative_and_no_recursion_error() -> None:
+    """Direct parser handles deep ignored fields and rejects deep known fields."""
+    for depth in (970, 1200, 2000):
+        parsed = parse_notification_settings_payload(
+            _deep_extra_body(depth, "arrays"),
+        )
+        assert parsed.webhooks[0].url == (
+            "https://hooks.example.com/aether-submissions"
+        )
+        parsed_dict = parse_notification_settings_payload(
+            _deep_extra_body(depth, "dicts"),
+        )
+        assert parsed_dict.email.enabled is False
+        for field in ("webhooks", "email", "telegram"):
+            for kind in ("arrays", "dicts"):
+                try:
+                    parse_notification_settings_payload(
+                        _deep_known_body(field, depth, kind),
+                    )
+                except NotificationSettingsValidationError:
+                    pass
+                else:
+                    raise AssertionError(
+                        f"expected validation error for {field}/{kind}/{depth}",
+                    )
+
+
 async def test_put_rejects_non_ascii_webhook_urls_and_accepts_ascii_forms(
     monkeypatch: MonkeyPatch,
 ) -> None:

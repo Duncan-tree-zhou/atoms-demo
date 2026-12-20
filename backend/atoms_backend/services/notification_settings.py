@@ -120,23 +120,29 @@ def _has_unpaired_surrogate(value: str) -> bool:
 
 
 def _check_json_clean(value: Any) -> None:
-    """Reject unpaired surrogates/non-finite numbers anywhere in a payload."""
-    if isinstance(value, str):
-        if _has_unpaired_surrogate(value):
-            raise NotificationSettingsValidationError
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str) or _has_unpaired_surrogate(key):
+    """Reject unpaired surrogates/non-finite numbers anywhere in a payload.
+
+    Traversal is iterative so valid deeply nested ignored fields can never
+    trigger a Python ``RecursionError`` (which would otherwise become a 500).
+    """
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_unpaired_surrogate(current):
                 raise NotificationSettingsValidationError
-            _check_json_clean(item)
-        return
-    if isinstance(value, list):
-        for item in value:
-            _check_json_clean(item)
-        return
-    if isinstance(value, float) and not math.isfinite(value):
-        raise NotificationSettingsValidationError
+            continue
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if not isinstance(key, str) or _has_unpaired_surrogate(key):
+                    raise NotificationSettingsValidationError
+                stack.append(item)
+            continue
+        if isinstance(current, list):
+            stack.extend(current)
+            continue
+        if isinstance(current, float) and not math.isfinite(current):
+            raise NotificationSettingsValidationError
 
 
 def normalize_webhook_url(value: Any) -> str:
@@ -273,7 +279,10 @@ def parse_notification_settings_payload(raw: bytes) -> NormalizedNotificationSet
         raise NotificationSettingsValidationError from exc
     if not isinstance(payload, dict):
         raise NotificationSettingsValidationError
-    _check_json_clean(payload)
+    try:
+        _check_json_clean(payload)
+    except RecursionError as exc:
+        raise NotificationSettingsValidationError from exc
     for field_name in ("webhooks", "email", "telegram"):
         if field_name not in payload:
             raise NotificationSettingsValidationError
