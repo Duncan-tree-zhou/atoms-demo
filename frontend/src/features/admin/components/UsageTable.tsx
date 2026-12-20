@@ -9,7 +9,7 @@ import { ChevronRightIcon } from '@/features/console/components/Icons';
 import type { Session } from '@/features/console/types';
 import {
   formatLastUsed,
-  formatTokenCount,
+  formatNumber,
   providerLabel,
   shortSessionId,
 } from '../admin-utils';
@@ -18,6 +18,7 @@ import {
   type UsageColumnDefinition,
   type UsageColumnId,
 } from '../usage-columns';
+import { TokenCountValue } from './TokenCountValue';
 
 export interface UsageTableProps {
   usage: UsageSessionsResponse;
@@ -64,7 +65,24 @@ function UsageDataCell({
         )}
         data-usage-column={column.id}
       >
-        {formatTokenCount(usage[column.field])}
+        <TokenCountValue value={usage[column.field]} />
+      </td>
+    );
+  }
+  if (
+    column.format === 'number' &&
+    column.field !== undefined &&
+    column.field !== 'last_used_at'
+  ) {
+    return (
+      <td
+        className={cn(
+          'px-3 py-1.5 whitespace-nowrap tabular-nums',
+          column.align === 'right' && 'text-right',
+        )}
+        data-usage-column={column.id}
+      >
+        {formatNumber(usage[column.field])}
       </td>
     );
   }
@@ -96,19 +114,19 @@ function ProviderUsageRow({ provider }: { provider: ProviderUsage }) {
         </span>
       </th>
       <td className="px-2 py-1 text-right tabular-nums">
-        {formatTokenCount(provider.total_tokens)}
+        <TokenCountValue value={provider.total_tokens} />
       </td>
       <td className="px-2 py-1 text-right tabular-nums">
-        {formatTokenCount(provider.input_tokens)}
+        <TokenCountValue value={provider.input_tokens} />
       </td>
       <td className="px-2 py-1 text-right tabular-nums">
-        {formatTokenCount(provider.output_tokens)}
+        <TokenCountValue value={provider.output_tokens} />
       </td>
       <td className="px-2 py-1 text-right tabular-nums">
-        {formatTokenCount(provider.cached_input_tokens)}
+        <TokenCountValue value={provider.cached_input_tokens} />
       </td>
       <td className="px-2 py-1 text-right tabular-nums">
-        {formatTokenCount(provider.request_count)}
+        {formatNumber(provider.request_count)}
       </td>
       <td className="px-2 py-1 whitespace-nowrap">
         {formatLastUsed(provider.last_used_at)}

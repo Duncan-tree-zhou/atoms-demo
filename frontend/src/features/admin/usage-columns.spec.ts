@@ -99,6 +99,7 @@ describe('Token usage column configuration', () => {
     });
     expect(byId.get('request_count')).toMatchObject({
       label: 'Requests',
+      format: 'number',
       field: 'request_count',
       defaultVisible: true,
     });

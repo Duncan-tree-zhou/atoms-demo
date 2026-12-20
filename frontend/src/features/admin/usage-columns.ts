@@ -24,7 +24,8 @@ export type UsageTokenField =
   | 'cached_input_tokens'
   | 'request_count';
 
-export type UsageColumnFormat = 'session' | 'token' | 'last_used' | 'providers';
+export type UsageColumnFormat =
+  'session' | 'token' | 'number' | 'last_used' | 'providers';
 
 export interface UsageColumnDefinition {
   readonly id: UsageColumnId;
@@ -86,7 +87,7 @@ export const USAGE_COLUMNS: readonly UsageColumnDefinition[] = [
     id: 'request_count',
     label: 'Requests',
     align: 'right',
-    format: 'token',
+    format: 'number',
     field: 'request_count',
     locked: false,
     defaultVisible: true,
