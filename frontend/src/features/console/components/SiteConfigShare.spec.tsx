@@ -253,7 +253,7 @@ describe('Site config Share & QR integration', () => {
     ]);
     expect(
       Array.from(select.options).map((option) => option.textContent),
-    ).toEqual(['my-shop (custom alias)', `${SESSION_ID} (default)`]);
+    ).toEqual(['my-shop (custom alias)', 'Default route (11111111…)']);
     expect(screen.queryByText('landing')).not.toBeInTheDocument();
     await user.selectOptions(select, 'my-shop');
     expect(

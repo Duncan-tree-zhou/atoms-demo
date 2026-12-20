@@ -32,6 +32,7 @@ export function ShareKitDialog({
   onClose,
 }: ShareKitDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
   const titleId = useId();
   const descriptionId = useId();
   const onCloseRef = useRef(onClose);
@@ -47,8 +48,13 @@ export function ShareKitDialog({
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    const initialHeading = headingRef.current;
     const initialFocusable = getFocusableElements(dialog);
-    (initialFocusable[0] ?? dialog).focus();
+    const initialTarget =
+      initialHeading?.isConnected === true
+        ? initialHeading
+        : (initialFocusable[0] ?? dialog);
+    initialTarget.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -66,15 +72,19 @@ export function ShareKitDialog({
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
       if (!first || !last) return;
-      const active = document.activeElement;
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const activeIndex = active === null ? -1 : focusable.indexOf(active);
       if (event.shiftKey) {
-        if (active === first || !dialog.contains(active)) {
+        if (activeIndex <= 0) {
           event.preventDefault();
           last.focus();
         }
         return;
       }
-      if (active === last || !dialog.contains(active)) {
+      if (activeIndex === -1 || activeIndex === focusable.length - 1) {
         event.preventDefault();
         first.focus();
       }
@@ -137,14 +147,19 @@ export function ShareKitDialog({
         aria-describedby={descriptionId}
         aria-labelledby={titleId}
         aria-modal="true"
-        className="relative z-10 flex max-h-[90dvh] w-full max-w-3xl min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-xl outline-none"
+        className="relative z-10 flex max-h-[90dvh] w-full max-w-4xl min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-xl outline-none"
         ref={dialogRef}
         role="dialog"
         tabIndex={-1}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
+        <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-2.5 sm:px-5">
           <div className="flex min-w-0 flex-col gap-0.5">
-            <h2 className="text-base font-semibold tracking-tight" id={titleId}>
+            <h2
+              className="text-base font-semibold tracking-tight outline-none"
+              id={titleId}
+              ref={headingRef}
+              tabIndex={-1}
+            >
               Share &amp; QR
             </h2>
             <p
@@ -164,7 +179,7 @@ export function ShareKitDialog({
             <CloseIcon />
           </Button>
         </div>
-        <div className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-4 sm:px-5">
+        <div className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-3.5 sm:px-5">
           <ShareKitContent
             api={api}
             refreshKey={refreshKey}
