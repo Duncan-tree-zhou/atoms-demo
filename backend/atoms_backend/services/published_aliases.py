@@ -5,12 +5,16 @@ Aliases are represented as relative symlinks directly under the backend-owned
 directory (``published/<alias> -> <session-id>``). The existing Caddy
 ``handle_path /p/*`` static root serves them unchanged; no proxy configuration
 is needed. All mutations validate real directories, ownership, and entry types
-without following symlinks and roll back partial filesystem changes on error.
+without following symlinks, are serialized by one process-wide alias mutation
+lock, re-check symlink identity immediately before unlinking, and roll back
+partial filesystem changes on error without clobbering another session's
+mapping.
 """
 
 import logging
 import os
 import stat
+import threading
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -25,6 +29,11 @@ logger = logging.getLogger(__name__)
 
 PUBLISHED_ROOT_DIR_MODE_BITS = 0o700
 SNAPSHOT_DIR_MODE_BITS = 0o700
+# Serializes every symlink mutation/cleanup under data/published/ in this
+# backend process. The backend runs one uvicorn worker per the deployment
+# baseline; alias operations are short, synchronous, and never hold this lock
+# across network/DB awaits.
+_ALIAS_MUTATION_LOCK = threading.RLock()
 
 
 class PublishedAliasError(RuntimeError):
@@ -35,11 +44,29 @@ class PublishedAliasConflictError(PublishedAliasError):
     """Raised when a route alias path is occupied by a non-alias entry."""
 
 
+@dataclass(frozen=True, slots=True)
+class _AliasOperation:
+    """One planned/already-applied alias filesystem change for rollback."""
+
+    path: Path
+    created_target: str | None
+    previous_target: str | None
+
+
 @dataclass(slots=True)
 class AliasSyncRollback:
     """Ordered filesystem operations recorded for exact rollback."""
 
-    operations: list[tuple[Path, str | None]] = field(default_factory=list)
+    operations: list[_AliasOperation] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _AliasSyncPlan:
+    """Validated alias mutation plan computed while holding the alias lock."""
+
+    creates: tuple[Path, ...]
+    replacements: tuple[tuple[Path, str], ...]
+    removals: tuple[tuple[Path, str], ...]
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -101,7 +128,184 @@ def _snapshot_is_online(published_root: Path, canonical_session_id: str) -> bool
     return True
 
 
-def sync_alias_mappings(  # noqa: C901, PLR0912, PLR0915
+def _owned_symlink_target(path: Path, euid: int) -> str | None:
+    """Return a backend-owned symlink's target, or None if absent/not ours."""
+    info = _lstat(path)
+    if info is None or not stat.S_ISLNK(info.st_mode) or info.st_uid != euid:
+        return None
+    try:
+        return str(path.readlink())
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PublishedAliasError("Could not inspect a published alias.") from exc
+
+
+def _unlink_symlink_if_target(
+    path: Path,
+    expected_target: str,
+    *,
+    euid: int,
+) -> bool:
+    """Re-check a symlink's identity and unlink it only if target matches."""
+    info = _lstat(path)
+    if info is None or not stat.S_ISLNK(info.st_mode) or info.st_uid != euid:
+        return False
+    try:
+        target = str(path.readlink())
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise PublishedAliasError("Could not inspect a published alias.") from exc
+    if target != expected_target:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise PublishedAliasError("Could not remove a published alias.") from exc
+    return True
+
+
+def _plan_alias_changes(  # noqa: C901, PLR0912
+    published_root: Path,
+    canonical: str,
+    names: list[str],
+) -> _AliasSyncPlan | None:
+    """Validate and plan all alias links/removals for one session."""
+    root_info = _require_real_directory(
+        published_root,
+        label="published root",
+        required_mode_bits=PUBLISHED_ROOT_DIR_MODE_BITS,
+    )
+    if root_info is None:
+        return None
+    online = _snapshot_is_online(published_root, canonical)
+    desired = names if online else []
+    desired_set = set(desired)
+    euid = os.geteuid()
+    creates: list[Path] = []
+    replacements: list[tuple[Path, str]] = []
+    for name in desired:
+        alias_path = published_root / name
+        info = _lstat(alias_path)
+        if info is None:
+            creates.append(alias_path)
+            continue
+        if not stat.S_ISLNK(info.st_mode):
+            raise PublishedAliasConflictError(
+                "The alias path is occupied by an existing file or directory.",
+            )
+        if info.st_uid != euid:
+            raise PublishedAliasConflictError(
+                "An existing alias mapping is not backend-owned.",
+            )
+        try:
+            target = str(alias_path.readlink())
+        except OSError as exc:
+            raise PublishedAliasError(
+                "Could not inspect a published alias.",
+            ) from exc
+        if target == canonical:
+            continue
+        if is_canonical_session_id(target):
+            replacements.append((alias_path, target))
+            continue
+        raise PublishedAliasConflictError(
+            "The alias path is occupied by an unsafe symlink.",
+        )
+    removals: list[tuple[Path, str]] = []
+    try:
+        with os.scandir(published_root) as entries:
+            for entry in entries:
+                if entry.name in desired_set or not is_route_name_style(entry.name):
+                    continue
+                try:
+                    scan_target = _owned_symlink_target(Path(entry.path), euid)
+                except PublishedAliasError:
+                    continue
+                if scan_target == canonical:
+                    removals.append((Path(entry.path), scan_target))
+    except OSError as exc:
+        raise PublishedAliasError(
+            "Could not inspect published alias mappings.",
+        ) from exc
+    return _AliasSyncPlan(
+        creates=tuple(creates),
+        replacements=tuple(replacements),
+        removals=tuple(removals),
+    )
+
+
+def _apply_alias_plan(  # noqa: C901
+    canonical: str,
+    plan: _AliasSyncPlan,
+) -> AliasSyncRollback:
+    """Apply a validated plan under the alias lock with identity rechecks."""
+    rollback = AliasSyncRollback()
+    euid = os.geteuid()
+    try:
+        for path, previous in plan.removals:
+            if _unlink_symlink_if_target(path, previous, euid=euid):
+                rollback.operations.append(
+                    _AliasOperation(
+                        path=path,
+                        created_target=None,
+                        previous_target=previous,
+                    ),
+                )
+        for path, previous in plan.replacements:
+            current = _owned_symlink_target(path, euid)
+            if current == previous:
+                rollback.operations.append(
+                    _AliasOperation(
+                        path=path,
+                        created_target=canonical,
+                        previous_target=previous,
+                    ),
+                )
+                if not _unlink_symlink_if_target(path, previous, euid=euid):
+                    raise PublishedAliasConflictError(
+                        "The alias path changed during sync.",
+                    )
+                path.symlink_to(canonical)
+            elif current is None:
+                rollback.operations.append(
+                    _AliasOperation(
+                        path=path,
+                        created_target=canonical,
+                        previous_target=None,
+                    ),
+                )
+                path.symlink_to(canonical)
+            else:
+                raise PublishedAliasConflictError(
+                    "The alias path changed during sync.",
+                )
+        for path in plan.creates:
+            if _lstat(path) is not None:
+                raise PublishedAliasConflictError(
+                    "The alias path is now occupied.",
+                )
+            rollback.operations.append(
+                _AliasOperation(
+                    path=path,
+                    created_target=canonical,
+                    previous_target=None,
+                ),
+            )
+            path.symlink_to(canonical)
+    except OSError as exc:
+        _rollback_alias_sync_locked(rollback)
+        raise PublishedAliasError("Could not update published alias mappings.") from exc
+    except PublishedAliasError:
+        _rollback_alias_sync_locked(rollback)
+        raise
+    return rollback
+
+
+def sync_alias_mappings(
     published_root: Path,
     session_id: str,
     route_names: Sequence[str],
@@ -122,136 +326,53 @@ def sync_alias_mappings(  # noqa: C901, PLR0912, PLR0915
         if name in names:
             raise PublishedAliasError("Duplicate route name mapping.")
         names.append(name)
-    root_info = _require_real_directory(
-        published_root,
-        label="published root",
-        required_mode_bits=PUBLISHED_ROOT_DIR_MODE_BITS,
-    )
-    rollback = AliasSyncRollback()
-    if root_info is None:
-        return rollback
-    online = _snapshot_is_online(published_root, canonical)
-    desired = names if online else []
-    desired_set = set(desired)
+    with _ALIAS_MUTATION_LOCK:
+        plan = _plan_alias_changes(published_root, canonical, names)
+        if plan is None:
+            return AliasSyncRollback()
+        return _apply_alias_plan(canonical, plan)
+
+
+def _rollback_alias_sync_locked(rollback: AliasSyncRollback) -> None:
+    """Undo recorded operations only when paths still match our identities."""
     euid = os.geteuid()
-
-    creates: list[Path] = []
-    replacements: list[tuple[Path, str]] = []
-    for name in desired:
-        alias_path = published_root / name
-        info = _lstat(alias_path)
-        if info is None:
-            creates.append(alias_path)
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            if info.st_uid != euid:
-                raise PublishedAliasConflictError(
-                    "An existing alias mapping is not backend-owned.",
-                )
-            target = str(alias_path.readlink())
-            if target == canonical:
-                continue
-            if is_canonical_session_id(target):
-                replacements.append((alias_path, target))
-                continue
-            raise PublishedAliasConflictError(
-                "The alias path is occupied by an unsafe symlink.",
+    for operation in reversed(rollback.operations):
+        path = operation.path
+        try:
+            if operation.created_target is not None:
+                current = _owned_symlink_target(path, euid)
+                if current == operation.created_target:
+                    path.unlink()
+            if operation.previous_target is not None and _lstat(path) is None:
+                path.symlink_to(operation.previous_target)
+        except (OSError, PublishedAliasError):
+            logger.warning(
+                "Published alias rollback failed: event=alias_rollback_failed",
             )
-        raise PublishedAliasConflictError(
-            "The alias path is occupied by an existing file or directory.",
-        )
-
-    removals: list[tuple[Path, str]] = []
-    try:
-        with os.scandir(published_root) as entries:
-            for entry in entries:
-                name = entry.name
-                if name in desired_set or not is_route_name_style(name):
-                    continue
-                try:
-                    if not entry.is_symlink():
-                        continue
-                    info = entry.stat(follow_symlinks=False)
-                    if info.st_uid != euid:
-                        continue
-                    target = str(Path(entry.path).readlink())
-                except OSError:
-                    continue
-                if target == canonical:
-                    removals.append((Path(entry.path), target))
-    except OSError as exc:
-        raise PublishedAliasError(
-            "Could not inspect published alias mappings.",
-        ) from exc
-
-    try:
-        for path, previous in removals:
-            rollback.operations.append((path, previous))
-            path.unlink()
-        for path, previous in replacements:
-            rollback.operations.append((path, previous))
-            path.unlink()
-            path.symlink_to(canonical)
-        for path in creates:
-            rollback.operations.append((path, None))
-            path.symlink_to(canonical)
-    except OSError as exc:
-        rollback_alias_sync(rollback)
-        raise PublishedAliasError("Could not update published alias mappings.") from exc
-    return rollback
+    rollback.operations.clear()
 
 
 def rollback_alias_sync(rollback: AliasSyncRollback) -> None:
     """Undo computed alias mapping changes best-effort (reverse order)."""
-    for path, previous in reversed(rollback.operations):
-        try:
-            info = os.lstat(path)
-            if stat.S_ISLNK(info.st_mode):
-                path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.warning(
-                "Published alias rollback failed: event=alias_rollback_failed",
-            )
-            continue
-        if previous is not None:
-            try:
-                path.symlink_to(previous)
-            except OSError:
-                logger.warning(
-                    "Published alias rollback failed: event=alias_rollback_failed",
-                )
-    rollback.operations.clear()
-
-
-def remove_alias_mappings(  # noqa: C901, PLR0912
-    published_root: Path,
-    session_id: str,
-    route_names: Iterable[str] = (),
-) -> None:
-    """Remove every alias symlink for a session (idempotent, no-follow).
-
-    Scans route-name-shaped symlink entries whose target is the session
-    snapshot directory, and also unlinks symlinks at the provided configured
-    route names. Real directories/files (including default session snapshots)
-    are never removed.
-    """
-    canonical = _canonical_session_id(session_id)
-    root_info = _lstat(published_root)
-    if root_info is None:
+    if not rollback.operations:
         return
-    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
-        raise PublishedAliasError("The published root is not a directory.")
-    if root_info.st_uid != os.geteuid():
-        raise PublishedAliasError("The published root ownership is invalid.")
+    with _ALIAS_MUTATION_LOCK:
+        _rollback_alias_sync_locked(rollback)
+
+
+def _collect_alias_removal_candidates(
+    published_root: Path,
+    canonical: str,
+    route_names: Iterable[str],
+) -> list[Path]:
+    """Find backend-owned alias symlinks that currently point at the session."""
+    euid = os.geteuid()
     candidates: set[Path] = set()
     for name in route_names:
         if not isinstance(name, str) or not is_route_name_style(name):
             continue
         alias_path = published_root / name
-        info = _lstat(alias_path)
-        if info is not None and stat.S_ISLNK(info.st_mode):
+        if _owned_symlink_target(alias_path, euid) == canonical:
             candidates.add(alias_path)
     try:
         with os.scandir(published_root) as entries:
@@ -259,10 +380,8 @@ def remove_alias_mappings(  # noqa: C901, PLR0912
                 if not is_route_name_style(entry.name):
                     continue
                 try:
-                    if not entry.is_symlink():
-                        continue
-                    target = str(Path(entry.path).readlink())
-                except OSError:
+                    target = _owned_symlink_target(Path(entry.path), euid)
+                except PublishedAliasError:
                     continue
                 if target == canonical:
                     candidates.add(Path(entry.path))
@@ -270,13 +389,38 @@ def remove_alias_mappings(  # noqa: C901, PLR0912
         raise PublishedAliasError(
             "Could not inspect published alias mappings.",
         ) from exc
-    for path in sorted(candidates, key=str):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            raise PublishedAliasError(
-                "Could not remove published alias mappings.",
-            ) from exc
+    return sorted(candidates, key=str)
+
+
+def remove_alias_mappings(
+    published_root: Path,
+    session_id: str,
+    route_names: Iterable[str] = (),
+) -> None:
+    """Remove every alias symlink for a session (idempotent, no-follow).
+
+    The scan and each unlink run under the shared alias mutation lock, and
+    every candidate is re-checked immediately before unlink so a concurrent
+    config claim by another session can never have its symlink removed. Real
+    directories/files (including default session snapshots) are never removed.
+    """
+    canonical = _canonical_session_id(session_id)
+    with _ALIAS_MUTATION_LOCK:
+        root_info = _lstat(published_root)
+        if root_info is None:
+            return
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise PublishedAliasError("The published root is not a directory.")
+        if root_info.st_uid != os.geteuid():
+            raise PublishedAliasError("The published root ownership is invalid.")
+        euid = os.geteuid()
+        candidates = _collect_alias_removal_candidates(
+            published_root,
+            canonical,
+            route_names,
+        )
+        for path in candidates:
+            _unlink_symlink_if_target(path, canonical, euid=euid)
 
 
 __all__ = [

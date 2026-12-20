@@ -13,6 +13,15 @@ _ASCII_LOWER_TABLE = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "abcdefghijklmnopqrstuvwxyz",
 )
+# Match the frontend JS String.prototype.trim() whitespace set (ECMAScript
+# WhiteSpace + LineTerminator) so client/server normalization rejects and
+# accepts the same padded route names. Notably this trims NBSP/U+3000/BOM but
+# not U+0085 NEL or C0 separators that Python's str.strip() would trim.
+JS_TRIM_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 class RouteNameValidationError(ValueError):
@@ -20,8 +29,8 @@ class RouteNameValidationError(ValueError):
 
 
 def normalize_route_name(value: str) -> str:
-    """Trim whitespace and ASCII-lowercase a route name."""
-    return value.strip().translate(_ASCII_LOWER_TABLE)
+    """Trim JS-compatible whitespace and ASCII-lowercase a route name."""
+    return value.strip(JS_TRIM_WHITESPACE).translate(_ASCII_LOWER_TABLE)
 
 
 def is_uuid_format_name(value: str) -> bool:

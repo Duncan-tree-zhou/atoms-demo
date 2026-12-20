@@ -16,6 +16,7 @@ from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.published_aliases import (
+    AliasSyncRollback,
     PublishedAliasConflictError,
     PublishedAliasError,
     rollback_alias_sync,
@@ -210,7 +211,7 @@ async def _apply_config_change(
     normalized_names: list[str],
 ) -> None:
     """Persist route names, sync alias mappings, and roll back on failure."""
-    alias_rollback = None
+    alias_rollback: AliasSyncRollback | None = None
     try:
         await replace_route_names(db_session, parsed, normalized_names)
     except RouteNameConflictError as exc:
@@ -227,7 +228,8 @@ async def _apply_config_change(
             "Internal server error.",
         ) from exc
     try:
-        alias_rollback = sync_alias_mappings(
+        alias_rollback = await asyncio.to_thread(
+            sync_alias_mappings,
             workspace_service.published_root(),
             str(parsed),
             normalized_names,
@@ -254,18 +256,24 @@ async def _apply_config_change(
     except asyncio.CancelledError:
         with contextlib.suppress(Exception):
             await db_session.rollback()
-        rollback_alias_sync(alias_rollback)
+        await _rollback_alias_change(alias_rollback)
         raise
     except Exception as exc:
         with contextlib.suppress(Exception):
             await db_session.rollback()
-        rollback_alias_sync(alias_rollback)
+        await _rollback_alias_change(alias_rollback)
         logger.error("Failed to commit session route config")
         raise ApiError(
             500,
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         ) from exc
+
+
+async def _rollback_alias_change(alias_rollback: AliasSyncRollback | None) -> None:
+    """Undo alias mapping changes off the event loop if any were made."""
+    if alias_rollback is not None and alias_rollback.operations:
+        await asyncio.to_thread(rollback_alias_sync, alias_rollback)
 
 
 @router.put("/sessions/{session_id}/config")

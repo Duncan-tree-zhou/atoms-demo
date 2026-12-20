@@ -519,3 +519,72 @@ async def _make_app_with_publish() -> tuple[Any, Any, Any]:
     """Build a feature app with the default fake publish client."""
     app, publish_client = await make_feature_app()
     return app, publish_client, lifespan_setup
+
+
+def test_inject_session_meta_html_raw_text_and_doctype_fallbacks() -> None:
+    """Fallbacks never inject into comments/raw text or before a doctype."""
+    session_id = "77777777-7777-4777-8777-777777777777"
+    tag = session_meta_tag(session_id)
+
+    comment_html = "<!-- </head> --><html><body>x</body></html>"
+    rendered_comment = inject_session_meta_html(comment_html, session_id)
+    assert rendered_comment == (f"<!-- </head> --><html>{tag}<body>x</body></html>")
+    assert rendered_comment.index(tag) > rendered_comment.index("-->")
+    assert inject_session_meta_html(rendered_comment, session_id) == (rendered_comment)
+
+    script_html = '<html><body><script>var x="</head>";</script></body></html>'
+    rendered_script = inject_session_meta_html(script_html, session_id)
+    assert rendered_script == (
+        f'<html>{tag}<body><script>var x="</head>";</script></body></html>'
+    )
+    assert rendered_script.index(tag) < rendered_script.index("<script>")
+
+    textarea_html = (
+        "<html><head></head><body><textarea>"
+        '<meta name="atoms-session-id" content="old">'
+        "</textarea></body></html>"
+    )
+    rendered_textarea = inject_session_meta_html(textarea_html, session_id)
+    assert rendered_textarea == (
+        f"<html><head>{tag}</head><body><textarea>"
+        '<meta name="atoms-session-id" content="old">'
+        "</textarea></body></html>"
+    )
+    assert rendered_textarea.index(tag) < rendered_textarea.index("<textarea>")
+
+    title_template_html = (
+        '<html><body><title><meta name="atoms-session-id" content="old"></title>'
+        '<template><meta name="atoms-session-id" content="old2"></template>'
+        "<p>ok</p></body></html>"
+    )
+    rendered_title_template = inject_session_meta_html(
+        title_template_html,
+        session_id,
+    )
+    assert rendered_title_template == (
+        f"<html>{tag}<body><title>"
+        '<meta name="atoms-session-id" content="old"></title><template>'
+        '<meta name="atoms-session-id" content="old2"></template>'
+        "<p>ok</p></body></html>"
+    )
+    assert rendered_title_template.index(tag) < rendered_title_template.index(
+        "<title>",
+    )
+
+    doctype_html = "<!doctype html><body>x</body>"
+    rendered_doctype = inject_session_meta_html(doctype_html, session_id)
+    assert rendered_doctype == f"<!doctype html>{tag}<body>x</body>"
+    assert rendered_doctype.lower().startswith("<!doctype html>")
+    assert inject_session_meta_html(rendered_doctype, session_id) == (rendered_doctype)
+
+    uppercase_html = "<!DOCTYPE html><HTML><HEAD lang=en></HEAD><BODY>x</BODY></HTML>"
+    rendered_upper = inject_session_meta_html(uppercase_html, session_id)
+    assert rendered_upper == (
+        f"<!DOCTYPE html><HTML><HEAD lang=en>{tag}</HEAD><BODY>x</BODY></HTML>"
+    )
+    assert rendered_upper.lower().startswith("<!doctype html>")
+
+    closing_head_html = "<html><body>x</head></body></html>"
+    rendered_closing = inject_session_meta_html(closing_head_html, session_id)
+    assert rendered_closing == f"<html><body>x{tag}</head></body></html>"
+    assert rendered_closing.index(tag) < rendered_closing.index("</head>")

@@ -785,7 +785,8 @@ class PublishCoordinator:
                 "Publish failed: the published site could not be updated.",
             ) from exc
         try:
-            alias_rollback = sync_alias_mappings(
+            alias_rollback = await asyncio.to_thread(
+                sync_alias_mappings,
                 published_root,
                 session_id,
                 route_names,
@@ -843,7 +844,7 @@ class PublishCoordinator:
                     metadata,
                     reconcile_state,
                 )
-            self._rollback_alias_changes(alias_rollback)
+            await self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
             await self._restore_publication_after_cancel_shielded(
                 session_id,
@@ -856,7 +857,7 @@ class PublishCoordinator:
                 finalize_started,
                 reconcile_state,
             )
-            self._rollback_alias_changes(alias_rollback)
+            await self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
             raise
         except Exception as exc:
@@ -865,7 +866,7 @@ class PublishCoordinator:
                 finalize_started,
                 reconcile_state,
             )
-            self._rollback_alias_changes(alias_rollback)
+            await self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
             logger.error("Unexpected publish success finalization error")
             raise _PublishFailureError(
@@ -874,10 +875,12 @@ class PublishCoordinator:
             ) from exc
 
     @staticmethod
-    def _rollback_alias_changes(alias_rollback: AliasSyncRollback | None) -> None:
+    async def _rollback_alias_changes(
+        alias_rollback: AliasSyncRollback | None,
+    ) -> None:
         """Undo alias mapping changes made for an unsuccessful publish."""
-        if alias_rollback is not None:
-            rollback_alias_sync(alias_rollback)
+        if alias_rollback is not None and alias_rollback.operations:
+            await asyncio.to_thread(rollback_alias_sync, alias_rollback)
 
     async def _load_route_names(self, session_id: str) -> list[str]:
         """Load the session's configured route aliases for publish mapping."""

@@ -688,3 +688,49 @@ async def test_config_put_concurrent_claim_exactly_one_wins_and_keeps_state(
                 else:
                     assert old_alias.is_symlink()
                     assert old_alias.readlink().as_posix() == session_id
+
+
+@pytest.mark.anyio
+async def test_config_put_route_name_trim_matches_frontend_js_trim() -> None:
+    """Backend trims the same whitespace set as frontend String.trim()."""
+    async with feature_client() as (_app, client, _publish):
+        session_id = await _create_session(client)
+        valid_cases = [
+            (" \u00a0My-Shop\u00a0 ", "my-shop"),
+            ("\u3000landing\u3000", "landing"),
+            ("\ufeffshop\ufeff", "shop"),
+            ("\t\n\r\v\fother-site\t\n", "other-site"),
+        ]
+        for raw_name, expected in valid_cases:
+            response = await client.put(
+                f"/api/sessions/{session_id}/config",
+                json={"route_names": [raw_name]},
+            )
+            assert response.status_code == 200, raw_name
+            assert response.json()["route_names"] == [expected]
+        assert (
+            await client.put(
+                f"/api/sessions/{session_id}/config",
+                json={"route_names": ["keep-me"]},
+            )
+        ).status_code == 200
+        invalid_cases = [
+            "\u0085my-shop",
+            "my-shop\u0085",
+            "\u001cmy-shop",
+            "my-shop\u001f",
+            "\u00a0",
+            "\u0085",
+        ]
+        for raw_name in invalid_cases:
+            response = await client.put(
+                f"/api/sessions/{session_id}/config",
+                json={"route_names": [raw_name]},
+            )
+            assert response.status_code == 400, repr(raw_name)
+            body = response.json()
+            assert body["error"]["code"] == "invalid_request"
+            assert "route_names[0]" in body["error"]["message"]
+            assert (await client.get(f"/api/sessions/{session_id}/config")).json()[
+                "route_names"
+            ] == ["keep-me"]

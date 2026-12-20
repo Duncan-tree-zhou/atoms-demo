@@ -18,6 +18,9 @@ from atoms_backend.time_utils import format_iso_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
+USAGE_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 5.0
+USAGE_SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
+
 _USAGE_TOKEN_FIELDS = (
     "prompt_tokens",
     "completion_tokens",
@@ -328,12 +331,38 @@ def schedule_usage_persistence(
     task.add_done_callback(tasks.discard)
 
 
-async def drain_usage_tasks(app: Any) -> None:
-    """Wait for scheduled best-effort usage persistence tasks (tests/shutdown)."""
+async def drain_usage_tasks(
+    app: Any,
+    *,
+    timeout_seconds: float | None = None,
+) -> None:
+    """Drain scheduled usage writes with a bounded wait, cancelling leftovers."""
     state = getattr(app, "state", None)
     tasks = list(getattr(state, "usage_tasks", ()) or ())
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+    if not tasks:
+        return
+    timeout = (
+        USAGE_SHUTDOWN_DRAIN_TIMEOUT_SECONDS
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+    done, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout))
+    if done:
+        await asyncio.gather(*done, return_exceptions=True)
+    if not pending:
+        return
+    for task in pending:
+        task.cancel()
+    cancelled_done, still_pending = await asyncio.wait(
+        pending,
+        timeout=max(0.0, USAGE_SHUTDOWN_CANCEL_GRACE_SECONDS),
+    )
+    if cancelled_done:
+        await asyncio.gather(*cancelled_done, return_exceptions=True)
+    if still_pending:
+        logger.warning(
+            "Usage persistence shutdown timed out: event=usage_shutdown_timeout",
+        )
 
 
 async def list_session_usage_rows(

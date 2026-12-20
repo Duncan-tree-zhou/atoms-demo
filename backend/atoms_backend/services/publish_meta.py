@@ -14,7 +14,7 @@ from atoms_backend.constants import SESSION_META_NAME
 
 _TEMP_TOKEN_BYTES = 8
 _TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9:-]*")
-_CLOSE_HEAD_RE = re.compile(r"(?is)</head\s*>")
+_RAW_TEXT_ELEMENTS = frozenset({"script", "style", "textarea", "title", "template"})
 
 
 class PublishMetaError(RuntimeError):
@@ -33,7 +33,12 @@ class _Tag:
 
 
 def _iter_tags(text: str) -> Iterator[_Tag]:
-    """Yield HTML tags while skipping comments, doctype, and script/style bodies."""
+    """Yield HTML tags while skipping comments, doctype, and raw-text bodies.
+
+    ``script``/``style``/``textarea``/``title``/``template`` contents are
+    inert raw text for our purposes (a lookalike ``<meta>`` or ``</head>``
+    inside them must never be treated as real document markup).
+    """
     index = 0
     length = len(text)
     while index < length:
@@ -73,7 +78,7 @@ def _iter_tags(text: str) -> Iterator[_Tag]:
             closing=closing,
         )
         index = tag_end + 1
-        if not closing and name in {"script", "style"}:
+        if not closing and name in _RAW_TEXT_ELEMENTS:
             closing_pattern = re.compile(rf"(?is)</{name}\s*>")
             closing_match = closing_pattern.search(text, index)
             index = length if closing_match is None else closing_match.start()
@@ -148,19 +153,44 @@ def session_meta_tag(session_id: str) -> str:
     return f'<meta name="{SESSION_META_NAME}" content="{escaped}">'
 
 
-def inject_session_meta_html(text: str, session_id: str) -> str:  # noqa: C901
+def _leading_doctype_end(text: str) -> int | None:
+    """Return the end offset of a leading doctype declaration, if any."""
+    index = 1 if text.startswith("\ufeff") else 0
+    while index < len(text) and text[index].isspace():
+        index += 1
+    declaration = text[index : index + 9].lower()
+    if declaration != "<!doctype":
+        return None
+    after_keyword = index + 9
+    if after_keyword < len(text) and not (
+        text[after_keyword].isspace() or text[after_keyword] == ">"
+    ):
+        return None
+    tag_end = _find_tag_end(text, after_keyword)
+    return None if tag_end < 0 else tag_end + 1
+
+
+def inject_session_meta_html(  # noqa: C901, PLR0912
+    text: str,
+    session_id: str,
+) -> str:
     """Return HTML with exactly one canonical atoms-session-id meta tag.
 
     Existing matching meta tags (any attribute order/quoting/case) are
     normalized to one canonical tag; otherwise the tag is inserted into
-    ``<head>`` (or before ``</head>`` / after ``<html>`` / at the start).
+    ``<head>`` (or before a tag-aware ``</head>`` / after ``<html>`` / after a
+    leading doctype / at the start), never inside comments, raw-text
+    elements, or before a leading doctype.
     """
     canonical_tag = session_meta_tag(session_id)
     meta_spans: list[tuple[int, int]] = []
     head_end: int | None = None
+    closing_head_start: int | None = None
     html_end: int | None = None
     for tag in _iter_tags(text):
         if tag.closing:
+            if tag.name == "head" and closing_head_start is None:
+                closing_head_start = tag.start
             continue
         if tag.name == "meta":
             attrs = _parse_attrs(tag.attrs_text)
@@ -181,13 +211,19 @@ def inject_session_meta_html(text: str, session_id: str) -> str:  # noqa: C901
             cursor = end
         pieces.append(text[cursor:])
         return "".join(pieces)
-    if head_end is None:
-        closing_match = _CLOSE_HEAD_RE.search(text)
-        if closing_match is not None:
-            head_end = closing_match.start()
-    if head_end is None:
-        head_end = html_end if html_end is not None else 0
-    return text[:head_end] + canonical_tag + text[head_end:]
+    if head_end is not None:
+        insert_at = head_end
+    elif closing_head_start is not None:
+        insert_at = closing_head_start
+    elif html_end is not None:
+        insert_at = html_end
+    else:
+        doctype_end = _leading_doctype_end(text)
+        if doctype_end is not None:
+            insert_at = doctype_end
+        else:
+            insert_at = 1 if text.startswith("\ufeff") else 0
+    return text[:insert_at] + canonical_tag + text[insert_at:]
 
 
 def inject_session_meta_file(index_path: Path, session_id: str) -> None:
