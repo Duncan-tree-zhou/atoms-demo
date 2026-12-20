@@ -285,6 +285,7 @@ class StreamingAssistantPathSanitizer:
         self._malformed_bracket_context = False
         self._malformed_at_start = False
         self._bare_file_scheme_followup = False
+        self._file_followup_closer_punct = False
         self._start_file_followup = False
         self._file_followup_stage: str | None = None
         self._file_followup_tokens_left = 0
@@ -320,6 +321,7 @@ class StreamingAssistantPathSanitizer:
         self._malformed_bracket_context = False
         self._malformed_at_start = False
         self._bare_file_scheme_followup = False
+        self._file_followup_closer_punct = False
         self._start_file_followup = False
         self._clear_file_followup()
         self._clear_continuation()
@@ -808,8 +810,8 @@ class StreamingAssistantPathSanitizer:
             return False
         return False
 
-    @staticmethod
-    def _malformed_authority_closer_suffix(
+    def _malformed_authority_closer_suffix(  # noqa: PLR0911
+        self,
         text: str,
         index: int,
         final: bool,
@@ -821,18 +823,31 @@ class StreamingAssistantPathSanitizer:
         if next_char.isspace():
             return False
         if text[index] == "]" and next_char == "(":
-            return False
-        if next_char not in ".,;:!?":
+            # Preserve genuine markdown link-label closes [file://host](target);
+            # unmatched ]( after an authority is malformed suffix.
+            return not any(state.open_char == "[" for state in self._literal_brackets)
+        decision = self._malformed_pathlike_follows(
+            text,
+            index,
+            final,
+            allow_unmatched_closers=True,
+        )
+        if isinstance(decision, _NeedMoreType):
+            return decision
+        if decision:
             return True
-        if index + 2 >= len(text):
-            return False if final else _NEED_MORE
-        return not text[index + 2].isspace()
+        long_decision = self._malformed_long_continuation(text, index, final)
+        if isinstance(long_decision, _NeedMoreType):
+            return long_decision
+        return bool(long_decision)
 
     @staticmethod
     def _malformed_pathlike_follows(  # noqa: C901, PLR0911, PLR0912
         text: str,
         index: int,
         final: bool,
+        *,
+        allow_unmatched_closers: bool = False,
     ) -> bool | _NeedMoreType:
         """Return whether punctuation at index continues a path-like suffix.
 
@@ -848,7 +863,7 @@ class StreamingAssistantPathSanitizer:
             char = text[probe]
             if char.isspace():
                 return False
-            if text.startswith("](", probe):
+            if text.startswith("](", probe) and not allow_unmatched_closers:
                 return False
             if char in "([{":
                 brackets.append(char)
@@ -858,7 +873,7 @@ class StreamingAssistantPathSanitizer:
             if char in ")]}":
                 if brackets and _BRACKET_PAIRS[brackets[-1]] == char:
                     brackets.pop()
-                elif char == ")" and not brackets:
+                elif char == ")" and not brackets and not allow_unmatched_closers:
                     return False
                 probe += 1
                 scanned += 1
@@ -952,6 +967,9 @@ class StreamingAssistantPathSanitizer:
                     self._malformed_at_start = False
                     index += 1
                     continue
+                if char == "]" and index + 1 == length and not final:
+                    self._pending = text[index:]
+                    return False
                 if char == "]" and index + 1 < length and text[index + 1] == "(":
                     self._pending = text[index:]
                     self._malformed_file_mode = False
@@ -1508,6 +1526,7 @@ class StreamingAssistantPathSanitizer:
     ) -> _MatchResult:
         """Rewrite ``file://`` URLs so their host path cannot leak."""
         self._bare_file_scheme_followup = False
+        self._file_followup_closer_punct = False
         scheme = "file://"
         if len(text) < len(scheme):
             if not final and scheme.startswith(text.lower()):
@@ -1556,15 +1575,17 @@ class StreamingAssistantPathSanitizer:
             self._malformed_bracket_context = False
             self._malformed_at_start = True
             self._start_file_followup = True
+            self._file_followup_closer_punct = False
             return _Match(INTERNAL_REDACTED, len("file://"))
-        if self._malformed_file_mode:
+        if self._malformed_file_mode or self._file_followup_closer_punct:
             self._start_file_followup = True
         else:
             self._start_file_followup = False
             self._clear_file_followup()
+        self._file_followup_closer_punct = False
         return result
 
-    def _scan_file_authority(  # noqa: C901, PLR0911, PLR0912
+    def _scan_file_authority(  # noqa: C901, PLR0911, PLR0912, PLR0915
         self,
         text: str,
         start: int,
@@ -1621,6 +1642,17 @@ class StreamingAssistantPathSanitizer:
                     if isinstance(closer, _NeedMoreType):
                         return _NEED_MORE
                     malformed = bool(closer)
+                    if not malformed and char in ")]}":
+                        next_after = text[end + 1] if end + 1 < len(text) else ""
+                        attached_closer = (
+                            char in "]}"
+                            and bool(next_after)
+                            and not next_after.isspace()
+                        )
+                        if not (char == "]" and next_after == "(") and (
+                            attached_closer or (char == ")" and next_after in "([{")
+                        ):
+                            self._file_followup_closer_punct = True
                 if malformed:
                     self._malformed_file_mode = True
                     self._malformed_brackets.clear()

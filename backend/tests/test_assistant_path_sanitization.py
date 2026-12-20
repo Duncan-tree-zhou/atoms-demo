@@ -1651,6 +1651,262 @@ def test_standalone_bare_file_scheme_sentence_punctuation_preserved() -> None:
         assert "".join(pieces) == expected
 
 
+def _assert_exact_stream_parity(  # noqa: C901
+    sanitizer: AssistantPathSanitizer,
+    source: str,
+    expected: str,
+    *,
+    check_forbidden: bool = True,
+    forbidden: tuple[str, ...] = (),
+) -> None:
+    """Assert exact batch output, idempotence, every split and chunk parity."""
+    cleaned = sanitizer.sanitize(source)
+    assert cleaned == expected, source
+    assert sanitizer.sanitize(cleaned) == cleaned, source
+    if check_forbidden:
+        for token in forbidden:
+            assert token not in cleaned, (source, cleaned, token)
+    for split in range(len(source) + 1):
+        stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [
+            stream.feed(source[:split]),
+            stream.feed(source[split:]),
+            stream.flush(),
+        ]
+        assert "".join(pieces) == expected, (source, split)
+        assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+        if check_forbidden:
+            for piece in pieces:
+                for token in forbidden:
+                    assert token not in piece, (source, split, piece, token)
+    for size in (1, 2, 3, 5, 7, 13, 64):
+        stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = []
+        for index in range(0, len(source), size):
+            pieces.append(stream.feed(source[index : index + size]))
+            assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+        pieces.append(stream.flush())
+        assert "".join(pieces) == expected, (source, size)
+        if check_forbidden:
+            for piece in pieces:
+                for token in forbidden:
+                    assert token not in piece, (source, size, piece, token)
+
+
+def test_unmatched_authority_markdown_suffix_roots_redacted() -> None:
+    """Unmatched ]( after non-empty authority cannot leak concrete roots."""
+    sanitizer = _sanitizer()
+    forbidden = (
+        "/opt/atoms-demo",
+        "/Users/",
+        "/home/",
+        WORKSPACE,
+        OTHER_SESSION_ID,
+        ".dsh-home",
+    )
+    exact = {
+        "file://host](x/opt/atoms-demo/x)": "redacted](xserver/x)",
+        "file://host](x/Users/alice/x)": "redacted](xhome/x)",
+        "file://host](x/home/bob/x)": "redacted](xhome/x)",
+        "file://host](x" + WORKSPACE + "/x)": "redacted](xx)",
+        "file://host](x/.dsh-home/tmp/x)": "redacted](xredacted/tmp/x)",
+        "file://host](x/opt/atoms-demo/data/staging/x)": ("redacted](xdata/staging/x)"),
+        "file://host](x/opt/atoms-demo/server/x)": ("redacted](xserver/server/x)"),
+        "file://host](a b/opt/atoms-demo/x)": "redacted](a bserver/x)",
+        "file://host](x/Users/alice/x).Next": "redacted](xhome/x).Next",
+        "file://host](x/opt/atoms-demo/x)hello": "redacted](xserver/x)hello",
+        "file://host](x/opt/atoms-demo/x) and more": ("redacted](xserver/x) and more"),
+        "[x](file://host](x/opt/atoms-demo/x))": ("[x](redacted](xserver/x))"),
+        "[x](file://host](x/Users/alice/x))": ("[x](redacted](xhome/x))"),
+        "[x](file://host](x/opt/atoms-demo/x))hello": (
+            "[x](redacted](xserver/x))hello"
+        ),
+    }
+    for source, expected in exact.items():
+        _assert_exact_stream_parity(
+            sanitizer,
+            source,
+            expected,
+            forbidden=forbidden,
+        )
+
+    markdown_labels = {
+        "[file://host](x/opt/atoms-demo/x)": ("[redacted](x/opt/atoms-demo/x)"),
+        "[file://localhost](https://example.com)": ("[redacted](https://example.com)"),
+        "[file://localhost](file://localhost) now": ("[redacted](redacted) now"),
+    }
+    for source, expected in markdown_labels.items():
+        _assert_exact_stream_parity(
+            sanitizer,
+            source,
+            expected,
+            check_forbidden=False,
+        )
+
+    roots = (
+        "/opt/atoms-demo/x",
+        "/Users/alice/x",
+        "/home/bob/x",
+        WORKSPACE + "/x",
+        "/.dsh-home/tmp/x",
+        "/opt/atoms-demo/data/staging/x",
+        "/opt/atoms-demo/server/x",
+    )
+    for root in roots:
+        for source in (
+            "file://host](x" + root + ")",
+            "file://host](a b" + root + ")",
+            "[x](file://host](x" + root + "))",
+            "[x](file://host](a b" + root + "))hello",
+        ):
+            cleaned = sanitizer.sanitize(source)
+            assert sanitizer.sanitize(cleaned) == cleaned, source
+            for token in forbidden:
+                assert token not in cleaned, (source, cleaned, token)
+            for size in (1, 3, 7, 64):
+                stream = StreamingAssistantPathSanitizer(sanitizer)
+                pieces = []
+                for index in range(0, len(source), size):
+                    pieces.append(stream.feed(source[index : index + size]))
+                    assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+                pieces.append(stream.flush())
+                assert "".join(pieces) == cleaned, (source, size)
+                for piece in pieces:
+                    for token in forbidden:
+                        assert token not in piece, (source, size, piece, token)
+
+
+def test_markdown_suffix_bracket_closer_split_parity() -> None:
+    """]( bracket-context closer splits stay batch/stream identical/root-free."""
+    sanitizer = _sanitizer()
+    forbidden = (
+        "/opt/atoms-demo",
+        "/Users/",
+        "/home/",
+        WORKSPACE,
+        OTHER_SESSION_ID,
+        ".dsh-home",
+    )
+    exact = {
+        "file://host]](y/opt/atoms-demo/x": "redacted](yserver/x",
+        "file://host]](y/Users/alice/x": "redacted](yhome/x",
+        "file://host]x](y/opt/atoms-demo/x)": "redacted](yserver/x)",
+        "[x](file://host]x](y/opt/atoms-demo/x)hello": (
+            "[x](redacted](yserver/x)hello"
+        ),
+        "file://host]](a b/opt/atoms-demo/x)": "redacted]](a bserver/x)",
+        "file://~}](a/opt/atoms-demo/x": "redacted](aserver/x",
+        "file://~}](a b/opt/atoms-demo/x)": "redacted](a bserver/x)",
+        "file://host]x](y/Users/alice/x)": "redacted](yhome/x)",
+        "file://host]x](y" + WORKSPACE + "/x)": "redacted](yx)",
+        "file://host]x](y/.dsh-home/tmp/x)": ("redacted](yredacted/tmp/x)"),
+        "file://host]x](y/opt/atoms-demo/data/staging/x)": (
+            "redacted](ydata/staging/x)"
+        ),
+        "file://host]x](y/opt/atoms-demo/server/x)": ("redacted](yserver/server/x)"),
+    }
+    for source, expected in exact.items():
+        _assert_exact_stream_parity(
+            sanitizer,
+            source,
+            expected,
+            forbidden=forbidden,
+        )
+
+    roots = (
+        "/opt/atoms-demo/x",
+        "/Users/alice/x",
+        "/home/bob/x",
+        WORKSPACE + "/x",
+        "/.dsh-home/tmp/x",
+        "/opt/atoms-demo/data/staging/x",
+        "/opt/atoms-demo/server/x",
+    )
+    bases = (
+        "file://host]](",
+        "file://host]x](",
+        "[x](file://host]x](",
+        "file://~}](",
+        "file://~:]](",
+        "file://host)(",
+        "[x](file://~} ](",
+    )
+    for base in bases:
+        for root in roots:
+            for suffix in (
+                "y" + root + ")",
+                "y" + root,
+                "a b" + root + ")",
+                "y" + root + ").Next",
+                "y" + root + ")hello",
+            ):
+                source = base + suffix
+                cleaned = sanitizer.sanitize(source)
+                assert sanitizer.sanitize(cleaned) == cleaned, source
+                for token in forbidden:
+                    assert token not in cleaned, (source, cleaned, token)
+                for size in (1, 3, 7, 64):
+                    stream = StreamingAssistantPathSanitizer(sanitizer)
+                    pieces = []
+                    for index in range(0, len(source), size):
+                        pieces.append(stream.feed(source[index : index + size]))
+                        assert stream.buffered_length <= MAX_STREAM_HOLDBACK
+                    pieces.append(stream.flush())
+                    assert "".join(pieces) == cleaned, (source, size)
+                    for piece in pieces:
+                        for token in forbidden:
+                            assert token not in piece, (source, size, piece, token)
+
+
+def test_valid_file_url_immediate_closer_prose_preserved() -> None:
+    """Valid file:// URLs keep immediate )/]/} closers and following prose."""
+    sanitizer = _sanitizer()
+    forbidden = (
+        "/opt/atoms-demo",
+        "/Users/",
+        "/home/",
+        WORKSPACE,
+        OTHER_SESSION_ID,
+        ".dsh-home",
+    )
+    exact = {
+        "file://host)hello": "redacted)hello",
+        "file://host]hello": "redacted]hello",
+        "file://host}hello": "redacted}hello",
+        "[x](file://localhost)hello": "[x](redacted)hello",
+        "[x](file://localhost)hello world": "[x](redacted)hello world",
+        "[x](file://localhost).Next": "[x](redacted).Next",
+        "[x](file://localhost).Next)": "[x](redacted).Next)",
+        "file://localhost).Next": "redacted).Next",
+        "[x](file://localhost),next": "[x](redacted),next",
+        "file://host),next sentence": "redacted),next sentence",
+        "[x](file://localhost)": "[x](redacted)",
+        "[file://localhost]hello": "[redacted]hello",
+        "[file://localhost]": "[redacted]",
+        "[x](file://localhost)hello.": "[x](redacted)hello.",
+    }
+    for source, expected in exact.items():
+        _assert_exact_stream_parity(
+            sanitizer,
+            source,
+            expected,
+            forbidden=forbidden,
+        )
+    public_cases = {
+        "file://host) https://example.com/a": ("redacted) https://example.com/a"),
+        "[x](file://localhost)hello https://example.com/Users/alice": (
+            "[x](redacted)hello https://example.com/Users/alice"
+        ),
+    }
+    for source, expected in public_cases.items():
+        _assert_exact_stream_parity(
+            sanitizer,
+            source,
+            expected,
+            check_forbidden=False,
+        )
+
+
 def test_leak_assertion_helper_covers_round2_bypass_forms() -> None:
     """The test leak helper itself must flag all round-2 bypass shapes."""
     for leaked in (

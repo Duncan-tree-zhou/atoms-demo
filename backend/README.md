@@ -278,14 +278,27 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   preserved literally (`file://~:]hello` -> `redacted`, `file://.:]` /
   `file://~:}` / `file://.:)` -> `redacted`, and
   `file://~:]hello hellox/opt/atoms-demo/x` -> `redacted helloxserver/x`).
-  `]`/`)`/`}`-terminated malformed authority content with a non-whitespace
-  suffix enters malformed redaction regardless of long suffix, early unmatched
-  `)`, or `](` boundaries (`file://host]` + 520 `a` + `/opt/atoms-demo/x` ->
-  `redacted`, `file://host]x)a/opt/atoms-demo/x` -> `redacted`,
-  `file://host]x:)y/opt/atoms-demo/x` -> `redacted:)yserver/x`), while
-  markdown closes/prose are still preserved
-  (`[x](file://host]x/opt/atoms-demo/x)hello` -> `[x](redacted)hello`).
-  Standalone bare `file://` mentions with sentence punctuation/closing wrappers
+  `]`/`)`/`}`-terminated malformed authority content with a path-like or long
+  suffix enters malformed redaction/root-safe handling regardless of long
+  suffix, early unmatched `)`, or `](` boundaries (`file://host]` + 520 `a` +
+  `/opt/atoms-demo/x` -> `redacted`, `file://host]x)a/opt/atoms-demo/x` ->
+  `redacted`, `file://host]x:)y/opt/atoms-demo/x` -> `redacted:)yserver/x`).
+  An unmatched `](` delimiter after a non-empty authority is not treated as a
+  clean match: malformed `file://host](x/opt/atoms-demo/x)` ->
+  `redacted](xserver/x)`, `file://host](x/Users/alice/x)` ->
+  `redacted](xhome/x)`, and `[x](file://host](x/opt/atoms-demo/x))` ->
+  `[x](redacted](xserver/x))` (the literal `](` may remain, but bounded
+  follow-up rewriting protects concrete roots in batch and every delta), while
+  genuine markdown link labels keep the markdown close and target
+  (`[file://host](https://example.com)` -> `[redacted](https://example.com)`,
+  `[x](file://host]x/opt/atoms-demo/x)hello` ->
+  `[x](redacted)hello`). Valid `file://` URLs keep an immediate closer and
+  following prose/markdown exactly like base (`file://host)hello` ->
+  `redacted)hello`, `[x](file://localhost)hello` ->
+  `[x](redacted)hello`, `[x](file://localhost).Next)` ->
+  `[x](redacted).Next)`), while malformed `)](`/`](` root-bearing suffixes
+  stay redacted/root-safe. Standalone bare `file://` mentions with sentence
+  punctuation/closing wrappers
   or quotes/backticks stay intact (`file://;`, `file://!`, `(file://)`,
   `[x](file://)`, `Use file://; then`, `file://.`, `file://:`, `file://~`,
   `` `file://` ``, `"file://"`, `'file://'`), while following tokens after a
@@ -320,10 +333,20 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   `[x](redacted) docs/Users/alice`, `file://host/opt/atoms-demo/x
   foo/home/bob/x` -> `server/x foo/home/bob/x`; relative `foo/.dsh-home/tmp`
   keeps its separator and becomes `foo/redacted/tmp` under existing
-  `.dsh-home` segment rules). Malformed lookahead is bounded (512-char
+  `.dsh-home` segment rules; separated trailing `]`/`}` punctuation keeps the
+  same behavior, e.g. `file://host] docs/Users/alice` ->
+  `redacted] docs/Users/alice`). Benign adjacent `]`/`}` closer prose is
+  emitted literally with a bounded follow-up tail for following concrete
+  roots (`[file://localhost]hello` -> `[redacted]hello`,
+  `file://host]next a b/opt/atoms-demo/x` -> `redacted]next a bserver/x`).
+  Malformed lookahead is bounded (512-char
   continuation scan, no fixed 256-char token cap) and streaming is stateful
-  with holdback at or below `MAX_STREAM_HOLDBACK`, batch==stream parity across
-  arbitrary chunking, and idempotent outputs.
+  with holdback at or below `MAX_STREAM_HOLDBACK`; trailing `]` bracket-context
+  closers are held at chunk boundaries so `](` split decisions match batch
+  (for example `file://host]](y/opt/atoms-demo/x` -> `redacted](yserver/x` and
+  `[x](file://host]x](y/opt/atoms-demo/x)hello` ->
+  `[x](redacted](yserver/x)hello` identically in batch and every split/chunk
+  size), and documented file-token/malformed outputs are idempotent.
 - CommonMark emphasis: closing `_`/`__` runs before a rewritten path keep a
   punctuation-safe closer (`__bold__/opt/atoms-demo/x` ->
   `__bold__./server/x`, `_bold_/opt/atoms-demo/x` -> `_bold_./server/x`,
@@ -360,7 +383,8 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   is the guarantee. Legitimate long tokens after `file://` URLs (unbroken
   tokens, long relative paths, long Markdown link labels, and >1024-char public
   URLs) are preserved without truncation and with batch==stream parity across
-  arbitrary chunking. Overlong unresolved `file://` authority tokens at or
+  every split boundary and tested chunk sizes (including 1/2/3/5/7/13/64 and
+  random cuts). Overlong unresolved `file://` authority tokens at or
   above `MAX_STREAM_HOLDBACK` redact that token through its delimiter while
   preserving following whitespace-delimited text (`file://` + 1015 `a` chars +
   ` and more` -> `redacted and more`); the exact 1024/1025/1026 boundary uses
@@ -377,11 +401,26 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   a valid `file://` path (for example `file://host:x/y/home/bob/x` ->
   `y/home/bob/x` or `file://host/foo/tmp/x` -> `foo/tmp/x`) retain relative
   path behavior; unbalanced bracket-form authorities are redacted as
-  malformed. Tests cover malformed authority/terminator matrices including
+  malformed. Explicit out-of-scope/pre-existing residuals (matching base
+  `74b5615e`): third-token attached roots outside the documented first-two
+  full-token follow-up budget (`file://host;x a b c/opt/atoms-demo/x` ->
+  `redacted;x a b c/opt/atoms-demo/x`), and the bracket-base residual
+  `file://host[] x/opt/atoms-demo/x` -> `redacted x/opt/atoms-demo/x`; valid
+  `file://` URL immediate closer prose followed by relative paths retains base
+  relative-path behavior (`file://host)a b/opt/atoms-demo/x)` matches base
+  `74b5615e`); valid markdown link labels preserve relative targets with
+  root-like segment names
+  (`[file://host](x/opt/atoms-demo/x)` ->
+  `[redacted](x/opt/atoms-demo/x)`) per P1-3, and valid `file://` URLs preserve
+  immediate closer prose (`file://host)hello` -> `redacted)hello`). The
+  sanitizer test file contains 47 tests (32 base + 15 review regressions across
+  rounds). Tests cover malformed authority/terminator matrices including
   empty/trimmed authorities, preserved-tail two-token root budget,
   terminator-plus-suffix shapes, `]`/`)`/`}` boundary/long-suffix and mixed
-  suffix regressions, trim-to-empty `.~:` closer suffixes, punctuation+prose
-  and public-URL preservation, valid-URL+relative-path/markdown preservation,
+  suffix regressions, unmatched `](`/markdown-label separation, `](` split
+  parity across every split/chunk size, valid-URL immediate-closer prose
+  preservation, trim-to-empty `.~:` closer suffixes, punctuation+prose and
+  public-URL preservation, valid-URL+relative-path/markdown preservation,
   standalone bare-scheme sentence punctuation, exact `MAX_STREAM_HOLDBACK`
   boundary sweeps, long-suffix sweeps, batch/stream chunk parity, idempotence,
   CommonMark output shape, and valid `file://` shapes.
