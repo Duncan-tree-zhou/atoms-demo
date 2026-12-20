@@ -1657,11 +1657,18 @@ async def test_unhandled_500_auth_has_no_store_and_generic_body(  # noqa: PLR091
     # any formatted exc_info tracebacks; a live uvicorn server additionally
     # logs Starlette's re-raised traceback at the server layer (expected;
     # outside these application loggers), while the HTTP response itself stays
-    # generic with no traceback/secrets.
+    # generic with no traceback/secrets. Emit one positive application log
+    # sample so the scoped assertions are exercised even when handlers log
+    # nothing on the 500 paths.
+    logging.getLogger("atoms_backend.auth_test_probe").info(
+        "positive application log sample",
+    )
     app_records = [
         record for record in caplog.records if record.name.startswith("atoms_backend")
     ]
+    assert app_records
     app_log_text = "\n".join(record.getMessage() for record in app_records)
+    assert "positive application log sample" in app_log_text
     app_exception_text = "\n".join(
         logging.Formatter().formatException(record.exc_info)
         for record in app_records

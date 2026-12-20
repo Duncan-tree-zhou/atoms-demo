@@ -926,7 +926,10 @@ def test_malformed_file_authority_terminator_suffix_redacts_host_roots() -> None
         "file://host|x/opt/atoms-demo/x": "server/x",
         "file://host#x/opt/atoms-demo/x": "server/x",
         "file://host;x;y/opt/atoms-demo/x": "server/x",
-        "file://host;x/tmp/x": "tmp/x",
+        "file://host;x/tmp/x": "redacted;x/tmp/x",
+        # Pre-existing generic-root residual examples documented in README.
+        "file://host[x/y/tmp/x": "y/tmp/x",
+        "file://host:x/y/home/bob/x": "y/home/bob/x",
         "file://host;x/opt/atoms-demo/(group)/x": "server/(group)/x",
         "file://host;x/opt/atoms-demo/x).": "server/x).",
         "file://host;x/opt/atoms-demo/x and /opt/atoms-demo/y": (
@@ -941,7 +944,9 @@ def test_malformed_file_authority_terminator_suffix_redacts_host_roots() -> None
         "file://host[x/opt/atoms-demo/x": "server/x",
         "file://host(x/Users/alice/x": "home/x",
         "file://host{x/Users/alice/x": "home/x",
-        "file://host(x/tmp/x": "tmp/x",
+        "file://host(x/tmp/x": "redacted(x/tmp/x",
+        "file://host\nx/opt/atoms-demo/x": "server/x",
+        "file://host\tx/opt/atoms-demo/x": "server/x",
         # Structural characters inside the suffix.
         "file://host;x]y/opt/atoms-demo/x": "server/x",
         "file://host;x]y/Users/alice/x": "home/x",
@@ -953,6 +958,7 @@ def test_malformed_file_authority_terminator_suffix_redacts_host_roots() -> None
         "file://host;x y/opt/atoms-demo/x": "server/x",
         "file://host;x\ty/opt/atoms-demo/x": "server/x",
         "file://host;x\ny/opt/atoms-demo/x": "server/x",
+        "file://host;x y/tmp/x": "redacted;x y/tmp/x",
         "file://host;x\ry/Users/alice/x": "home/x",
         "file://host; x/opt/atoms-demo/x": "server/x",
         "file://host x/opt/atoms-demo/x": "server/x",
@@ -991,6 +997,91 @@ def test_malformed_file_authority_terminator_suffix_redacts_host_roots() -> None
         assert "".join(pieces) == expected
         for piece in pieces:
             _assert_stream_piece_safe(piece)
+
+
+def test_file_url_followed_by_prose_relative_urls_markdown_newlines_preserved() -> None:
+    """Valid/malformed file:// URLs must not consume following legitimate text."""
+    sanitizer = _sanitizer()
+    cases = {
+        "Open file://localhost, then edit frontend/app/src/App.jsx.": (
+            "Open redacted, then edit frontend/app/src/App.jsx."
+        ),
+        "Read file://localhost and check src/app/main.py": (
+            "Read redacted and check src/app/main.py"
+        ),
+        "Open file://localhost) then inspect backend/app/main.py": (
+            "Open redacted) then inspect backend/app/main.py"
+        ),
+        "See [docs](file://localhost) and src/opt/helper.py": (
+            "See [docs](redacted) and src/opt/helper.py"
+        ),
+        "file://localhost see https://example.com/app/demo": (
+            "redacted see https://example.com/app/demo"
+        ),
+        "Open file://localhost\nnext line frontend/app/x": (
+            "Open redacted\nnext line frontend/app/x"
+        ),
+        "file://host;x see https://example.com/Users/alice/x": (
+            "redacted;x see https://example.com/Users/alice/x"
+        ),
+        "file://host;x\nnext line foo/opt/atoms-demo/x": (
+            "redacted;x\nnext line foo/opt/atoms-demo/x"
+        ),
+        "file://host;] (https://example.com/opt/atoms-demo/x)": (
+            "redacted;] (https://example.com/opt/atoms-demo/x)"
+        ),
+        "file://localhost frontend/app/src/App.jsx": (
+            "redacted frontend/app/src/App.jsx"
+        ),
+        "file://localhost src/opt/helper.py": "redacted src/opt/helper.py",
+        "file://localhost src/tmp/x": "redacted src/tmp/x",
+        "file://localhost https://example.com/app/demo": (
+            "redacted https://example.com/app/demo"
+        ),
+        "file://localhost\nhttps://example.com/Users/alice/x": (
+            "redacted\nhttps://example.com/Users/alice/x"
+        ),
+        "file://host;x frontend/app/src/App.jsx": (
+            "redacted;x frontend/app/src/App.jsx"
+        ),
+        "file://host;x https://example.com/Users/alice/x": (
+            "redacted;x https://example.com/Users/alice/x"
+        ),
+        "file://host;x\nnext line foo/Users/alice/x": (
+            "redacted;x\nnext line foo/Users/alice/x"
+        ),
+        "file://host;x\nfrontend/app/x": "redacted;x\nfrontend/app/x",
+        "file://host;x\nnext line src/opt/atoms-demo/x": (
+            "redacted;x\nnext line src/opt/atoms-demo/x"
+        ),
+        "See [docs](file://localhost) and frontend/app/src/App.jsx": (
+            "See [docs](redacted) and frontend/app/src/App.jsx"
+        ),
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected, source
+        for split in range(len(source) + 1):
+            _assert_split_stream(
+                sanitizer,
+                source,
+                [source[:split], source[split:]],
+                check_pieces=False,
+                check_joined=False,
+            )
+        for size in (2, 3, 5, 7, 13):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(
+                sanitizer,
+                source,
+                chunks,
+                check_pieces=False,
+                check_joined=False,
+            )
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
 
 
 def test_continuation_concrete_roots_after_brackets_and_links_are_sanitized() -> None:

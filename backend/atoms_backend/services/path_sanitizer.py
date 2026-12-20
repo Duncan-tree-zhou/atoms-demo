@@ -1074,7 +1074,57 @@ class StreamingAssistantPathSanitizer:
             return self._match_file_path(text, authority_end, final)
         return _Match(INTERNAL_REDACTED, authority_end)
 
-    def _scan_malformed_file_suffix(  # noqa: C901, PLR0911
+    def _starts_concrete_absolute_root(self, text: str, index: int) -> bool:
+        """Return whether text at index starts a configured/concrete root."""
+        probe = index
+        while probe < len(text) and text[probe] == "/":
+            probe += 1
+        prefixes = (
+            *self._sanitizer.workspace_prefixes,
+            *self._sanitizer.workspaces_roots,
+            *self._sanitizer.data_roots,
+            *self._sanitizer.server_roots,
+            "/Users",
+            "/.dsh-home",
+        )
+        for prefix in prefixes:
+            stripped = prefix.lstrip("/")
+            if not stripped or not text.startswith(stripped, probe):
+                continue
+            after = probe + len(stripped)
+            if after == len(text) or not _is_segment_char(text[after]):
+                return True
+        return False
+
+    def _scan_malformed_token(
+        self,
+        text: str,
+        start: int,
+        stop: int,
+    ) -> tuple[int | None, bool]:
+        """Scan one bounded token for a concrete-root slash after a segment.
+
+        Returns ``(path_start, aborted)``. ``aborted`` is True when the token
+        is a public/protocol-relative URL or crosses a Markdown ``](`` link
+        boundary, so the caller preserves the text instead of rewriting it.
+        """
+        if text.startswith("//", start):
+            return None, True
+        index = start
+        while index < stop:
+            if text.startswith("](", index) or text.startswith("://", index):
+                return None, True
+            if (
+                text[index] == "/"
+                and index > start
+                and _is_segment_char(text[index - 1])
+                and self._starts_concrete_absolute_root(text, index)
+            ):
+                return index, False
+            index += 1
+        return None, False
+
+    def _scan_malformed_file_suffix(  # noqa: C901, PLR0911, PLR0912
         self,
         text: str,
         end: int,
@@ -1087,44 +1137,48 @@ class StreamingAssistantPathSanitizer:
         ``file://host;x/opt/atoms-demo/x``, ``file://host(x/Users/alice/x``,
         or ``file://host;x]y/opt/atoms-demo/x``) would otherwise leave a
         relative-looking literal ``x/opt/...`` whose concrete host root is
-        never rewritten. When a suffix leads to a known-root ``/`` preceded by
-        a segment character (the case normal slash-start rules refuse to
-        rewrite), return that path start so normal file-path rewriting hides
-        the concrete root. Valid Markdown link destinations (``](...``) and
-        ordinary prose punctuation without such a suffix are preserved.
+        never rewritten. Scanning is bounded to at most two whitespace-
+        delimited tokens: the malformed suffix token and one immediately
+        following path-like token. Ordinary prose, newlines, Markdown link
+        destinations, and public/protocol-relative URLs are preserved instead
+        of consuming intervening text. When a bounded token reaches a
+        concrete-root ``/`` preceded by a segment character, return that path
+        start so normal file-path rewriting hides the concrete root.
         """
         if end >= len(text) or text[end] == "/":
             return None
         if text[end] == "]" and end + 1 < len(text) and text[end + 1] == "(":
             return None
-        probe = end
-        while probe < len(text):
-            char = text[probe]
-            if _is_segment_char(char) or char == "/":
-                break
-            probe += 1
-        if probe >= len(text):
-            if not final:
-                return _NEED_MORE
+        pos = end
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            return None if final else _NEED_MORE
+        first_start = pos
+        while pos < len(text) and not text[pos].isspace():
+            pos += 1
+        first_complete = pos < len(text)
+        candidate, aborted = self._scan_malformed_token(text, first_start, pos)
+        if candidate is not None:
+            return candidate
+        if aborted:
             return None
-        if not _is_segment_char(text[probe]):
+        if not first_complete:
+            return None if final else _NEED_MORE
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            return None if final else _NEED_MORE
+        second_start = pos
+        while pos < len(text) and not text[pos].isspace():
+            pos += 1
+        second_complete = pos < len(text)
+        candidate, aborted = self._scan_malformed_token(text, second_start, pos)
+        if candidate is not None:
+            return candidate
+        if aborted:
             return None
-        scan = probe + 1
-        while scan < len(text):
-            char = text[scan]
-            if char == "]":
-                if scan + 1 < len(text) and text[scan + 1] == "(":
-                    return None
-                scan += 1
-                continue
-            if (
-                char == "/"
-                and _is_segment_char(text[scan - 1])
-                and self._could_start_absolute_path(text, scan, final)
-            ):
-                return scan
-            scan += 1
-        if scan == len(text) and not final:
+        if not second_complete and not final:
             return _NEED_MORE
         return None
 

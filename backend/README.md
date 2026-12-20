@@ -262,19 +262,26 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   (including `;`, `]`, `?`, other punctuation, opening brackets `(`/`{`/`[`,
   quotes, backtick, angle brackets, or whitespace) is followed by a
   segment-char path suffix (for example `file://host;x/opt/atoms-demo/x`,
-  `file://host]x/Users/alice/x`, `file://host?x/opt/...`,
-  `file://]x/Users/...`, `file://host(x/opt/...`, `file://host;x]y/Users/...`,
-  `file://host;x'y/opt/...`, or `file://host;x y/opt/...`) no longer leave a
-  literal relative-looking `x/opt/...` fragment: when the suffix leads to a
-  known-root `/` preceded by a path-segment character, the path portion is
-  rewritten as usual (`server/x`, `home/x`), and plain prose/Markdown
-  punctuation such as `[file://localhost](https://example.com)`, `](` link
-  boundaries, or `file://localhost). Next` stays intact. Public URLs (`https://...`,
+  `file://host]x/Users/alice/x`, `file://host?x/opt/atoms-demo/x`,
+  `file://]x/Users/...`, `file://host(x/opt/atoms-demo/x`,
+  `file://host;x]y/Users/...`, `file://host;x'y/opt/atoms-demo/x`, or
+  `file://host;x y/opt/atoms-demo/x`) no longer leave a literal relative-looking
+  `x/opt/...` fragment for a concrete configured root (`/opt/atoms-demo`,
+  workspace/data/server roots, `/Users`, `.dsh-home`): when the suffix leads to
+  such a root `/` preceded by a path-segment character, the path portion is
+  rewritten as usual (`server/x`, `home/x`). Scanning is bounded to at most the
+  malformed suffix token and one immediately following path-like token, so
+  following prose, newlines, Markdown links, and public URLs are preserved;
+  `[file://localhost](https://example.com)`, `](` link boundaries, and
+  `file://localhost). Next` stay intact. Public URLs (`https://...`,
   `mailto:`), app routes (`/p/<id>/`, `/api/...`, `/assets/...`), relative
   paths, markdown links/images/code, and HTML entities are preserved; no HTML
   rendering or protocol changes are introduced. Markdown link/image targets
-  containing absolute workspace paths are rewritten relative
-  (`[App.jsx](/abs/app/src/App.jsx)` -> `[App.jsx](app/src/App.jsx)`). Closing
+  containing concrete configured/workspace absolute paths are rewritten
+  relative (for example `[App.jsx](/opt/atoms-demo/app/src/App.jsx)` ->
+  `[App.jsx](server/app/src/App.jsx)`, or a session workspace path ->
+  `app/src/App.jsx`); arbitrary absolute paths outside the known-root list stay
+  unchanged. Closing
   `_`/`__` emphasis before a rewritten path emits a punctuation-safe `./`
   prefix (`__bold__/opt/atoms-demo/x` -> `__bold__./server/x`,
   `_bold_/Users/alice/x` -> `_bold_./home/x`), which preserves CommonMark
@@ -313,8 +320,15 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   relative-looking paths such as `foo/opt/...`) remain preserved by design
   because they are indistinguishable from relative paths; malformed `file://`
   terminator+suffix forms (including structural/whitespace suffix characters
-  and opening-bracket terminators) that lead to a known-root `/` are handled
-  as above, while `](` Markdown link boundaries stay preserved.
+  and opening-bracket terminators) that lead to a concrete configured root
+  (`/opt/atoms-demo`, workspace/data/server roots, `/Users`, `.dsh-home`) are
+  handled as above, bounded to at most the malformed token and one immediately
+  following path-like token so normal prose/newlines/Markdown/public URLs stay
+  intact. Generic host roots (`/tmp`, `/home`, generic `/opt/<other>`, `/etc`,
+  etc.) after malformed suffixes keep the pre-existing relative-looking
+  behavior (for example `file://host[x/y/tmp/x` -> `y/tmp/x`,
+  `file://host:x/y/home/bob/x` -> `y/home/bob/x`), while `](` Markdown link
+  boundaries stay preserved.
   Extremely long unresolved slash/segment runs use a bounded fail-safe
   redaction and are not guaranteed byte-identical between batch and streamed
   chunk boundaries. Idempotence is verified for canonical path outputs and
