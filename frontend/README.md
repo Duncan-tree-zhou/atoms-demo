@@ -350,9 +350,19 @@ the client.
   and provider-aware token usage (`GET /api/usage/sessions`), with independent error
   handling, Retry, manual Refresh, and ~10s auto-refresh while visible. The Token usage
   section is a compact semantic table with a sticky header inside a horizontally
-  scrollable container, truncated session titles with full `title` tooltips, grouped
-  right-aligned `tabular-nums` counts, and a compact expandable per-session provider
-  breakdown (empty breakdowns keep `No token usage yet`). Default visible columns are
+  scrollable container, truncated session titles with full `title` tooltips,
+  right-aligned `tabular-nums` cells, and a compact expandable per-session provider
+  breakdown (empty breakdowns keep `No token usage yet`). Token counts use one
+  centralized compact formatter (`admin-utils.ts`: `<1,000` plain, then `k`/`M`/`B`
+  with at most one decimal, trailing `.0` trimmed and clean unit rollover such as
+  `999,950` → `1M` and `999,950,000` → `1B`; non-finite/missing values render `—`),
+  while Requests, session counts and dates keep their existing full/grouped/date
+  formatting. Every abbreviated token cell (session Total/Input/Output/Cached columns
+  and all provider-breakdown token metrics) is a keyboard-focusable trigger that keeps
+  the exact grouped value (`999,950 tokens`) in its `title`, `aria-label` and
+  screen-reader text and shows it in an accessible `role="tooltip"` on hover/focus
+  (portalled to the viewport so it never changes table layout or causes page overflow;
+  Escape/blur closes it). Default visible columns are
   the common fields (Session, Total tokens, Input tokens, Output tokens, Requests, Last
   used); column definitions/defaults live in `src/features/admin/usage-columns.ts`, and
   a keyboard-accessible **Columns** popover toggles Cached input tokens, Providers and

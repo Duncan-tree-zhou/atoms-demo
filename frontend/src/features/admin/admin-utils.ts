@@ -26,7 +26,110 @@ export function providerLabel(provider: string): string {
   return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
 }
 
-export function formatTokenCount(value: number): string {
+/** Placeholder rendered for missing or non-finite token/count values. */
+export const MISSING_COUNT_LABEL = '—';
+
+interface CompactTokenUnit {
+  readonly suffix: string;
+  readonly divisor: number;
+  readonly next?: CompactTokenUnit;
+}
+
+const COMPACT_B_UNIT: CompactTokenUnit = {
+  suffix: 'B',
+  divisor: 1_000_000_000,
+};
+const COMPACT_M_UNIT: CompactTokenUnit = {
+  suffix: 'M',
+  divisor: 1_000_000,
+  next: COMPACT_B_UNIT,
+};
+const COMPACT_K_UNIT: CompactTokenUnit = {
+  suffix: 'k',
+  divisor: 1000,
+  next: COMPACT_M_UNIT,
+};
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Formats a finite, non-negative magnitude in the given compact unit with one
+ * decimal at most. Rounding is done in integer tenths of the unit so half-up
+ * boundaries are exact, and values rounding to `1000.0k`/`1000.0M` promote to
+ * the next unit instead of rendering as `1000k`/`1000M`.
+ */
+function formatCompactUnit(magnitude: number, unit: CompactTokenUnit): string {
+  // `divisor / 10` is an exact integer (100, 100_000, 100_000_000), so
+  // rounding `magnitude / tenthStep` yields integer tenths without multiplying
+  // large token counts by 10 past the safe integer range.
+  const tenths = Math.round(magnitude / (unit.divisor / 10));
+  if (tenths >= 10_000 && unit.next !== undefined) {
+    return formatCompactUnit(magnitude, unit.next);
+  }
+  const whole = Math.floor(tenths / 10);
+  const fraction = tenths % 10;
+  return fraction === 0
+    ? `${whole}${unit.suffix}`
+    : `${whole}.${fraction}${unit.suffix}`;
+}
+
+function formatCompactMagnitude(magnitude: number): string {
+  if (magnitude < 1000) {
+    const rounded = Math.round(magnitude);
+    // A value such as 999.6 rounds to 1,000 and belongs in the k range.
+    if (rounded < 1000) return String(rounded);
+    return formatCompactUnit(rounded, COMPACT_K_UNIT);
+  }
+  if (magnitude < 1_000_000) {
+    return formatCompactUnit(magnitude, COMPACT_K_UNIT);
+  }
+  if (magnitude < 1_000_000_000) {
+    return formatCompactUnit(magnitude, COMPACT_M_UNIT);
+  }
+  return formatCompactUnit(magnitude, COMPACT_B_UNIT);
+}
+
+/**
+ * Compact token-count display (single source of truth for token cells):
+ * - `< 1,000`: plain integer, no grouping (`0`, `999`).
+ * - `1,000 <= value < 1,000,000`: `k` with at most one decimal (`1k`, `1.2k`).
+ * - `1,000,000 <= value < 1,000,000,000`: `M` with at most one decimal (`1.3M`).
+ * - `>= 1,000,000,000`: `B` with at most one decimal (`1.2B`); no larger unit
+ *   is invented, so very large values stay in `B` (e.g. `1e12` -> `1000B`,
+ *   `1e15` -> `1000000B`).
+ * Trailing `.0` is trimmed. Values rounding up to a unit boundary roll over
+ * cleanly (`999,950` -> `1M`, `999,950,000` -> `1B`). Negative values keep
+ * their sign and apply the same magnitude rules; missing/non-finite values
+ * render as `—` instead of `NaN`/`Infinity`.
+ */
+export function formatTokenCount(value: number | null | undefined): string {
+  if (!isFiniteNumber(value)) return MISSING_COUNT_LABEL;
+  if (value === 0) return '0';
+  const negative = value < 0;
+  const formatted = formatCompactMagnitude(Math.abs(value));
+  return negative ? `-${formatted}` : formatted;
+}
+
+/**
+ * Full token count with thousands separators for hover/focus exact values and
+ * accessible text (`133,624`, `1,250,000`). Non-finite/missing values render
+ * as `—` rather than `NaN`/`Infinity`.
+ */
+export function formatExactTokenCount(
+  value: number | null | undefined,
+): string {
+  if (!isFiniteNumber(value)) return MISSING_COUNT_LABEL;
+  return numberFormatter.format(value);
+}
+
+/**
+ * Non-token counts (e.g. Requests, session counts) keep full grouped integer
+ * formatting without abbreviation.
+ */
+export function formatNumber(value: number | null | undefined): string {
+  if (!isFiniteNumber(value)) return MISSING_COUNT_LABEL;
   return numberFormatter.format(value);
 }
 
