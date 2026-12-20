@@ -10,6 +10,10 @@ from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 
 from atoms_backend.db.models.session_model import Session, SessionStatus
+from atoms_backend.services.publish_meta import (
+    SHARE_INDEX_READ_CAP_BYTES,
+    normalize_publish_file,
+)
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import settings
 from atoms_backend.time_utils import format_iso_utc
@@ -510,6 +514,84 @@ async def test_share_read_cap_unreadable_and_own_route_missing_files(
         )
         assert symlinked["image_url"] is None
         assert symlinked["favicon_url"] is None
+
+
+@pytest.mark.anyio
+async def test_share_utf8_cap_boundary_and_unreadable_index_keep_assets(
+    isolated_data_dir: Path,
+) -> None:
+    """API keeps metadata/root fallback assets across cap splits/unreadable index."""
+    async with feature_client() as (app, client, _publish):
+        unreadable_id = await _create_session(client, title="Unreadable Index")
+        unreadable_snap = _seed_snapshot(
+            isolated_data_dir,
+            unreadable_id,
+            "<html></html>",
+            files={"share-card.png": b"CARD", "favicon.svg": b"<svg/>"},
+        )
+        (unreadable_snap / "index.html").write_bytes(b"\xff\xfe<html>")
+        await _set_session_fields(
+            app,
+            unreadable_id,
+            status=SessionStatus.IDLE,
+            set_published=True,
+            published_url=f"{ORIGIN}/p/{unreadable_id}/",
+            set_published_at=True,
+            published_at=PUBLISHED_AT,
+        )
+        unreadable = (await client.get(f"/api/sessions/{unreadable_id}/share")).json()
+        assert unreadable["title"] == "Unreadable Index"
+        assert unreadable["description"] == (
+            "Unreadable Index — website built with Aether."
+        )
+        assert unreadable["image_url"] == (f"{ORIGIN}/p/{unreadable_id}/share-card.png")
+        assert unreadable["favicon_url"] == (f"{ORIGIN}/p/{unreadable_id}/favicon.svg")
+
+        boundary_id = await _create_session(client, title="Boundary Session")
+        boundary_snap = _seed_snapshot(
+            isolated_data_dir,
+            boundary_id,
+            (
+                "<!doctype html><html><head><title>早期标题</title>"
+                '<meta name="description" content="边界描述">'
+                "</head><body>__BOUNDARY_FILLER__</body></html>"
+            ),
+        )
+        normalize_publish_file(
+            boundary_snap / "index.html",
+            session_id=boundary_id,
+            session_title="Boundary Session",
+            public_origin=ORIGIN,
+        )
+        normalized = (boundary_snap / "index.html").read_text(encoding="utf-8")
+        before, after = normalized.split("__BOUNDARY_FILLER__", 1)
+        char = "中"
+        char_bytes = char.encode("utf-8")
+        cap = SHARE_INDEX_READ_CAP_BYTES
+        needed = cap - 1 - len(before.encode("utf-8"))
+        assert needed >= 0
+        (boundary_snap / "index.html").write_text(
+            before + ("a" * needed) + char + after,
+            encoding="utf-8",
+        )
+        raw = (boundary_snap / "index.html").read_bytes()
+        assert raw[cap - 1 : cap + 2] == char_bytes
+        await _set_session_fields(
+            app,
+            boundary_id,
+            status=SessionStatus.IDLE,
+            set_published=True,
+            published_url=f"{ORIGIN}/p/{boundary_id}/",
+            set_published_at=True,
+            published_at=PUBLISHED_AT,
+            title="Boundary Session",
+        )
+        boundary = (await client.get(f"/api/sessions/{boundary_id}/share")).json()
+        assert boundary["published"] is True
+        assert boundary["title"] == "早期标题"
+        assert boundary["description"] == "边界描述"
+        assert boundary["image_url"] == (f"{ORIGIN}/p/{boundary_id}/share-card.png")
+        assert boundary["favicon_url"] == (f"{ORIGIN}/p/{boundary_id}/favicon.svg")
 
 
 @pytest.mark.anyio

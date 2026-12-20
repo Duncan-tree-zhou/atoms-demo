@@ -6,6 +6,7 @@ The same tag-aware scanning rules are shared by read-only `GET
 /api/sessions/{id}/share` metadata extraction.
 """
 
+import codecs
 import contextlib
 import html
 import os
@@ -35,8 +36,8 @@ _RAW_TEXT_ELEMENTS = frozenset(
     },
 )
 _RAW_TEXT_TO_EOF_ELEMENTS = frozenset({"plaintext"})
-_RAW_TEXT_CLOSING_PATTERNS = {
-    name: re.compile(rf"(?is)</{name}\s*>") for name in _RAW_TEXT_ELEMENTS
+_RAW_TEXT_CLOSING_START_PATTERNS = {
+    name: re.compile(rf"(?is)</{name}(?=[\s/>])") for name in _RAW_TEXT_ELEMENTS
 }
 
 
@@ -57,6 +58,44 @@ class _Tag:
     raw_closing_end: int | None = None
 
 
+def _find_comment_end(text: str, start: int) -> int:
+    """Return the end offset of an HTML comment starting at ``<!--``.
+
+    Handles HTML5 abrupt empty comments (``<!-->`` / ``<!--->``) and
+    ``--!>`` comment-end bang syntax in addition to normal ``-->``.
+    """
+    after_open = start + 4
+    if text.startswith(">", after_open):
+        return after_open + 1
+    if text.startswith("->", after_open):
+        return after_open + 2
+    candidates: list[int] = []
+    normal_end = text.find("-->", after_open)
+    if normal_end >= 0:
+        candidates.append(normal_end + 3)
+    bang_end = text.find("--!>", after_open)
+    if bang_end >= 0:
+        candidates.append(bang_end + 4)
+    if not candidates:
+        return len(text)
+    return min(candidates)
+
+
+def _find_raw_text_closing(
+    text: str,
+    name: str,
+    start: int,
+) -> tuple[int, int] | None:
+    """Find a raw-text end tag, allowing HTML5-style end-tag attributes."""
+    match = _RAW_TEXT_CLOSING_START_PATTERNS[name].search(text, start)
+    if match is None:
+        return None
+    tag_end = _find_tag_end(text, match.end())
+    if tag_end < 0:
+        return None
+    return match.start(), tag_end + 1
+
+
 def _iter_tags(text: str) -> Iterator[_Tag]:  # noqa: C901, PLR0912, PLR0915
     """Yield outer-document HTML tags while skipping inert text/template bodies.
 
@@ -74,8 +113,7 @@ def _iter_tags(text: str) -> Iterator[_Tag]:  # noqa: C901, PLR0912, PLR0915
         if start < 0:
             return
         if text.startswith("<!--", start):
-            comment_end = text.find("-->", start + 4)
-            index = length if comment_end < 0 else comment_end + 3
+            index = _find_comment_end(text, start)
             continue
         if text.startswith("<![CDATA[", start):
             cdata_end = text.find("]]>", start + 9)
@@ -101,15 +139,11 @@ def _iter_tags(text: str) -> Iterator[_Tag]:  # noqa: C901, PLR0912, PLR0915
         raw_content_end: int | None = None
         raw_closing_end: int | None = None
         if not closing and name in _RAW_TEXT_ELEMENTS:
-            closing_match = _RAW_TEXT_CLOSING_PATTERNS[name].search(
-                text,
-                tag_end + 1,
-            )
-            if closing_match is None:
+            closing_span = _find_raw_text_closing(text, name, tag_end + 1)
+            if closing_span is None:
                 raw_content_end = length
             else:
-                raw_content_end = closing_match.start()
-                raw_closing_end = closing_match.end()
+                raw_content_end, raw_closing_end = closing_span
         tag = _Tag(
             start=start,
             end=tag_end + 1,
@@ -221,10 +255,10 @@ def _leading_doctype_end(text: str) -> int | None:
         while index < len(text) and text[index].isspace():
             index += 1
         if text.startswith("<!--", index):
-            comment_end = text.find("-->", index + 4)
-            if comment_end < 0:
+            comment_end = _find_comment_end(text, index)
+            if comment_end >= len(text):
                 return None
-            index = comment_end + 3
+            index = comment_end
             continue
         break
     declaration = text[index : index + 9].lower()
@@ -1270,12 +1304,26 @@ def normalize_publish_file(
         ) from exc
 
 
+def _decode_utf8_prefix(raw: bytes) -> str | None:
+    """Decode a bounded UTF-8 prefix, dropping an incomplete trailing sequence."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        return decoder.decode(raw, final=False)
+    except UnicodeDecodeError:
+        return None
+
+
 def read_published_index_text(
     snapshot_root: Path,
     *,
     cap_bytes: int = SHARE_INDEX_READ_CAP_BYTES,
 ) -> str | None:
-    """Read a published snapshot index.html up to the bounded cap, or None."""
+    """Read a published snapshot index.html up to the bounded cap, or None.
+
+    The bounded byte prefix is decoded incrementally so a multi-byte UTF-8
+    code point split by the read cap only drops that incomplete trailing
+    character instead of discarding all valid metadata before the cap.
+    """
     try:
         root_info = os.lstat(snapshot_root)
     except OSError:
@@ -1286,10 +1334,7 @@ def read_published_index_text(
         raw = _read_regular_file_prefix(snapshot_root / "index.html", cap_bytes)
     except OSError:
         return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    return _decode_utf8_prefix(raw)
 
 
 def extract_share_metadata_html(

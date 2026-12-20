@@ -109,16 +109,8 @@ def _metadata_for_snapshot(
             snapshot_root=None,
         )
     text = read_published_index_text(snapshot_root)
-    if text is None:
-        return extract_share_metadata_html(
-            "",
-            session_id=session_id,
-            session_title=session.title,
-            public_origin=public_origin,
-            snapshot_root=None,
-        )
     return extract_share_metadata_html(
-        text,
+        text if text is not None else "",
         session_id=session_id,
         session_title=session.title,
         public_origin=public_origin,

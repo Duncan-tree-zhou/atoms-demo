@@ -1010,9 +1010,9 @@ clarification):
    wins over query validation).
 3. Query validation -> `400 invalid_request` for invalid `format` (allowed
    `png` default, `svg`), invalid/non-integer/out-of-range `size` (integer
-   128-1024, default `512`), or duplicate query parameters. An existing
-   unpublished session with an invalid `format`/`size` returns `400`, not
-   `409`.
+   128-1024, default `512`), or duplicate `route`/`format`/`size` parameters.
+   An existing unpublished session with an invalid `format`/`size` returns
+   `400`, not `409`.
 4. Availability and route selection -> `409 share_unavailable` with the exact
    message `The published site or selected route is not available.` for a
    valid query when the session is unpublished/offline/deleting or the
@@ -1026,9 +1026,10 @@ clarification):
 Focused tests: `uv run pytest -q tests/test_share_metadata.py
 tests/test_share_api.py tests/test_share_qr.py`. `tests/test_share_qr.py`
 covers unknown/malformed sessions with invalid queries -> `404`, existing
-unpublished sessions with invalid `format`/`size`/duplicate params -> `400`,
-valid-query unpublished/offline/deleting/unknown/removed-alias requests ->
-`409` with the exact envelope, and published default/alias PNG/SVG responses
+unpublished sessions with invalid `format`/`size` or duplicate
+`route`/`format`/`size` params -> `400`, valid-query
+unpublished/offline/deleting/unknown/removed-alias requests -> `409` with the
+exact envelope, and published default/alias PNG/SVG responses
 including dimensions, headers, and exact-URL matrix proof.
 
 Ops verification notes (authenticated `atoms_session` cookie; every share/QR
@@ -1039,7 +1040,8 @@ response, including errors, must carry `Cache-Control: no-store`):
   (or `?size=127`) -> `404` envelope
   `{"error":{"code":"session_not_found","message":"Session not found."}}`;
   the same 404 applies to a malformed session id.
-- Existing unpublished session with invalid format/size/duplicate params:
+- Existing unpublished session with invalid format/size or duplicate
+  `route`/`format`/`size` params:
   `GET /api/sessions/<unpublished-id>/share/qr?format=jpg`, `?size=127`, or
   `?format=png&format=svg` -> `400` envelope
   `{"error":{"code":"invalid_request","message":"The request is invalid."}}`.

@@ -18,6 +18,7 @@ from atoms_backend.services.publish_meta import (
     FAVICON_FILENAME,
     PLATFORM_ASSET_MAX_BYTES,
     SHARE_CARD_FILENAME,
+    SHARE_INDEX_READ_CAP_BYTES,
     PublishMetaError,
     ShareMetadata,
     extract_share_metadata_html,
@@ -72,6 +73,31 @@ def _normalize(
     return (root / "index.html").read_text(encoding="utf-8")
 
 
+def _write_marked_index_with_char_at_cap(
+    root: Path,
+    marked_html: str,
+    *,
+    char: str,
+    offset_parts: int = 1,
+    cap: int = SHARE_INDEX_READ_CAP_BYTES,
+) -> bytes:
+    """Write HTML so ``char`` straddles/abuts byte ``cap`` at offset_parts."""
+    marker = "__BOUNDARY_FILLER__"
+    assert marker in marked_html
+    before, after = marked_html.split(marker, 1)
+    char_bytes = char.encode("utf-8")
+    assert 0 <= offset_parts < len(char_bytes)
+    needed = cap - offset_parts - len(before.encode("utf-8"))
+    assert needed >= 0
+    content = before + ("a" * needed) + char + after
+    (root / "index.html").write_text(content, encoding="utf-8")
+    raw = (root / "index.html").read_bytes()
+    start = cap - offset_parts
+    assert raw[start : start + len(char_bytes)] == char_bytes
+    assert len(raw) > cap
+    return raw
+
+
 def _extract(
     root: Path,
     *,
@@ -80,16 +106,8 @@ def _extract(
     origin: str = ORIGIN,
 ) -> ShareMetadata:
     text = read_published_index_text(root)
-    if text is None:
-        return extract_share_metadata_html(
-            "",
-            session_id=session_id,
-            session_title=session_title,
-            public_origin=origin,
-            snapshot_root=None,
-        )
     return extract_share_metadata_html(
-        text,
+        text if text is not None else "",
         session_id=session_id,
         session_title=session_title,
         public_origin=origin,
@@ -746,6 +764,259 @@ def test_extract_read_cap_and_unreadable_snapshot(tmp_path: Path) -> None:
     assert _extract(symlink_index, session_title="Session Name").title == (
         "Session Name"
     )
+
+
+def test_extract_utf8_cap_boundary_normalized_keeps_metadata_and_assets(
+    tmp_path: Path,
+) -> None:
+    """Normalized >512 KiB index cut mid-code-point keeps metadata/assets."""
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / "index.html").write_text(
+        (
+            "<!doctype html><html><head><title>早期标题</title>"
+            '<meta name="description" content="边界描述">'
+            "</head><body>__BOUNDARY_FILLER__</body></html>"
+        ),
+        encoding="utf-8",
+    )
+    normalize_publish_file(
+        root / "index.html",
+        session_id=SESSION_ID,
+        session_title="Session Fallback",
+        public_origin=ORIGIN,
+    )
+    normalized = (root / "index.html").read_text(encoding="utf-8")
+    assert "早期标题" in normalized[:4096]
+    raw = _write_marked_index_with_char_at_cap(
+        root,
+        normalized,
+        char="中",
+        offset_parts=1,
+    )
+    assert (
+        raw[SHARE_INDEX_READ_CAP_BYTES - 1 : SHARE_INDEX_READ_CAP_BYTES + 2]
+        == "中".encode()
+    )
+    assert len(raw) > SHARE_INDEX_READ_CAP_BYTES
+    assert (root / SHARE_CARD_FILENAME).is_file()
+    assert (root / FAVICON_FILENAME).is_file()
+    text = read_published_index_text(root)
+    assert text is not None
+    assert "早期标题" in text[:4096]
+    meta = _extract(root, session_title="Session Fallback")
+    assert meta.title == "早期标题"
+    assert meta.description == "边界描述"
+    assert meta.image_url == f"{ORIGIN}/p/{SESSION_ID}/share-card.png"
+    assert meta.favicon_url == f"{ORIGIN}/p/{SESSION_ID}/favicon.svg"
+
+
+def test_extract_utf8_cap_boundary_legacy_keeps_metadata_and_root_assets(
+    tmp_path: Path,
+) -> None:
+    """Legacy >512 KiB index cut mid-code-point keeps metadata and root assets."""
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / SHARE_CARD_FILENAME).write_bytes(b"CARD")
+    (root / FAVICON_FILENAME).write_bytes(b"<svg/>")
+    template = (
+        "<html><head><title>早期标题</title>"
+        '<meta name="description" content="旧版描述">'
+        "</head><body>__BOUNDARY_FILLER__</body></html>"
+    )
+    raw = _write_marked_index_with_char_at_cap(
+        root,
+        template,
+        char="中",
+        offset_parts=1,
+    )
+    assert (
+        raw[SHARE_INDEX_READ_CAP_BYTES - 1 : SHARE_INDEX_READ_CAP_BYTES + 2]
+        == "中".encode()
+    )
+    text = read_published_index_text(root)
+    assert text is not None
+    meta = _extract(root, session_title="Session Fallback")
+    assert meta.title == "早期标题"
+    assert meta.description == "旧版描述"
+    assert meta.image_url == f"{ORIGIN}/p/{SESSION_ID}/share-card.png"
+    assert meta.favicon_url == f"{ORIGIN}/p/{SESSION_ID}/favicon.svg"
+
+
+def test_extract_ascii_cap_boundary_keeps_metadata_and_root_assets(
+    tmp_path: Path,
+) -> None:
+    """ASCII >512 KiB index still extracts metadata and root fallback assets."""
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / SHARE_CARD_FILENAME).write_bytes(b"CARD")
+    (root / FAVICON_FILENAME).write_bytes(b"<svg/>")
+    template = (
+        "<html><head><title>ASCII Title</title>"
+        '<meta name="description" content="ASCII description">'
+        "</head><body>__BOUNDARY_FILLER__</body></html>"
+    )
+    raw = _write_marked_index_with_char_at_cap(
+        root,
+        template,
+        char="a",
+        offset_parts=0,
+    )
+    assert raw[SHARE_INDEX_READ_CAP_BYTES : SHARE_INDEX_READ_CAP_BYTES + 1] == b"a"
+    assert read_published_index_text(root) is not None
+    meta = _extract(root, session_title="Session Fallback")
+    assert meta.title == "ASCII Title"
+    assert meta.description == "ASCII description"
+    assert meta.image_url == f"{ORIGIN}/p/{SESSION_ID}/share-card.png"
+    assert meta.favicon_url == f"{ORIGIN}/p/{SESSION_ID}/favicon.svg"
+
+
+@pytest.mark.parametrize("char", ["é", "中", "😀"])
+def test_read_published_index_text_handles_incomplete_utf8_cap_variants(
+    tmp_path: Path,
+    char: str,
+) -> None:
+    """Bounded prefix decode drops only an incomplete trailing UTF-8 sequence."""
+    char_bytes = char.encode("utf-8")
+    cap = 128
+    template = (
+        "<html><head><title>早期</title></head><body>__BOUNDARY_FILLER__</body></html>"
+    )
+    for offset in range(len(char_bytes)):
+        root = tmp_path / f"case-{len(char_bytes)}-{offset}"
+        root.mkdir()
+        raw = _write_marked_index_with_char_at_cap(
+            root,
+            template,
+            char=char,
+            offset_parts=offset,
+            cap=cap,
+        )
+        text = read_published_index_text(root, cap_bytes=cap)
+        assert text is not None
+        assert text == raw[: cap - offset].decode("utf-8")
+
+
+@pytest.mark.parametrize("char", ["é", "中", "😀"])
+def test_read_published_index_text_default_cap_utf8_splits(
+    tmp_path: Path,
+    char: str,
+) -> None:
+    """Default 512 KiB cap split inside 2/3/4-byte chars still yields text."""
+    root = tmp_path / f"snapshot-{len(char.encode('utf-8'))}"
+    root.mkdir()
+    template = (
+        "<html><head><title>早期标题</title></head>"
+        "<body>__BOUNDARY_FILLER__</body></html>"
+    )
+    _write_marked_index_with_char_at_cap(
+        root,
+        template,
+        char=char,
+        offset_parts=1,
+    )
+    text = read_published_index_text(root)
+    assert text is not None
+    assert "早期标题" in text[:4096]
+
+
+def test_extract_missing_or_unreadable_index_uses_root_asset_fallbacks(
+    tmp_path: Path,
+) -> None:
+    """Missing/unreadable index keeps root share-card/favicon URL fallbacks."""
+    invalid_root = _make_snapshot(
+        tmp_path / "invalid",
+        "<html></html>",
+        files={SHARE_CARD_FILENAME: b"CARD", FAVICON_FILENAME: b"<svg/>"},
+    )
+    (invalid_root / "index.html").write_bytes(b"\xff\xfe<html>")
+    assert read_published_index_text(invalid_root) is None
+    meta = _extract(invalid_root, session_title="Session Fallback")
+    assert meta.title == "Session Fallback"
+    assert meta.description == "Session Fallback — website built with Aether."
+    assert meta.image_url == f"{ORIGIN}/p/{SESSION_ID}/share-card.png"
+    assert meta.favicon_url == f"{ORIGIN}/p/{SESSION_ID}/favicon.svg"
+
+    symlink_root = _make_snapshot(
+        tmp_path / "symlink",
+        "<html></html>",
+        files={SHARE_CARD_FILENAME: b"CARD", FAVICON_FILENAME: b"<svg/>"},
+    )
+    outside = tmp_path / "outside-index.html"
+    outside.write_text("<title>Outside</title>", encoding="utf-8")
+    (symlink_root / "index.html").unlink()
+    (symlink_root / "index.html").symlink_to(outside)
+    assert read_published_index_text(symlink_root) is None
+    symlink_meta = _extract(symlink_root, session_title="Session Fallback")
+    assert symlink_meta.title == "Session Fallback"
+    assert symlink_meta.image_url == f"{ORIGIN}/p/{SESSION_ID}/share-card.png"
+    assert symlink_meta.favicon_url == f"{ORIGIN}/p/{SESSION_ID}/favicon.svg"
+
+    missing_with_assets = tmp_path / "missing-with-assets"
+    missing_with_assets.mkdir()
+    (missing_with_assets / SHARE_CARD_FILENAME).write_bytes(b"CARD")
+    (missing_with_assets / FAVICON_FILENAME).write_bytes(b"<svg/>")
+    missing_meta = _extract(missing_with_assets, session_title="Session Fallback")
+    assert missing_meta.title == "Session Fallback"
+    assert missing_meta.image_url == f"{ORIGIN}/p/{SESSION_ID}/share-card.png"
+    assert missing_meta.favicon_url == f"{ORIGIN}/p/{SESSION_ID}/favicon.svg"
+
+    missing_empty = tmp_path / "missing-empty"
+    missing_empty.mkdir()
+    empty_meta = _extract(missing_empty, session_title="Session Fallback")
+    assert empty_meta.title == "Session Fallback"
+    assert empty_meta.image_url is None
+    assert empty_meta.favicon_url is None
+
+
+@pytest.mark.parametrize("comment", ["<!-->", "<!--->"])
+def test_normalize_handles_abrupt_empty_comment(
+    tmp_path: Path,
+    comment: str,
+) -> None:
+    """HTML5 abrupt empty comments close before following metadata."""
+    root = _make_snapshot(
+        tmp_path,
+        (
+            f"<html><head>{comment}<title>Abrupt Real</title>"
+            '<meta name="description" content="Abrupt description">'
+            "</head><body></body></html>"
+        ),
+    )
+    normalized = _normalize(root)
+    _assert_canonical_metadata(
+        normalized,
+        "Abrupt Real",
+        "Abrupt description",
+        f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        "./favicon.svg",
+    )
+    assert normalized.lower().count("<title") == 1
+    assert normalized.count('name="description"') == 1
+
+
+def test_normalize_handles_raw_text_end_tag_with_attributes(tmp_path: Path) -> None:
+    """Raw-text end tags with attributes close like HTML5 browsers."""
+    root = _make_snapshot(
+        tmp_path,
+        (
+            "<html><head><script>var s = '<title>Fake</title>';</script foo>"
+            "<title>After Raw End</title>"
+            '<meta name="description" content="After raw description">'
+            "</head><body></body></html>"
+        ),
+    )
+    normalized = _normalize(root)
+    _assert_canonical_metadata(
+        normalized,
+        "After Raw End",
+        "After raw description",
+        f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        "./favicon.svg",
+    )
+    assert "<title>Fake</title>" in normalized
+    assert normalized.count('name="description"') == 1
+    assert normalized.count("<title>After Raw End</title>") == 1
 
 
 def test_platform_assets_are_valid() -> None:
