@@ -9,37 +9,24 @@ import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
-import { SESSION_COLUMNS_STORAGE_KEY } from '@/features/admin/session-columns';
 import { USAGE_COLUMNS_STORAGE_KEY } from '@/features/admin/usage-columns';
 import type { UsageSessionsResponse } from '@/features/console/admin-types';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
 import { configureMockAdmin, seedMockSession } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
-  configUrl,
   makeProviderUsage,
   makeSession,
-  makeSessionRouteConfig,
   makeSessionUsage,
   makeUsageSessionsResponse,
   OTHER_SESSION_ID,
   publishedUrl,
   SESSION_ID,
-  sessionsUrl,
   usageUrl,
   worker,
 } from '@/test/console-test-utils';
 import { renderRoutes, renderWithProviders } from '@/test/render';
 import AdminPage from './AdminPage';
-
-const SESSION_DEFAULT_HEADERS = [
-  'Session',
-  'Status',
-  'Published site',
-  'Custom routes',
-  'Updated',
-  'Manage',
-];
 
 const DEFAULT_HEADERS = [
   'Session',
@@ -87,24 +74,6 @@ function restoreDocumentVisibility() {
   }
 }
 
-function sessionsTable(): HTMLElement {
-  return screen.getByRole('table', { name: 'Retained sessions' });
-}
-
-function sessionHeaders(): string[] {
-  return within(sessionsTable())
-    .getAllByRole('columnheader')
-    .map((header) => header.textContent?.trim() ?? '');
-}
-
-function sessionRowFor(title: string): HTMLElement {
-  const table = sessionsTable();
-  const match = within(table).getByText(title);
-  const row = match.closest('tr');
-  if (!row) throw new Error(`No session row for ${title}`);
-  return row;
-}
-
 function usageTable(): HTMLElement {
   return screen.getByRole('table', { name: 'Token usage by session' });
 }
@@ -129,6 +98,30 @@ function providerRowFor(sessionId: string): HTMLElement | null {
   );
 }
 
+function expectNoSessionsManagementUi() {
+  expect(
+    screen.queryByRole('heading', { name: 'Sessions' }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('table', { name: 'Retained sessions' }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText('No sessions yet')).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('button', { name: 'Session columns' }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText('Manage routes')).not.toBeInTheDocument();
+  expect(
+    screen.queryByText('Manage retained sessions'),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByText(/configure published-site routes/i),
+  ).not.toBeInTheDocument();
+  expect(document.querySelector('[data-admin-sessions-section]')).toBeNull();
+  expect(document.querySelector('[data-admin-sessions-skeleton]')).toBeNull();
+  expect(document.querySelector('[data-admin-sessions-table]')).toBeNull();
+  expect(document.querySelector('[data-session-column]')).toBeNull();
+}
+
 beforeEach(async () => {
   await page.viewport(1280, 900);
   setDocumentVisibility('visible');
@@ -145,7 +138,7 @@ afterAll(async () => {
 });
 
 describe('Admin console page', () => {
-  test('Should render sessions, custom routes, provider-aware compact usage table and safe links', async () => {
+  test('Should render token usage only with updated copy, provider-aware compact counts, titles and safe links', async () => {
     const shop = makeSession({
       id: SESSION_ID,
       title: 'Shop app',
@@ -192,82 +185,27 @@ describe('Admin console page', () => {
 
     renderRoutes(createRoutes, { route: '/admin' });
 
-    expect(screen.getByText('Loading sessions…')).toBeInTheDocument();
     expect(screen.getByText('Loading token usage…')).toBeInTheDocument();
-    const sessionsSkeleton = document.querySelector(
-      '[data-admin-sessions-skeleton]',
-    );
-    expect(sessionsSkeleton).not.toBeNull();
-    expect(sessionsSkeleton?.className).toContain('rounded-lg');
-    expect(sessionsSkeleton?.className).toContain('gap-2');
+    expect(screen.queryByText('Loading sessions…')).not.toBeInTheDocument();
 
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
+    expect(document.title).toBe('Admin console | Aether');
     expect(
-      screen.getByRole('heading', { name: 'Sessions' }),
+      screen.getByText(
+        'Monitor token usage across providers for sessions created in the chat console.',
+      ),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('heading', { name: 'Token usage' }),
     ).toBeInTheDocument();
-    const sessions = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
-    expect(sessionHeaders()).toEqual(SESSION_DEFAULT_HEADERS);
-    expect(
-      within(sessions).queryByRole('columnheader', { name: 'Created' }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(sessions).queryByRole('columnheader', { name: 'Last error' }),
-    ).not.toBeInTheDocument();
-    expect(within(sessions).getByText('Shop app')).toBeInTheDocument();
-    expect(within(sessions).getByText('Fresh app')).toBeInTheDocument();
     expect(
       await screen.findByText(
         'Configured providers: DeepSeek, Future-provider',
       ),
     ).toBeInTheDocument();
-
-    const shopCard = sessionRowFor('Shop app');
-    expect(within(shopCard).getByText('11111111…')).toHaveAttribute(
-      'title',
-      SESSION_ID,
-    );
-    expect(
-      within(shopCard).getByText(`Full session ID: ${SESSION_ID}`),
-    ).toHaveClass('sr-only');
-    expect(within(shopCard).getByText('Idle')).toBeInTheDocument();
-    expect(
-      within(shopCard).getByRole('link', {
-        name: /Open published site for Shop app/,
-      }),
-    ).toHaveAttribute('href', publishedUrl(SESSION_ID));
-    expect(
-      await within(shopCard).findByText('2 custom routes'),
-    ).toBeInTheDocument();
-    expect(within(shopCard).getByText('/p/my-shop/')).toBeInTheDocument();
-    expect(within(shopCard).getByText('/p/landing/')).toBeInTheDocument();
-    expect(
-      within(shopCard).getByText('Dec 20, 2026, 9:00 AM UTC'),
-    ).toBeInTheDocument();
-    expect(
-      within(shopCard).getByRole('link', {
-        name: 'Manage routes for Shop app',
-      }),
-    ).toHaveAttribute('href', `/admin/sessions/${SESSION_ID}`);
-    expect(
-      shopCard.querySelector('[data-session-column="created"]'),
-    ).toBeNull();
-    expect(
-      shopCard.querySelector('[data-session-column="last_error"]'),
-    ).toBeNull();
-
-    const freshCard = sessionRowFor('Fresh app');
-    expect(within(freshCard).getByText('Ready to delete')).toBeInTheDocument();
-    expect(within(freshCard).getByText('Not published')).toBeInTheDocument();
-    expect(
-      await within(freshCard).findByText('0 custom routes'),
-    ).toBeInTheDocument();
+    expectNoSessionsManagementUi();
 
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
@@ -283,7 +221,7 @@ describe('Admin console page', () => {
       within(table).queryByRole('columnheader', { name: 'Providers' }),
     ).not.toBeInTheDocument();
 
-    const shopRow = usageRowFor('Shop app');
+    const shopRow = await waitFor(() => usageRowFor('Shop app'));
     expect(within(shopRow).getByText('Shop app')).toHaveAttribute(
       'title',
       'Shop app',
@@ -402,7 +340,6 @@ describe('Admin console page', () => {
     await user.click(expandedShopProvidersButton);
     expect(providerRowFor(SESSION_ID)).toBeNull();
 
-    // Providers is also available as an optional configured column.
     await user.click(
       screen.getByRole('button', { name: 'Token usage columns' }),
     );
@@ -414,6 +351,8 @@ describe('Admin console page', () => {
     expect(
       within(usageRowFor('Shop app')).getByText('DeepSeek, Future-provider'),
     ).toBeInTheDocument();
+    expect(localStorage.getItem('atoms.admin.session-columns.v1')).toBeNull();
+    expect(localStorage.getItem('atoms.admin.session-columns')).toBeNull();
   });
 
   test('Should show compact token counts with exact hover values in optional Cached and Providers columns', async () => {
@@ -456,7 +395,7 @@ describe('Admin console page', () => {
     renderRoutes(createRoutes, { route: '/admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
     expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
-    const row = usageRowFor('Optional columns app');
+    const row = await waitFor(() => usageRowFor('Optional columns app'));
     expect(within(row).getByText('1M')).toHaveAttribute(
       'title',
       '999,950 tokens',
@@ -469,7 +408,6 @@ describe('Admin console page', () => {
       'title',
       '133,624 tokens',
     );
-    // Requests stays a full grouped integer.
     expect(within(row).getByText('999,950')).toBeInTheDocument();
     expect(within(row).queryByText('1.2k')).not.toBeInTheDocument();
 
@@ -498,7 +436,6 @@ describe('Admin console page', () => {
     expect(
       within(rowWithOptionalColumns).getByText('1,234 tokens'),
     ).toHaveClass('sr-only');
-    // The Providers summary column keeps its provider labels/title unchanged.
     const providersCell = within(rowWithOptionalColumns).getByText(
       'DeepSeek, Future-provider',
     );
@@ -584,7 +521,7 @@ describe('Admin console page', () => {
     expect(scrollContainer.className).toContain('max-h-80');
     expect(scrollContainer.className).toContain('min-w-0');
 
-    const row = usageRowFor(longTitle);
+    const row = await waitFor(() => usageRowFor(longTitle));
     expect(within(row).getByRole('rowheader')).toBeInTheDocument();
     const titleSpan = within(row).getByText(longTitle);
     expect(titleSpan).toHaveAttribute('title', longTitle);
@@ -614,7 +551,6 @@ describe('Admin console page', () => {
       'title',
       '234,567 tokens',
     );
-    // Requests keeps full grouped formatting, not `k`/`M` abbreviation.
     expect(within(row).getByText('12,345')).toBeInTheDocument();
     expect(
       within(row).getByText('Dec 20, 2026, 8:00 AM UTC'),
@@ -656,6 +592,7 @@ describe('Admin console page', () => {
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
     });
+    await waitFor(() => usageRowFor('Columns app'));
     const trigger = screen.getByRole('button', { name: 'Token usage columns' });
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
@@ -784,6 +721,7 @@ describe('Admin console page', () => {
     expect(
       within(usageRowFor('Columns app')).queryByText('250'),
     ).not.toBeInTheDocument();
+    expectNoSessionsManagementUi();
   });
 
   test('Should restore persisted columns after remount and fall back safely for invalid stored config', async () => {
@@ -814,12 +752,9 @@ describe('Admin console page', () => {
       'Cached input tokens',
       'Providers',
     ]);
-    expect(
-      within(usageRowFor('Restore app')).getByText('250'),
-    ).toBeInTheDocument();
-    expect(
-      within(usageRowFor('Restore app')).getByText('DeepSeek'),
-    ).toBeInTheDocument();
+    const restoreRow = await waitFor(() => usageRowFor('Restore app'));
+    expect(within(restoreRow).getByText('250')).toBeInTheDocument();
+    expect(within(restoreRow).getByText('DeepSeek')).toBeInTheDocument();
     await user.click(
       screen.getByRole('button', { name: 'Token usage columns' }),
     );
@@ -887,31 +822,26 @@ describe('Admin console page', () => {
       screen.getByRole('checkbox', { name: 'Cached input tokens' }),
     );
     expect(usageHeaders()).toContain('Cached input tokens');
-    expect(
-      within(usageRowFor('Storage app')).getByText('250'),
-    ).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Session columns' }));
-    await user.click(screen.getByRole('checkbox', { name: 'Created' }));
-    expect(sessionHeaders()).toContain('Created');
+    const storageRow = await waitFor(() => usageRowFor('Storage app'));
+    expect(within(storageRow).getByText('250')).toBeInTheDocument();
     getItemSpy.mockRestore();
     setItemSpy.mockRestore();
   });
 
-  test('Should keep persisted column selection across manual and auto refresh', async () => {
+  test('Should keep persisted usage column selection across auto and manual refresh', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(new Date('2026-12-20T08:15:00Z'));
     const session = makeSession({
       id: SESSION_ID,
       title: 'Refresh columns app',
     });
-    const config = makeSessionRouteConfig({ session_id: SESSION_ID });
     let usageCalls = 0;
     const listSessions = vi
       .fn<ConsoleApi['listSessions']>()
       .mockResolvedValue({ sessions: [session], limit: 10 });
     const getSessionConfig = vi
       .fn<ConsoleApi['getSessionConfig']>()
-      .mockResolvedValue(config);
+      .mockRejectedValue(new Error('should not fetch session configs'));
     const getUsageSessions = vi
       .fn<ConsoleApi['getUsageSessions']>()
       .mockImplementation(async () => {
@@ -966,37 +896,6 @@ describe('Admin console page', () => {
     );
 
     await act(async () => {
-      fireEvent.click(trigger);
-    });
-    const sessionTrigger = screen.getByRole('button', {
-      name: 'Session columns',
-    });
-    await act(async () => {
-      fireEvent.click(sessionTrigger);
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Created' }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Published site' }));
-    });
-    const expectedSessionHeaders = [
-      'Session',
-      'Status',
-      'Custom routes',
-      'Updated',
-      'Created',
-      'Manage',
-    ];
-    expect(sessionHeaders()).toEqual(expectedSessionHeaders);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).toContain(
-      'created',
-    );
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).not.toContain(
-      'published',
-    );
-
-    await act(async () => {
       vi.advanceTimersByTime(10_000);
     });
     expect((await screen.findAllByText('2k')).length).toBeGreaterThan(0);
@@ -1005,16 +904,6 @@ describe('Admin console page', () => {
     ).toHaveAttribute('title', '2,000 tokens');
     expect(usageHeaders()).toContain('Cached input tokens');
     expect(usageHeaders()).not.toContain('Requests');
-    expect(
-      within(usageRowFor('Refresh columns app')).getByText('25'),
-    ).toBeInTheDocument();
-    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toContain(
-      'cached_input_tokens',
-    );
-    expect(sessionHeaders()).toEqual(expectedSessionHeaders);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).toContain(
-      'created',
-    );
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -1025,23 +914,18 @@ describe('Admin console page', () => {
     ).toHaveAttribute('title', '3,000 tokens');
     expect(usageHeaders()).toContain('Cached input tokens');
     expect(usageHeaders()).not.toContain('Requests');
-    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toContain(
-      'cached_input_tokens',
-    );
-    expect(sessionHeaders()).toEqual(expectedSessionHeaders);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).toContain(
-      'created',
-    );
+    expect(getSessionConfig).not.toHaveBeenCalled();
+    expect(listSessions).toHaveBeenCalled();
   });
 
-  test('Should show empty states and keep unsafe URLs as plain text', async () => {
+  test('Should show empty states and render unsafe session titles as plain text without links', async () => {
     renderRoutes(createRoutes, { route: '/admin' });
-    expect(await screen.findByText('No sessions yet')).toBeInTheDocument();
     expect(await screen.findByText('No token usage yet')).toBeInTheDocument();
     expect(
       await screen.findByText('Configured providers: DeepSeek'),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+    expectNoSessionsManagementUi();
 
     const unsafe = makeSession({
       id: SESSION_ID,
@@ -1051,26 +935,22 @@ describe('Admin console page', () => {
     seedMockSession({ session: unsafe });
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const unsafeSessions = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
-    expect(
-      within(unsafeSessions).getByText('<img src=x onerror=alert(1)>'),
-    ).toBeInTheDocument();
     expect(
       await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
-    expect(
-      within(usageTable()).getByText('<img src=x onerror=alert(1)>'),
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(usageTable()).getByText('<img src=x onerror=alert(1)>'),
+      ).toBeInTheDocument(),
+    );
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
     expect(
       screen.queryByRole('link', { name: /Open published/ }),
     ).not.toBeInTheDocument();
-    expect(screen.getByText('Not published')).toBeInTheDocument();
+    expect(screen.queryByText('Manage routes')).not.toBeInTheDocument();
   });
 
-  test('Should keep sessions and usage independent when each request fails and recover on Retry', async () => {
+  test('Should show token usage error with Retry and keep session titles best-effort when the session list fails', async () => {
     const session = makeSession({ id: SESSION_ID, title: 'Retry app' });
     seedMockSession({
       session,
@@ -1078,40 +958,6 @@ describe('Admin console page', () => {
         by_provider: [makeProviderUsage({ provider: 'deepseek' })],
       },
     });
-    let sessionCalls = 0;
-    worker.use(
-      http.get(sessionsUrl, () => {
-        sessionCalls += 1;
-        if (sessionCalls === 1) {
-          return errorEnvelope(500, 'internal_error', 'Internal server error.');
-        }
-        return HttpResponse.json({ sessions: [session], limit: 10 });
-      }),
-    );
-    const view = renderRoutes(createRoutes, { route: '/admin' });
-    const initialTable = await screen.findByRole('table', {
-      name: 'Token usage by session',
-    });
-    expect(within(initialTable).getByText(SESSION_ID)).toBeInTheDocument();
-    expect(
-      await screen.findByText('Could not load sessions'),
-    ).toBeInTheDocument();
-    const user = userEvent.setup();
-    await user.click(
-      screen.getByRole('button', { name: 'Retry loading sessions' }),
-    );
-    const retrySessions = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
-    expect(within(retrySessions).getByText('Retry app')).toBeInTheDocument();
-    expect(within(usageTable()).getByText('Retry app')).toBeInTheDocument();
-    expect(
-      screen.queryByText('Could not load sessions'),
-    ).not.toBeInTheDocument();
-    expect(sessionCalls).toBe(2);
-    view.unmount();
-
-    worker.resetHandlers();
     let usageCalls = 0;
     worker.use(
       http.get(usageUrl, () => {
@@ -1131,525 +977,36 @@ describe('Admin console page', () => {
         );
       }),
     );
-    const usageView = renderRoutes(createRoutes, { route: '/admin' });
-    const usageFailureSessions = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
-    expect(
-      within(usageFailureSessions).getByText('Retry app'),
-    ).toBeInTheDocument();
+    const user = userEvent.setup();
+    const firstView = renderRoutes(createRoutes, { route: '/admin' });
     expect(
       await screen.findByText('Could not load token usage'),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByRole('table', { name: 'Token usage by session' }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole('link', { name: 'Manage routes for Retry app' }),
-    ).toBeInTheDocument();
+    expectNoSessionsManagementUi();
     await user.click(
       screen.getByRole('button', { name: 'Retry loading token usage' }),
     );
     expect(
       await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
-    expect(within(usageTable()).getByText('Retry app')).toBeInTheDocument();
+    expect(await waitFor(() => usageRowFor('Retry app'))).toBeInTheDocument();
     expect(
       screen.queryByText('Could not load token usage'),
     ).not.toBeInTheDocument();
     expect(usageCalls).toBe(2);
-    usageView.unmount();
-  });
+    firstView.unmount();
 
-  test('Should keep the page working when one session config fails', async () => {
-    const first = makeSession({
-      id: SESSION_ID,
-      title: 'Config error app',
-      updated_at: '2026-12-20T09:00:00Z',
-    });
-    const second = makeSession({
-      id: OTHER_SESSION_ID,
-      title: 'Healthy config app',
-      updated_at: '2026-12-20T08:00:00Z',
-    });
-    seedMockSession({
-      session: first,
-      usage: { by_provider: [makeProviderUsage({ provider: 'deepseek' })] },
-    });
-    seedMockSession({
-      session: second,
-      routeNames: ['healthy-shop'],
-      usage: { by_provider: [makeProviderUsage({ provider: 'deepseek' })] },
-    });
-    worker.use(
-      http.get(configUrl(SESSION_ID), () =>
-        errorEnvelope(500, 'internal_error', 'Config failed.'),
-      ),
-    );
-    renderRoutes(createRoutes, { route: '/admin' });
-
-    const configSessions = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
-    expect(
-      within(configSessions).getByText('Healthy config app'),
-    ).toBeInTheDocument();
-    expect(
-      within(configSessions).getByText('Config error app'),
-    ).toBeInTheDocument();
-    expect(
-      await screen.findByText('Could not load custom routes.'),
-    ).toBeInTheDocument();
-    expect(await screen.findByText('1 custom route')).toBeInTheDocument();
-    expect(screen.getByText('/p/healthy-shop/')).toBeInTheDocument();
-    expect(
-      await screen.findByRole('table', { name: 'Token usage by session' }),
-    ).toBeInTheDocument();
-    expect(
-      within(usageTable()).getByText('Config error app'),
-    ).toBeInTheDocument();
-    expect(
-      within(usageTable()).getByText('Healthy config app'),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole('link', { name: 'Manage routes for Config error app' }),
-    ).toHaveAttribute('href', `/admin/sessions/${SESSION_ID}`);
-  });
-
-  test('Should toggle optional session columns via the Session columns control with locked columns and keyboard support', async () => {
-    const longError = `A very long last error message ${'that must truncate '.repeat(10)}end`;
-    const shop = makeSession({
-      id: SESSION_ID,
-      title: 'Session columns app',
-      status: 'idle',
-      published_url: publishedUrl(SESSION_ID),
-      created_at: '2026-12-18T12:00:00Z',
-      updated_at: '2026-12-20T09:00:00Z',
-      last_error: longError,
-    });
-    const fresh = makeSession({
-      id: OTHER_SESSION_ID,
-      title: 'Fresh session columns app',
-      status: 'failed',
-      published_url: null,
-      created_at: '2026-12-17T10:30:00Z',
-      updated_at: '2026-12-19T11:45:00Z',
-      last_error: null,
-    });
-    seedMockSession({
-      session: shop,
-      routeNames: ['my-shop', 'landing'],
-      usage: { by_provider: [makeProviderUsage({ provider: 'deepseek' })] },
-    });
-    seedMockSession({
-      session: fresh,
-      usage: {
-        by_provider: [makeProviderUsage({ provider: 'future-provider' })],
-      },
-    });
-    const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
-    await screen.findByRole('table', { name: 'Retained sessions' });
-    expect(sessionHeaders()).toEqual(SESSION_DEFAULT_HEADERS);
-
-    const sessionTrigger = screen.getByRole('button', {
-      name: 'Session columns',
-    });
-    const usageTrigger = screen.getByRole('button', {
-      name: 'Token usage columns',
-    });
-    expect(sessionTrigger).not.toBe(usageTrigger);
-    expect(sessionTrigger).toHaveAttribute('aria-haspopup', 'dialog');
-    expect(sessionTrigger).toHaveAttribute('aria-expanded', 'false');
-    expect(sessionTrigger.className).toContain('focus-visible:ring');
-    sessionTrigger.focus();
-    expect(sessionTrigger).toHaveFocus();
-    await user.keyboard('{Enter}');
-    expect(sessionTrigger).toHaveAttribute('aria-expanded', 'true');
-    const dialog = await screen.findByRole('dialog', {
-      name: 'Show session columns',
-    });
-    expect(sessionTrigger).toHaveAttribute('aria-controls', dialog.id);
-    expect(
-      screen.queryByRole('dialog', { name: 'Show token usage columns' }),
-    ).not.toBeInTheDocument();
-
-    const lockedSession = within(dialog).getByRole('checkbox', {
-      name: /Session/,
-    });
-    const lockedActions = within(dialog).getByRole('checkbox', {
-      name: /Manage/,
-    });
-    expect(lockedSession).toBeChecked();
-    expect(lockedSession).toBeDisabled();
-    expect(lockedActions).toBeChecked();
-    expect(lockedActions).toBeDisabled();
-    expect(
-      within(dialog).getByText('Session and Manage cannot be hidden.'),
-    ).toBeInTheDocument();
-    expect(within(dialog).getByText('6 optional columns')).toBeInTheDocument();
-
-    const statusCheckbox = within(dialog).getByRole('checkbox', {
-      name: 'Status',
-    });
-    const publishedCheckbox = within(dialog).getByRole('checkbox', {
-      name: 'Published site',
-    });
-    const routesCheckbox = within(dialog).getByRole('checkbox', {
-      name: 'Custom routes',
-    });
-    const updatedCheckbox = within(dialog).getByRole('checkbox', {
-      name: 'Updated',
-    });
-    const createdCheckbox = within(dialog).getByRole('checkbox', {
-      name: 'Created',
-    });
-    const lastErrorCheckbox = within(dialog).getByRole('checkbox', {
-      name: 'Last error',
-    });
-    expect(statusCheckbox).toBeChecked();
-    expect(publishedCheckbox).toBeChecked();
-    expect(routesCheckbox).toBeChecked();
-    expect(updatedCheckbox).toBeChecked();
-    expect(createdCheckbox).not.toBeChecked();
-    expect(lastErrorCheckbox).not.toBeChecked();
-
-    await user.tab();
-    expect(statusCheckbox).toHaveFocus();
-    await user.keyboard(' ');
-    expect(statusCheckbox).not.toBeChecked();
-    expect(sessionHeaders()).toEqual([
-      'Session',
-      'Published site',
-      'Custom routes',
-      'Updated',
-      'Manage',
-    ]);
-    expect(
-      sessionRowFor('Session columns app').querySelector(
-        '[data-session-column="status"]',
-      ),
-    ).toBeNull();
-    expect(
-      sessionRowFor('Fresh session columns app').querySelector(
-        '[data-session-column="status"]',
-      ),
-    ).toBeNull();
-
-    await user.click(createdCheckbox);
-    await user.click(lastErrorCheckbox);
-    expect(sessionHeaders()).toEqual([
-      'Session',
-      'Published site',
-      'Custom routes',
-      'Updated',
-      'Created',
-      'Last error',
-      'Manage',
-    ]);
-    const shopRow = sessionRowFor('Session columns app');
-    expect(
-      within(shopRow).getByText('Dec 20, 2026, 9:00 AM UTC'),
-    ).toBeInTheDocument();
-    expect(
-      within(shopRow).getByText('Dec 18, 2026, 12:00 PM UTC').closest('td'),
-    ).toHaveClass('tabular-nums');
-    const errorSpan = within(shopRow).getByText(longError);
-    expect(errorSpan).toHaveAttribute('title', longError);
-    expect(errorSpan).toHaveAttribute('tabindex', '0');
-    expect(errorSpan.className).toContain('truncate');
-    const freshRow = sessionRowFor('Fresh session columns app');
-    const placeholder = within(freshRow).getByText('—');
-    expect(placeholder.parentElement?.className).toContain(
-      'text-muted-foreground',
-    );
-    expect(within(freshRow).getByText('No last error')).toHaveClass('sr-only');
-
-    fireEvent.click(lockedSession);
-    fireEvent.click(lockedActions);
-    expect(lockedSession).toBeChecked();
-    expect(lockedActions).toBeChecked();
-    expect(sessionHeaders()).toContain('Session');
-    expect(sessionHeaders()).toContain('Manage');
-
-    const stored = JSON.parse(
-      localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY) ?? '{}',
-    );
-    expect(stored).toMatchObject({ version: 1 });
-    expect(stored.visible).toEqual(
-      expect.arrayContaining(['session', 'created', 'last_error', 'actions']),
-    );
-    expect(stored.visible).not.toContain('status');
-    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toBeNull();
-    expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
-
-    await user.click(screen.getByRole('heading', { name: 'Admin console' }));
-    expect(
-      screen.queryByRole('dialog', { name: 'Show session columns' }),
-    ).not.toBeInTheDocument();
-
-    await user.click(sessionTrigger);
-    const reopenedDialog = await screen.findByRole('dialog', {
-      name: 'Show session columns',
-    });
-    expect(
-      within(reopenedDialog).getByRole('checkbox', { name: 'Created' }),
-    ).toBeChecked();
-    expect(
-      within(reopenedDialog).getByRole('checkbox', { name: 'Last error' }),
-    ).toBeChecked();
-    expect(
-      within(reopenedDialog).getByRole('checkbox', { name: 'Status' }),
-    ).not.toBeChecked();
-    const statusCheckboxReopened = within(reopenedDialog).getByRole(
-      'checkbox',
-      {
-        name: 'Status',
-      },
-    );
-    statusCheckboxReopened.focus();
-    await user.keyboard('{Escape}');
-    expect(
-      screen.queryByRole('dialog', { name: 'Show session columns' }),
-    ).not.toBeInTheDocument();
-    expect(sessionTrigger).toHaveFocus();
-
-    await user.click(usageTrigger);
-    await user.click(
-      await screen.findByRole('checkbox', { name: 'Providers' }),
-    );
-    expect(usageHeaders()).toContain('Providers');
-    await user.keyboard('{Escape}');
-
-    await user.click(sessionTrigger);
-    const resetDialog = await screen.findByRole('dialog', {
-      name: 'Show session columns',
-    });
-    await user.click(
-      within(resetDialog).getByRole('button', { name: 'Reset to defaults' }),
-    );
-    expect(sessionHeaders()).toEqual(SESSION_DEFAULT_HEADERS);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).toBeNull();
-    expect(usageHeaders()).toContain('Providers');
-    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toContain(
-      'providers',
-    );
-  });
-
-  test('Should persist session columns across remount, fall back safely for invalid stored config and isolate usage config', async () => {
-    const session = makeSession({
-      id: SESSION_ID,
-      title: 'Persist columns app',
-    });
-    seedMockSession({
-      session,
-      usage: { by_provider: [makeProviderUsage({ provider: 'deepseek' })] },
-    });
-    localStorage.setItem(
-      SESSION_COLUMNS_STORAGE_KEY,
-      JSON.stringify({
-        version: 1,
-        visible: ['status', 'status', 'created'],
-      }),
-    );
-    localStorage.setItem(
-      USAGE_COLUMNS_STORAGE_KEY,
-      JSON.stringify({
-        version: 1,
-        visible: ['session', 'cached_input_tokens', 'providers'],
-      }),
-    );
-    const user = userEvent.setup();
-    const view = renderRoutes(createRoutes, { route: '/admin' });
-    await screen.findByRole('table', { name: 'Retained sessions' });
-    await screen.findByRole('table', { name: 'Token usage by session' });
-    expect(sessionHeaders()).toEqual([
-      'Session',
-      'Status',
-      'Created',
-      'Manage',
-    ]);
-    expect(usageHeaders()).toEqual([
-      'Session',
-      'Cached input tokens',
-      'Providers',
-    ]);
-
-    await user.click(screen.getByRole('button', { name: 'Session columns' }));
-    const dialog = await screen.findByRole('dialog', {
-      name: 'Show session columns',
-    });
-    expect(
-      within(dialog).getByRole('checkbox', { name: 'Status' }),
-    ).toBeChecked();
-    expect(
-      within(dialog).getByRole('checkbox', { name: 'Created' }),
-    ).toBeChecked();
-    expect(
-      within(dialog).getByRole('checkbox', { name: 'Published site' }),
-    ).not.toBeChecked();
-    expect(
-      within(dialog).getByRole('checkbox', { name: /Session/ }),
-    ).toBeChecked();
-    expect(
-      within(dialog).getByRole('checkbox', { name: /Session/ }),
-    ).toBeDisabled();
-    expect(
-      within(dialog).getByRole('checkbox', { name: /Manage/ }),
-    ).toBeChecked();
-    expect(
-      within(dialog).getByRole('checkbox', { name: /Manage/ }),
-    ).toBeDisabled();
-    await user.click(
-      within(dialog).getByRole('checkbox', { name: 'Last error' }),
-    );
-    expect(sessionHeaders()).toEqual([
-      'Session',
-      'Status',
-      'Created',
-      'Last error',
-      'Manage',
-    ]);
-    expect(
-      JSON.parse(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY) ?? '{}'),
-    ).toEqual({
-      version: 1,
-      visible: ['session', 'status', 'created', 'last_error', 'actions'],
-    });
-    expect(
-      JSON.parse(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY) ?? '{}'),
-    ).toEqual({
-      version: 1,
-      visible: ['session', 'cached_input_tokens', 'providers'],
-    });
-    view.unmount();
-
-    const remount = renderRoutes(createRoutes, { route: '/admin' });
-    await screen.findByRole('table', { name: 'Retained sessions' });
-    await screen.findByRole('table', { name: 'Token usage by session' });
-    expect(sessionHeaders()).toEqual([
-      'Session',
-      'Status',
-      'Created',
-      'Last error',
-      'Manage',
-    ]);
-    expect(usageHeaders()).toEqual([
-      'Session',
-      'Cached input tokens',
-      'Providers',
-    ]);
-    remount.unmount();
-
-    for (const invalid of [
-      '{not json',
-      JSON.stringify({ version: 99, visible: ['session', 'created'] }),
-      JSON.stringify(['session', 'created']),
-      JSON.stringify({ version: 1, visible: ['unknown'] }),
-      JSON.stringify({ version: 1, visible: [] }),
-    ]) {
-      localStorage.setItem(SESSION_COLUMNS_STORAGE_KEY, invalid);
-      const fallbackView = renderRoutes(createRoutes, { route: '/admin' });
-      await screen.findByRole('table', { name: 'Retained sessions' });
-      await screen.findByRole('table', { name: 'Token usage by session' });
-      expect(sessionHeaders(), invalid).toEqual(SESSION_DEFAULT_HEADERS);
-      expect(usageHeaders()).toEqual([
-        'Session',
-        'Cached input tokens',
-        'Providers',
-      ]);
-      fallbackView.unmount();
-    }
-
-    localStorage.setItem(
-      SESSION_COLUMNS_STORAGE_KEY,
-      JSON.stringify({ version: 1, visible: ['session', 'actions'] }),
-    );
-    const lockedView = renderRoutes(createRoutes, { route: '/admin' });
-    await screen.findByRole('table', { name: 'Retained sessions' });
-    await screen.findByRole('table', { name: 'Token usage by session' });
-    expect(sessionHeaders()).toEqual(['Session', 'Manage']);
-    expect(usageHeaders()).toEqual([
-      'Session',
-      'Cached input tokens',
-      'Providers',
-    ]);
-    lockedView.unmount();
-
-    localStorage.setItem(
-      SESSION_COLUMNS_STORAGE_KEY,
-      JSON.stringify({
-        version: 1,
-        visible: ['session', 'created', 'actions'],
-      }),
-    );
-    const isolationView = renderRoutes(createRoutes, { route: '/admin' });
-    await screen.findByRole('table', { name: 'Retained sessions' });
-    await screen.findByRole('table', { name: 'Token usage by session' });
-    expect(sessionHeaders()).toEqual(['Session', 'Created', 'Manage']);
-    await user.click(
-      screen.getByRole('button', { name: 'Token usage columns' }),
-    );
-    const usageDialog = await screen.findByRole('dialog', {
-      name: 'Show token usage columns',
-    });
-    await user.click(
-      within(usageDialog).getByRole('button', { name: 'Reset to defaults' }),
-    );
-    expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
-    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).toBeNull();
-    expect(sessionHeaders()).toEqual(['Session', 'Created', 'Manage']);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).not.toBeNull();
-    await user.keyboard('{Escape}');
-
-    await user.click(
-      screen.getByRole('button', { name: 'Token usage columns' }),
-    );
-    await user.click(
-      await screen.findByRole('checkbox', { name: 'Providers' }),
-    );
-    await user.keyboard('{Escape}');
-    expect(usageHeaders()).toContain('Providers');
-    await user.click(screen.getByRole('button', { name: 'Session columns' }));
-    const sessionDialog = await screen.findByRole('dialog', {
-      name: 'Show session columns',
-    });
-    await user.click(
-      within(sessionDialog).getByRole('button', {
-        name: 'Reset to defaults',
-      }),
-    );
-    expect(sessionHeaders()).toEqual(SESSION_DEFAULT_HEADERS);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).toBeNull();
-    expect(localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY)).not.toBeNull();
-    expect(usageHeaders()).toContain('Providers');
-    isolationView.unmount();
-  });
-
-  test('Should keep last good sessions and session columns when a sessions refresh fails, then recover on Retry', async () => {
-    const session = makeSession({
-      id: SESSION_ID,
-      title: 'Session refresh app',
-      created_at: '2026-12-18T12:00:00Z',
-    });
-    localStorage.setItem(
-      SESSION_COLUMNS_STORAGE_KEY,
-      JSON.stringify({
-        version: 1,
-        visible: ['session', 'created', 'actions'],
-      }),
-    );
     let listCalls = 0;
     const listSessions = vi
       .fn<ConsoleApi['listSessions']>()
       .mockImplementation(async () => {
         listCalls += 1;
-        if (listCalls === 2) throw new Error('offline');
-        return { sessions: [session], limit: 10 };
+        if (listCalls === 1) throw new Error('offline titles');
+        return {
+          sessions: [makeSession({ id: SESSION_ID, title: 'Recovered app' })],
+          limit: 10,
+        };
       });
-    const getSessionConfig = vi
-      .fn<ConsoleApi['getSessionConfig']>()
-      .mockResolvedValue(makeSessionRouteConfig({ session_id: SESSION_ID }));
     const getUsageSessions = vi
       .fn<ConsoleApi['getUsageSessions']>()
       .mockResolvedValue(
@@ -1660,62 +1017,35 @@ describe('Admin console page', () => {
     const api: ConsoleApi = {
       ...consoleApi,
       listSessions,
-      getSessionConfig,
       getUsageSessions,
     };
-    const user = userEvent.setup();
-    renderWithProviders(<AdminPage api={api} />);
-    await screen.findByRole('table', { name: 'Retained sessions' });
-    expect(sessionHeaders()).toEqual(['Session', 'Created', 'Manage']);
+    const view = renderWithProviders(<AdminPage api={api} />);
     expect(
-      within(sessionRowFor('Session refresh app')).getByText(
-        'Dec 18, 2026, 12:00 PM UTC',
-      ),
+      await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
-
+    expect(within(usageTable()).getByText(SESSION_ID)).toBeInTheDocument();
+    expect(
+      screen.queryByText('Could not load sessions'),
+    ).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(
-      await screen.findByText('Could not refresh sessions'),
+      await waitFor(() => usageRowFor('Recovered app')),
     ).toBeInTheDocument();
-    expect(
-      within(sessionRowFor('Session refresh app')).getByText(
-        'Dec 18, 2026, 12:00 PM UTC',
-      ),
-    ).toBeInTheDocument();
-    expect(sessionHeaders()).toEqual(['Session', 'Created', 'Manage']);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).not.toBeNull();
-
-    await user.click(
-      screen.getByRole('button', { name: 'Retry refreshing sessions' }),
-    );
-    await waitFor(() => expect(listCalls).toBe(3));
-    expect(
-      screen.queryByText('Could not refresh sessions'),
-    ).not.toBeInTheDocument();
-    expect(sessionHeaders()).toEqual(['Session', 'Created', 'Manage']);
-    expect(localStorage.getItem(SESSION_COLUMNS_STORAGE_KEY)).not.toBeNull();
+    view.unmount();
   });
 
   test('Should auto-refresh every 10s while visible, avoid overlaps, pause hidden and resume', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(new Date('2026-12-20T08:15:00Z'));
     const session = makeSession({ id: SESSION_ID, title: 'Poll app' });
-    const config = makeSessionRouteConfig({ session_id: SESSION_ID });
     let usageCalls = 0;
     let listCalls = 0;
-    let configCalls = 0;
     const pendingSecond = deferred<UsageSessionsResponse>();
     const listSessions = vi
       .fn<ConsoleApi['listSessions']>()
       .mockImplementation(async () => {
         listCalls += 1;
         return { sessions: [session], limit: 10 };
-      });
-    const getSessionConfig = vi
-      .fn<ConsoleApi['getSessionConfig']>()
-      .mockImplementation(async () => {
-        configCalls += 1;
-        return config;
       });
     const getUsageSessions = vi
       .fn<ConsoleApi['getUsageSessions']>()
@@ -1751,14 +1081,12 @@ describe('Admin console page', () => {
       ...consoleApi,
       listSessions,
       getUsageSessions,
-      getSessionConfig,
     };
     renderWithProviders(<AdminPage api={api} />);
 
     expect((await screen.findAllByText('100')).length).toBeGreaterThan(0);
     expect(listCalls).toBe(1);
     expect(usageCalls).toBe(1);
-    expect(configCalls).toBe(1);
     expect(screen.getByText(/Last updated 08:15:00 UTC\./)).toBeInTheDocument();
 
     await act(async () => {
@@ -1820,14 +1148,10 @@ describe('Admin console page', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(new Date('2026-12-20T08:15:00Z'));
     const session = makeSession({ id: SESSION_ID, title: 'Stale app' });
-    const config = makeSessionRouteConfig({ session_id: SESSION_ID });
     let usageCalls = 0;
     const listSessions = vi
       .fn<ConsoleApi['listSessions']>()
       .mockResolvedValue({ sessions: [session], limit: 10 });
-    const getSessionConfig = vi
-      .fn<ConsoleApi['getSessionConfig']>()
-      .mockResolvedValue(config);
     const getUsageSessions = vi
       .fn<ConsoleApi['getUsageSessions']>()
       .mockImplementation(async () => {
@@ -1860,7 +1184,6 @@ describe('Admin console page', () => {
       ...consoleApi,
       listSessions,
       getUsageSessions,
-      getSessionConfig,
     };
     renderWithProviders(<AdminPage api={api} />);
     expect((await screen.findAllByText('90')).length).toBeGreaterThan(0);
@@ -1886,15 +1209,12 @@ describe('Admin console page', () => {
   });
 
   test('Should abort in-flight admin requests on unmount', async () => {
-    const session = makeSession({ id: SESSION_ID, title: 'Abort app' });
     const listSignal = deferred<{
       sessions: ReturnType<typeof makeSession>[];
       limit: number;
     }>();
     const usageSignal = deferred<UsageSessionsResponse>();
-    const configSignal = deferred<ReturnType<typeof makeSessionRouteConfig>>();
     const signals: AbortSignal[] = [];
-    let configStarted = false;
     const api: ConsoleApi = {
       ...consoleApi,
       listSessions: (signal?: AbortSignal) => {
@@ -1905,22 +1225,16 @@ describe('Admin console page', () => {
         if (signal) signals.push(signal);
         return usageSignal.promise;
       },
-      getSessionConfig: (_id: string, signal?: AbortSignal) => {
-        if (signal) signals.push(signal);
-        configStarted = true;
-        return configSignal.promise;
-      },
     };
     const { unmount } = renderWithProviders(<AdminPage api={api} />);
-    await act(async () => {
-      listSignal.resolve({ sessions: [session], limit: 10 });
-    });
-    await waitFor(() => expect(configStarted).toBe(true));
-    expect(signals.length).toBeGreaterThanOrEqual(3);
+    await waitFor(() => expect(signals.length).toBeGreaterThanOrEqual(2));
     unmount();
     expect(signals.every((signal) => signal.aborted)).toBe(true);
     await act(async () => {
-      configSignal.resolve(makeSessionRouteConfig({ session_id: SESSION_ID }));
+      listSignal.resolve({
+        sessions: [makeSession({ id: SESSION_ID, title: 'Abort app' })],
+        limit: 10,
+      });
       usageSignal.resolve(makeUsageSessionsResponse());
     });
   });
@@ -1940,29 +1254,12 @@ describe('Admin console page', () => {
     });
     const user = userEvent.setup();
     renderRoutes(createRoutes, { route: '/admin' });
-    const mobileSessions = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
-    const mobileSessionTitle = within(mobileSessions).getByText(session.title);
-    expect(mobileSessionTitle).toHaveAttribute('title', session.title);
-    expect(mobileSessionTitle.className).toContain('truncate');
-    const sessionsScroll = mobileSessions.closest(
-      '[data-admin-sessions-scroll]',
-    );
-    expect(sessionsScroll).not.toBeNull();
-    if (!sessionsScroll) throw new Error('Missing sessions scroll container');
-    expect(sessionsScroll.className).toContain('overflow-auto');
-    expect(sessionsScroll.className).toContain('max-h-80');
-    expect(sessionsScroll.scrollWidth).toBeGreaterThan(
-      sessionsScroll.clientWidth,
-    );
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-      document.documentElement.clientWidth + 1,
-    );
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
     });
-    const titleSpan = within(table).getByText(session.title);
+    const titleSpan = await waitFor(() =>
+      within(table).getByText(session.title),
+    );
     expect(titleSpan).toHaveAttribute('title', session.title);
     expect(titleSpan.className).toContain('truncate');
     const scrollContainer = table.closest('[data-admin-usage-scroll]');
@@ -1976,24 +1273,11 @@ describe('Admin console page', () => {
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       document.documentElement.clientWidth + 1,
     );
+    expectNoSessionsManagementUi();
 
-    const sessionColumnsTrigger = screen.getByRole('button', {
-      name: 'Session columns',
-    });
     const columnsTrigger = screen.getByRole('button', {
       name: 'Token usage columns',
     });
-    expect(sessionColumnsTrigger).not.toBe(columnsTrigger);
-    await user.click(sessionColumnsTrigger);
-    expect(
-      screen.getByRole('dialog', { name: 'Show session columns' }),
-    ).toBeInTheDocument();
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-      document.documentElement.clientWidth + 1,
-    );
-    await user.keyboard('{Escape}');
-    expect(sessionColumnsTrigger).toHaveFocus();
-
     await user.click(columnsTrigger);
     expect(
       screen.getByRole('dialog', { name: 'Show token usage columns' }),
@@ -2021,6 +1305,11 @@ describe('Admin console page', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        'Monitor token usage across providers for sessions created in the chat console.',
+      ),
+    ).toBeInTheDocument();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       document.documentElement.clientWidth + 1,
     );
@@ -2028,7 +1317,7 @@ describe('Admin console page', () => {
 
   test('Should redirect to login with the admin path when admin requests return 401', async () => {
     worker.use(
-      http.get(sessionsUrl, () =>
+      http.get(usageUrl, () =>
         errorEnvelope(401, 'not_authenticated', 'Authentication required.'),
       ),
     );
@@ -2042,7 +1331,7 @@ describe('Admin console page', () => {
     expect(router.state.location.search).toBe('?next=%2Fadmin%3Fview%3Dusage');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      screen.queryByText('Could not load sessions'),
+      screen.queryByText('Could not load token usage'),
     ).not.toBeInTheDocument();
     expect(document.body.textContent).not.toContain('not_authenticated');
   });

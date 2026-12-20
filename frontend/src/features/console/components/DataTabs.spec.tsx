@@ -110,11 +110,12 @@ function getTabs() {
   return {
     chat: screen.getByRole('tab', { name: 'Chat' }),
     data: screen.getByRole('tab', { name: 'Data' }),
+    siteConfig: screen.getByRole('tab', { name: 'Site config' }),
     list: screen.getByRole('tablist', { name: 'Console views' }),
   };
 }
 
-describe('Chat | Data top-level tabs', () => {
+describe('Chat | Data | Site config top-level tabs', () => {
   test('Should default to Chat and switch accessible tab/tabpanel views without refetching while on Chat', async () => {
     const user = userEvent.setup();
     let dataRequests = 0;
@@ -143,22 +144,42 @@ describe('Chat | Data top-level tabs', () => {
     );
     await openSession(user, session);
 
-    const { chat, data, list } = getTabs();
+    const { chat, data, siteConfig, list } = getTabs();
     expect(list).toBeInTheDocument();
+    expect(
+      within(list)
+        .getAllByRole('tab')
+        .map((tab) => tab.textContent?.trim()),
+    ).toEqual(['Chat', 'Data', 'Site config']);
     expect(chat).toHaveAttribute('aria-selected', 'true');
     expect(chat).toHaveAttribute('aria-controls', 'console-panel-chat');
     expect(chat).toHaveAttribute('tabindex', '0');
     expect(data).toHaveAttribute('aria-selected', 'false');
     expect(data).toHaveAttribute('aria-controls', 'console-panel-data');
     expect(data).toHaveAttribute('tabindex', '-1');
+    expect(siteConfig).toHaveAttribute('aria-selected', 'false');
+    expect(siteConfig).toHaveAttribute(
+      'aria-controls',
+      'console-panel-site-config',
+    );
+    expect(siteConfig).toHaveAttribute('tabindex', '-1');
     const chatPanel = screen.getByRole('tabpanel', { name: 'Chat' });
     const dataPanel = document.getElementById('console-panel-data');
+    const siteConfigPanel = document.getElementById(
+      'console-panel-site-config',
+    );
     expect(chatPanel).toHaveAttribute('id', 'console-panel-chat');
     expect(chatPanel).toHaveAttribute('aria-labelledby', 'console-tab-chat');
     expect(chatPanel).not.toHaveAttribute('hidden');
     expect(dataPanel).not.toBeNull();
     expect(dataPanel).toHaveAttribute('aria-labelledby', 'console-tab-data');
     expect(dataPanel).toHaveAttribute('hidden');
+    expect(siteConfigPanel).not.toBeNull();
+    expect(siteConfigPanel).toHaveAttribute(
+      'aria-labelledby',
+      'console-tab-site-config',
+    );
+    expect(siteConfigPanel).toHaveAttribute('hidden');
     expect(dataRequests).toBe(0);
     expect(
       screen.getByRole('textbox', { name: 'Message' }),
@@ -193,11 +214,11 @@ describe('Chat | Data top-level tabs', () => {
     expect(dataRequests).toBe(1);
   });
 
-  test('Should support keyboard arrows, wrapping, Home/End and Enter/Space activation', async () => {
+  test('Should support keyboard arrows, wrapping, Home/End and Enter/Space activation across Chat | Data | Site config', async () => {
     const user = userEvent.setup();
     const session = seedDataSession();
     await openSession(user, session);
-    const { chat, data } = getTabs();
+    const { chat, data, siteConfig } = getTabs();
     const chatPanel = document.getElementById('console-panel-chat');
 
     chat.focus();
@@ -209,8 +230,20 @@ describe('Chat | Data top-level tabs', () => {
     expect(chatPanel).toHaveAttribute('hidden');
 
     await user.keyboard('{ArrowRight}');
+    expect(siteConfig).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(siteConfig);
+    expect(
+      await screen.findByRole('heading', { name: 'Site configuration' }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{ArrowRight}');
     expect(chat).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(chat);
+
+    await user.keyboard('{ArrowRight}');
+    await user.keyboard('{ArrowRight}');
+    expect(siteConfig).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(siteConfig);
 
     await user.keyboard('{ArrowLeft}');
     expect(data).toHaveAttribute('aria-selected', 'true');
@@ -221,12 +254,18 @@ describe('Chat | Data top-level tabs', () => {
     expect(document.activeElement).toBe(chat);
 
     await user.keyboard('{End}');
-    expect(data).toHaveAttribute('aria-selected', 'true');
-    expect(document.activeElement).toBe(data);
+    expect(siteConfig).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(siteConfig);
 
     await user.keyboard('{Enter}');
+    expect(siteConfig).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(siteConfig);
+
+    await user.keyboard('{ArrowLeft}');
     expect(data).toHaveAttribute('aria-selected', 'true');
-    expect(document.activeElement).toBe(data);
+    await user.keyboard('{ArrowLeft}');
+    expect(chat).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(chat);
 
     chat.focus();
     await user.keyboard(' ');
@@ -450,10 +489,10 @@ describe('Chat | Data top-level tabs', () => {
     expect(requests).toEqual([null]);
 
     await user.selectOptions(screen.getByLabelText('Collection'), 'contact');
-    expect(await screen.findByText('Contact Person')).toBeInTheDocument();
     expect(
-      screen.getByText('1 matching record in contact'),
+      await screen.findByText('1 matching record in contact'),
     ).toBeInTheDocument();
+    expect(await screen.findByText('Contact Person')).toBeInTheDocument();
     expect(requests).toEqual([null, 'contact']);
 
     await user.click(
@@ -471,10 +510,10 @@ describe('Chat | Data top-level tabs', () => {
     ).not.toBeInTheDocument();
 
     await user.click(getTabs().data);
-    expect(await screen.findByText('Contact Person')).toBeInTheDocument();
     expect(
-      screen.getByText('1 matching record in contact'),
+      await screen.findByText('1 matching record in contact'),
     ).toBeInTheDocument();
+    expect(await screen.findByText('Contact Person')).toBeInTheDocument();
     expect(screen.getByLabelText('Collection')).toHaveValue('contact');
     expect(requests).toEqual([null, 'contact', 'contact']);
     expect(

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
@@ -8,6 +8,7 @@ import { createRoutes } from '@/routes';
 import {
   authLogoutUrl,
   configUrl,
+  installMockWebSocket,
   makeSession,
   publishedUrl,
   SESSION_ID,
@@ -18,6 +19,7 @@ import {
 import { renderRoutes } from '@/test/render';
 
 beforeEach(async () => {
+  installMockWebSocket();
   await page.viewport(1280, 900);
 });
 
@@ -77,7 +79,7 @@ describe('Admin routes, auth gate and navigation', () => {
     },
   );
 
-  test('Should reload deep links for /admin and the session config page after auth boot', async () => {
+  test('Should reload deep links for /admin as token usage only and redirect the old session config page to the Site config tab', async () => {
     seedMockSession({
       session: makeSession({ title: 'Deep link app' }),
       routeNames: ['deep-shop'],
@@ -89,15 +91,22 @@ describe('Admin routes, auth gate and navigation', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
-    const sessionsTable = await screen.findByRole('table', {
-      name: 'Retained sessions',
-    });
     expect(
-      within(sessionsTable).getByText('Deep link app'),
+      await screen.findByRole('heading', { name: 'Token usage' }),
     ).toBeInTheDocument();
     expect(
-      await within(sessionsTable).findByText('1 custom route'),
+      await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
+    expect(await screen.findByText('Deep link app')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'Sessions' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('table', { name: 'Retained sessions' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Session columns' }),
+    ).not.toBeInTheDocument();
     expect(adminView.router.state.location.pathname).toBe('/admin');
     adminView.unmount();
 
@@ -105,8 +114,14 @@ describe('Admin routes, auth gate and navigation', () => {
       route: `/admin/sessions/${SESSION_ID}`,
       auth: 'boot',
     });
+    await waitFor(() =>
+      expect(configView.router.state.location.pathname).toBe('/'),
+    );
+    expect(configView.router.state.location.search).toBe(
+      `?session=${SESSION_ID}&tab=site-config`,
+    );
     expect(
-      await screen.findByRole('heading', { name: 'Route configuration' }),
+      await screen.findByRole('heading', { name: 'Site configuration' }),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole('heading', { name: 'Default route' }),
@@ -115,9 +130,34 @@ describe('Admin routes, auth gate and navigation', () => {
     expect(screen.getByLabelText('Default route URL')).toHaveValue(
       publishedUrl(SESSION_ID),
     );
-    expect(configView.router.state.location.pathname).toBe(
-      `/admin/sessions/${SESSION_ID}`,
+    expect(screen.getByRole('tab', { name: 'Site config' })).toHaveAttribute(
+      'aria-selected',
+      'true',
     );
+    expect(
+      screen.queryByRole('heading', { name: 'Route configuration' }),
+    ).not.toBeInTheDocument();
+    configView.unmount();
+  });
+
+  test('Should fall back cleanly to the console welcome screen when the old session config deep link points at a missing session', async () => {
+    const view = renderRoutes(createRoutes, {
+      route: '/admin/sessions/missing-session?tab=routes',
+    });
+    await waitFor(() => expect(view.router.state.location.pathname).toBe('/'));
+    expect(view.router.state.location.search).toBe(
+      '?session=missing-session&tab=site-config',
+    );
+    expect(
+      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('tablist', { name: 'Console views' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'Admin console' }),
+    ).not.toBeInTheDocument();
+    view.unmount();
   });
 
   test('Should keep unknown admin routes as NotFound without admin API calls', async () => {
@@ -165,7 +205,10 @@ describe('Admin routes, auth gate and navigation', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
-    expect(await screen.findByText('No sessions yet')).toBeInTheDocument();
+    expect(await screen.findByText('No token usage yet')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'Sessions' }),
+    ).not.toBeInTheDocument();
     const chatLink = screen.getByRole('link', { name: 'Chat console' });
     expect(chatLink.className).toContain('focus-visible:ring');
     chatLink.focus();
@@ -196,6 +239,10 @@ describe('Admin routes, auth gate and navigation', () => {
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
+    expect(await screen.findByText('No token usage yet')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'Sessions' }),
+    ).not.toBeInTheDocument();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       document.documentElement.clientWidth + 1,
     );

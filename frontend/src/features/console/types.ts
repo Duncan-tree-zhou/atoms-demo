@@ -82,7 +82,7 @@ export interface SessionListResponse {
   limit: number;
 }
 
-export type ConsoleTab = 'chat' | 'data';
+export type ConsoleTab = 'chat' | 'data' | 'site-config';
 
 export type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
