@@ -1586,9 +1586,13 @@ def handoff_dsh_home_to_session(
         ) from errors[0]
 
 
-def gateway_base_url() -> str:
-    """Return the internal model gateway base URL passed to Harness."""
-    return f"{settings.internal_api_base_url.rstrip('/')}/internal/llm/v1"
+def gateway_base_url(session_id: str) -> str:
+    """Return the session-attributed internal model gateway base URL."""
+    canonical_session_id = str(parse_session_id(session_id))
+    return (
+        f"{settings.internal_api_base_url.rstrip('/')}"
+        f"/internal/llm/sessions/{canonical_session_id}/v1"
+    )
 
 
 def file_mode(path: Path) -> int:

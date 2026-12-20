@@ -184,7 +184,9 @@ async def test_supervisor_streams_turn_and_scrubs_child_env(
     assert env["HOME"] == str(workspace / ".dsh-home")
     assert env["TMPDIR"] == str(workspace / ".dsh-home" / "tmp")
     assert env["XDG_CACHE_HOME"] == str(workspace / ".dsh-home" / ".cache")
-    assert env["DEEPSEEK_BASE_URL"] == "http://api.internal:8000/internal/llm/v1"
+    assert env["DEEPSEEK_BASE_URL"] == (
+        f"http://api.internal:8000/internal/llm/sessions/{session_id}/v1"
+    )
     assert env["DEEPSEEK_API_KEY"] == "worker-env-token"
     assert meta["cwd"] == str(service.workspaces_root())
     meta_text = json.dumps(meta)

@@ -626,7 +626,7 @@ def test_alembic_upgrade_preserves_rows_from_b7e4c2d91f03() -> None:
         before = asyncio.run(_read_migration_rows(url, row_ids))
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
-        assert "d7f1a3c5e9b2 (head)" in _run_alembic(db_name, "current").stdout
+        assert "f2b8c4e6d1a9 (head)" in _run_alembic(db_name, "current").stdout
         assert asyncio.run(_enum_labels(url)) == [
             "idle",
             "queued",

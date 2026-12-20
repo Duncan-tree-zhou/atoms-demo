@@ -22,6 +22,7 @@ from atoms_backend.web.middleware import BodySizeLimitMiddleware
 from tests.auth_helpers import current_test_session_token
 
 WORKER_TOKEN = "worker-gateway-token-for-tests"  # noqa: S105
+_SESSION_LLM_V1 = "/internal/llm/sessions/11111111-1111-4111-8111-111111111111/v1"
 REAL_KEY = "real-provider-key-for-tests-only"
 RAW_TOO_LARGE_MESSAGE = "The request body is too large."
 
@@ -135,6 +136,8 @@ def test_llm_body_limit_default_bounded_and_env_override(
         ("/internal/llm/", True),
         ("/internal/llm/v1/messages", True),
         ("/internal/llm/v1/chat/completions", True),
+        (f"{_SESSION_LLM_V1}/messages", True),
+        (f"{_SESSION_LLM_V1}/chat/completions", True),
         ("/internal//llm/v1/messages", False),
         ("/internal/llm//v1/messages", False),
         ("/internal/llm/../worker/turns", False),

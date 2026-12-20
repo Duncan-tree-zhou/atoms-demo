@@ -17,13 +17,16 @@ from atoms_backend.db.models.session_model import (
     Plan,
     PlanStatus,
     Session,
+    SessionRouteName,
     SessionStatus,
+    SessionUsage,
     Turn,
     TurnActivity,
     TurnProgress,
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services import deletion_storage
+from atoms_backend.services.route_config import load_route_names
 from atoms_backend.services.serialization import serialize_plan, serialize_session
 from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
@@ -497,10 +500,12 @@ class DeletionCoordinator:
     ) -> None:
         """Run one step; filesystem steps run off the event loop."""
         if step_id == STEP_TAKE_SITE_OFFLINE:
+            route_names = await self._load_route_names(parsed)
             await asyncio.to_thread(
                 deletion_storage.remove_published_site,
                 self._workspace,
                 parsed,
+                route_names=route_names,
             )
             await self._safe_broadcast(session_id, _deleting_progress(session_id, 1))
             return
@@ -718,13 +723,20 @@ class DeletionCoordinator:
                 "Staged cleanup must complete before the session can be deleted.",
             )
 
+    async def _load_route_names(self, session_id: uuid.UUID) -> list[str]:
+        """Load configured route aliases for filesystem mapping cleanup."""
+        async with self._db() as db:
+            return await load_route_names(db, session_id)
+
     async def _remove_session_cleanup_files(self, parsed: uuid.UUID) -> None:
         """Remove session files plus storage under the per-session data lock."""
+        route_names = await self._load_route_names(parsed)
         if self._data_store is None:
             await asyncio.to_thread(
                 deletion_storage.remove_session_files,
                 self._workspace,
                 parsed,
+                route_names=route_names,
             )
             return
         async with self._data_store.session_lock(str(parsed)):
@@ -732,16 +744,19 @@ class DeletionCoordinator:
                 deletion_storage.remove_session_files,
                 self._workspace,
                 parsed,
+                route_names=route_names,
             )
 
     async def _remove_residual_files(self, parsed: uuid.UUID) -> None:
         """Run the residual artifact safety check before deleting DB rows."""
         try:
+            route_names = await self._load_route_names(parsed)
             if self._data_store is None:
                 await asyncio.to_thread(
                     deletion_storage.remove_residual_files,
                     self._workspace,
                     parsed,
+                    route_names=route_names,
                 )
             else:
                 async with self._data_store.session_lock(str(parsed)):
@@ -749,6 +764,7 @@ class DeletionCoordinator:
                         deletion_storage.remove_residual_files,
                         self._workspace,
                         parsed,
+                        route_names=route_names,
                     )
         except asyncio.CancelledError:
             raise
@@ -790,6 +806,16 @@ class DeletionCoordinator:
                 )
                 await db.execute(
                     sa_delete(Turn).where(Turn.session_id == session.id),
+                )
+                await db.execute(
+                    sa_delete(SessionRouteName).where(
+                        SessionRouteName.session_id == session.id,
+                    ),
+                )
+                await db.execute(
+                    sa_delete(SessionUsage).where(
+                        SessionUsage.session_id == session.id,
+                    ),
                 )
                 await db.execute(
                     sa_delete(Message).where(Message.session_id == session.id),

@@ -355,3 +355,95 @@ class TurnActivity(Base):
     arguments: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     is_error: Mapped[bool | None] = mapped_column(sa.Boolean(), nullable=True)
     summary: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+
+
+class SessionUsage(Base):
+    """Aggregated provider-reported token usage for one session/provider."""
+
+    __tablename__ = "session_usage"
+    __table_args__ = (
+        sa.PrimaryKeyConstraint("session_id", "provider"),
+        sa.CheckConstraint("input_tokens >= 0", name="ck_session_usage_input_nonneg"),
+        sa.CheckConstraint(
+            "output_tokens >= 0",
+            name="ck_session_usage_output_nonneg",
+        ),
+        sa.CheckConstraint(
+            "cached_input_tokens >= 0",
+            name="ck_session_usage_cached_nonneg",
+        ),
+        sa.CheckConstraint(
+            "cached_input_tokens <= input_tokens",
+            name="ck_session_usage_cached_subset",
+        ),
+        sa.CheckConstraint(
+            "request_count >= 0",
+            name="ck_session_usage_request_nonneg",
+        ),
+    )
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(sa.String(length=64), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(
+        sa.BigInteger(),
+        nullable=False,
+        default=0,
+        server_default=sa.text("0"),
+    )
+    output_tokens: Mapped[int] = mapped_column(
+        sa.BigInteger(),
+        nullable=False,
+        default=0,
+        server_default=sa.text("0"),
+    )
+    cached_input_tokens: Mapped[int] = mapped_column(
+        sa.BigInteger(),
+        nullable=False,
+        default=0,
+        server_default=sa.text("0"),
+    )
+    request_count: Mapped[int] = mapped_column(
+        sa.BigInteger(),
+        nullable=False,
+        default=0,
+        server_default=sa.text("0"),
+    )
+    last_used_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+
+
+class SessionRouteName(Base):
+    """One saved custom published-site route alias for a session."""
+
+    __tablename__ = "session_route_names"
+    __table_args__ = (
+        sa.PrimaryKeyConstraint("session_id", "position"),
+        sa.UniqueConstraint(
+            "route_name",
+            name="uq_session_route_names_route_name",
+        ),
+        sa.CheckConstraint(
+            "position >= 0 AND position < 5",
+            name="ck_session_route_names_position",
+        ),
+        sa.CheckConstraint(
+            "char_length(route_name) BETWEEN 1 AND 64",
+            name="ck_session_route_names_length",
+        ),
+    )
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    route_name: Mapped[str] = mapped_column(sa.String(length=64), nullable=False)
+    position: Mapped[int] = mapped_column(sa.SmallInteger(), nullable=False)
