@@ -196,6 +196,10 @@ describe('Site config Share & QR integration', () => {
     await user.type(screen.getByLabelText('Route name 1'), ' My-Shop ');
     await user.click(screen.getByRole('button', { name: 'Save route names' }));
     expect(await screen.findByText('Route names saved.')).toBeInTheDocument();
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
 
     await user.click(
       within(section).getByRole('button', { name: 'Share & QR' }),
@@ -220,6 +224,42 @@ describe('Site config Share & QR integration', () => {
     expect(
       screen.getAllByText('https://atoms.treezh.com/p/my-shop/').length,
     ).toBeGreaterThan(0);
+    expect(
+      within(
+        screen.getByRole('article', { name: 'Share card preview' }),
+      ).getByText('https://atoms.treezh.com/p/my-shop/'),
+    ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Download PNG' })).toBeEnabled();
+  });
+
+  test('Should trim legacy multi-alias share routes to the first custom alias and default', async () => {
+    const session = seedSession({}, ['my-shop', 'landing']);
+    const user = userEvent.setup();
+    await openSiteConfig(user, session);
+    expect(
+      screen.getByText(/Only 1 custom route name is supported/),
+    ).toBeInTheDocument();
+    const section = shareSection();
+    await user.click(
+      within(section).getByRole('button', { name: 'Share & QR' }),
+    );
+    await screen.findByRole('heading', { name: 'Share link' });
+    const select = screen.getByLabelText(
+      'Share link route',
+    ) as HTMLSelectElement;
+    expect(Array.from(select.options).map((option) => option.value)).toEqual([
+      'my-shop',
+      SESSION_ID,
+    ]);
+    expect(
+      Array.from(select.options).map((option) => option.textContent),
+    ).toEqual(['my-shop (custom alias)', `${SESSION_ID} (default)`]);
+    expect(screen.queryByText('landing')).not.toBeInTheDocument();
+    await user.selectOptions(select, 'my-shop');
+    expect(
+      await screen.findByRole('img', {
+        name: /QR code for route my-shop \(https:\/\/atoms\.treezh\.com\/p\/my-shop\/\)/,
+      }),
+    ).toBeInTheDocument();
   });
 });

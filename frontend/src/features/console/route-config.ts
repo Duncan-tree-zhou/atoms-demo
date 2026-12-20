@@ -1,6 +1,9 @@
-import type { SessionRoute } from '@/features/console/admin-types';
+import type {
+  SessionRoute,
+  SessionRouteConfig,
+} from '@/features/console/admin-types';
 
-export const MAX_CUSTOM_ROUTE_NAMES = 5;
+export const MAX_CUSTOM_ROUTE_NAMES = 1;
 export const ROUTE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 export const ROUTE_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -13,7 +16,11 @@ export const ROUTE_NAME_UUID_MESSAGE =
   'Route names cannot use UUID format; UUID paths are reserved for default routes.';
 export const ROUTE_NAME_DUPLICATE_MESSAGE =
   'Duplicate route name. Each route name must be unique.';
-export const MAX_CUSTOM_ROUTE_NAMES_MESSAGE = `Maximum of ${MAX_CUSTOM_ROUTE_NAMES} custom route names reached.`;
+export function maxRouteNamesMessage(max = MAX_CUSTOM_ROUTE_NAMES): string {
+  return `Maximum of ${max} custom route name${max === 1 ? '' : 's'} reached.`;
+}
+export const MAX_CUSTOM_ROUTE_NAMES_MESSAGE = maxRouteNamesMessage();
+export const LEGACY_ROUTE_NAMES_NOTICE = `Only ${MAX_CUSTOM_ROUTE_NAMES} custom route name${MAX_CUSTOM_ROUTE_NAMES === 1 ? '' : 's'} ${MAX_CUSTOM_ROUTE_NAMES === 1 ? 'is' : 'are'} supported. Showing the first saved route name; save to keep only this name, or remove it to clear custom routes.`;
 export const ROUTE_CONFLICT_MESSAGE = 'Route name is already in use.';
 export const ROUTE_SAVED_MESSAGE = 'Route names saved.';
 export const ROUTE_DELETING_MESSAGE =
@@ -23,7 +30,7 @@ export const ROUTE_SESSION_UNAVAILABLE_MESSAGE =
 export const ROUTE_SAVE_GENERIC_MESSAGE =
   'Something went wrong while saving. Please try again.';
 export const ROUTE_INVALID_REQUEST_FALLBACK_MESSAGE =
-  'The route names were rejected as invalid. Check the highlighted route names and try again.';
+  'The route name was rejected as invalid. Check the route name and try again.';
 export const ROUTE_SAVE_NETWORK_MESSAGE =
   'Could not reach the Aether server. Check your connection and try again. Your edits are still here.';
 export const ROUTE_NOT_FOUND_TITLE = 'Session not found';
@@ -108,7 +115,7 @@ export function validateRouteRows(
   const tooMany = rows.length > max;
   let summary: string | null = null;
   if (tooMany) {
-    summary = MAX_CUSTOM_ROUTE_NAMES_MESSAGE;
+    summary = maxRouteNamesMessage(max);
   } else if (duplicate) {
     summary = ROUTE_NAME_DUPLICATE_MESSAGE;
   } else if (uuid) {
@@ -129,6 +136,74 @@ export function validateRouteRows(
     required,
     tooMany,
     summary,
+  };
+}
+
+export interface LimitedRouteNames {
+  names: string[];
+  truncated: boolean;
+  droppedCount: number;
+}
+
+/**
+ * Trim a saved route_names list to the current limit (first entries win) while
+ * normalizing names with the same trim/ASCII-lowercase contract rules.
+ */
+export function limitRouteNames(
+  names: readonly string[],
+  max = MAX_CUSTOM_ROUTE_NAMES,
+): LimitedRouteNames {
+  const normalized = names.map((name) => normalizeRouteName(name));
+  return {
+    names: normalized.slice(0, max),
+    truncated: normalized.length > max,
+    droppedCount: Math.max(0, normalized.length - max),
+  };
+}
+
+export interface LimitedRouteConfig {
+  config: SessionRouteConfig;
+  legacyTruncated: boolean;
+  droppedRouteNames: number;
+}
+
+/**
+ * Deterministic client-side handling for legacy configs saved before the
+ * one-custom-route-name limit: keep only the first alias (and its saved route
+ * entry) so the editor can never render or PUT more than the maximum.
+ */
+export function limitRouteConfig(
+  config: SessionRouteConfig,
+  max = MAX_CUSTOM_ROUTE_NAMES,
+): LimitedRouteConfig {
+  const limited = limitRouteNames(config.route_names, max);
+  const allowedNames = new Set(limited.names);
+  const customRoutes: SessionRoute[] = [];
+  let savedCustomRouteCount = 0;
+  const defaultRoutes: SessionRoute[] = [];
+  for (const route of config.routes) {
+    if (route.is_default) {
+      defaultRoutes.push(route);
+      continue;
+    }
+    savedCustomRouteCount += 1;
+    if (
+      customRoutes.length < max &&
+      allowedNames.has(normalizeRouteName(route.name))
+    ) {
+      customRoutes.push(route);
+    }
+  }
+  const legacyTruncated =
+    limited.truncated || savedCustomRouteCount > customRoutes.length;
+  return {
+    config: {
+      ...config,
+      route_names: limited.names,
+      routes: [...customRoutes, ...defaultRoutes],
+    },
+    legacyTruncated,
+    droppedRouteNames: limited.droppedCount,
   };
 }
 

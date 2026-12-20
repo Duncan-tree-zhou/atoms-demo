@@ -18,6 +18,7 @@ import {
   type NotificationForm,
   validateNotificationForm,
 } from '@/features/console/notifications';
+import { MAX_CUSTOM_ROUTE_NAMES } from '@/features/console/route-config';
 import {
   type JsonValue,
   type Message,
@@ -113,6 +114,10 @@ export interface MockSessionSeed {
   messages?: Message[];
   turns?: TurnRecord[];
   data?: MockSessionDataSeed;
+  /**
+   * Saved custom route aliases. Seeding more than one simulates legacy
+   * pre-limit GET data; PUT still enforces MAX_CUSTOM_ROUTE_NAMES.
+   */
   routeNames?: string[];
   usage?: MockSessionUsageSeed;
   share?: MockShareSeed;
@@ -367,8 +372,12 @@ function parseRouteNamesBody(
   if (!Array.isArray(rawNames)) {
     return { ok: false, message: 'route_names must be an array of strings.' };
   }
-  if (rawNames.length > 5) {
-    return { ok: false, message: 'At most 5 custom route names are allowed.' };
+  if (rawNames.length > MAX_CUSTOM_ROUTE_NAMES) {
+    const plural = MAX_CUSTOM_ROUTE_NAMES === 1 ? '' : 's';
+    return {
+      ok: false,
+      message: `At most ${MAX_CUSTOM_ROUTE_NAMES} custom route name${plural} ${MAX_CUSTOM_ROUTE_NAMES === 1 ? 'is' : 'are'} allowed.`,
+    };
   }
   const names: string[] = [];
   for (const item of rawNames) {

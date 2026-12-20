@@ -1,4 +1,5 @@
 import { safeHttpUrl } from '@/features/admin/admin-utils';
+import { MAX_CUSTOM_ROUTE_NAMES } from '@/features/console/route-config';
 import { buildApiUrl } from '@/features/console/urls';
 
 export const SHARE_QR_SIZE = 512;
@@ -107,8 +108,13 @@ export function parseSiteShareKit(
       const parsed = parseShareUrl(item);
       if (!parsed || seenNames.has(parsed.name)) continue;
       seenNames.add(parsed.name);
-      if (parsed.is_default) defaultUrls.push(parsed);
-      else customUrls.push(parsed);
+      if (parsed.is_default) {
+        defaultUrls.push(parsed);
+      } else if (customUrls.length < MAX_CUSTOM_ROUTE_NAMES) {
+        // Keep legacy share kits safe after the one-custom-alias limit: reuse
+        // the first saved custom alias and ignore any extra legacy entries.
+        customUrls.push(parsed);
+      }
     }
   }
 

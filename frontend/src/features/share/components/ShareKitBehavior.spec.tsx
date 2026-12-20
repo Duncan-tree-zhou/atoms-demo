@@ -121,32 +121,10 @@ describe('ShareKit refresh, session switch and abort behavior', () => {
       kit({ title: 'First title' }),
       kit({
         title: 'Second title',
-        urls: [
-          {
-            name: 'petal-pine',
-            url: 'https://atoms.treezh.com/p/petal-pine/',
-            is_default: false,
-          },
-          {
-            name: 'landing',
-            url: 'https://atoms.treezh.com/p/landing/',
-            is_default: false,
-          },
-          {
-            name: SESSION_ID,
-            url: publishedUrl(SESSION_ID),
-            is_default: true,
-          },
-        ],
       }),
       kit({
         title: 'Third title',
         urls: [
-          {
-            name: 'landing',
-            url: 'https://atoms.treezh.com/p/landing/',
-            is_default: false,
-          },
           {
             name: SESSION_ID,
             url: publishedUrl(SESSION_ID),
@@ -180,7 +158,7 @@ describe('ShareKit refresh, session switch and abort behavior', () => {
     expect(select.value).toBe('petal-pine');
     expect(
       within(screen.getByLabelText('Share link route')).getAllByRole('option'),
-    ).toHaveLength(3);
+    ).toHaveLength(2);
     expect(getSessionShare).toHaveBeenCalledTimes(2);
 
     await user.click(screen.getByRole('button', { name: 'Refresh share kit' }));

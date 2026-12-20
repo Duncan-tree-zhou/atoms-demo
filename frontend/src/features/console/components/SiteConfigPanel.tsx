@@ -15,6 +15,7 @@ import { Skeleton } from '@/UI/Base/skeleton';
 import { type ConsoleApi, consoleApi } from '../api';
 import {
   buildRoutePreview,
+  LEGACY_ROUTE_NAMES_NOTICE,
   MAX_CUSTOM_ROUTE_NAMES,
   MAX_CUSTOM_ROUTE_NAMES_MESSAGE,
   normalizeRouteName,
@@ -75,6 +76,7 @@ export function SiteConfigPanel({
   const formId = useId();
   const defaultUrlId = `${formId}-default-url`;
   const deletionNoteId = `${formId}-deletion-note`;
+  const legacyNoteId = `${formId}-legacy-note`;
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -301,15 +303,24 @@ export function SiteConfigPanel({
                       Custom route names
                     </h3>
                     <p className="text-sm leading-relaxed text-muted-foreground">
-                      Add up to 5 friendly paths under /p/&lt;route-name&gt;/
-                      beside the default route. Names are compared after
-                      trimming whitespace and lowercasing.
+                      {`Add a friendly path under /p/<route-name>/ beside the default route. Up to ${MAX_CUSTOM_ROUTE_NAMES} friendly ${MAX_CUSTOM_ROUTE_NAMES === 1 ? 'path' : 'paths'}; names are compared after trimming whitespace and lowercasing.`}
                     </p>
                   </div>
                   <span className="text-xs text-muted-foreground tabular-nums">
                     {`${route.rows.length} of ${MAX_CUSTOM_ROUTE_NAMES} used`}
                   </span>
                 </div>
+
+                {route.legacyTruncated && (
+                  <p
+                    className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-sm leading-relaxed wrap-break-word text-foreground"
+                    data-route-legacy-notice="true"
+                    id={legacyNoteId}
+                    role="note"
+                  >
+                    {LEGACY_ROUTE_NAMES_NOTICE}
+                  </p>
+                )}
 
                 {route.deletionDisabled && (
                   <p
@@ -334,7 +345,12 @@ export function SiteConfigPanel({
                 >
                   <fieldset
                     aria-describedby={
-                      route.deletionDisabled ? deletionNoteId : undefined
+                      [
+                        route.legacyTruncated ? legacyNoteId : null,
+                        route.deletionDisabled ? deletionNoteId : null,
+                      ]
+                        .filter((value): value is string => value !== null)
+                        .join(' ') || undefined
                     }
                     className="flex min-w-0 flex-col gap-3 border-0 p-0"
                     disabled={route.deletionDisabled}
@@ -342,8 +358,7 @@ export function SiteConfigPanel({
                     <legend className="sr-only">Custom route names</legend>
                     {route.rows.length === 0 ? (
                       <p className="rounded-lg border border-dashed border-border px-3 py-4 text-sm text-muted-foreground">
-                        No custom route names yet. Add up to 5 friendly paths
-                        for this session&apos;s published site.
+                        {`No custom route names yet. Add up to ${MAX_CUSTOM_ROUTE_NAMES} friendly ${MAX_CUSTOM_ROUTE_NAMES === 1 ? 'path' : 'paths'} for this session's published site.`}
                       </p>
                     ) : (
                       <ol className="flex min-w-0 flex-col gap-3">
@@ -450,19 +465,17 @@ export function SiteConfigPanel({
                     )}
 
                     <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        disabled={
-                          route.deletionDisabled ||
-                          route.saving ||
-                          route.atMaxRoutes
-                        }
-                        onClick={route.addRow}
-                        size="sm"
-                        type="button"
-                        variant="outline"
-                      >
-                        Add route name
-                      </Button>
+                      {!route.atMaxRoutes && (
+                        <Button
+                          disabled={route.deletionDisabled || route.saving}
+                          onClick={route.addRow}
+                          size="sm"
+                          type="button"
+                          variant="outline"
+                        >
+                          Add route name
+                        </Button>
+                      )}
                       {route.atMaxRoutes && (
                         <p
                           className="text-xs leading-relaxed text-muted-foreground"

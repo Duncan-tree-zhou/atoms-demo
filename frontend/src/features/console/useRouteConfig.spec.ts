@@ -33,18 +33,31 @@ describe('Route save error mapping', () => {
       message: 'Route name "x" is invalid.',
     });
     expect(
+      mapRouteSaveError(
+        new ConsoleApiError(
+          'invalid_request',
+          'max_routes',
+          400,
+          'At most 1 custom route name is allowed.',
+        ),
+      ),
+    ).toEqual({
+      code: 'invalid_request',
+      message: 'At most 1 custom route name is allowed.',
+    });
+    expect(
       mapRouteSaveError(new ConsoleApiError('invalid_request', 'generic', 400)),
     ).toEqual({
       code: 'invalid_request',
       message:
-        'The route names were rejected as invalid. Check the highlighted route names and try again.',
+        'The route name was rejected as invalid. Check the route name and try again.',
     });
     expect(
       mapRouteSaveError(new ConsoleApiError('other', 'generic', 400, '  ')),
     ).toEqual({
       code: 'invalid_request',
       message:
-        'The route names were rejected as invalid. Check the highlighted route names and try again.',
+        'The route name was rejected as invalid. Check the route name and try again.',
     });
   });
 

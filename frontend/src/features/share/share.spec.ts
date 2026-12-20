@@ -64,7 +64,7 @@ describe('Site share kit parser', () => {
     });
   });
 
-  test('defensively reorders the default route last, drops duplicates and skips malformed url entries', () => {
+  test('defensively reorders the default route last, trims legacy extra custom aliases and skips malformed entries', () => {
     const kit = parseSiteShareKit(
       publishedPayload({
         urls: [
@@ -105,13 +105,36 @@ describe('Site share kit parser', () => {
     );
     expect(kit?.urls.map((route) => route.name)).toEqual([
       'second',
-      'first',
       SESSION_ID,
     ]);
-    expect(kit?.urls.map((route) => route.is_default)).toEqual([
-      false,
-      false,
-      true,
+    expect(kit?.urls.map((route) => route.is_default)).toEqual([false, true]);
+  });
+
+  test('keeps only the first custom alias from legacy multi-alias share kits', () => {
+    const kit = parseSiteShareKit(
+      publishedPayload({
+        urls: [
+          {
+            name: 'petal-pine',
+            url: 'https://aether.treezh.com/p/petal-pine/',
+            is_default: false,
+          },
+          {
+            name: 'landing',
+            url: 'https://aether.treezh.com/p/landing/',
+            is_default: false,
+          },
+          {
+            name: SESSION_ID,
+            url: `https://aether.treezh.com/p/${SESSION_ID}/`,
+            is_default: true,
+          },
+        ],
+      }),
+    );
+    expect(kit?.urls.map((route) => route.name)).toEqual([
+      'petal-pine',
+      SESSION_ID,
     ]);
   });
 

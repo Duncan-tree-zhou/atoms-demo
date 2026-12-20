@@ -141,7 +141,7 @@ afterAll(async () => {
 
 describe('ShareKit dialog states and content', () => {
   test('Should show loading, then published share kit with default route initially selected and all urls in order', async () => {
-    seedPublished({}, ['petal-pine', 'landing']);
+    seedPublished({}, ['petal-pine']);
     const pending = deferred<SiteShareKit>();
     worker.use(
       http.get(shareUrl(SESSION_ID), async () => {
@@ -170,11 +170,6 @@ describe('ShareKit dialog states and content', () => {
               is_default: false,
             },
             {
-              name: 'landing',
-              url: 'https://atoms.treezh.com/p/landing/',
-              is_default: false,
-            },
-            {
               name: SESSION_ID,
               url: publishedUrl(SESSION_ID),
               is_default: true,
@@ -192,16 +187,11 @@ describe('ShareKit dialog states and content', () => {
     ) as HTMLSelectElement;
     expect(Array.from(select.options).map((option) => option.value)).toEqual([
       'petal-pine',
-      'landing',
       SESSION_ID,
     ]);
     expect(
       Array.from(select.options).map((option) => option.textContent),
-    ).toEqual([
-      'petal-pine (custom alias)',
-      'landing (custom alias)',
-      `${SESSION_ID} (default)`,
-    ]);
+    ).toEqual(['petal-pine (custom alias)', `${SESSION_ID} (default)`]);
     expect(select.value).toBe(SESSION_ID);
 
     const linkSection = sectionByHeading('Share link');
@@ -249,6 +239,24 @@ describe('ShareKit dialog states and content', () => {
       within(seoSection).getByText(
         /These values come from the published page\. Ask your agent to change them, then Publish again\./,
       ),
+    ).toBeInTheDocument();
+  });
+
+  test('Should keep only the first custom alias from legacy multi-alias share responses', async () => {
+    seedPublished({}, ['petal-pine', 'landing']);
+    renderRoutes(() => [{ path: '*', element: <ShareKitHarness /> }]);
+    const select = (await screen.findByLabelText(
+      'Share link route',
+    )) as HTMLSelectElement;
+    expect(Array.from(select.options).map((option) => option.value)).toEqual([
+      'petal-pine',
+      SESSION_ID,
+    ]);
+    expect(select.value).toBe(SESSION_ID);
+    expect(
+      await screen.findByRole('img', {
+        name: new RegExp(`QR code for default route ${SESSION_ID}`),
+      }),
     ).toBeInTheDocument();
   });
 

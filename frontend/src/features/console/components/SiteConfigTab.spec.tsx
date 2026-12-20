@@ -4,6 +4,7 @@ import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
 import type { SessionRouteConfig } from '@/features/console/admin-types';
+import { consoleApi } from '@/features/console/api';
 import { resetMockStore, seedMockSession } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
@@ -104,10 +105,9 @@ afterAll(async () => {
 });
 
 describe('Console Site config tab', () => {
-  test('Should show loading, then the read-only default route, editable rows, previews and saved routes', async () => {
+  test('Should show loading, then the read-only default route, editable row, previews and saved routes', async () => {
     const session = seedSession({ id: SESSION_ID, title: 'Shop app' }, [
       'my-shop',
-      'landing',
     ]);
     const pending = deferred<SessionRouteConfig>();
     worker.use(
@@ -134,7 +134,7 @@ describe('Console Site config tab', () => {
       pending.resolve(
         makeSessionRouteConfig({
           session_id: SESSION_ID,
-          route_names: ['my-shop', 'landing'],
+          route_names: ['my-shop'],
         }),
       );
     });
@@ -171,20 +171,20 @@ describe('Console Site config tab', () => {
     ).toBeInTheDocument();
 
     const input1 = screen.getByLabelText('Route name 1') as HTMLInputElement;
-    const input2 = screen.getByLabelText('Route name 2') as HTMLInputElement;
     expect(input1.value).toBe('my-shop');
-    expect(input2.value).toBe('landing');
+    expect(screen.queryByLabelText('Route name 2')).not.toBeInTheDocument();
     const row1 = rowFor('Route name 1');
-    const row2 = rowFor('Route name 2');
     expect(within(row1).getByText('/p/my-shop/')).toBeInTheDocument();
     expect(
       within(row1).getByText('https://atoms.treezh.com/p/my-shop/'),
     ).toBeInTheDocument();
-    expect(within(row2).getByText('/p/landing/')).toBeInTheDocument();
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
     expect(
-      within(row2).getByText('https://atoms.treezh.com/p/landing/'),
+      screen.getByText('Maximum of 1 custom route name reached.'),
     ).toBeInTheDocument();
-    expect(screen.getByText('2 of 5 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/This session is in deletion/),
     ).not.toBeInTheDocument();
@@ -195,11 +195,13 @@ describe('Console Site config tab', () => {
     expect(savedSection).not.toBeNull();
     if (!savedSection) throw new Error('Missing saved routes section');
     expect(within(savedSection).getByText('/p/my-shop/')).toBeInTheDocument();
-    expect(within(savedSection).getByText('/p/landing/')).toBeInTheDocument();
+    expect(
+      within(savedSection).queryByText('/p/landing/'),
+    ).not.toBeInTheDocument();
     expect(
       within(savedSection).getByText(`/p/${SESSION_ID}/`),
     ).toBeInTheDocument();
-    expect(within(savedSection).getAllByText('Custom')).toHaveLength(2);
+    expect(within(savedSection).getAllByText('Custom')).toHaveLength(1);
     expect(within(savedSection).getByText('Default')).toBeInTheDocument();
 
     const save = screen.getByRole('button', { name: 'Save route names' });
@@ -294,16 +296,33 @@ describe('Console Site config tab', () => {
     view.unmount();
   });
 
-  test('Should validate add/edit/remove, previews, duplicates, UUIDs, pattern and trim/lowercase', async () => {
-    const session = seedSession({}, ['my-shop']);
+  test('Should validate 0/1 rows, add/remove, previews, UUID, pattern and trim/lowercase', async () => {
+    const session = seedSession({}, []);
     const user = userEvent.setup();
     await openSiteConfig(user, session);
     await screen.findByRole('heading', { name: 'Default route' });
-    expect(screen.getByLabelText('Route name 1')).toHaveValue('my-shop');
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Add route name' }),
+    ).toBeVisible();
+    expect(screen.getByText(/No custom route names yet/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Add a friendly path under \/p\/<route-name>\/ beside the default route\. Up to 1 friendly path; names are compared after trimming whitespace and lowercasing\./,
+      ),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Add route name' }));
-    const input2 = screen.getByLabelText('Route name 2');
-    expect(input2).toHaveValue('');
+    const input = screen.getByLabelText('Route name 1');
+    expect(input).toHaveValue('');
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Maximum of 1 custom route name reached.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText('Route name 2')).not.toBeInTheDocument();
     expect(
       screen.getByText('Enter a route name to preview its URL.'),
     ).toBeInTheDocument();
@@ -315,18 +334,26 @@ describe('Console Site config tab', () => {
     );
 
     await user.click(
-      screen.getByRole('button', { name: 'Remove route name 2' }),
+      screen.getByRole('button', { name: 'Remove route name 1' }),
     );
-    expect(screen.queryByLabelText('Route name 2')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Route name 1')).not.toBeInTheDocument();
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Add route name' }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText('Maximum of 1 custom route name reached.'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Add route name' }));
-    const newInput2 = screen.getByLabelText('Route name 2');
-    await user.type(newInput2, '  Landing  ');
+    const newInput = screen.getByLabelText('Route name 1');
+    await user.type(newInput, '  Landing  ');
     expect(
-      within(rowFor('Route name 2')).getByText('/p/landing/'),
+      within(rowFor('Route name 1')).getByText('/p/landing/'),
     ).toBeInTheDocument();
     expect(
-      within(rowFor('Route name 2')).getByText(
+      within(rowFor('Route name 1')).getByText(
         'https://atoms.treezh.com/p/landing/',
       ),
     ).toBeInTheDocument();
@@ -334,81 +361,75 @@ describe('Console Site config tab', () => {
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeEnabled();
 
-    await user.clear(newInput2);
-    await user.type(newInput2, ' My-Shop ');
-    const duplicateRow = rowFor('Route name 2');
+    await user.clear(newInput);
+    await user.type(newInput, '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f');
     expect(
-      within(duplicateRow).getByText(
-        'Duplicate route name. Each route name must be unique.',
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'Duplicate route name. Each route name must be unique.',
-    );
-    expect(
-      screen.getByRole('button', { name: 'Save route names' }),
-    ).toBeDisabled();
-
-    await user.clear(newInput2);
-    await user.type(newInput2, '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f');
-    expect(
-      within(rowFor('Route name 2')).getByText(/UUID/),
+      within(rowFor('Route name 1')).getByText(/UUID/),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeDisabled();
 
-    await user.clear(newInput2);
-    await user.type(newInput2, 'Bad_Name');
+    await user.clear(newInput);
+    await user.type(newInput, 'Bad_Name');
     expect(
-      within(rowFor('Route name 2')).getByText(/1-64 lowercase letters/),
+      within(rowFor('Route name 1')).getByText(/1-64 lowercase letters/),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeDisabled();
 
-    await user.clear(newInput2);
-    await user.type(newInput2, 'landing');
+    await user.clear(newInput);
+    await user.type(newInput, 'landing');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeEnabled();
-
-    await user.click(
-      screen.getByRole('button', { name: 'Remove route name 1' }),
-    );
-    expect(screen.getByLabelText('Route name 1')).toHaveValue('landing');
-    expect(screen.getByText('1 of 5 used')).toBeInTheDocument();
   });
 
-  test('Should enforce the five-route maximum with a clear message', async () => {
+  test('Should enforce the one-route maximum with a clear message and hide Add at max', async () => {
     const session = seedSession({}, []);
     const user = userEvent.setup();
     await openSiteConfig(user, session);
     await screen.findByRole('heading', { name: 'Default route' });
-    expect(screen.getByText(/No custom route names yet/)).toBeInTheDocument();
-    for (let index = 0; index < 5; index += 1) {
-      await user.click(screen.getByRole('button', { name: 'Add route name' }));
-    }
-    expect(screen.getByText('5 of 5 used')).toBeInTheDocument();
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
     expect(
-      screen.getByText('Maximum of 5 custom route names reached.'),
+      screen.getByRole('button', { name: 'Add route name' }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText('Maximum of 1 custom route name reached.'),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Add route name' }));
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.getByText('Maximum of 1 custom route name reached.'),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: 'Add route name' }),
-    ).toBeDisabled();
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Route name 2')).not.toBeInTheDocument();
+    expect(screen.getAllByLabelText(/^Route name \d+/)).toHaveLength(1);
+
     await user.click(
-      screen.getByRole('button', { name: 'Remove route name 5' }),
+      screen.getByRole('button', { name: 'Remove route name 1' }),
     );
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Add route name' }),
-    ).toBeEnabled();
+    ).toBeVisible();
     expect(
-      screen.queryByText('Maximum of 5 custom route names reached.'),
+      screen.queryByText('Maximum of 1 custom route name reached.'),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Add route name' }));
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
     ).not.toBeInTheDocument();
   });
 
-  test('Should disable Save while pending, send normalized names in order and update from the response', async () => {
+  test('Should disable Save while pending, send the normalized single name and update from the response', async () => {
     const session = seedSession({ title: 'Save app' }, []);
     const savePending = deferred<SessionRouteConfig>();
     let submittedBody: unknown = null;
@@ -424,28 +445,28 @@ describe('Console Site config tab', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add route name' }));
     await user.type(screen.getByLabelText('Route name 1'), ' My-Shop ');
-    await user.click(screen.getByRole('button', { name: 'Add route name' }));
-    await user.type(screen.getByLabelText('Route name 2'), 'LANDING');
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save route names' }));
 
     const saveButton = screen.getByRole('button', { name: 'Saving…' });
     expect(saveButton).toBeDisabled();
     expect(screen.getByLabelText('Route name 1')).toBeDisabled();
-    expect(screen.getByLabelText('Route name 2')).toBeDisabled();
     expect(
-      screen.getByRole('button', { name: 'Add route name' }),
-    ).toBeDisabled();
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Remove route name 1' }),
     ).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
-    expect(submittedBody).toEqual({ route_names: ['my-shop', 'landing'] });
+    expect(submittedBody).toEqual({ route_names: ['my-shop'] });
 
     await act(async () => {
       savePending.resolve(
         makeSessionRouteConfig({
           session_id: SESSION_ID,
-          route_names: ['my-shop', 'landing'],
+          route_names: ['my-shop'],
         }),
       );
     });
@@ -456,7 +477,7 @@ describe('Console Site config tab', () => {
       'status',
     );
     expect(screen.getByLabelText('Route name 1')).toHaveValue('my-shop');
-    expect(screen.getByLabelText('Route name 2')).toHaveValue('landing');
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeEnabled();
@@ -467,24 +488,33 @@ describe('Console Site config tab', () => {
     expect(savedSection).not.toBeNull();
     if (!savedSection) throw new Error('Missing saved routes section');
     expect(within(savedSection).getByText('/p/my-shop/')).toBeInTheDocument();
-    expect(within(savedSection).getByText('/p/landing/')).toBeInTheDocument();
+    expect(
+      within(savedSection).queryByText('/p/landing/'),
+    ).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   test('Should allow removing all aliases to clear custom routes while keeping the default route', async () => {
     const session = seedSession({ title: 'Clear app' }, ['my-shop']);
+    const putSpy = vi.spyOn(consoleApi, 'updateSessionConfig');
     const user = userEvent.setup();
     await openSiteConfig(user, session);
     await screen.findByRole('heading', { name: 'Default route' });
     await user.click(
       screen.getByRole('button', { name: 'Remove route name 1' }),
     );
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Add route name' }),
+    ).toBeVisible();
     expect(screen.getByText(/No custom route names yet/)).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Save route names' }));
     expect(await screen.findByText('Route names saved.')).toBeInTheDocument();
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy.mock.calls[0]?.[1]).toEqual([]);
     const savedSection = screen
       .getByRole('heading', { name: 'Saved routes' })
       .closest('section');
@@ -535,15 +565,12 @@ describe('Console Site config tab', () => {
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
   });
 
-  test('Should show the server field-level 400 message and preserve edits', async () => {
+  test('Should show the server max-1 400 message and fallback while preserving edits', async () => {
     const session = seedSession({}, []);
+    let message = 'At most 1 custom route name is allowed.';
     worker.use(
       http.put(configUrl(SESSION_ID), () =>
-        errorEnvelope(
-          400,
-          'invalid_request',
-          'Route name "new-name" is not allowed by policy.',
-        ),
+        errorEnvelope(400, 'invalid_request', message),
       ),
     );
     const user = userEvent.setup();
@@ -552,14 +579,120 @@ describe('Console Site config tab', () => {
     await user.click(screen.getByRole('button', { name: 'Add route name' }));
     await user.type(screen.getByLabelText('Route name 1'), 'new-name');
     await user.click(screen.getByRole('button', { name: 'Save route names' }));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(
-      'Route name "new-name" is not allowed by policy.',
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'At most 1 custom route name is allowed.',
     );
     expect(screen.getByLabelText('Route name 1')).toHaveValue('new-name');
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeEnabled();
+    const savedSection = screen
+      .getByRole('heading', { name: 'Saved routes' })
+      .closest('section');
+    expect(savedSection).not.toBeNull();
+    if (!savedSection) throw new Error('Missing saved routes section');
+    expect(
+      within(savedSection).queryByText('/p/new-name/'),
+    ).not.toBeInTheDocument();
+
+    message = '   ';
+    await user.click(screen.getByRole('button', { name: 'Save route names' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The route name was rejected as invalid. Check the route name and try again.',
+    );
+    expect(screen.getByLabelText('Route name 1')).toHaveValue('new-name');
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByText(/No custom route names yet/)).toBeInTheDocument();
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+  });
+
+  test('Should reject more than one route name in the mock PUT endpoint without mutating saved routes', async () => {
+    seedSession({ title: 'Mock limit app' }, ['my-shop']);
+    const response = await fetch(configUrl(SESSION_ID), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ route_names: ['second-shop', 'third-shop'] }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'invalid_request',
+        message: 'At most 1 custom route name is allowed.',
+      },
+    });
+    const getResponse = await fetch(configUrl(SESSION_ID));
+    expect(getResponse.status).toBe(200);
+    expect(await getResponse.json()).toMatchObject({
+      route_names: ['my-shop'],
+    });
+  });
+
+  test('Should trim legacy >1 GET route names to the first alias with a notice and never PUT more than one', async () => {
+    const session = seedSession({ title: 'Legacy config app' }, [
+      'my-shop',
+      'landing',
+    ]);
+    const putSpy = vi.spyOn(consoleApi, 'updateSessionConfig');
+    const user = userEvent.setup();
+    await openSiteConfig(user, session);
+    await screen.findByRole('heading', { name: 'Default route' });
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(screen.getByLabelText('Route name 1')).toHaveValue('my-shop');
+    expect(screen.queryByLabelText('Route name 2')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
+    const legacyNotice = screen.getByRole('note');
+    expect(legacyNotice).toHaveAttribute('data-route-legacy-notice', 'true');
+    expect(legacyNotice).toHaveTextContent(
+      'Only 1 custom route name is supported. Showing the first saved route name; save to keep only this name, or remove it to clear custom routes.',
+    );
+    expect(
+      screen
+        .getByLabelText('Route name 1')
+        .closest('fieldset')
+        ?.getAttribute('aria-describedby'),
+    ).toContain(legacyNotice.id);
+    const savedSection = screen
+      .getByRole('heading', { name: 'Saved routes' })
+      .closest('section');
+    expect(savedSection).not.toBeNull();
+    if (!savedSection) throw new Error('Missing saved routes section');
+    expect(within(savedSection).getByText('/p/my-shop/')).toBeInTheDocument();
+    expect(
+      within(savedSection).queryByText('/p/landing/'),
+    ).not.toBeInTheDocument();
+    expect(within(savedSection).getAllByText('Custom')).toHaveLength(1);
+    expect(
+      within(savedSection).getByText(`/p/${SESSION_ID}/`),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save route names' }));
+    expect(await screen.findByText('Route names saved.')).toBeInTheDocument();
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy.mock.calls[0]?.[1]).toEqual(['my-shop']);
+    expect(
+      screen.queryByText(
+        'Only 1 custom route name is supported. Showing the first saved route name; save to keep only this name, or remove it to clear custom routes.',
+      ),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove route name 1' }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Save route names' }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(2));
+    expect(putSpy.mock.calls[1]?.[1]).toEqual([]);
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+    for (const call of putSpy.mock.calls) {
+      expect(call[1].length).toBeLessThanOrEqual(1);
+    }
   });
 
   test('Should handle PUT 404 session_not_found and 409 session_deleting while preserving edits', async () => {
@@ -660,8 +793,11 @@ describe('Console Site config tab', () => {
       expect(note.textContent).toContain(`Current status: ${item.label}.`);
       expect(screen.getByLabelText('Route name 1')).toBeDisabled();
       expect(
-        screen.getByRole('button', { name: 'Add route name' }),
-      ).toBeDisabled();
+        screen.queryByRole('button', { name: 'Add route name' }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText('Maximum of 1 custom route name reached.'),
+      ).toBeInTheDocument();
       expect(
         screen.getByRole('button', { name: 'Save route names' }),
       ).toBeDisabled();
@@ -684,6 +820,32 @@ describe('Console Site config tab', () => {
       ).toBeInTheDocument();
       view.unmount();
     }
+  });
+
+  test('Should show a read-only note and disabled Add when a deleting session has no custom routes', async () => {
+    const session = seedSession(
+      { title: 'Deletion empty app', status: 'deleting' },
+      [],
+    );
+    const user = userEvent.setup();
+    const view = await openSession(user, session);
+    await user.click(screen.getByRole('tab', { name: 'Site config' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Default route' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+    expect(screen.getByText(/No custom route names yet/)).toBeInTheDocument();
+    expect(screen.getByRole('note').textContent).toContain(
+      'This session is in deletion.',
+    );
+    expect(
+      screen.getByRole('button', { name: 'Add route name' }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Save route names' }),
+    ).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    view.unmount();
   });
 
   test('Should not submit or navigate when Enter is pressed in route inputs', async () => {
@@ -824,8 +986,12 @@ describe('Console Site config tab', () => {
     const sidebar = screen.getByRole('complementary', {
       name: 'Session sidebar',
     });
+    const socketsBeforeSwitch = MockWebSocket.instances.length;
     await user.click(
       within(sidebar).getByRole('button', { name: /^Second config app/ }),
+    );
+    await waitFor(() =>
+      expect(MockWebSocket.instances.length).toBe(socketsBeforeSwitch + 1),
     );
     const secondSocket = latestSocket();
     await connectSocket(secondSocket, second);
@@ -934,10 +1100,10 @@ describe('Console Site config tab', () => {
   });
 
   test('Should not disturb Data records, collection state or fire data requests while saving Site config', async () => {
-    const session = seedSession({ title: 'Data isolation app' }, ['my-shop']);
+    const session = seedSession({ title: 'Data isolation app' }, []);
     seedMockSession({
       session,
-      routeNames: ['my-shop'],
+      routeNames: [],
       data: {
         collections: [
           makeSiteDataCollection({
@@ -1018,7 +1184,7 @@ describe('Console Site config tab', () => {
       await screen.findByRole('heading', { name: 'Default route' }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Add route name' }));
-    await user.type(screen.getByLabelText('Route name 2'), 'data-shop');
+    await user.type(screen.getByLabelText('Route name 1'), 'data-shop');
     await user.click(screen.getByRole('button', { name: 'Save route names' }));
     expect(await screen.findByText('Route names saved.')).toBeInTheDocument();
     expect(dataRequests).toBe(2);
@@ -1043,7 +1209,7 @@ describe('Console Site config tab', () => {
         title:
           'A long session title for mobile route configuration without horizontal overflow',
       },
-      ['my-shop', 'landing'],
+      ['my-shop'],
     );
     const user = userEvent.setup();
     renderRoutes(createRoutes, { route: '/' });
@@ -1064,13 +1230,32 @@ describe('Console Site config tab', () => {
     expect(
       await screen.findByRole('heading', { name: 'Default route' }),
     ).toBeInTheDocument();
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
     expect(screen.getByLabelText('Route name 1')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Copy URL' })).toBeVisible();
     expect(
       screen.getByRole('button', { name: 'Save route names' }),
     ).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove route name 1' }),
+    );
+    expect(screen.getByText('0 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Add route name' }),
+    ).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Add route name' }));
-    expect(screen.getByLabelText('Route name 3')).toBeVisible();
+    await user.type(screen.getByLabelText('Route name 1'), 'a'.repeat(64));
+    expect(screen.getByText('1 of 1 used')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add route name' }),
+    ).not.toBeInTheDocument();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       document.documentElement.clientWidth + 1,
     );
