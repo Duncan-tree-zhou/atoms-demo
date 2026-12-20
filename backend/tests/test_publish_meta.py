@@ -695,3 +695,129 @@ def test_inject_session_meta_html_raw_text_elements_and_nested_templates() -> No
         f"<template>{old_meta}</template>"
         f"<html><head>{tag}<title>t</title></head><body>x</body></html>"
     )
+
+
+_RAW_TEXT_ELEMENTS = (
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "noscript",
+)
+_MALFORMED_RAW_TEXT_END_SUFFIXES = (
+    "\u00a0>",
+    '\u00a0 data-x="1">',
+    "\u2003>",
+    "\u2028>",
+    "\u000b>",
+)
+_VALID_ASCII_RAW_TEXT_END_SUFFIXES = (
+    ">",
+    " >",
+    "\t>",
+    "\n>",
+    "\r>",
+    "\f>",
+    ' data-x="1">',
+    "/>",
+)
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+@pytest.mark.parametrize("suffix", _MALFORMED_RAW_TEXT_END_SUFFIXES)
+def test_inject_session_meta_html_malformed_raw_text_end_tag_does_not_close(
+    element: str,
+    suffix: str,
+) -> None:
+    """Unicode whitespace/VT raw-text end tags do not close or expose markup."""
+    session_id = "12121212-1212-4212-8212-121212121212"
+    tag = session_meta_tag(session_id)
+    old_meta = '<meta name="atoms-session-id" content="old">'
+    fake_meta = '<meta name="atoms-session-id" content="fake">'
+    raw_fragment = f"<{element}>RAW</{element}{suffix}{fake_meta}</{element}>"
+    html = (
+        "<!doctype html><!-- keep --><html><head>"
+        f"{old_meta}<title>Real</title></head><body>"
+        f"{raw_fragment}<p>after</p></body></html>"
+    )
+    rendered = inject_session_meta_html(html, session_id)
+    assert rendered == (
+        "<!doctype html><!-- keep --><html><head>"
+        f"{tag}<title>Real</title></head><body>"
+        f"{raw_fragment}<p>after</p></body></html>"
+    )
+    assert inject_session_meta_html(rendered, session_id) == rendered
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+@pytest.mark.parametrize("suffix", _VALID_ASCII_RAW_TEXT_END_SUFFIXES)
+def test_inject_session_meta_html_valid_ascii_raw_text_end_tags_close(
+    element: str,
+    suffix: str,
+) -> None:
+    """ASCII whitespace, `/`, `>` and end-tag attributes still close raw text."""
+    session_id = "13131313-1313-4313-8313-131313131313"
+    tag = session_meta_tag(session_id)
+    inner_meta = '<meta name="atoms-session-id" content="inner">'
+    outer_meta = '<meta name="atoms-session-id" content="outer">'
+    html = (
+        "<!doctype html><html><head><title>Real</title></head><body>"
+        f"<{element}>{inner_meta}</{element}{suffix}>{outer_meta}</body></html>"
+    )
+    rendered = inject_session_meta_html(html, session_id)
+    assert rendered == (
+        "<!doctype html><html><head><title>Real</title></head><body>"
+        f"<{element}>{inner_meta}</{element}{suffix}>{tag}</body></html>"
+    )
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+def test_inject_session_meta_html_raw_text_end_tag_name_is_ascii_case_insensitive(
+    element: str,
+) -> None:
+    """Raw-text end tag names fold case using ASCII letters only."""
+    session_id = "14141414-1414-4414-8414-141414141414"
+    tag = session_meta_tag(session_id)
+    outer_meta = '<meta name="atoms-session-id" content="outer">'
+    html = (
+        "<html><head><title>Real</title></head><body>"
+        f"<{element}>RAW</{element.upper()}>{outer_meta}</body></html>"
+    )
+    rendered = inject_session_meta_html(html, session_id)
+    assert rendered == (
+        "<html><head><title>Real</title></head><body>"
+        f"<{element}>RAW</{element.upper()}>{tag}</body></html>"
+    )
+
+
+def test_inject_session_meta_html_raw_text_end_tag_rejects_unicode_casefold() -> None:
+    """Unicode case-fold lookalikes (long s) are not raw-text end tags."""
+    session_id = "15151515-1515-4515-8515-151515151515"
+    tag = session_meta_tag(session_id)
+    outer_meta = '<meta name="atoms-session-id" content="outer">'
+    html = (
+        f"<html><head></head><body><script>RAW</\u017fcript>{outer_meta}</body></html>"
+    )
+    rendered = inject_session_meta_html(html, session_id)
+    assert rendered == (
+        f"<html><head>{tag}</head><body>"
+        f"<script>RAW</\u017fcript>{outer_meta}</body></html>"
+    )
+    assert inject_session_meta_html(rendered, session_id) == rendered
+
+
+def test_inject_session_meta_html_plaintext_end_tag_does_not_close() -> None:
+    """`<plaintext>` still consumes everything to EOF, including `</plaintext>`."""
+    session_id = "16161616-1616-4616-8616-161616161616"
+    tag = session_meta_tag(session_id)
+    old_meta = '<meta name="atoms-session-id" content="old">'
+    html = f"<html><head></head><body><plaintext>{old_meta}</plaintext></body></html>"
+    rendered = inject_session_meta_html(html, session_id)
+    assert rendered == (
+        f"<html><head>{tag}</head><body><plaintext>{old_meta}</plaintext></body></html>"
+    )
+    assert inject_session_meta_html(rendered, session_id) == rendered

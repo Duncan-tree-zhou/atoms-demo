@@ -1308,3 +1308,240 @@ async def test_publish_normalization_failure_rolls_back_previous_snapshot(
         assert alias.is_symlink()
         assert alias.readlink().as_posix() == session_id
         assert not (isolated_data_dir / "staging" / session_id).exists()
+
+
+_RAW_TEXT_ELEMENTS = (
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "noscript",
+)
+_MALFORMED_RAW_TEXT_END_SUFFIXES = (
+    "\u00a0>",
+    '\u00a0 data-x="1">',
+    "\u2003>",
+    "\u2028>",
+    "\u000b>",
+)
+_VALID_ASCII_RAW_TEXT_END_SUFFIXES = (
+    ">",
+    " >",
+    "\t>",
+    "\n>",
+    "\r>",
+    "\f>",
+    ' data-x="1">',
+    "/>",
+)
+
+
+def _raw_inner_payload(element: str, *, include_evil_metadata: bool) -> str:
+    """Build lookalike metadata placed inside malformed raw-text content."""
+    fake_title = "" if element == "title" else f"<title>Fake {element} Title</title>"
+    if not include_evil_metadata:
+        return fake_title
+    return (
+        f"{fake_title}"
+        f'<meta name="description" content="Fake {element} description">'
+        f'<meta property="og:image" content="https://evil.example/{element}.png">'
+        f'<link rel="icon" href="https://evil.example/{element}.ico">'
+        f'<meta name="atoms-session-id" content="raw-fake-{element}">'
+    )
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+@pytest.mark.parametrize("suffix", _MALFORMED_RAW_TEXT_END_SUFFIXES)
+def test_normalize_ignores_malformed_unicode_raw_text_end_tags(
+    tmp_path: Path,
+    element: str,
+    suffix: str,
+) -> None:
+    """Malformed Unicode/VT raw-text end tags never expose inner markup."""
+    raw_payload = _raw_inner_payload(element, include_evil_metadata=True)
+    raw_element = (
+        f"<{element}>RAW_PREFIX</{element}{suffix}{raw_payload}RAW_MIDDLE</{element}>"
+    )
+    html = (
+        "<!doctype html><!-- lead --><html><head>"
+        "<title>Real Title</title>"
+        '<meta name="description" content="Real description">'
+        "</head><body>"
+        f"{raw_element}<p>after real close</p>"
+        "</body></html>"
+    )
+    root = _make_snapshot(tmp_path, html)
+    normalized = _normalize(root)
+    assert normalized.startswith("<!doctype html><!-- lead --><html><head>")
+    if element == "title":
+        outer_doc = normalized
+    else:
+        assert raw_element in normalized
+        outer_doc = normalized.replace(raw_element, "", 1)
+    assert "evil.example" not in outer_doc
+    assert "raw-fake-" not in outer_doc
+    assert "Fake title description" not in outer_doc
+    assert "<p>after real close</p>" in normalized
+    _assert_canonical_metadata(
+        normalized,
+        "Real Title",
+        "Real description",
+        f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        "./favicon.svg",
+    )
+    assert _normalize(root) == normalized
+    assert _extract(root) == ShareMetadata(
+        title="Real Title",
+        description="Real description",
+        image_url=f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        favicon_url=f"{ORIGIN}/p/{SESSION_ID}/favicon.svg",
+    )
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+@pytest.mark.parametrize("suffix", _MALFORMED_RAW_TEXT_END_SUFFIXES)
+def test_extract_ignores_malformed_unicode_raw_text_end_tags(
+    tmp_path: Path,
+    element: str,
+    suffix: str,
+) -> None:
+    """Legacy extraction ignores metadata inside malformed raw-text content."""
+    raw_payload = _raw_inner_payload(element, include_evil_metadata=True)
+    html = (
+        "<!doctype html><!-- lead --><html><head>"
+        "<title>Real Title</title>"
+        '<meta name="description" content="Real description">'
+        "</head><body>"
+        f"<{element}>RAW_PREFIX</{element}{suffix}"
+        f"{raw_payload}RAW_MIDDLE</{element}>"
+        "<p>after</p></body></html>"
+    )
+    root = _make_snapshot(
+        tmp_path,
+        html,
+        files={SHARE_CARD_FILENAME: b"CARD", FAVICON_FILENAME: b"<svg/>"},
+    )
+    meta = _extract(root, session_title="Session Fallback")
+    assert meta == ShareMetadata(
+        title="Real Title",
+        description="Real description",
+        image_url=f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        favicon_url=f"{ORIGIN}/p/{SESSION_ID}/favicon.svg",
+    )
+
+
+@pytest.mark.parametrize(
+    "malformed_suffix",
+    ("\u00a0", '\u00a0 data-x="1"', "\u2003"),
+)
+def test_script_malformed_unicode_end_tag_keeps_inner_metadata_raw(
+    tmp_path: Path,
+    malformed_suffix: str,
+) -> None:
+    """A malformed script end tag does not close; the next real one does."""
+    raw_script = (
+        "<script>"
+        f"var malformed = '</script{malformed_suffix}>';"
+        "<title>Fake Script Title</title>"
+        '<meta name="description" content="Fake script description">'
+        '<meta property="og:image" content="https://evil.example/fake-script.png">'
+        '<link rel="icon" href="https://evil.example/fake-script.ico">'
+        "</script>"
+    )
+    html = (
+        "<!doctype html><!-- keep --><html><head></head><body>"
+        f"{raw_script}"
+        "<title>Real After Script Close</title>"
+        '<meta name="description" content="Real after script description">'
+        "</body></html>"
+    )
+    root = _make_snapshot(tmp_path, html)
+    normalized = _normalize(root)
+    assert normalized.startswith("<!doctype html><!-- keep --><html><head>")
+    assert raw_script in normalized
+    assert "<title>Fake Script Title</title>" in raw_script
+    assert "evil.example" not in normalized.replace(raw_script, "", 1)
+    _assert_canonical_metadata(
+        normalized,
+        "Real After Script Close",
+        "Real after script description",
+        f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        "./favicon.svg",
+    )
+    assert _normalize(root) == normalized
+    assert _extract(root) == ShareMetadata(
+        title="Real After Script Close",
+        description="Real after script description",
+        image_url=f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        favicon_url=f"{ORIGIN}/p/{SESSION_ID}/favicon.svg",
+    )
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+@pytest.mark.parametrize("suffix", _VALID_ASCII_RAW_TEXT_END_SUFFIXES)
+def test_normalize_valid_ascii_raw_text_end_tags_still_close(
+    tmp_path: Path,
+    element: str,
+    suffix: str,
+) -> None:
+    """ASCII whitespace, `/`, `>` and end-tag attributes still close raw text."""
+    raw_content = "Starter Site" if element == "title" else "RAW_CONTENT"
+    raw_element = f"<{element}>{raw_content}</{element}{suffix}"
+    html = (
+        "<!doctype html><!-- keep --><html><head></head><body>"
+        f"{raw_element}"
+        "<title>After Close Title</title>"
+        '<meta name="description" content="After close description">'
+        "</body></html>"
+    )
+    root = _make_snapshot(tmp_path, html)
+    normalized = _normalize(root)
+    assert normalized.startswith("<!doctype html><!-- keep --><html><head>")
+    if element != "title":
+        raw_normalized = (root / "index.html").read_bytes().decode("utf-8")
+        assert raw_element in raw_normalized
+    _assert_canonical_metadata(
+        normalized,
+        "After Close Title",
+        "After close description",
+        f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        "./favicon.svg",
+    )
+    assert _extract(root) == ShareMetadata(
+        title="After Close Title",
+        description="After close description",
+        image_url=f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        favicon_url=f"{ORIGIN}/p/{SESSION_ID}/favicon.svg",
+    )
+
+
+@pytest.mark.parametrize("element", _RAW_TEXT_ELEMENTS)
+def test_normalize_raw_text_end_tag_name_is_ascii_case_insensitive(
+    tmp_path: Path,
+    element: str,
+) -> None:
+    """Uppercase ASCII raw-text end tags still close the raw-text element."""
+    raw_content = "Starter Site" if element == "title" else "RAW_CONTENT"
+    raw_element = f"<{element}>{raw_content}</{element.upper()}>"
+    html = (
+        "<!doctype html><html><head></head><body>"
+        f"{raw_element}"
+        "<title>Upper Close Title</title>"
+        '<meta name="description" content="Upper close description">'
+        "</body></html>"
+    )
+    root = _make_snapshot(tmp_path, html)
+    normalized = _normalize(root)
+    if element != "title":
+        assert raw_element in normalized
+    _assert_canonical_metadata(
+        normalized,
+        "Upper Close Title",
+        "Upper close description",
+        f"{ORIGIN}/p/{SESSION_ID}/share-card.png",
+        "./favicon.svg",
+    )
