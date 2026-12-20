@@ -20,6 +20,7 @@ dependencies = [
   "httptools >=0.7.1,<1",
   "httpx >=0.28.1,<1",
   "deepseek-harness-sdk>=0.3.0rc2",
+  "segno>=1.6.6,<2",
 ]
 
 [dependency-groups]

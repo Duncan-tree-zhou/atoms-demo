@@ -101,6 +101,19 @@ DATA_STORAGE_GUIDANCE = (
     "store data, do not add storage. Mention in the final answer that "
     "submissions are viewable in the console Data tab.\n"
 )
+SHARE_METADATA_GUIDANCE = (
+    "- Give the generated site its own share metadata matching the site "
+    "content: update the document `<title>` and meta description in "
+    "`app/index.html` to a real site title and a real site description (never "
+    "leave the starter placeholders), set a favicon (for example "
+    "`app/public/favicon.svg` linked as `./favicon.svg`), and optionally add "
+    "your own share card image as `public/share-card.png` (1200x630, published "
+    "at `./share-card.png`) or an absolute `og:image` URL matching the site. "
+    "Publish normalizes missing or placeholder metadata and copies neutral "
+    "Aether fallbacks, so shared previews are site-specific only when you "
+    "provide real values. Mention the title, description, favicon, and "
+    "optional share image in the plan when relevant.\n"
+)
 RELATIVE_PATH_GUIDANCE = (
     "- Always refer to workspace files by workspace-relative paths only, for "
     "example `app/src/App.jsx` and `requirements.md`. Never write absolute "
@@ -135,6 +148,7 @@ AGENT_INSTRUCTION_PREFIX = (
     + LISTING_SCOPE_GUIDANCE
     + EXECUTION_WRITE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
+    + SHARE_METADATA_GUIDANCE
     + RELATIVE_PATH_GUIDANCE
     + "\n"
     "User request:\n"
@@ -179,6 +193,7 @@ PLANNING_INSTRUCTION_PREFIX = (
     'menu, hours."},{"id":"build","title":"Build the page","detail":null}]})\n'
     + LISTING_SCOPE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
+    + SHARE_METADATA_GUIDANCE
     + RELATIVE_PATH_GUIDANCE
     + "- Include the data-storage approach in the plan when the requirements "
     "need it, and name the console Data tab as where submissions can be "

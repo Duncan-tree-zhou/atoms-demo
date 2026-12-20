@@ -467,6 +467,34 @@ def test_build_harness_prompt_includes_data_storage_guidance_for_both_modes() ->
     )
 
 
+def test_build_harness_prompt_includes_share_metadata_guidance() -> None:
+    """Planning and execution prompts require site-specific share metadata."""
+    planning = build_harness_prompt(
+        "Build a candle shop site",
+        turn_kind="planning",
+    )
+    execution = build_harness_prompt(
+        "Build a candle shop site",
+        turn_kind="execution",
+    )
+    for prompt in (planning, execution):
+        for required in (
+            "share metadata",
+            "real site title",
+            "description",
+            "favicon",
+            "public/share-card.png",
+            "og:image",
+            "site content",
+            "Aether fallbacks",
+            "optional share image",
+        ):
+            assert required in prompt
+        assert "Atoms" not in prompt
+    assert "MUST call `propose_plan`" in planning
+    assert "MUST call `propose_plan`" not in execution
+
+
 def test_template_helper_and_docs_carry_legacy_data_guidance() -> None:
     """The trusted site-starter ships atomsData.js, tests, and legacy docs."""
     template = DEFAULT_TEMPLATE_DIR
