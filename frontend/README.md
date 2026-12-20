@@ -366,7 +366,8 @@ the client.
   `... matching records`) when `truncated` is true. The collection selector defaults to
   **All collections**, lists each collection with count and size, filters through
   `?collection=<slug>`, resets to All on session switch, and falls back to All if the
-  selected collection disappears. Within the same session, the selected collection
+  selected collection disappears. The stats summary and CSV/notification controls live in
+  the same panel and follow the form-data-return behavior below. Within the same session, the selected collection
   filter and expanded record rows persist across Chat↔Data switches while the panel
   still re-fetches data on returning to Data (as required by the contract); both reset
   on session switch or reload. Records render in server (newest-first) order:
@@ -385,7 +386,57 @@ the client.
   form submissions, error with Retry (last good data preserved during refresh), and a
   read-only view with no record edit/delete controls. Mock `GET /data` support lives in
   `src/mocks/handlers/sessions.ts` (seeded via `seedMockSession({ data })`, defaults to
-  empty data and supports `collection`/`limit` query handling and 404 fixtures).
+  empty data and supports `collection`/`limit` query handling and 404 fixtures), plus
+  `GET /data/stats` (derived from seeded data or `data.stats` overrides/zero/failure/raw
+  fixtures), `GET /data/export.csv` (UTF-8 BOM/RFC 4180/formula-neutralized CSV with
+  `Content-Disposition` and collection/all/400/404/401/500 handling) and
+  `GET/PUT /notifications` (defaults, availability, saved values including disabled
+  channels, contract validation, `409 notification_channel_unavailable`,
+  `409 session_deleting`, 401/404/500 and raw fixtures via
+  `seedMockSession({ notifications })`).
+- **Form data return — Data tab stats, CSV export and notification settings** — the Data
+  tab loads `GET /api/sessions/{id}/data/stats` together with `GET /data` on open/session
+  switch/manual **Refresh**, auto-refreshes both about every 5s only while the Data tab is
+  visible, the session exists and `document.visibilityState === "visible"`, aborts both
+  requests on session switch/tab leave/unmount, stops on `session_deleted`/404 and clears
+  stats, and keeps the last good data/stats during refresh. Stats are parsed defensively
+  (matching `session_id`, safe non-negative fallbacks, null timestamps, malformed
+  collection entries skipped) and render a compact `Submission statistics` summary above
+  the records: total submissions, last 24 hours, last 7 days, latest submission (UTC or
+  `No submissions yet`) and per-collection counts/sizes/latest times, without `aria-live`
+  so auto-refresh ticks are not announced. A stats failure shows a compact inline
+  unavailable/Retry state without hiding the records table, while records failures keep
+  the existing error/Retry behavior; data/stats errors never break Chat or the
+  notification panel. An accessible **Export CSV** button exports the selected collection
+  (`?collection=<slug>`) or all collections via authenticated same-origin
+  `GET /api/sessions/{id}/data/export.csv` (`cache: "no-store"`, `AbortSignal`,
+  runtime-401 handling), resolves the download filename from `Content-Disposition`
+  (`filename*`/`filename`, sanitized to a safe `.csv` basename, fallback
+  `aether-<first-8-hex-of-session-id>-<collection|all>.csv`), triggers a blob download
+  (`<a download>` + object URL cleanup) without navigating away, enforces a busy/disabled
+  state against duplicate clicks, and shows an inline `role="alert"` error with Retry
+  preserving the selected collection; record values never enter URLs or logs. An
+  accessible collapsible **Notifications** panel (`aria-expanded`/`aria-controls`) in the
+  Data tab loads `GET /api/sessions/{id}/notifications` on first open, session switch and
+  after save (never on 5s data ticks), keeping close/reopen and data refresh edits intact.
+  It edits 0–3 webhooks (`https://` URL without credentials, max 512, unique) with enabled
+  checkboxes, email (enabled toggle + 0–3 trimmed valid unique recipients case-insensitive,
+  max 254) and Telegram (enabled toggle + 0–3 unique `^-?[0-9]{5,20}$` chat ids kept as
+  strings); unavailable email/Telegram channels show “not configured on this deployment”
+  hints, lock their enable toggles off, still display saved disabled-channel values, and
+  surface saved enabled-while-unavailable config safely as disabled with a note. Inline
+  field errors use `aria-invalid`/`aria-describedby`, add/remove controls are keyboard
+  operable with labels/max-cap messages, and deletion statuses read-only disable editing
+  with an explanatory note. **Save** sends the exact full `PUT` body
+  `{webhooks, email, telegram}` (trimmed, no `available`/`session_id`), updates from the
+  response, re-fetches in the background, announces success in a polite `role="status"`,
+  disables while pending/invalid, and maps errors inline in `role="alert"` preserving
+  edits (`409 notification_channel_unavailable` exact server message, `400` field
+  message, `409 session_deleting` deletion note/disabled state, `404` unavailable,
+  network retry message, safe generic; runtime 401 follows the auth gate).
+  **Cancel/Revert** restores the last saved baseline and clears dirty/errors/status.
+  Untrusted values render as plain React text (never `innerHTML`) and no
+  recipients/webhooks/chat ids are logged.
 - **Admin console and route configuration** — `/admin` lists retained sessions
   (`GET /api/sessions`), per-session route configs (`GET /api/sessions/{id}/config`),
   and provider-aware token usage (`GET /api/usage/sessions`), with independent error
@@ -544,16 +595,18 @@ src/
 │   ├── useRouteConfig.ts               → config load/save/cancel/error mapping
 │   └── components/                     → AdminShell, AdminPage, SessionsTable, UsageTable, ColumnsControl, SessionRouteConfigPage
 ├── features/console/
-│   ├── api.ts, admin-types.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
+│   ├── api.ts, admin-types.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts, data-export.ts, notifications.ts
 │   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
 │   ├── markdown.ts          → safe dependency-free assistant Markdown parser/link classifier
 │   ├── sessions-state.ts    → pure session list helpers
 │   ├── useSessions.ts       → session list/create/poll/focus hook
 │   ├── useSessionChat.ts    → session load/WebSocket/reconnect/auth-check/publish hook
-│   ├── useSessionData.ts    → Data tab fetch/auto-refresh/abort hook
+│   ├── useSessionData.ts    → Data tab records+stats fetch/auto-refresh/abort hook
+│   ├── useDataExport.ts     → CSV blob download/busy/error/Retry hook
+│   ├── useSessionNotifications.ts → notification settings load/save/validation/dirty hook
 │   ├── useTargetDeletionSocket.ts → non-selected deletion WebSocket with auth-check reconnect
-│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, MarkdownContent, DataPanel, Composer, PublishPanel, DeleteDialog…
+│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, MarkdownContent, DataPanel, DataStatsSummary, NotificationsSection, Composer, PublishPanel, DeleteDialog…
 ├── routes/                  → `/login` public; `/`, `/admin`, `/admin/sessions/:sessionId` + `*` NotFound behind `RequireAuth`
 ├── mocks/                   → MSW auth, session, usage, and route-config handlers, browser worker
 ├── shared/                  → config env, API URL helper, preload error helper

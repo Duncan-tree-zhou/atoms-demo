@@ -14,6 +14,10 @@ import {
   makeDeleteProgress,
   makeDeleteProgressFrame,
   makeMessage,
+  makeNotificationAvailability,
+  makeNotificationEmail,
+  makeNotificationTelegram,
+  makeNotificationWebhook,
   makePersistedThinking,
   makePersistedToolCall,
   makePersistedToolResult,
@@ -24,11 +28,14 @@ import {
   makeProviderUsage,
   makeSession,
   makeSessionDeletedFrame,
+  makeSessionNotifications,
   makeSessionRouteConfig,
   makeSessionUsage,
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
+  makeSiteDataStatsCollection,
+  makeSiteDataStatsResponse,
   makeSiteShareKit,
   makeSiteShareUrl,
   makeThinkingDelta,
@@ -53,6 +60,10 @@ export {
   makeDeleteProgress,
   makeDeleteProgressFrame,
   makeMessage,
+  makeNotificationAvailability,
+  makeNotificationEmail,
+  makeNotificationTelegram,
+  makeNotificationWebhook,
   makePersistedThinking,
   makePersistedToolCall,
   makePersistedToolResult,
@@ -63,11 +74,14 @@ export {
   makeProviderUsage,
   makeSession,
   makeSessionDeletedFrame,
+  makeSessionNotifications,
   makeSessionRouteConfig,
   makeSessionUsage,
   makeSiteDataCollection,
   makeSiteDataRecord,
   makeSiteDataResponse,
+  makeSiteDataStatsCollection,
+  makeSiteDataStatsResponse,
   makeSiteShareKit,
   makeSiteShareUrl,
   makeThinkingDelta,
@@ -92,6 +106,12 @@ export const turnsUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/turns`;
 export const dataUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/data`;
+export const dataStatsUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/data/stats`;
+export const dataExportCsvUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/data/export.csv`;
+export const notificationsUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/notifications`;
 export const usageUrl = `${env.API_URL}/usage/sessions`;
 export const configUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/config`;

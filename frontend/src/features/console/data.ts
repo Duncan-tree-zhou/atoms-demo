@@ -3,6 +3,8 @@ import type {
   SiteDataCollection,
   SiteDataRecord,
   SiteDataResponse,
+  SiteDataStatsCollection,
+  SiteDataStatsResponse,
 } from './types';
 
 export const DATA_COLLECTION_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -135,6 +137,87 @@ export function parseSiteDataResponse(
     records,
     total_records: payload.total_records,
     truncated: payload.truncated,
+  };
+}
+
+function safeNonNegativeInteger(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    Number.isNaN(value)
+  ) {
+    return 0;
+  }
+  const floored = Math.floor(value);
+  if (!Number.isFinite(floored) || floored <= 0) return 0;
+  return Math.min(floored, Number.MAX_SAFE_INTEGER);
+}
+
+function safeNullableTimestamp(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+function parseSiteDataStatsCollection(
+  value: unknown,
+): SiteDataStatsCollection | null {
+  if (!isPlainObject(value)) return null;
+  if (!isNonEmptyString(value.name)) return null;
+  return {
+    name: value.name.trim(),
+    record_count: safeNonNegativeInteger(value.record_count),
+    size_bytes: safeNonNegativeInteger(value.size_bytes),
+    last_submitted_at: safeNullableTimestamp(value.last_submitted_at),
+    last_24h: safeNonNegativeInteger(value.last_24h),
+    last_7d: safeNonNegativeInteger(value.last_7d),
+  };
+}
+
+export interface ParseSiteDataStatsOptions {
+  sessionId?: string;
+}
+
+/**
+ * Parses `GET /api/sessions/{id}/data/stats` into a safe typed object. The
+ * payload must be an object with a matching `session_id`; missing or invalid
+ * numeric fields fall back to non-negative integers (never NaN/negative) and
+ * malformed collection entries are skipped, so a bad stats payload can never
+ * break the records table. Returns null only for non-object payloads or a
+ * missing/mismatched session id.
+ */
+export function parseSiteDataStats(
+  payload: unknown,
+  options: ParseSiteDataStatsOptions = {},
+): SiteDataStatsResponse | null {
+  if (!isPlainObject(payload)) return null;
+  const sessionId = safeNullableTimestamp(payload.session_id);
+  if (sessionId === null) return null;
+  const expectedSessionId =
+    typeof options.sessionId === 'string'
+      ? options.sessionId.trim()
+      : undefined;
+  if (expectedSessionId !== undefined && sessionId !== expectedSessionId) {
+    return null;
+  }
+  const collections: SiteDataStatsCollection[] = [];
+  const seenNames = new Set<string>();
+  if (Array.isArray(payload.collections)) {
+    for (const item of payload.collections) {
+      const collection = parseSiteDataStatsCollection(item);
+      if (!collection || seenNames.has(collection.name)) continue;
+      seenNames.add(collection.name);
+      collections.push(collection);
+    }
+  }
+  return {
+    session_id: sessionId,
+    total_records: safeNonNegativeInteger(payload.total_records),
+    total_last_24h: safeNonNegativeInteger(payload.total_last_24h),
+    total_last_7d: safeNonNegativeInteger(payload.total_last_7d),
+    last_submitted_at: safeNullableTimestamp(payload.last_submitted_at),
+    collections,
   };
 }
 

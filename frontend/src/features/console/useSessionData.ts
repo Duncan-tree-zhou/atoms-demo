@@ -7,7 +7,7 @@ import {
   isSessionNotFoundError,
   isUnauthorizedError,
 } from './errors';
-import type { SiteDataResponse } from './types';
+import type { SiteDataResponse, SiteDataStatsResponse } from './types';
 
 export const SESSION_DATA_DELETED_MESSAGE =
   'This session was deleted. Website data is no longer available.';
@@ -22,12 +22,16 @@ export interface UseSessionDataParams {
 
 export interface UseSessionDataResult {
   data: SiteDataResponse | null;
+  stats: SiteDataStatsResponse | null;
   collection: string | null;
   setCollection: (collection: string | null) => void;
   refresh: () => void;
+  retryStats: () => void;
   loading: boolean;
+  statsLoading: boolean;
   refreshing: boolean;
   error: string | null;
+  statsError: string | null;
   deletedMessage: string | null;
   documentVisible: boolean;
   lastUpdatedAt: number | null;
@@ -47,11 +51,13 @@ export function useSessionData({
   onCollectionChange,
 }: UseSessionDataParams): UseSessionDataResult {
   const [data, setData] = useState<SiteDataResponse | null>(null);
+  const [stats, setStats] = useState<SiteDataStatsResponse | null>(null);
   const [collection, setCollectionState] = useState<string | null>(
     initialCollection,
   );
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
   const [deletedMessage, setDeletedMessage] = useState<string | null>(null);
   const [documentVisible, setDocumentVisible] = useState(
     initialDocumentVisible,
@@ -59,8 +65,12 @@ export function useSessionData({
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
 
   const mountedRef = useRef(true);
-  const generationRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
+  const dataGenerationRef = useRef(0);
+  const statsGenerationRef = useRef(0);
+  const dataAbortRef = useRef<AbortController | null>(null);
+  const statsAbortRef = useRef<AbortController | null>(null);
+  const dataInFlightRef = useRef(false);
+  const statsInFlightRef = useRef(false);
   const refreshingRef = useRef(false);
   const collectionRef = useRef<string | null>(initialCollection);
   const initialCollectionRef = useRef<string | null>(initialCollection);
@@ -73,17 +83,95 @@ export function useSessionData({
     callbacksRef.current = { onSessionDeleted, onCollectionChange };
   }, [onSessionDeleted, onCollectionChange]);
 
-  const load = useCallback(
+  const syncRefreshing = useCallback(() => {
+    const next = dataInFlightRef.current || statsInFlightRef.current;
+    if (refreshingRef.current === next) return;
+    refreshingRef.current = next;
+    if (mountedRef.current) setRefreshing(next);
+  }, []);
+
+  const handleSessionDeleted = useCallback(() => {
+    if (deletedRef.current) return;
+    deletedRef.current = true;
+    hasDataRef.current = false;
+    dataGenerationRef.current += 1;
+    statsGenerationRef.current += 1;
+    dataInFlightRef.current = false;
+    statsInFlightRef.current = false;
+    refreshingRef.current = false;
+    dataAbortRef.current?.abort();
+    dataAbortRef.current = null;
+    statsAbortRef.current?.abort();
+    statsAbortRef.current = null;
+    if (mountedRef.current) {
+      setData(null);
+      setStats(null);
+      setDeletedMessage(SESSION_DATA_DELETED_MESSAGE);
+      setError(null);
+      setStatsError(null);
+      setLastUpdatedAt(null);
+      setRefreshing(false);
+      callbacksRef.current.onSessionDeleted?.(sessionId);
+    }
+  }, [sessionId]);
+
+  const loadStats = useCallback(async () => {
+    if (!mountedRef.current || deletedRef.current) return;
+    statsAbortRef.current?.abort();
+    const controller = new AbortController();
+    statsAbortRef.current = controller;
+    const generation = statsGenerationRef.current + 1;
+    statsGenerationRef.current = generation;
+    statsInFlightRef.current = true;
+    setStatsError(null);
+    syncRefreshing();
+    try {
+      const response = await api.getSessionDataStats(
+        sessionId,
+        controller.signal,
+      );
+      if (
+        !mountedRef.current ||
+        generation !== statsGenerationRef.current ||
+        controller.signal.aborted ||
+        deletedRef.current
+      ) {
+        return;
+      }
+      setStats(response);
+      setStatsError(null);
+    } catch (caught) {
+      if (
+        !mountedRef.current ||
+        generation !== statsGenerationRef.current ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      if (isAbortError(caught) || isUnauthorizedError(caught)) return;
+      // Stats failures stay isolated from the records table and session
+      // lifecycle; the records request owns 404/session-deleted handling.
+      setStatsError(describeConsoleError(caught));
+    } finally {
+      if (statsAbortRef.current === controller) statsAbortRef.current = null;
+      if (generation === statsGenerationRef.current) {
+        statsInFlightRef.current = false;
+        syncRefreshing();
+      }
+    }
+  }, [api, sessionId, syncRefreshing]);
+
+  const loadData = useCallback(
     async (requestedCollection: string | null) => {
       if (!mountedRef.current || deletedRef.current) return;
-      const generation = generationRef.current + 1;
-      generationRef.current = generation;
-      abortRef.current?.abort();
+      dataAbortRef.current?.abort();
       const controller = new AbortController();
-      abortRef.current = controller;
-      refreshingRef.current = true;
-      setRefreshing(true);
+      dataAbortRef.current = controller;
+      const generation = dataGenerationRef.current + 1;
+      dataGenerationRef.current = generation;
+      dataInFlightRef.current = true;
       if (!hasDataRef.current) setError(null);
+      syncRefreshing();
 
       try {
         let response = await api.getSessionData(sessionId, {
@@ -92,7 +180,12 @@ export function useSessionData({
             : { collection: requestedCollection }),
           signal: controller.signal,
         });
-        if (!mountedRef.current || generation !== generationRef.current) {
+        if (
+          !mountedRef.current ||
+          generation !== dataGenerationRef.current ||
+          controller.signal.aborted ||
+          deletedRef.current
+        ) {
           return;
         }
         if (
@@ -109,7 +202,12 @@ export function useSessionData({
           response = await api.getSessionData(sessionId, {
             signal: controller.signal,
           });
-          if (!mountedRef.current || generation !== generationRef.current) {
+          if (
+            !mountedRef.current ||
+            generation !== dataGenerationRef.current ||
+            controller.signal.aborted ||
+            deletedRef.current
+          ) {
             return;
           }
         }
@@ -118,35 +216,46 @@ export function useSessionData({
         setLastUpdatedAt(Date.now());
         setError(null);
         setDeletedMessage(null);
-        setRefreshing(false);
-        refreshingRef.current = false;
-        if (abortRef.current === controller) abortRef.current = null;
       } catch (caught) {
-        if (!mountedRef.current || generation !== generationRef.current) {
+        if (
+          !mountedRef.current ||
+          generation !== dataGenerationRef.current ||
+          controller.signal.aborted
+        ) {
           return;
         }
         if (isAbortError(caught)) return;
         if (isUnauthorizedError(caught)) return;
         if (isSessionNotFoundError(caught)) {
-          deletedRef.current = true;
-          hasDataRef.current = false;
-          setData(null);
-          setDeletedMessage(SESSION_DATA_DELETED_MESSAGE);
-          setError(null);
-          setLastUpdatedAt(null);
-          setRefreshing(false);
-          refreshingRef.current = false;
-          abortRef.current = null;
-          callbacksRef.current.onSessionDeleted?.(sessionId);
+          handleSessionDeleted();
           return;
         }
         setError(describeConsoleError(caught));
-        setRefreshing(false);
-        refreshingRef.current = false;
-        if (abortRef.current === controller) abortRef.current = null;
+      } finally {
+        if (dataAbortRef.current === controller) dataAbortRef.current = null;
+        if (generation === dataGenerationRef.current) {
+          dataInFlightRef.current = false;
+          syncRefreshing();
+        }
       }
     },
-    [api, sessionId],
+    [api, handleSessionDeleted, sessionId, syncRefreshing],
+  );
+
+  const load = useCallback(
+    (
+      requestedCollection: string | null,
+      options: { keepStatsInFlight?: boolean } = {},
+    ) => {
+      if (!mountedRef.current || deletedRef.current) return;
+      void loadData(requestedCollection);
+      // Manual Refresh, visibility resume, filter changes and session changes
+      // abort/restart both requests. Background auto-refresh ticks leave a slow
+      // in-flight stats request alone instead of aborting it every 5s.
+      if (options.keepStatsInFlight && statsInFlightRef.current) return;
+      void loadStats();
+    },
+    [loadData, loadStats],
   );
 
   // Fetch whenever the panel mounts or the selected session changes. On mount
@@ -154,9 +263,14 @@ export function useSessionData({
   // a session change always resets the filter back to All collections.
   useEffect(() => {
     mountedRef.current = true;
-    generationRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    dataGenerationRef.current += 1;
+    statsGenerationRef.current += 1;
+    dataAbortRef.current?.abort();
+    statsAbortRef.current?.abort();
+    dataAbortRef.current = null;
+    statsAbortRef.current = null;
+    dataInFlightRef.current = false;
+    statsInFlightRef.current = false;
     refreshingRef.current = false;
     const previousSessionId = previousSessionIdRef.current;
     const sessionChanged = previousSessionId !== sessionId;
@@ -172,8 +286,10 @@ export function useSessionData({
     hasDataRef.current = false;
     setCollectionState(nextCollection);
     setData(null);
+    setStats(null);
     setRefreshing(false);
     setError(null);
+    setStatsError(null);
     setDeletedMessage(null);
     setLastUpdatedAt(null);
     void load(nextCollection);
@@ -182,9 +298,14 @@ export function useSessionData({
     }
     return () => {
       mountedRef.current = false;
-      generationRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
+      dataGenerationRef.current += 1;
+      statsGenerationRef.current += 1;
+      dataAbortRef.current?.abort();
+      statsAbortRef.current?.abort();
+      dataAbortRef.current = null;
+      statsAbortRef.current = null;
+      dataInFlightRef.current = false;
+      statsInFlightRef.current = false;
       refreshingRef.current = false;
     };
   }, [load, sessionId]);
@@ -204,15 +325,18 @@ export function useSessionData({
     };
   }, [load]);
 
-  // Auto-refresh every ~5s only while the panel is mounted (Data tab active),
-  // the session exists, and the document is visible.
+  // Auto-refresh data and stats every ~5s only while the panel is mounted (Data
+  // tab active), the session exists, and the document is visible.
   useEffect(() => {
     if (deletedMessage !== null || !documentVisible) return;
     const timer = setInterval(() => {
       if (!mountedRef.current || deletedRef.current) return;
       if (document.visibilityState !== 'visible') return;
-      if (refreshingRef.current) return;
-      void load(collectionRef.current);
+      // Preserve the existing no-overlap guarantee for records refreshes;
+      // a slow stats request must not suppress the next data tick. Do not
+      // abort/restart an in-flight stats request from the background tick.
+      if (dataInFlightRef.current) return;
+      void load(collectionRef.current, { keepStatsInFlight: true });
     }, DATA_REFRESH_INTERVAL_MS);
     return () => {
       clearInterval(timer);
@@ -237,16 +361,27 @@ export function useSessionData({
     void load(collectionRef.current);
   }, [load]);
 
+  const retryStats = useCallback(() => {
+    if (deletedRef.current) return;
+    void loadStats();
+  }, [loadStats]);
+
   const loading = data === null && error === null && deletedMessage === null;
+  const statsLoading =
+    stats === null && statsError === null && deletedMessage === null;
 
   return {
     data,
+    stats,
     collection,
     setCollection,
     refresh,
+    retryStats,
     loading,
+    statsLoading,
     refreshing,
     error,
+    statsError,
     deletedMessage,
     documentVisible,
     lastUpdatedAt,

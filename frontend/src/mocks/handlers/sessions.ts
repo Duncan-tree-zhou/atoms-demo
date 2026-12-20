@@ -11,28 +11,81 @@ import {
   isDataCollectionSlug,
   isValidDataLimit,
 } from '@/features/console/data';
+import { exportCsvFallbackFilename } from '@/features/console/data-export';
 import { sessionLimitReachedMessage } from '@/features/console/errors';
 import {
+  buildNotificationsPutBody,
+  type NotificationForm,
+  validateNotificationForm,
+} from '@/features/console/notifications';
+import {
+  type JsonValue,
   type Message,
+  type NotificationAvailability,
+  type NotificationEmailSettings,
+  type NotificationsPutBody,
+  type NotificationTelegramSettings,
+  type NotificationWebhook,
   type Plan,
   SESSION_LIMIT_DEFAULT,
   type Session,
+  type SessionNotifications,
   type SiteDataCollection,
   type SiteDataRecord,
+  type SiteDataStatsCollection,
+  type SiteDataStatsResponse,
   type TurnRecord,
 } from '@/features/console/types';
 import type { SiteShareKit } from '@/features/share/share';
 import { env } from '@/shared/config/env';
 import { requireMockAuth } from './auth';
 
+export interface MockSessionStatsSeed {
+  total_records?: number;
+  total_last_24h?: number;
+  total_last_7d?: number;
+  last_submitted_at?: string | null;
+  collections?: SiteDataStatsCollection[];
+  /** Force GET /data/stats to fail instead of returning derived stats. */
+  failure?: 'internal_error' | 'session_not_found';
+  /** Raw response body override (e.g. malformed payload tests). */
+  raw?: unknown;
+}
+
 export interface MockSessionDataSeed {
   collections?: SiteDataCollection[];
   records?: SiteDataRecord[];
+  stats?: MockSessionStatsSeed;
+  /** Force GET /data/export.csv to return 500 internal_error. */
+  exportFailure?: 'internal_error';
 }
 
 interface MockSessionData {
   collections: SiteDataCollection[];
   records: SiteDataRecord[];
+  stats?: MockSessionStatsSeed;
+  exportFailure?: 'internal_error';
+}
+
+export interface MockSessionNotificationsSeed {
+  webhooks?: NotificationWebhook[];
+  email?: Partial<NotificationEmailSettings>;
+  telegram?: Partial<NotificationTelegramSettings>;
+  available?: Partial<NotificationAvailability>;
+  getFailure?: 'internal_error' | 'session_not_found';
+  putFailure?: 'internal_error';
+  rawGet?: unknown;
+}
+
+interface MockSessionNotifications {
+  webhooks: NotificationWebhook[];
+  email: NotificationEmailSettings;
+  telegram: NotificationTelegramSettings;
+  available: NotificationAvailability;
+  getFailure?: 'internal_error' | 'session_not_found';
+  putFailure?: 'internal_error';
+  hasRawGet: boolean;
+  rawGet?: unknown;
 }
 
 export interface MockSessionUsageSeed {
@@ -63,6 +116,7 @@ export interface MockSessionSeed {
   routeNames?: string[];
   usage?: MockSessionUsageSeed;
   share?: MockShareSeed;
+  notifications?: MockSessionNotificationsSeed;
 }
 
 interface MockSessionRecord {
@@ -73,6 +127,7 @@ interface MockSessionRecord {
   routeNames: string[];
   usage: SessionUsage;
   share?: MockShareSeed;
+  notifications: MockSessionNotifications;
 }
 
 export interface MockAdminConfig {
@@ -191,7 +246,45 @@ function normalizeMockData(seed?: MockSessionDataSeed): MockSessionData {
     }));
   }
   collections.sort((a, b) => a.name.localeCompare(b.name));
-  return { collections, records };
+  return {
+    collections,
+    records,
+    ...(seed?.stats !== undefined ? { stats: seed.stats } : {}),
+    ...(seed?.exportFailure !== undefined
+      ? { exportFailure: seed.exportFailure }
+      : {}),
+  };
+}
+
+function normalizeMockNotifications(
+  seed?: MockSessionNotificationsSeed,
+): MockSessionNotifications {
+  const available: NotificationAvailability = {
+    webhook: true,
+    email: seed?.available?.email === true,
+    telegram: seed?.available?.telegram === true,
+  };
+  const hasRawGet = seed !== undefined && Object.hasOwn(seed, 'rawGet');
+  return {
+    webhooks: (seed?.webhooks ?? []).map((webhook) => ({
+      url: webhook.url,
+      enabled: webhook.enabled,
+    })),
+    email: {
+      enabled: seed?.email?.enabled === true,
+      recipients: [...(seed?.email?.recipients ?? [])],
+    },
+    telegram: {
+      enabled: seed?.telegram?.enabled === true,
+      chat_ids: [...(seed?.telegram?.chat_ids ?? [])],
+    },
+    available,
+    ...(seed?.getFailure !== undefined ? { getFailure: seed.getFailure } : {}),
+    ...(seed?.putFailure !== undefined ? { putFailure: seed.putFailure } : {}),
+    ...(hasRawGet
+      ? { hasRawGet: true, rawGet: seed?.rawGet }
+      : { hasRawGet: false }),
+  };
 }
 
 function cloneProviderUsage(usage: ProviderUsage): ProviderUsage {
@@ -236,6 +329,7 @@ export function seedMockSession(seed: MockSessionSeed) {
     routeNames: [...(seed.routeNames ?? [])],
     usage: normalizeMockUsage(seed.session.id, seed.usage),
     ...(seed.share !== undefined ? { share: { ...seed.share } } : {}),
+    notifications: normalizeMockNotifications(seed.notifications),
   });
 }
 
@@ -455,6 +549,295 @@ function buildShareKit(record: MockSessionRecord): SiteShareKit {
   };
 }
 
+function cloneStatsCollection(
+  collection: SiteDataStatsCollection,
+): SiteDataStatsCollection {
+  return { ...collection };
+}
+
+function newestTimestamp(values: (string | null | undefined)[]): string | null {
+  let newest: string | null = null;
+  let newestMs = Number.NEGATIVE_INFINITY;
+  for (const value of values) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) {
+      if (ms > newestMs) {
+        newestMs = ms;
+        newest = value;
+      }
+    } else if (newest === null) {
+      newest = value;
+    }
+  }
+  return newest;
+}
+
+function buildDerivedStats(record: MockSessionRecord): SiteDataStatsResponse {
+  const now = Date.now();
+  const last24hThreshold = now - 24 * 60 * 60 * 1000;
+  const last7dThreshold = now - 7 * 24 * 60 * 60 * 1000;
+  const collections: SiteDataStatsCollection[] = record.data.collections.map(
+    (collection) => {
+      const matching = record.data.records.filter(
+        (item) => item.collection === collection.name,
+      );
+      let last24h = 0;
+      let last7d = 0;
+      for (const item of matching) {
+        const ms = Date.parse(item.submitted_at);
+        if (!Number.isFinite(ms)) continue;
+        if (ms >= last24hThreshold) last24h += 1;
+        if (ms >= last7dThreshold) last7d += 1;
+      }
+      return {
+        name: collection.name,
+        record_count: matching.length,
+        size_bytes: collection.size_bytes,
+        last_submitted_at: newestTimestamp(
+          matching.map((item) => item.submitted_at),
+        ),
+        last_24h: last24h,
+        last_7d: last7d,
+      };
+    },
+  );
+  const sum = (
+    list: SiteDataStatsCollection[],
+    pick: (item: SiteDataStatsCollection) => number,
+  ): number => list.reduce((total, item) => total + pick(item), 0);
+  const stats: SiteDataStatsResponse = {
+    session_id: record.session.id,
+    total_records: sum(collections, (item) => item.record_count),
+    total_last_24h: sum(collections, (item) => item.last_24h),
+    total_last_7d: sum(collections, (item) => item.last_7d),
+    last_submitted_at: newestTimestamp(
+      record.data.records.map((item) => item.submitted_at),
+    ),
+    collections,
+  };
+  const seed = record.data.stats;
+  if (!seed) return stats;
+  return {
+    session_id: stats.session_id,
+    total_records:
+      seed.total_records !== undefined
+        ? seed.total_records
+        : stats.total_records,
+    total_last_24h:
+      seed.total_last_24h !== undefined
+        ? seed.total_last_24h
+        : stats.total_last_24h,
+    total_last_7d:
+      seed.total_last_7d !== undefined
+        ? seed.total_last_7d
+        : stats.total_last_7d,
+    last_submitted_at:
+      seed.last_submitted_at !== undefined
+        ? seed.last_submitted_at
+        : stats.last_submitted_at,
+    collections:
+      seed.collections !== undefined
+        ? seed.collections.map(cloneStatsCollection)
+        : stats.collections,
+  };
+}
+
+function compareExportRecords(a: SiteDataRecord, b: SiteDataRecord): number {
+  const timeA = Date.parse(a.submitted_at);
+  const timeB = Date.parse(b.submitted_at);
+  const finiteA = Number.isFinite(timeA);
+  const finiteB = Number.isFinite(timeB);
+  if (finiteA && finiteB && timeA !== timeB) return timeA - timeB;
+  if (finiteA !== finiteB) return finiteA ? -1 : 1;
+  if (a.submitted_at !== b.submitted_at) {
+    return a.submitted_at < b.submitted_at ? -1 : 1;
+  }
+  const collectionOrder = a.collection.localeCompare(b.collection);
+  if (collectionOrder !== 0) return collectionOrder;
+  return a.line - b.line;
+}
+
+function csvCell(value: string): string {
+  const neutralized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\r\n]/.test(neutralized)) {
+    return `"${neutralized.replaceAll('"', '""')}"`;
+  }
+  return neutralized;
+}
+
+function csvDataValue(value: JsonValue | undefined): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+  return JSON.stringify(value) ?? '';
+}
+
+function dataObjectForCsv(data: JsonValue): Record<string, JsonValue> | null {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return null;
+  }
+  return data as Record<string, JsonValue>;
+}
+
+function buildMockCsv(records: SiteDataRecord[]): string {
+  const sorted = records.slice().sort(compareExportRecords);
+  const baseColumns = ['collection', 'id', 'submitted_at'];
+  const usedColumns = new Set(baseColumns);
+  const dataColumns: { key: string; column: string }[] = [];
+  const seenKeys = new Set<string>();
+  for (const record of sorted) {
+    const object = dataObjectForCsv(record.data);
+    if (!object) continue;
+    for (const key of Object.keys(object)) {
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const baseName = baseColumns.includes(key) ? `data_${key}` : key;
+      let column = baseName;
+      let suffix = 2;
+      while (usedColumns.has(column)) {
+        column = `${baseName}_${suffix}`;
+        suffix += 1;
+      }
+      usedColumns.add(column);
+      dataColumns.push({ key, column });
+    }
+  }
+  const header = [...baseColumns, ...dataColumns.map((item) => item.column)]
+    .map(csvCell)
+    .join(',');
+  const lines = [header];
+  for (const record of sorted) {
+    const object = dataObjectForCsv(record.data);
+    const cells = [
+      record.collection,
+      record.id,
+      record.submitted_at,
+      ...dataColumns.map((item) => csvDataValue(object?.[item.key])),
+    ];
+    lines.push(cells.map(csvCell).join(','));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+const EMAIL_UNAVAILABLE_ERROR =
+  'Email notifications are not configured on this deployment.';
+const TELEGRAM_UNAVAILABLE_ERROR =
+  'Telegram notifications are not configured on this deployment.';
+
+function serializeNotifications(
+  record: MockSessionRecord,
+): SessionNotifications {
+  const saved = record.notifications;
+  return {
+    session_id: record.session.id,
+    webhooks: saved.webhooks.map((webhook) => ({ ...webhook })),
+    email: {
+      enabled: saved.email.enabled,
+      recipients: [...saved.email.recipients],
+    },
+    telegram: {
+      enabled: saved.telegram.enabled,
+      chat_ids: [...saved.telegram.chat_ids],
+    },
+    available: { ...saved.available },
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseNotificationsPutBody(
+  body: unknown,
+):
+  | { ok: true; normalized: NotificationsPutBody }
+  | { ok: false; message: string } {
+  if (!isPlainRecord(body)) {
+    return { ok: false, message: 'Body must be a JSON object.' };
+  }
+  if (!('webhooks' in body) || !('email' in body) || !('telegram' in body)) {
+    return {
+      ok: false,
+      message: 'webhooks, email, and telegram are required.',
+    };
+  }
+  if (!Array.isArray(body.webhooks)) {
+    return { ok: false, message: 'webhooks must be an array.' };
+  }
+  const webhookRows: NotificationForm['webhooks'] = [];
+  for (const [index, item] of body.webhooks.entries()) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item.url !== 'string' ||
+      typeof item.enabled !== 'boolean'
+    ) {
+      return {
+        ok: false,
+        message: `webhooks[${index}] must contain a string url and boolean enabled.`,
+      };
+    }
+    webhookRows.push({
+      id: `webhook-${index}`,
+      url: item.url,
+      enabled: item.enabled,
+    });
+  }
+  if (!isPlainRecord(body.email)) {
+    return { ok: false, message: 'email must be an object.' };
+  }
+  if (typeof body.email.enabled !== 'boolean') {
+    return { ok: false, message: 'email.enabled must be a boolean.' };
+  }
+  if (!Array.isArray(body.email.recipients)) {
+    return { ok: false, message: 'email.recipients must be an array.' };
+  }
+  const recipientRows: NotificationForm['email']['recipients'] = [];
+  for (const [index, item] of body.email.recipients.entries()) {
+    if (typeof item !== 'string') {
+      return {
+        ok: false,
+        message: `email.recipients[${index}] must be a string.`,
+      };
+    }
+    recipientRows.push({ id: `recipient-${index}`, value: item });
+  }
+  if (!isPlainRecord(body.telegram)) {
+    return { ok: false, message: 'telegram must be an object.' };
+  }
+  if (typeof body.telegram.enabled !== 'boolean') {
+    return { ok: false, message: 'telegram.enabled must be a boolean.' };
+  }
+  if (!Array.isArray(body.telegram.chat_ids)) {
+    return { ok: false, message: 'telegram.chat_ids must be an array.' };
+  }
+  const chatIdRows: NotificationForm['telegram']['chat_ids'] = [];
+  for (const [index, item] of body.telegram.chat_ids.entries()) {
+    if (typeof item !== 'string') {
+      return {
+        ok: false,
+        message: `telegram.chat_ids[${index}] must be a string.`,
+      };
+    }
+    chatIdRows.push({ id: `chat-${index}`, value: item });
+  }
+  const form: NotificationForm = {
+    webhooks: webhookRows,
+    email: { enabled: body.email.enabled, recipients: recipientRows },
+    telegram: { enabled: body.telegram.enabled, chat_ids: chatIdRows },
+  };
+  const validation = validateNotificationForm(form);
+  if (validation.hasErrors) {
+    return {
+      ok: false,
+      message: validation.summary ?? 'Invalid notification settings.',
+    };
+  }
+  return { ok: true, normalized: buildNotificationsPutBody(form) };
+}
+
 export const sessionsUrl = `${env.API_URL}/sessions`;
 
 export const sessionsHandlers = [
@@ -551,6 +934,7 @@ export const sessionsHandlers = [
       data: { collections: [], records: [] },
       routeNames: [],
       usage: normalizeMockUsage(session.id),
+      notifications: normalizeMockNotifications(),
     });
     return HttpResponse.json(session, { status: 201 });
   }),
@@ -712,6 +1096,60 @@ export const sessionsHandlers = [
     });
   }),
 
+  http.get(`${sessionsUrl}/:id/data/stats`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const seed = record.data.stats;
+    if (seed?.failure === 'session_not_found') return sessionNotFound();
+    if (seed?.failure === 'internal_error') {
+      return errorResponse(500, 'internal_error', 'Internal server error.');
+    }
+    if (seed !== undefined && Object.hasOwn(seed, 'raw')) {
+      return HttpResponse.json(seed.raw as never, { headers: noStoreHeaders });
+    }
+    return HttpResponse.json(buildDerivedStats(record), {
+      headers: noStoreHeaders,
+    });
+  }),
+
+  http.get(`${sessionsUrl}/:id/data/export.csv`, ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    if (record.data.exportFailure === 'internal_error') {
+      return errorResponse(500, 'internal_error', 'Internal server error.');
+    }
+    const url = new URL(request.url);
+    const collectionParam = url.searchParams.get('collection');
+    if (collectionParam !== null && !isDataCollectionSlug(collectionParam)) {
+      return errorResponse(
+        400,
+        'invalid_request',
+        'Invalid collection filter.',
+      );
+    }
+    const matching = record.data.records.filter(
+      (item) => collectionParam === null || item.collection === collectionParam,
+    );
+    const bytes = new TextEncoder().encode(buildMockCsv(matching));
+    const filename = exportCsvFallbackFilename(
+      record.session.id,
+      collectionParam,
+    );
+    return new HttpResponse(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }),
+
   http.get(`${sessionsUrl}/:id/data`, ({ params, request }) => {
     const denied = requireMockAuth();
     if (denied) return denied;
@@ -763,6 +1201,77 @@ export const sessionsHandlers = [
       },
       { headers: { 'Cache-Control': 'no-store' } },
     );
+  }),
+
+  http.get(`${sessionsUrl}/:id/notifications`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const saved = record.notifications;
+    if (saved.getFailure === 'session_not_found') return sessionNotFound();
+    if (saved.getFailure === 'internal_error') {
+      return errorResponse(500, 'internal_error', 'Internal server error.');
+    }
+    if (saved.hasRawGet) {
+      return HttpResponse.json((saved.rawGet ?? null) as never, {
+        headers: noStoreHeaders,
+      });
+    }
+    return HttpResponse.json(serializeNotifications(record), {
+      headers: noStoreHeaders,
+    });
+  }),
+
+  http.put(`${sessionsUrl}/:id/notifications`, async ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    if (record.notifications.putFailure === 'internal_error') {
+      return errorResponse(500, 'internal_error', 'Internal server error.');
+    }
+    if (isDeletionStatus(record.session.status)) {
+      return errorResponse(
+        409,
+        'session_deleting',
+        'Session is in deletion; notification settings cannot be changed.',
+      );
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorResponse(400, 'invalid_request', 'Malformed JSON body.');
+    }
+    const parsed = parseNotificationsPutBody(body);
+    if (!parsed.ok) {
+      return errorResponse(400, 'invalid_request', parsed.message);
+    }
+    const available = record.notifications.available;
+    if (parsed.normalized.email.enabled && !available.email) {
+      return errorResponse(
+        409,
+        'notification_channel_unavailable',
+        EMAIL_UNAVAILABLE_ERROR,
+      );
+    }
+    if (parsed.normalized.telegram.enabled && !available.telegram) {
+      return errorResponse(
+        409,
+        'notification_channel_unavailable',
+        TELEGRAM_UNAVAILABLE_ERROR,
+      );
+    }
+    record.notifications = {
+      ...record.notifications,
+      webhooks: parsed.normalized.webhooks,
+      email: parsed.normalized.email,
+      telegram: parsed.normalized.telegram,
+    };
+    return HttpResponse.json(serializeNotifications(record), {
+      headers: noStoreHeaders,
+    });
   }),
 
   http.get(`${sessionsUrl}/:id/turns`, ({ params }) => {
