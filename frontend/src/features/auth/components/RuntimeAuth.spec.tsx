@@ -6,14 +6,17 @@ import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
 import { AuthProvider, useAuth } from '@/features/auth/AuthProvider';
 import { consoleApi } from '@/features/console/api';
+import { seedMockSession } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
   authMeUrl,
   connectSocket,
+  dataExportCsvUrl,
   installMockWebSocket,
   latestSocket,
   makeSession,
   messagesUrl,
+  notificationsUrl,
   OTHER_SESSION_ID,
   sessionsUrl,
   sessionUrl,
@@ -155,6 +158,54 @@ describe('Runtime 401 handling', () => {
       await new Promise((resolve) => setTimeout(resolve, 60));
     });
     expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  test('Should disconnect the WebSocket and redirect on a notifications 401 without showing a raw error', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Notifications expiry app' });
+    seedMockSession({ session, messages: [], turns: [] });
+    worker.use(http.get(notificationsUrl(session.id), notAuthenticated));
+    const { router } = renderRoutes(createRoutes, { route: '/' });
+    const socket = await openSession(user, session);
+    await user.click(screen.getByRole('tab', { name: 'Data' }));
+    await user.click(
+      await screen.findByRole('button', { name: 'Notifications' }),
+    );
+    expect(
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/login');
+    expect(router.state.location.search).toBe('?next=%2F');
+    expect(router.state.historyAction).toBe('REPLACE');
+    expect(socket.closedByClient).toBe(true);
+    expect(
+      screen.queryByText(/Authentication required/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Could not load notification settings'),
+    ).not.toBeInTheDocument();
+  });
+
+  test('Should disconnect the WebSocket and redirect on an Export CSV 401 without showing a raw error', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'Export expiry app' });
+    seedMockSession({ session, messages: [], turns: [] });
+    worker.use(http.get(dataExportCsvUrl(session.id), notAuthenticated));
+    const { router } = renderRoutes(createRoutes, { route: '/' });
+    const socket = await openSession(user, session);
+    await user.click(screen.getByRole('tab', { name: 'Data' }));
+    await user.click(await screen.findByRole('button', { name: 'Export CSV' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/login');
+    expect(router.state.location.search).toBe('?next=%2F');
+    expect(router.state.historyAction).toBe('REPLACE');
+    expect(socket.closedByClient).toBe(true);
+    expect(
+      screen.queryByText(/Authentication required/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not export CSV')).not.toBeInTheDocument();
   });
 
   test('Should redirect on publish and create-session 401s without displaying console errors', async () => {
