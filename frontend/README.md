@@ -96,6 +96,27 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   the selected session keeps a WebSocket. `session_deleted`, final deletion, or a
   `404 session_not_found` on load/reconnect/refresh clears that session's cache and
   state, removes it from the sidebar, and never reconnects.
+- **Assistant Markdown rendering** — assistant chat messages (hydrated history and the
+  live streaming/final answer) render as formatted Markdown through a small
+  dependency-free parser (`markdown.ts` → `MarkdownContent.tsx`, React elements only; no
+  `dangerouslySetInnerHTML`, no HTML/Markdown library). Supports `#`–`######` headings
+  mapped to compact semantic `h2`–`h6` (avoiding the page-level `h1`), bold/italic and
+  nested emphasis (`**`, `__`, `*`, `_`), unordered/ordered and nested lists with
+  `ul`/`ol`/`li` semantics, inline code, fenced code blocks (`pre > code`) with an
+  optional plain-text language label and horizontal scrolling inside the bubble, and
+  `[label](url)` links. Only safe URLs become anchors: external `http(s)` links get
+  `target="_blank"` and `rel="noopener noreferrer"` plus accessible new-tab wording,
+  relative paths (`/…`, `./…`, `../…`, `#…`, `?…`) stay same-origin, and `mailto:` is
+  allowed; unsafe schemes (`javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, unknown
+  schemes), protocol-relative `//…`, control/whitespace/entity-obfuscated or malformed
+  URLs render their label as inert plain text with no `href`. Raw HTML (`<script>`,
+  `<img onerror>`, `<svg>`, `<iframe>`, `<style>`, tags/attributes) is always literal
+  escaped text, Markdown inside inline code/code blocks is not parsed, and malformed or
+  partial streaming input (unclosed emphasis/links/fences) is handled deterministically
+  without throwing or console errors. User and approval (`Approve plan: …`) messages stay
+  plain text; Plan cards, Progress cards, Technical details, Data tab, status/error
+  banners and notifications are not parsed as Markdown. Rendered text remains selectable,
+  copyable and responsive (long code scrolls inside its block at 390px).
 - **Friendly progress card** — each live turn shows a primary user-friendly **Progress
   card** in the chat flow (after the user message, above Technical details and above the
   final assistant answer): title, optional detail, ordered plan checklist/stepper
@@ -392,6 +413,12 @@ browser still talks to the same-origin `/api` base without CORS.
   `DeleteDialog.spec.tsx`, which covers the live flowchart, final-button gating, conflict
   paths, Retry, dialog close/reopen/switch, removal/navigation, reconnect fallback,
   focus/ARIA/keyboard and mobile drawer delete affordance.
+- Assistant Markdown coverage lives in `markdown.spec.ts` (block/inline parser and link
+  classification), `MarkdownContent.spec.tsx` (DOM semantics, raw-HTML/XSS escaping, code
+  scrolling/wrapping classes), `ChatMessage.spec.tsx` (assistant Markdown vs. plain user
+  text and partial streaming) and `MarkdownChat.spec.tsx` (history hydration, streaming
+  partial → single final replacement, reconnect/session switch, and Plan/Progress/
+  Technical details/Data/notifications staying plain text).
 
 ## Structure
 
@@ -410,12 +437,13 @@ src/
 │   ├── api.ts, errors.ts, frames.ts, urls.ts, timing.ts, types.ts, data.ts
 │   ├── deletion.ts          → deletion view/fallback derivation helpers
 │   ├── chat-state.ts        → pure chat/WebSocket frame reducer
+│   ├── markdown.ts          → safe dependency-free assistant Markdown parser/link classifier
 │   ├── sessions-state.ts    → pure session list helpers
 │   ├── useSessions.ts       → session list/create/poll/focus hook
 │   ├── useSessionChat.ts    → session load/WebSocket/reconnect/auth-check/publish hook
 │   ├── useSessionData.ts    → Data tab fetch/auto-refresh/abort hook
 │   ├── useTargetDeletionSocket.ts → non-selected deletion WebSocket with auth-check reconnect
-│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, DataPanel, Composer, PublishPanel, DeleteDialog…
+│   └── components/          → ConsolePage, SessionSidebar, AccountControls, ChatView, MarkdownContent, DataPanel, Composer, PublishPanel, DeleteDialog…
 ├── routes/                  → `/login` public, `/` console + `*` NotFound behind `RequireAuth`
 ├── mocks/                   → MSW auth + session handlers, browser worker
 ├── shared/                  → config env, API URL helper, preload error helper
