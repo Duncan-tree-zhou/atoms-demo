@@ -1,4 +1,10 @@
-import { fireEvent, screen, within } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
@@ -84,21 +90,20 @@ describe('Token usage table token formatting', () => {
     if (!row) throw new Error('Missing row');
 
     const total = within(row).getByText('1M');
-    expect(total).toHaveAttribute('title', '999,950 tokens');
+    expect(total).not.toHaveAttribute('title');
     expect(total).toHaveAttribute('aria-label', '1M (999,950 tokens)');
     expect(total).toHaveAttribute('tabindex', '0');
+    expect(within(row).getByText('999.9k')).not.toHaveAttribute('title');
     expect(within(row).getByText('999.9k')).toHaveAttribute(
-      'title',
-      '999,949 tokens',
+      'aria-label',
+      '999.9k (999,949 tokens)',
     );
-    expect(within(row).getByText('1B')).toHaveAttribute(
-      'title',
-      '999,950,000 tokens',
-    );
-    expect(within(row).getByText('1.2k')).toHaveAttribute(
-      'title',
-      '1,234 tokens',
-    );
+    const oneBillion = within(row).getByText('1B');
+    expect(oneBillion).not.toHaveAttribute('title');
+    expect(oneBillion).toHaveAttribute('aria-label', '1B (999,950,000 tokens)');
+    const onePointTwoK = within(row).getByText('1.2k');
+    expect(onePointTwoK).not.toHaveAttribute('title');
+    expect(onePointTwoK).toHaveAttribute('aria-label', '1.2k (1,234 tokens)');
     // Requests, dates and provider labels stay unchanged/full.
     expect(within(row).getByText('999,950')).toBeInTheDocument();
     expect(within(row).getByText('999,950')).not.toHaveAttribute('title');
@@ -119,6 +124,8 @@ describe('Token usage table token formatting', () => {
       'id',
       total.getAttribute('aria-describedby') ?? '',
     );
+    expect(document.querySelectorAll('[role="tooltip"]')).toHaveLength(1);
+    expect(total).not.toHaveAttribute('title');
     expect(hoverTooltip.className).toContain('fixed');
     const hoverRect = hoverTooltip.getBoundingClientRect();
     expect(hoverRect.left).toBeGreaterThanOrEqual(0);
@@ -143,7 +150,9 @@ describe('Token usage table token formatting', () => {
     const focusTooltip = await screen.findByRole('tooltip');
     expect(focusTooltip).toHaveTextContent('999,950 tokens');
     expect(total).toHaveAttribute('aria-describedby', focusTooltip.id);
-    expect(within(row).getByText('999,950 tokens')).toHaveClass('sr-only');
+    expect(within(row).getByText('Exact value: 999,950 tokens')).toHaveClass(
+      'sr-only',
+    );
 
     // Escape closes the tooltip; focus/blur toggles it.
     await user.keyboard('{Escape}');
@@ -174,19 +183,17 @@ describe('Token usage table token formatting', () => {
     if (!deepseekRow || !futureRow) throw new Error('Missing provider rows');
 
     const providerTotal = within(deepseekRow).getByText('1M');
-    expect(providerTotal).toHaveAttribute('title', '999,950 tokens');
+    expect(providerTotal).not.toHaveAttribute('title');
+    expect(providerTotal).toHaveAttribute('aria-label', '1M (999,950 tokens)');
     expect(providerTotal).toHaveAttribute('tabindex', '0');
-    expect(within(deepseekRow).getByText('999.9k')).toHaveAttribute(
+    expect(within(deepseekRow).getByText('999.9k')).not.toHaveAttribute(
       'title',
-      '999,949 tokens',
     );
-    expect(within(deepseekRow).getByText('1B')).toHaveAttribute(
-      'title',
-      '999,950,000 tokens',
-    );
+    expect(within(deepseekRow).getByText('1B')).not.toHaveAttribute('title');
+    expect(within(deepseekRow).getByText('1.2B')).not.toHaveAttribute('title');
     expect(within(deepseekRow).getByText('1.2B')).toHaveAttribute(
-      'title',
-      '1,234,567,890 tokens',
+      'aria-label',
+      '1.2B (1,234,567,890 tokens)',
     );
     expect(within(deepseekRow).getByText('12,345')).toBeInTheDocument();
 
@@ -194,9 +201,10 @@ describe('Token usage table token formatting', () => {
     const plainInput = within(futureRow).getByText('999');
     expect(plainInput).not.toHaveAttribute('title');
     expect(plainInput).not.toHaveAttribute('tabindex');
+    expect(within(futureRow).getByText('1.3M')).not.toHaveAttribute('title');
     expect(within(futureRow).getByText('1.3M')).toHaveAttribute(
-      'title',
-      '1,250,000 tokens',
+      'aria-label',
+      '1.3M (1,250,000 tokens)',
     );
     expect(within(futureRow).getByText('2,000,000,000')).toBeInTheDocument();
 
@@ -313,5 +321,195 @@ describe('Token usage table token formatting', () => {
       5,
     );
     expect(table.textContent).not.toMatch(/NaN|Infinity|undefined/);
+  });
+
+  test('Should keep focus-opened and hover-opened tooltips independent in the usage table', async () => {
+    const usage = makeUsageSessionsResponse({
+      sessions: [
+        makeSessionUsage({
+          session_id: SESSION_ID,
+          total_tokens: 1_250_000,
+          input_tokens: 50,
+          output_tokens: 50,
+          cached_input_tokens: 0,
+          request_count: 2,
+          last_used_at: '2026-12-20T08:00:00Z',
+          by_provider: [makeProviderUsage({ provider: 'deepseek' })],
+        }),
+      ],
+    });
+    const session = makeSession({ id: SESSION_ID, title: 'Focus app' });
+    renderWithProviders(
+      <UsageTable
+        sessionMap={new Map([[SESSION_ID, session]])}
+        usage={usage}
+        visibleColumns={ALL_COLUMNS}
+      />,
+    );
+    const table = screen.getByRole('table', { name: 'Token usage by session' });
+    const row = within(table).getByText('Focus app').closest('tr');
+    if (!row) throw new Error('Missing row');
+    const total = within(row).getByText('1.3M');
+    expect(total).not.toHaveAttribute('title');
+
+    act(() => {
+      total.focus();
+    });
+    expect(total).toHaveFocus();
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent('1,250,000 tokens');
+    expect(document.querySelectorAll('[role="tooltip"]')).toHaveLength(1);
+
+    fireEvent.mouseEnter(total);
+    fireEvent.mouseLeave(total);
+    expect(screen.getByRole('tooltip')).toBe(tooltip);
+    expect(total).toHaveAttribute('aria-describedby', tooltip.id);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(total).toHaveFocus();
+  });
+
+  test('Should clamp huge finite token counts with exact tooltip values and provider breakdowns', async () => {
+    const maxExact = new Intl.NumberFormat('en-US').format(Number.MAX_VALUE);
+    const usage = makeUsageSessionsResponse({
+      sessions: [
+        makeSessionUsage({
+          session_id: SESSION_ID,
+          total_tokens: 1e21,
+          input_tokens: 1e24,
+          output_tokens: 1e30,
+          cached_input_tokens: Number.MAX_VALUE,
+          request_count: 1234,
+          last_used_at: '2026-12-20T08:00:00Z',
+          by_provider: [
+            makeProviderUsage({
+              provider: 'deepseek',
+              total_tokens: Number.MAX_VALUE,
+              input_tokens: 1e30,
+              output_tokens: 1e21,
+              cached_input_tokens: 1e24,
+              request_count: 5,
+              last_used_at: '2026-12-20T08:00:00Z',
+            }),
+          ],
+        }),
+      ],
+    });
+    const session = makeSession({ id: SESSION_ID, title: 'Huge tokens app' });
+    const user = userEvent.setup();
+    renderWithProviders(
+      <UsageTable
+        sessionMap={new Map([[SESSION_ID, session]])}
+        usage={usage}
+        visibleColumns={ALL_COLUMNS}
+      />,
+    );
+    const table = screen.getByRole('table', { name: 'Token usage by session' });
+    const row = within(table).getByText('Huge tokens app').closest('tr');
+    if (!row) throw new Error('Missing row');
+    const hugeCells = within(row).getAllByText('1000000B+');
+    expect(hugeCells).toHaveLength(4);
+    for (const cell of hugeCells) {
+      expect(cell).not.toHaveAttribute('title');
+      expect(cell).toHaveAttribute('tabindex', '0');
+      expect(cell.getAttribute('aria-label')).toMatch(
+        /^1000000B\+ \(.+ tokens\)$/,
+      );
+    }
+    expect(row.textContent).not.toMatch(/[eE][+-]|Infinity|NaN/);
+
+    const oneE21Exact = '1,000,000,000,000,000,000,000';
+    const oneE21Trigger = within(row).getByRole('button', {
+      name: `1000000B+ (${oneE21Exact} tokens)`,
+    });
+    expect(
+      within(row).getByText(`Exact value: ${oneE21Exact} tokens`),
+    ).toHaveClass('sr-only');
+    await user.hover(oneE21Trigger);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent(`${oneE21Exact} tokens`);
+    expect(document.querySelectorAll('[role="tooltip"]')).toHaveLength(1);
+    await user.unhover(oneE21Trigger);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    await user.click(
+      within(row).getByRole('button', {
+        name: 'Show provider breakdown for Huge tokens app',
+      }),
+    );
+    const providerTable = screen.getByRole('table', {
+      name: 'Token usage by provider for Huge tokens app',
+    });
+    const providerRow = within(providerTable)
+      .getByText('DeepSeek')
+      .closest('tr');
+    if (!providerRow) throw new Error('Missing provider row');
+    expect(within(providerRow).getAllByText('1000000B+')).toHaveLength(4);
+    const maxTrigger = within(providerRow).getByRole('button', {
+      name: `1000000B+ (${maxExact} tokens)`,
+    });
+    expect(
+      within(providerRow).getByText(`Exact value: ${maxExact} tokens`),
+    ).toHaveClass('sr-only');
+    await user.hover(maxTrigger);
+    const maxTooltip = await screen.findByRole('tooltip');
+    expect(maxTooltip).toHaveTextContent(`${maxExact} tokens`);
+    const rect = maxTooltip.getBoundingClientRect();
+    expect(rect.left).toBeGreaterThanOrEqual(0);
+    expect(rect.right).toBeLessThanOrEqual(window.innerWidth);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+    expect(providerTable.textContent).not.toMatch(/[eE][+-]|Infinity|NaN/);
+  });
+
+  test('Should wrap and clamp a MAX_VALUE exact tooltip inside a 390px viewport', async () => {
+    await page.viewport(390, 844);
+    const maxExact = new Intl.NumberFormat('en-US').format(Number.MAX_VALUE);
+    const usage = makeUsageSessionsResponse({
+      sessions: [
+        makeSessionUsage({
+          session_id: SESSION_ID,
+          total_tokens: Number.MAX_VALUE,
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_input_tokens: 0,
+          request_count: 1,
+          last_used_at: '2026-12-20T08:00:00Z',
+          by_provider: [],
+        }),
+      ],
+    });
+    const session = makeSession({ id: SESSION_ID, title: 'Huge mobile app' });
+    const user = userEvent.setup();
+    renderWithProviders(
+      <UsageTable
+        sessionMap={new Map([[SESSION_ID, session]])}
+        usage={usage}
+        visibleColumns={ALL_COLUMNS}
+      />,
+    );
+    const table = screen.getByRole('table', { name: 'Token usage by session' });
+    const row = within(table).getByText('Huge mobile app').closest('tr');
+    if (!row) throw new Error('Missing row');
+    const total = within(row).getByRole('button', {
+      name: `1000000B+ (${maxExact} tokens)`,
+    });
+    expect(total).toHaveAttribute('data-token-count', '1000000B+');
+    expect(total).not.toHaveAttribute('title');
+    await user.hover(total);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent(`${maxExact} tokens`);
+    await waitFor(() => {
+      expect(tooltip.getBoundingClientRect().right).toBeLessThanOrEqual(390);
+    });
+    const rect = tooltip.getBoundingClientRect();
+    expect(rect.left).toBeGreaterThanOrEqual(0);
+    expect(rect.top).toBeGreaterThanOrEqual(0);
+    expect(rect.bottom).toBeLessThanOrEqual(844);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
   });
 });

@@ -50,6 +50,15 @@ const COMPACT_K_UNIT: CompactTokenUnit = {
   next: COMPACT_M_UNIT,
 };
 
+// Compact token displays saturate above one quadrillion tokens (the largest
+// value the current B-only scale presents compactly). This keeps the cell
+// bounded and prevents huge finite values such as `1e30` or `Number.MAX_VALUE`
+// from rendering JavaScript exponential notation (`1e+21B`). The full grouped
+// exact value remains available from `formatExactTokenCount` for tooltips,
+// `aria-label`, and screen-reader text.
+const COMPACT_TOKEN_DISPLAY_LIMIT = 1_000_000_000_000_000;
+const COMPACT_TOKEN_CLAMP_DISPLAY = '1000000B+';
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -76,6 +85,9 @@ function formatCompactUnit(magnitude: number, unit: CompactTokenUnit): string {
 }
 
 function formatCompactMagnitude(magnitude: number): string {
+  if (magnitude > COMPACT_TOKEN_DISPLAY_LIMIT) {
+    return COMPACT_TOKEN_CLAMP_DISPLAY;
+  }
   if (magnitude < 1000) {
     const rounded = Math.round(magnitude);
     // A value such as 999.6 rounds to 1,000 and belongs in the k range.
@@ -97,8 +109,12 @@ function formatCompactMagnitude(magnitude: number): string {
  * - `1,000 <= value < 1,000,000`: `k` with at most one decimal (`1k`, `1.2k`).
  * - `1,000,000 <= value < 1,000,000,000`: `M` with at most one decimal (`1.3M`).
  * - `>= 1,000,000,000`: `B` with at most one decimal (`1.2B`); no larger unit
- *   is invented, so very large values stay in `B` (e.g. `1e12` -> `1000B`,
- *   `1e15` -> `1000000B`).
+ *   is invented, so large values stay in `B` up to the display bound
+ *   (`1e12` -> `1000B`, `1e15` -> `1000000B`). Magnitudes above `1e15` clamp
+ *   to `1000000B+` so huge finite values (`1e21`, `1e24`, `1e30`,
+ *   `Number.MAX_VALUE`) never render JS scientific notation (`1e+21B`) or grow
+ *   unbounded; their full grouped exact value stays available via
+ *   `formatExactTokenCount` for tooltips and accessible text.
  * Trailing `.0` is trimmed. Values rounding up to a unit boundary roll over
  * cleanly (`999,950` -> `1M`, `999,950,000` -> `1B`). Negative values keep
  * their sign and apply the same magnitude rules; missing/non-finite values
@@ -114,8 +130,11 @@ export function formatTokenCount(value: number | null | undefined): string {
 
 /**
  * Full token count with thousands separators for hover/focus exact values and
- * accessible text (`133,624`, `1,250,000`). Non-finite/missing values render
- * as `—` rather than `NaN`/`Infinity`.
+ * accessible text (`133,624`, `1,250,000`). `Intl.NumberFormat('en-US')`
+ * expands huge finite values (`1e21`, `1e24`, `1e30`, `Number.MAX_VALUE`) into
+ * fully grouped decimal digits without scientific notation or `Infinity`; the
+ * unit tests lock that down. Non-finite/missing values render as `—` rather
+ * than `NaN`/`Infinity`.
  */
 export function formatExactTokenCount(
   value: number | null | undefined,
