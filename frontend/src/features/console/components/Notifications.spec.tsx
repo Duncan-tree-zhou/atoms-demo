@@ -269,6 +269,16 @@ describe('Notification settings panel', () => {
       within(panel).getByRole('button', { name: 'Cancel' }),
     ).toBeDisabled();
 
+    // Whitespace-only visible edits are dirty (Save is enabled) even though
+    // Save normalizes trimmed values.
+    const chatIdInput = within(panel).getByLabelText('Telegram chat ID 1');
+    await user.type(chatIdInput, ' ');
+    expect(within(panel).getByRole('button', { name: 'Save' })).toBeEnabled();
+    expect(within(panel).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    await user.clear(chatIdInput);
+    await user.type(chatIdInput, '123456789');
+    expect(within(panel).getByRole('button', { name: 'Save' })).toBeDisabled();
+
     await user.clear(webhookInput);
     await user.type(webhookInput, 'https://hooks.example.com/edited');
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeEnabled();

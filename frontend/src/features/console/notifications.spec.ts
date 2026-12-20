@@ -33,7 +33,7 @@ import {
   WEBHOOK_MAX_LENGTH_MESSAGE,
   WEBHOOK_REQUIRED_MESSAGE,
 } from './notifications';
-import type { SessionNotifications } from './types';
+import type { NotificationsPutBody, SessionNotifications } from './types';
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -386,13 +386,32 @@ describe('Notification validation', () => {
     );
   });
 
-  test('Should detect dirty tracking and baseline equality using trimmed values', () => {
-    const baseline = notificationsToDraft(savedNotifications);
-    const body = buildNotificationsPutBody({
+  test('Should detect raw dirty tracking for whitespace edits while saving trimmed values', () => {
+    const baseline: NotificationsPutBody = {
+      webhooks: savedNotifications.webhooks,
+      email: savedNotifications.email,
+      telegram: savedNotifications.telegram,
+    };
+    const exactForm: NotificationForm = {
+      webhooks: [
+        webhookRow('w1', 'https://hooks.example.com/aether-submissions', true),
+      ],
+      email: {
+        enabled: false,
+        recipients: [recipientRow('r1', 'owner@example.com')],
+      },
+      telegram: {
+        enabled: true,
+        chat_ids: [chatRow('c1', '-100123456789')],
+      },
+    };
+    expect(isNotificationsDirty(exactForm, baseline)).toBe(false);
+
+    const whitespaceOnlyForm: NotificationForm = {
       webhooks: [
         webhookRow(
           'w1',
-          '  https://hooks.example.com/aether-submissions ',
+          '  https://hooks.example.com/aether-submissions  ',
           true,
         ),
       ],
@@ -404,9 +423,29 @@ describe('Notification validation', () => {
         enabled: true,
         chat_ids: [chatRow('c1', ' -100123456789 ')],
       },
-    });
-    expect(notificationsDraftDirty(body, baseline)).toBeUndefined();
-    const form: NotificationForm = {
+    };
+    expect(isNotificationsDirty(whitespaceOnlyForm, baseline)).toBe(true);
+    expect(buildNotificationsPutBody(whitespaceOnlyForm)).toEqual(baseline);
+
+    const recipientSpaceOnly: NotificationForm = {
+      ...exactForm,
+      email: {
+        enabled: false,
+        recipients: [recipientRow('r1', 'owner@example.com ')],
+      },
+    };
+    expect(isNotificationsDirty(recipientSpaceOnly, baseline)).toBe(true);
+
+    const chatSpaceOnly: NotificationForm = {
+      ...exactForm,
+      telegram: {
+        enabled: true,
+        chat_ids: [chatRow('c1', '-100123456789 ')],
+      },
+    };
+    expect(isNotificationsDirty(chatSpaceOnly, baseline)).toBe(true);
+
+    const changedForm: NotificationForm = {
       webhooks: [webhookRow('w1', 'https://hooks.example.com/other', true)],
       email: {
         enabled: true,
@@ -414,24 +453,9 @@ describe('Notification validation', () => {
       },
       telegram: { enabled: true, chat_ids: [chatRow('c1', '-100123456789')] },
     };
-    expect(
-      isNotificationsDirty(form, {
-        webhooks: savedNotifications.webhooks,
-        email: savedNotifications.email,
-        telegram: savedNotifications.telegram,
-      }),
-    ).toBe(true);
+    expect(isNotificationsDirty(changedForm, baseline)).toBe(true);
   });
 });
-
-function notificationsDraftDirty(
-  body: ReturnType<typeof buildNotificationsPutBody>,
-  baseline: ReturnType<typeof notificationsToDraft>,
-): void {
-  expect(body.webhooks).toEqual(baseline.webhooks);
-  expect(body.email).toEqual(baseline.email);
-  expect(body.telegram).toEqual(baseline.telegram);
-}
 
 describe('Notification save error mapping', () => {
   test('Should surface exact server channel-unavailable messages with safe fallbacks', () => {

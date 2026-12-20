@@ -7,6 +7,8 @@ import {
   isUnauthorizedError,
 } from './errors';
 
+const OBJECT_URL_REVOKE_DELAY_MS = 750;
+
 export interface DataExportError {
   message: string;
   collection: string | null;
@@ -55,8 +57,13 @@ export function useDataExport({
   useEffect(() => {
     apiRef.current = api;
   }, [api]);
+  const lastCollectionRef = useRef<string | null>(collection);
   useEffect(() => {
     collectionRef.current = collection;
+    if (lastCollectionRef.current === collection) return;
+    lastCollectionRef.current = collection;
+    // A stale export error/Retry belongs to the previously selected filter.
+    setError(null);
   }, [collection]);
   useEffect(() => {
     enabledRef.current = enabled;
@@ -107,7 +114,7 @@ export function useDataExport({
         } catch {
           // Ignore environments without object URL support.
         }
-      }, 0);
+      }, OBJECT_URL_REVOKE_DELAY_MS);
       pendingUrlsRef.current.set(timer, objectUrl);
     }
   }, []);

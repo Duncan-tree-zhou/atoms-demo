@@ -202,10 +202,13 @@ export function parseSiteDataStats(
     return null;
   }
   const collections: SiteDataStatsCollection[] = [];
+  const seenNames = new Set<string>();
   if (Array.isArray(payload.collections)) {
     for (const item of payload.collections) {
       const collection = parseSiteDataStatsCollection(item);
-      if (collection) collections.push(collection);
+      if (!collection || seenNames.has(collection.name)) continue;
+      seenNames.add(collection.name);
+      collections.push(collection);
     }
   }
   return {

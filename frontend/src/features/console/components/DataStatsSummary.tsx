@@ -128,10 +128,10 @@ export function DataStatsSummary({
                 aria-label="Collection statistics"
                 className="flex min-w-0 flex-wrap gap-2"
               >
-                {stats.collections.map((collection) => (
+                {stats.collections.map((collection, index) => (
                   <li
                     className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5 text-xs"
-                    key={collection.name}
+                    key={`${collection.name}:${index}`}
                   >
                     <span className="max-w-full font-mono break-all text-foreground">
                       {collection.name}

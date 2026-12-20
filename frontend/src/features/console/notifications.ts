@@ -279,32 +279,36 @@ export function buildNotificationsPutBody(
   };
 }
 
+/**
+ * Dirty tracking compares the raw visible form values with the trimmed saved
+ * baseline so whitespace-only edits remain dirty/visible (and are not
+ * overwritten) even though Save normalizes values by trimming.
+ */
 export function isNotificationsDirty(
   form: NotificationForm,
   baseline: NotificationsPutBody,
 ): boolean {
-  const body = buildNotificationsPutBody(form);
-  if (body.webhooks.length !== baseline.webhooks.length) return true;
-  for (const [index, webhook] of body.webhooks.entries()) {
+  if (form.webhooks.length !== baseline.webhooks.length) return true;
+  for (const [index, webhook] of form.webhooks.entries()) {
     const saved = baseline.webhooks[index];
     if (!saved) return true;
     if (webhook.url !== saved.url || webhook.enabled !== saved.enabled) {
       return true;
     }
   }
-  if (body.email.enabled !== baseline.email.enabled) return true;
-  if (body.email.recipients.length !== baseline.email.recipients.length) {
+  if (form.email.enabled !== baseline.email.enabled) return true;
+  if (form.email.recipients.length !== baseline.email.recipients.length) {
     return true;
   }
-  for (const [index, recipient] of body.email.recipients.entries()) {
-    if (recipient !== baseline.email.recipients[index]) return true;
+  for (const [index, recipient] of form.email.recipients.entries()) {
+    if (recipient.value !== baseline.email.recipients[index]) return true;
   }
-  if (body.telegram.enabled !== baseline.telegram.enabled) return true;
-  if (body.telegram.chat_ids.length !== baseline.telegram.chat_ids.length) {
+  if (form.telegram.enabled !== baseline.telegram.enabled) return true;
+  if (form.telegram.chat_ids.length !== baseline.telegram.chat_ids.length) {
     return true;
   }
-  for (const [index, chatId] of body.telegram.chat_ids.entries()) {
-    if (chatId !== baseline.telegram.chat_ids[index]) return true;
+  for (const [index, chatId] of form.telegram.chat_ids.entries()) {
+    if (chatId.value !== baseline.telegram.chat_ids[index]) return true;
   }
   return false;
 }

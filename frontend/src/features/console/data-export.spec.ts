@@ -105,8 +105,8 @@ describe('CSV export path and filename helpers', () => {
       'badname.csv',
     );
     const unsafe = sanitizeCsvFilename('a<b>c?.csv', fallback);
+    expect(unsafe).toBe('a-b-c.csv');
     expect(unsafe).not.toMatch(/[<>?]/);
-    expect(unsafe.endsWith('.csv')).toBe(true);
     expect(sanitizeCsvFilename('', fallback)).toBe(fallback);
     expect(sanitizeCsvFilename(null, fallback)).toBe(fallback);
     expect(sanitizeCsvFilename('..', fallback)).toBe(fallback);
@@ -115,6 +115,35 @@ describe('CSV export path and filename helpers', () => {
     const long = sanitizeCsvFilename(`${'x'.repeat(200)}.csv`, fallback);
     expect(long.length).toBeLessThanOrEqual(120);
     expect(long.endsWith('.csv')).toBe(true);
+  });
+
+  test('Should fall back for non-ASCII stems, bidi controls and reserved device names', () => {
+    const fallback = 'aether-11111111-all.csv';
+    expect(sanitizeCsvFilename('报告.csv', fallback)).toBe(fallback);
+    expect(sanitizeCsvFilename('数据-报告.csv', fallback)).toBe(fallback);
+    expect(sanitizeCsvFilename('report-报告.csv', fallback)).toBe('report.csv');
+    expect(sanitizeCsvFilename('\u202Ereport.csv', fallback)).toBe(
+      'report.csv',
+    );
+    expect(sanitizeCsvFilename('report\u202E.csv', fallback)).toBe(
+      'report.csv',
+    );
+    expect(sanitizeCsvFilename('\u202E.csv', fallback)).toBe(fallback);
+    expect(sanitizeCsvFilename('report\u2066fdp\u2069.csv', fallback)).toBe(
+      'reportfdp.csv',
+    );
+    for (const reserved of [
+      'CON.csv',
+      'con.csv',
+      'PRN.csv',
+      'AUX.csv',
+      'NUL.csv',
+      'COM1.csv',
+      'LPT9.csv',
+      'CON.report.csv',
+    ]) {
+      expect(sanitizeCsvFilename(reserved, fallback)).toBe(fallback);
+    }
   });
 
   test('Should resolve header filenames with fallback for missing or unsafe values', () => {
@@ -145,5 +174,19 @@ describe('CSV export path and filename helpers', () => {
         'contact',
       ),
     ).toBe('aether-11111111-contact.csv');
+    expect(
+      resolveExportCsvFilename(
+        'attachment; filename="报告.csv"',
+        SESSION_ID,
+        'contact',
+      ),
+    ).toBe('aether-11111111-contact.csv');
+    expect(
+      resolveExportCsvFilename(
+        "attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.csv",
+        SESSION_ID,
+        null,
+      ),
+    ).toBe('aether-11111111-all.csv');
   });
 });

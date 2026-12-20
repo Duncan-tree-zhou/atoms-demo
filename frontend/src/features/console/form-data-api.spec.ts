@@ -209,7 +209,7 @@ describe('CSV export REST client method', () => {
         {
           'Content-Disposition': 'attachment; filename="bad<name>.csv"',
         },
-        'bad-name-.csv',
+        'bad-name.csv',
       ],
     ];
     for (const [headers, expected] of cases) {

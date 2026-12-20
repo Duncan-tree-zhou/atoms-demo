@@ -103,6 +103,7 @@ describe('Site data stats parsing', () => {
           last_24h: 1.9,
           last_7d: Number.POSITIVE_INFINITY,
         },
+        { name: 'safe', record_count: 9, size_bytes: 9 },
       ],
     });
     expect(parsed).toEqual({

@@ -651,4 +651,141 @@ describe('Data tab submission statistics', () => {
     expect(statsCalls).toBe(statsAfterDelete);
     expect(onSessionDeleted).toHaveBeenCalledTimes(1);
   });
+
+  test('Should not abort or restart an in-flight slow stats request on 5s data auto-refresh ticks', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setInterval', 'clearInterval'],
+    });
+    vi.setSystemTime(new Date('2026-12-19T08:30:00Z'));
+    let dataCalls = 0;
+    const statsRequests: ReturnType<typeof deferred<SiteDataStatsResponse>>[] =
+      [];
+    const statsSignals: (AbortSignal | undefined)[] = [];
+    const getSessionData = vi
+      .fn<ConsoleApi['getSessionData']>()
+      .mockImplementation(async () => {
+        dataCalls += 1;
+        return makeSiteDataResponse({
+          collections: sampleData.collections,
+          records: [
+            makeSiteDataRecord({
+              id: `slow-${dataCalls}`,
+              submitted_at: '2026-12-19T08:30:00Z',
+              data: { name: `Poll ${dataCalls}` },
+            }),
+          ],
+          total_records: 1,
+          truncated: false,
+        });
+      });
+    const getSessionDataStats = vi.fn<ConsoleApi['getSessionDataStats']>(
+      (_id, signal) => {
+        statsSignals.push(signal);
+        const request = deferred<SiteDataStatsResponse>();
+        statsRequests.push(request);
+        return request.promise;
+      },
+    );
+    renderPanel({
+      api: mockApi({ getSessionData, getSessionDataStats }),
+    });
+
+    expect(await screen.findByText('Poll 1')).toBeInTheDocument();
+    expect(
+      screen.getByText('Loading submission statistics…'),
+    ).toBeInTheDocument();
+    expect(getSessionDataStats).toHaveBeenCalledTimes(1);
+    expect(statsRequests).toHaveLength(1);
+    expect(statsSignals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await screen.findByText('Poll 2')).toBeInTheDocument();
+    expect(dataCalls).toBe(2);
+    expect(
+      screen.getByText('Loading submission statistics…'),
+    ).toBeInTheDocument();
+    expect(getSessionDataStats).toHaveBeenCalledTimes(1);
+    expect(statsRequests).toHaveLength(1);
+    expect(statsSignals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await screen.findByText('Poll 3')).toBeInTheDocument();
+    expect(dataCalls).toBe(3);
+    expect(getSessionDataStats).toHaveBeenCalledTimes(1);
+    expect(statsRequests).toHaveLength(1);
+    expect(statsSignals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      statsRequests[0]?.resolve(sampleStats);
+    });
+    const statsRegion = await screen.findByRole('region', {
+      name: 'Submission statistics',
+    });
+    expect(within(statsRegion).getByText('12')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Loading submission statistics…'),
+    ).not.toBeInTheDocument();
+
+    // Once settled, the next auto tick refreshes both data and stats again.
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await screen.findByText('Poll 4')).toBeInTheDocument();
+    expect(dataCalls).toBe(4);
+    expect(getSessionDataStats).toHaveBeenCalledTimes(2);
+    expect(statsRequests).toHaveLength(2);
+    expect(statsSignals[1]?.aborted).toBe(false);
+  });
+
+  test('Should still abort and restart in-flight stats when document visibility returns', async () => {
+    const statsRequests: ReturnType<typeof deferred<SiteDataStatsResponse>>[] =
+      [];
+    const statsSignals: (AbortSignal | undefined)[] = [];
+    const getSessionData = vi.fn<ConsoleApi['getSessionData']>(
+      async () => sampleData,
+    );
+    const getSessionDataStats = vi.fn<ConsoleApi['getSessionDataStats']>(
+      (_id, signal) => {
+        statsSignals.push(signal);
+        const request = deferred<SiteDataStatsResponse>();
+        statsRequests.push(request);
+        return request.promise;
+      },
+    );
+    renderPanel({
+      api: mockApi({ getSessionData, getSessionDataStats }),
+    });
+    expect(await screen.findByText('Ada')).toBeInTheDocument();
+    expect(statsRequests).toHaveLength(1);
+    expect(statsSignals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    expect(statsSignals[0]?.aborted).toBe(false);
+    await act(async () => {
+      setDocumentVisibility('visible');
+    });
+
+    expect(statsRequests).toHaveLength(2);
+    expect(statsSignals[0]?.aborted).toBe(true);
+    expect(statsSignals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      statsRequests[0]?.resolve({ ...sampleStats, total_records: 777 });
+    });
+    expect(screen.queryByText('777')).not.toBeInTheDocument();
+
+    await act(async () => {
+      statsRequests[1]?.resolve(sampleStats);
+    });
+    const statsRegion = await screen.findByRole('region', {
+      name: 'Submission statistics',
+    });
+    expect(within(statsRegion).getByText('12')).toBeInTheDocument();
+  });
 });

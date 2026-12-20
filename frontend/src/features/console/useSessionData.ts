@@ -243,9 +243,16 @@ export function useSessionData({
   );
 
   const load = useCallback(
-    (requestedCollection: string | null) => {
+    (
+      requestedCollection: string | null,
+      options: { keepStatsInFlight?: boolean } = {},
+    ) => {
       if (!mountedRef.current || deletedRef.current) return;
       void loadData(requestedCollection);
+      // Manual Refresh, visibility resume, filter changes and session changes
+      // abort/restart both requests. Background auto-refresh ticks leave a slow
+      // in-flight stats request alone instead of aborting it every 5s.
+      if (options.keepStatsInFlight && statsInFlightRef.current) return;
       void loadStats();
     },
     [loadData, loadStats],
@@ -326,9 +333,10 @@ export function useSessionData({
       if (!mountedRef.current || deletedRef.current) return;
       if (document.visibilityState !== 'visible') return;
       // Preserve the existing no-overlap guarantee for records refreshes;
-      // a slow stats request must not suppress the next data tick.
+      // a slow stats request must not suppress the next data tick. Do not
+      // abort/restart an in-flight stats request from the background tick.
       if (dataInFlightRef.current) return;
-      void load(collectionRef.current);
+      void load(collectionRef.current, { keepStatsInFlight: true });
     }, DATA_REFRESH_INTERVAL_MS);
     return () => {
       clearInterval(timer);

@@ -3,13 +3,28 @@ import { isDataCollectionSlug } from './data';
 const MAX_FILENAME_LENGTH = 120;
 const PATH_SEPARATOR_PATTERN = /[\\/]+/g;
 const UNSAFE_FILENAME_CHAR_PATTERN = /[^A-Za-z0-9._-]+/g;
+const MULTIPLE_HYPHEN_PATTERN = /-{2,}/g;
+const SAFE_STEM_CHAR_PATTERN = /[A-Za-z0-9]/;
+const RESERVED_WINDOWS_NAME_PATTERN = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 const SAFE_CSV_FILENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*\.csv$/;
+
+function isStrippedControlCode(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x06_1c ||
+    (code >= 0x20_0b && code <= 0x20_0f) ||
+    (code >= 0x20_2a && code <= 0x20_2e) ||
+    (code >= 0x20_60 && code <= 0x20_6f) ||
+    code === 0xfe_ff
+  );
+}
 
 function stripControlCharacters(value: string): string {
   let result = '';
   for (const character of value) {
     const code = character.charCodeAt(0);
-    if (code <= 0x1f || code === 0x7f) continue;
+    if (isStrippedControlCode(code)) continue;
     result += character;
   }
   return result;
@@ -63,18 +78,23 @@ function safeFallbackFilename(fallback: string): string {
     .trim()
     .replace(UNSAFE_FILENAME_CHAR_PATTERN, '-')
     .replace(/\.{2,}/g, '.')
+    .replace(MULTIPLE_HYPHEN_PATTERN, '-')
     .replace(/^[.-]+/, '')
-    .slice(0, MAX_FILENAME_LENGTH);
-  if (stripped === '') return 'download.csv';
-  const withExtension = /\.csv$/i.test(stripped) ? stripped : `${stripped}.csv`;
-  return withExtension;
+    .replace(/[.-]+$/, '');
+  const stem = /\.csv$/i.test(stripped) ? stripped.slice(0, -4) : stripped;
+  if (!SAFE_STEM_CHAR_PATTERN.test(stem)) return 'download.csv';
+  let value = `${stem.slice(0, MAX_FILENAME_LENGTH - 4).replace(/[.-]+$/, '')}.csv`;
+  if (!SAFE_STEM_CHAR_PATTERN.test(value.slice(0, -4))) return 'download.csv';
+  if (!SAFE_CSV_FILENAME_PATTERN.test(value)) value = 'download.csv';
+  return value;
 }
 
 /**
  * Sanitizes a candidate download filename into a single safe `.csv` basename:
- * removes control characters and path separators, strips/replaces unsafe
- * characters, rejects dot-only/traversal results, forces a `.csv` extension,
- * and caps the length. Invalid candidates fall back to `fallback`.
+ * removes control/bidi/format characters and path separators, strips/replaces
+ * unsafe characters, rejects dot-only/traversal/reserved device-name results,
+ * requires a meaningful ASCII stem (otherwise falls back), forces a `.csv`
+ * extension, and caps the length. Invalid candidates fall back to `fallback`.
  */
 export function sanitizeCsvFilename(
   raw: string | null | undefined,
@@ -82,23 +102,29 @@ export function sanitizeCsvFilename(
 ): string {
   const safeFallback = safeFallbackFilename(fallback);
   if (typeof raw !== 'string') return safeFallback;
-  let value = stripControlCharacters(raw)
+  const cleaned = stripControlCharacters(raw)
     .replace(PATH_SEPARATOR_PATTERN, '-')
     .trim();
-  value = value.replace(UNSAFE_FILENAME_CHAR_PATTERN, '-');
-  value = value.replace(/\.{2,}/g, '.');
-  value = value.replace(/^[.-]+/, '');
-  value = value.replace(/[.-]+$/, '');
-  if (value === '' || value === '.' || value === '..') return safeFallback;
-  if (!/\.csv$/i.test(value)) {
-    value = `${value}.csv`;
-  } else if (!value.endsWith('.csv')) {
-    value = `${value.slice(0, -4)}.csv`;
+  if (cleaned === '') return safeFallback;
+  const withoutExtension = /\.csv$/i.test(cleaned)
+    ? cleaned.slice(0, -4)
+    : cleaned;
+  let stem = withoutExtension
+    .replace(UNSAFE_FILENAME_CHAR_PATTERN, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(MULTIPLE_HYPHEN_PATTERN, '-')
+    .replace(/^[.-]+/, '')
+    .replace(/[.-]+$/, '');
+  if (!SAFE_STEM_CHAR_PATTERN.test(stem)) return safeFallback;
+  const reservedCandidate = stem.split('.')[0] ?? '';
+  if (RESERVED_WINDOWS_NAME_PATTERN.test(reservedCandidate.trim())) {
+    return safeFallback;
   }
-  if (value.length > MAX_FILENAME_LENGTH) {
-    const base = value.slice(0, MAX_FILENAME_LENGTH - 4).replace(/[.-]+$/, '');
-    value = `${base}.csv`;
+  if (stem.length > MAX_FILENAME_LENGTH - 4) {
+    stem = stem.slice(0, MAX_FILENAME_LENGTH - 4).replace(/[.-]+$/, '');
   }
+  if (!SAFE_STEM_CHAR_PATTERN.test(stem)) return safeFallback;
+  const value = `${stem}.csv`;
   if (!SAFE_CSV_FILENAME_PATTERN.test(value)) return safeFallback;
   return value;
 }

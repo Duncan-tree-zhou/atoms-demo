@@ -164,8 +164,9 @@ describe('Data tab CSV export', () => {
     expect(`${window.location.pathname}${window.location.search}`).toBe(
       beforeLocation,
     );
-    await waitFor(() =>
-      expect(revokeSpy).toHaveBeenCalledWith('blob:test-download'),
+    await waitFor(
+      () => expect(revokeSpy).toHaveBeenCalledWith('blob:test-download'),
+      { timeout: 2000 },
     );
 
     await user.selectOptions(
@@ -422,6 +423,70 @@ describe('Data tab CSV export', () => {
     ).not.toBeInTheDocument();
     expect(clicks).toHaveLength(0);
     unmount();
+  });
+
+  test('Should clear the CSV export error and Retry when the collection filter changes', async () => {
+    seedExportSession();
+    worker.use(
+      http.get(dataExportCsvUrl(SESSION_ID), () =>
+        HttpResponse.json(
+          {
+            error: { code: 'internal_error', message: 'Export failed.' },
+          },
+          { status: 500 },
+        ),
+      ),
+    );
+    spyDownloads();
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByText('Ada');
+    await user.selectOptions(screen.getByLabelText('Collection'), 'contact');
+    await waitFor(() =>
+      expect(
+        screen.getByText('1 matching record in contact'),
+      ).toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+    expect(await screen.findByText('Could not export CSV')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Retry CSV export' }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByLabelText('Collection'),
+      'submissions',
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText('Could not export CSV'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole('button', { name: 'Retry CSV export' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Collection')).toHaveValue('submissions');
+  });
+
+  test('Should revoke the download object URL after a short delay or on unmount cleanup', async () => {
+    seedExportSession();
+    worker.use(
+      http.get(dataExportCsvUrl(SESSION_ID), () =>
+        csvResponse('aether-11111111-all.csv'),
+      ),
+    );
+    const { clicks, revokeSpy } = spyDownloads();
+    const user = userEvent.setup();
+    const { unmount } = renderPanel();
+    await screen.findByText('Ada');
+    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => expect(clicks).toHaveLength(1));
+    expect(revokeSpy).not.toHaveBeenCalled();
+
+    unmount();
+    expect(revokeSpy).toHaveBeenCalledWith('blob:test-download');
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(revokeSpy).toHaveBeenCalledTimes(1);
   });
 
   test('Should remain usable at mobile width without horizontal page overflow', async () => {
