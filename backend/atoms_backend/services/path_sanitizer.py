@@ -23,10 +23,6 @@ DATA_ROOT_RELATIVE = "data"
 SERVER_ROOT_RELATIVE = "server"
 WORKSPACES_ROOT_RELATIVE = "workspaces"
 MAX_STREAM_HOLDBACK = 1024
-# Malformed file:// suffix scanning only inspects short whitespace-delimited
-# tokens; longer unresolved tokens abort to preserved text so streaming
-# holdback stays well below MAX_STREAM_HOLDBACK and batch == stream.
-_MALFORMED_TOKEN_MAX_CHARS = 256
 _BOUNDARY_SENTINEL = "\x00"
 
 _PATH_SEGMENT_CHARS = frozenset(string.ascii_letters + string.digits + "._~%+-")
@@ -1078,147 +1074,8 @@ class StreamingAssistantPathSanitizer:
             return self._match_file_path(text, authority_end, final)
         return _Match(INTERNAL_REDACTED, authority_end)
 
-    def _starts_concrete_absolute_root(
-        self,
-        text: str,
-        index: int,
-        limit: int,
-    ) -> bool:
-        """Return whether text at index starts a configured/concrete root."""
-        probe = index
-        while probe < limit and text[probe] == "/":
-            probe += 1
-        prefixes = (
-            *self._sanitizer.workspace_prefixes,
-            *self._sanitizer.workspaces_roots,
-            *self._sanitizer.data_roots,
-            *self._sanitizer.server_roots,
-            "/Users",
-            "/.dsh-home",
-        )
-        for prefix in prefixes:
-            stripped = prefix.lstrip("/")
-            if not stripped or not text.startswith(stripped, probe):
-                continue
-            after = probe + len(stripped)
-            if after > limit:
-                continue
-            if after < len(text) and _is_segment_char(text[after]):
-                continue
-            return True
-        return False
-
-    def _scan_malformed_token(
-        self,
-        text: str,
-        start: int,
-        stop: int,
-    ) -> tuple[int | None, bool]:
-        """Scan one bounded token for a concrete-root slash after a segment.
-
-        Returns ``(path_start, aborted)``. ``aborted`` is True when the token
-        is a public/protocol-relative URL or crosses a Markdown ``](`` link
-        boundary, so the caller preserves the text instead of rewriting it.
-        """
-        if text.startswith("//", start):
-            return None, True
-        index = start
-        while index < stop:
-            if text.startswith("](", index) or text.startswith("://", index):
-                return None, True
-            if (
-                text[index] == "/"
-                and index > start
-                and _is_segment_char(text[index - 1])
-                and self._starts_concrete_absolute_root(text, index, stop)
-            ):
-                return index, False
-            index += 1
-        return None, False
-
     @staticmethod
-    def _malformed_more_or_none(text: str, final: bool) -> _NeedMoreType | None:
-        """Hold a short unresolved suffix token, but abort before fallback."""
-        if final or len(text) >= MAX_STREAM_HOLDBACK:
-            return None
-        return _NEED_MORE
-
-    def _scan_malformed_file_suffix(  # noqa: C901, PLR0911, PLR0912
-        self,
-        text: str,
-        end: int,
-        final: bool,
-    ) -> int | _NeedMoreType | None:
-        """Find a concrete-root path slash after a malformed file authority.
-
-        Malformed separators, opening-bracket terminators, or structural
-        characters inside a path-segment suffix (for example
-        ``file://host;x/opt/atoms-demo/x``, ``file://host(x/Users/alice/x``,
-        or ``file://host;x]y/opt/atoms-demo/x``) would otherwise leave a
-        relative-looking literal ``x/opt/...`` whose concrete host root is
-        never rewritten. Scanning is bounded to at most two whitespace-
-        delimited tokens, each inspected only up to
-        ``_MALFORMED_TOKEN_MAX_CHARS`` and aborted to preserved text before
-        holdback can reach ``MAX_STREAM_HOLDBACK``. Ordinary prose, newlines,
-        Markdown link destinations, public/protocol-relative URLs, and long
-        tokens are preserved instead of consuming intervening text. When a
-        bounded token reaches a concrete-root ``/`` preceded by a segment
-        character, return that path start so normal file-path rewriting hides
-        the concrete root.
-        """
-        if end >= len(text) or text[end] == "/":
-            return None
-        if text[end] == "]" and end + 1 < len(text) and text[end + 1] == "(":
-            return None
-        pos = end
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if pos >= len(text):
-            return self._malformed_more_or_none(text, final)
-        first_start = pos
-        while pos < len(text) and not text[pos].isspace():
-            pos += 1
-        first_complete = pos < len(text)
-        first_length = pos - first_start
-        candidate, aborted = self._scan_malformed_token(
-            text,
-            first_start,
-            min(pos, first_start + _MALFORMED_TOKEN_MAX_CHARS),
-        )
-        if candidate is not None:
-            return candidate
-        if aborted:
-            return None
-        if first_length > _MALFORMED_TOKEN_MAX_CHARS:
-            return None
-        if not first_complete:
-            return self._malformed_more_or_none(text, final)
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if pos >= len(text):
-            return self._malformed_more_or_none(text, final)
-        second_start = pos
-        while pos < len(text) and not text[pos].isspace():
-            pos += 1
-        second_complete = pos < len(text)
-        second_length = pos - second_start
-        candidate, aborted = self._scan_malformed_token(
-            text,
-            second_start,
-            min(pos, second_start + _MALFORMED_TOKEN_MAX_CHARS),
-        )
-        if candidate is not None:
-            return candidate
-        if aborted:
-            return None
-        if second_length > _MALFORMED_TOKEN_MAX_CHARS:
-            return None
-        if not second_complete:
-            return self._malformed_more_or_none(text, final)
-        return None
-
-    def _scan_file_authority(  # noqa: C901
-        self,
+    def _scan_file_authority(
         text: str,
         start: int,
         final: bool,
@@ -1244,15 +1101,10 @@ class StreamingAssistantPathSanitizer:
             break
         if end == len(text) and not final:
             return _NEED_MORE
-        if end < len(text) and text[end] == "/":
-            return end
-        malformed_path = self._scan_malformed_file_suffix(text, end, final)
-        if isinstance(malformed_path, _NeedMoreType):
-            return malformed_path
-        if malformed_path is not None:
-            return malformed_path
         if end == start:
             return None
+        if end < len(text) and text[end] == "/":
+            return end
         while end > start and text[end - 1] in ".~:":
             end -= 1
         return end if end > start else None
