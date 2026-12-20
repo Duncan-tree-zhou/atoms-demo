@@ -491,15 +491,24 @@ the client.
   failure never blocks or breaks usage monitoring and rows fall back to the session id).
   Token counts use one centralized compact formatter (`admin-utils.ts`: `<1,000` plain,
   then `k`/`M`/`B` with at most one decimal, trailing `.0` trimmed and clean unit rollover
-  such as `999,950` → `1M` and `999,950,000` → `1B`; non-finite/missing values render
-  `—`), while Requests, session counts and dates keep their existing full/grouped/date
-  formatting. Every abbreviated token cell (session Total/Input/Output/Cached columns
-  and all provider-breakdown token metrics) is a keyboard-focusable trigger that keeps
-  the exact grouped value (`999,950 tokens`) in its `title`, `aria-label` and
-  screen-reader text and shows it in an accessible `role="tooltip"` on hover/focus
-  (portalled to the viewport so it never changes table layout or causes page overflow;
-  Escape/blur closes it). Default visible columns are the common fields (Session, Total
-  tokens, Input tokens, Output tokens, Requests, Last used); column definitions/defaults
+  such as `999,950` → `1M` and `999,950,000` → `1B`; magnitudes above `1e15` saturate at
+  `1000000B+` so huge finite values such as `1e21`, `1e24`, `1e30` and `Number.MAX_VALUE`
+  never render JavaScript scientific notation (`1e+21B`) or unbounded cells; non-finite/
+  missing values render `—`), while Requests, session counts and dates keep their existing
+  full/grouped/date formatting. The exact formatter always expands huge finite values into
+  fully grouped decimal digits (e.g. `1e21` → `1,000,000,000,000,000,000,000`) for tooltip
+  and accessible text. Every abbreviated token cell (session Total/Input/Output/Cached
+  columns and all provider-breakdown token metrics) is a keyboard-focusable trigger with
+  no native `title` attribute (so the browser tooltip cannot duplicate/overlap): it keeps
+  the exact grouped value (`999,950 tokens`) in its `aria-label` and always-present
+  screen-reader-only text (`Exact value: 999,950 tokens`) and shows one custom portalled
+  `role="tooltip"` (linked via `aria-describedby` while open). Hover and focus are tracked
+  independently, so `mouseleave` never hides a focus-opened tooltip and `blur` never hides
+  a hover-opened one; Escape closes it and suppresses it until pointer re-entry or
+  refocus, while blur closes focus-only tooltips. The tooltip is clamped to the viewport,
+  wraps long exact values, and never changes table layout or causes page overflow.
+  Default visible columns are the common fields (Session, Total tokens, Input
+  tokens, Output tokens, Requests, Last used); column definitions/defaults
   live in `src/features/admin/usage-columns.ts`, and a keyboard-accessible **Columns**
   popover toggles Cached input tokens, Providers and the other columns, keeps Session
   locked, offers Reset to defaults, and persists the sanitized selection under the
