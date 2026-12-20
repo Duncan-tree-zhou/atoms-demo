@@ -289,7 +289,12 @@ ARCHITECTURE's "do not expose filesystem paths" rule):
   error fields keep the pre-existing `ActivitySanitizer`/error-message
   behavior and are not passed through the new assistant sanitizer. The prompt
   guidance only asks the model to avoid host paths; the server-side sanitizer
-  is the guarantee.
+  is the guarantee. Extremely long unresolved slash/segment runs use a bounded
+  fail-safe redaction and are not guaranteed byte-identical between batch and
+  streamed chunk boundaries. Idempotence is verified for canonical path outputs
+  and the reported continuation/emphasis cases; arbitrary malformed marker
+  combinations outside the known root list may not be idempotent on repeated
+  passes.
 
 ### Session lifecycle and workspace
 

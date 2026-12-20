@@ -696,15 +696,18 @@ def test_closing_markdown_emphasis_before_paths_is_sanitized() -> None:
     """Opening and closing _/__/~/~~ emphasis cannot suppress path matching."""
     sanitizer = _sanitizer()
     cases = {
-        "__bold__/opt/atoms-demo/x": "__bold__server/x",
+        "__bold__/opt/atoms-demo/x": "__bold__./server/x",
         "~~bold~~/opt/atoms-demo/x": "~~bold~~server/x",
-        "_bold_/opt/atoms-demo/x": "_bold_server/x",
+        "_bold_/opt/atoms-demo/x": "_bold_./server/x",
         "~bold~/opt/atoms-demo/x": "~bold~server/x",
-        "__bold__/Users/alice/x": "__bold__home/x",
-        "__bold__/tmp/x": "__bold__tmp/x",
+        "__bold__/Users/alice/x": "__bold__./home/x",
+        "__bold__/tmp/x": "__bold__./tmp/x",
         "~~/opt/atoms-demo/x~~": "~~server/x~~",
         f"__{WORKSPACE}/app/x__": "__app/x__",
         f"~~{WORKSPACE}/app/x~~": "~~app/x~~",
+        "**bold**/opt/atoms-demo/x": "**bold**server/x",
+        "***bold***/opt/atoms-demo/x": "***bold***server/x",
+        "__bold_name__/opt/atoms-demo/x": "__bold_name__./server/x",
     }
     for source, expected in cases.items():
         cleaned = sanitizer.sanitize(source)
@@ -795,9 +798,14 @@ def test_file_url_authority_preserves_markdown_and_punctuation() -> None:
         "[file://localhost]": "[redacted]",
         "See file://localhost. Next /tmp/x": "See redacted. Next tmp/x",
         "file://localhost~": "redacted~",
+        "file://localhost: next": "redacted: next",
+        "file://localhost:": "redacted:",
+        "file://localhost:8080": "redacted",
         "[file://localhost](file://localhost) now": "[redacted](redacted) now",
         "file://[::1]/opt/atoms-demo/x": "server/x",
         "file://[::1]": "redacted",
+        "file://[::1]: next": "redacted: next",
+        "file://[::1]:": "redacted:",
     }
     for source, expected in cases.items():
         cleaned = sanitizer.sanitize(source)
@@ -831,6 +839,108 @@ def test_leak_assertion_helper_covers_round2_bypass_forms() -> None:
             _assert_no_host_paths(leaked)
         with pytest.raises(AssertionError):
             _assert_stream_piece_safe(leaked)
+
+
+def test_file_authority_ipv6_port_userinfo_and_malformed_shapes() -> None:
+    """Bracketed/IPv6/port/userinfo/malformed authorities redact safely."""
+    sanitizer = _sanitizer()
+    cases = {
+        "file://[::1]:8080/opt/atoms-demo/x": "server/x",
+        "file://[::1]:8080": "redacted",
+        "file://[::1]:x/opt/atoms-demo/x": "server/x",
+        "file://[::1]:8080x/opt/atoms-demo/x": "server/x",
+        "file://[::1]x/opt/atoms-demo/x": "server/x",
+        "file://[::1].foo/opt/atoms-demo/x": "server/x",
+        "file://user@[::1]:8080/opt/atoms-demo/x": "server/x",
+        "file://user@[::1]:8080": "redacted",
+        "file://user@host:8080/opt/atoms-demo/x": "server/x",
+        "file://./opt/atoms-demo/x": "server/x",
+        "file://-host/opt/atoms-demo/x": "server/x",
+        "file://_host/opt/atoms-demo/x": "server/x",
+        "file://.hidden/opt/atoms-demo/x": "server/x",
+        "FILE://[::1]:8080/Users/alice/x": "home/x",
+        "FILE://user@[::1]:8080/Users/alice/x": "home/x",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(sanitizer, source, [source[:split], source[split:]])
+        for size in (2, 3, 5, 7, 13):
+            chunks = [source[i : i + size] for i in range(0, len(source), size)]
+            _assert_split_stream(sanitizer, source, chunks)
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+        for piece in pieces:
+            _assert_stream_piece_safe(piece)
+
+
+def test_continuation_concrete_roots_after_brackets_and_links_are_sanitized() -> None:
+    """Known concrete roots inside continuation still sanitize and are idempotent."""
+    sanitizer = _sanitizer()
+    cases = {
+        f"[x]({WORKSPACE}/foo)/opt/atoms-demo/y": "[x](foo)server/y",
+        f"[x]({WORKSPACE}/foo)/Users/alice/y": "[x](foo)home/y",
+        "/tmp/foo/(group)/opt/atoms-demo/x": (  # noqa: S108
+            "tmp/foo/(group)server/x"
+        ),
+        "/Users/bob/project_(v2)/opt/atoms-demo/x": ("home/project_(v2)server/x"),
+        f"{WORKSPACE}/app/(group)/Users/alice/x": "app/(group)home/x",
+        "file://host/tmp/a/(group)/opt/atoms-demo/x": ("tmp/a/(group)server/x"),
+        f"{WORKSPACE}/app/(group)/app/page.jsx": "app/(group)/app/page.jsx",
+        "/Users/bob/project_(v2)/home/index": "home/project_(v2)/home/index",
+        f"[x]({WORKSPACE}/foo)/tmp/bar": "[x](foo)/tmp/bar",
+    }
+    for source, expected in cases.items():
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == expected
+        assert sanitizer.sanitize(cleaned) == cleaned
+        if (
+            expected != source and "/home/" not in expected and "/tmp/" not in expected  # noqa: S108
+        ):
+            _assert_no_host_paths(cleaned)
+        for split in range(len(source) + 1):
+            _assert_split_stream(
+                sanitizer,
+                source,
+                [source[:split], source[split:]],
+                check_pieces=False,
+                check_joined=False,
+            )
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == expected
+
+
+def test_relative_paths_with_segment_underscore_or_tilde_are_preserved() -> None:
+    """Segment-name _/~ adjacency is not treated as Markdown emphasis."""
+    sanitizer = _sanitizer()
+    for source in (
+        "my_folder_/Users/alice/x",
+        "my_folder_/opt/atoms-demo/x",
+        "foo~/Users/alice/x",
+        "relative_dir_/opt/relative",
+        "a__b_/Users/alice/x",
+        "foo~~bar~/opt/atoms-demo/x",
+    ):
+        cleaned = sanitizer.sanitize(source)
+        assert cleaned == source
+        for split in range(len(source) + 1):
+            stream = StreamingAssistantPathSanitizer(sanitizer)
+            pieces = [
+                stream.feed(source[:split]),
+                stream.feed(source[split:]),
+                stream.flush(),
+            ]
+            assert "".join(pieces) == source
+        char_stream = StreamingAssistantPathSanitizer(sanitizer)
+        pieces = [char_stream.feed(char) for char in source]
+        pieces.append(char_stream.flush())
+        assert "".join(pieces) == source
 
 
 def test_prompt_guidance_requires_relative_workspace_paths() -> None:

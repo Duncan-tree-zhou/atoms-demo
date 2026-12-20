@@ -8,6 +8,7 @@ inline code, public URLs, app routes, and ordinary prose.
 """
 
 import string
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -76,6 +77,15 @@ class _Match(NamedTuple):
     continuation: bool = False
 
 
+@dataclass(slots=True)
+class _BracketState:
+    """Path-like bracket group tracked while emitting literal text."""
+
+    open_char: str
+    path_like: bool = True
+    seen_content: bool = False
+
+
 class _NeedMoreType:
     """Marker returned when more input is required to decide a rewrite."""
 
@@ -97,6 +107,13 @@ def _is_path_terminator(char: str) -> bool:
 def _is_file_authority_char(char: str) -> bool:
     """Return whether ``char`` can appear in a ``file://`` URL authority."""
     return char.isascii() and (char.isalnum() or char in ".-_~%:@+")
+
+
+def _is_markdown_punctuation(char: str) -> bool:
+    """Return whether ``char`` is CommonMark punctuation/symbol text."""
+    return char in string.punctuation or unicodedata.category(char).startswith(
+        ("P", "S"),
+    )
 
 
 _BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -213,6 +230,13 @@ class StreamingAssistantPathSanitizer:
         self._path_continuation = False
         self._continuation_link_target = False
         self._continuation_brackets: list[str] = []
+        self._literal_brackets: list[_BracketState] = []
+        self._emphasis_open: list[tuple[str, int]] = []
+        self._pending_emphasis_char: str | None = None
+        self._pending_emphasis_len = 0
+        self._pending_emphasis_before = _BOUNDARY_SENTINEL
+        self._last_delimiter_kind: str | None = None
+        self._last_delimiter_char: str | None = None
         names: set[str] = set(_GENERIC_HOST_ROOTS)
         for prefixes in (
             sanitizer.workspace_prefixes,
@@ -257,6 +281,8 @@ class StreamingAssistantPathSanitizer:
         self._segment_mode = None
         self._segment_seen = False
         self._clear_continuation()
+        self._reset_emphasis()
+        self._literal_brackets.clear()
         self._prev_was_replacement_separator = False
         return output
 
@@ -299,10 +325,14 @@ class StreamingAssistantPathSanitizer:
                     if index > literal_start:
                         self._emit_literal(text[literal_start:index], parts)
                         literal_start = index
+                    self._finalize_pending_emphasis(char)
                     if char == "/":
-                        allowed = self._slash_start_allowed() or text.startswith(
-                            "//",
-                            index,
+                        allowed = (
+                            self._slash_start_allowed()
+                            or text.startswith("//", index)
+                            or self._continuation_known_root_allowed(
+                                text[index:],
+                            )
                         )
                     elif char == ".":
                         allowed = self._dot_start_allowed()
@@ -373,6 +403,8 @@ class StreamingAssistantPathSanitizer:
         parts.append(chunk)
         if self._path_continuation:
             self._advance_continuation(chunk)
+        self._process_brackets_chunk(chunk)
+        self._process_emphasis_chunk(chunk)
         self._prev_char = chunk[-1]
         self._prev_was_replacement_separator = False
         if len(chunk) >= _RECENT_LIMIT:
@@ -380,25 +412,190 @@ class StreamingAssistantPathSanitizer:
         else:
             self._recent = (self._recent + chunk)[-_RECENT_LIMIT:]
 
+    def _process_brackets_chunk(self, chunk: str) -> None:  # noqa: C901, PLR0912
+        """Track balanced path-like brackets across literal output."""
+        last_char = self._prev_char
+        continuation_fresh = False
+        for char in chunk:
+            if continuation_fresh and not self._advance_continuation_char(char):
+                continuation_fresh = False
+            if char in "([{":
+                initial = (
+                    char != "["
+                    or last_char in _PATH_SEGMENT_CHARS
+                    or (last_char == "/")
+                )
+                self._literal_brackets.append(
+                    _BracketState(char, path_like=initial),
+                )
+            elif char in ")]}":
+                if (
+                    self._literal_brackets
+                    and _BRACKET_PAIRS[self._literal_brackets[-1].open_char] == char
+                ):
+                    state = self._literal_brackets.pop()
+                    if state.path_like:
+                        was_continuation = self._path_continuation
+                        self._path_continuation = True
+                        self._continuation_link_target = False
+                        self._continuation_brackets = []
+                        if not was_continuation:
+                            continuation_fresh = True
+            else:
+                if char.isspace() or char == ":":
+                    for state in self._literal_brackets:
+                        state.path_like = False
+                if self._literal_brackets:
+                    top = self._literal_brackets[-1]
+                    if not top.seen_content:
+                        top.seen_content = True
+                        if char == "/":
+                            top.path_like = False
+            last_char = char
+
+    def _reset_emphasis(self) -> None:
+        """Reset Markdown emphasis delimiter tracking."""
+        self._emphasis_open.clear()
+        self._pending_emphasis_char = None
+        self._pending_emphasis_len = 0
+        self._pending_emphasis_before = _BOUNDARY_SENTINEL
+        self._last_delimiter_kind = None
+        self._last_delimiter_char = None
+
+    def _process_emphasis_chunk(self, chunk: str) -> None:
+        """Track emphasis delimiter runs across emitted literal chunks."""
+        index = 0
+        last_char = self._prev_char
+        while index < len(chunk):
+            if self._pending_emphasis_char is not None:
+                run_char = self._pending_emphasis_char
+                extend = 0
+                while index + extend < len(chunk) and chunk[index + extend] == run_char:
+                    extend += 1
+                if extend:
+                    self._pending_emphasis_len += extend
+                    index += extend
+                    last_char = run_char
+                    if index >= len(chunk):
+                        return
+                next_char = chunk[index]
+                self._finalize_pending_emphasis(next_char)
+                last_char = run_char
+                continue
+            char = chunk[index]
+            if char in "_~":
+                run_end = index
+                while run_end < len(chunk) and chunk[run_end] == char:
+                    run_end += 1
+                run_len = run_end - index
+                before = last_char
+                if run_end == len(chunk):
+                    self._pending_emphasis_char = char
+                    self._pending_emphasis_len = run_len
+                    self._pending_emphasis_before = before
+                    return
+                self._classify_emphasis_run(
+                    char,
+                    run_len,
+                    before,
+                    chunk[run_end],
+                )
+                last_char = char
+                index = run_end
+                continue
+            last_char = char
+            index += 1
+
+    def _finalize_pending_emphasis(self, next_char: str) -> None:
+        """Classify a trailing delimiter run once its next char is known."""
+        char = self._pending_emphasis_char
+        if char is None:
+            return
+        length = self._pending_emphasis_len
+        before = self._pending_emphasis_before
+        self._pending_emphasis_char = None
+        self._pending_emphasis_len = 0
+        self._pending_emphasis_before = _BOUNDARY_SENTINEL
+        self._classify_emphasis_run(char, length, before, next_char)
+
+    def _classify_emphasis_run(
+        self,
+        char: str,
+        length: int,
+        before: str,
+        after: str,
+    ) -> None:
+        """Classify ``_``/``~`` runs using CommonMark-style flanking rules."""
+        before_ws = before == _BOUNDARY_SENTINEL or before.isspace()
+        after_ws = after in ("", _BOUNDARY_SENTINEL) or after.isspace()
+        before_punct = not before_ws and _is_markdown_punctuation(before)
+        after_punct = not after_ws and _is_markdown_punctuation(after)
+        left_flanking = (not after_ws) and (
+            (not after_punct) or before_ws or before_punct
+        )
+        right_flanking = (not before_ws) and (
+            (not before_punct) or after_ws or after_punct
+        )
+        can_open = left_flanking and ((not right_flanking) or before_punct)
+        can_close = right_flanking and ((not left_flanking) or after_punct)
+        closing = False
+        if can_close:
+            for index in range(len(self._emphasis_open) - 1, -1, -1):
+                if self._emphasis_open[index][0] == char:
+                    self._emphasis_open.pop(index)
+                    closing = True
+                    break
+        if closing:
+            kind = "closing"
+        elif can_open:
+            self._emphasis_open.append((char, length))
+            kind = "opening"
+        else:
+            kind = "segment"
+        self._last_delimiter_kind = kind
+        self._last_delimiter_char = char
+
+    def _continuation_known_root_allowed(self, text: str) -> bool:
+        """Allow concrete server/workspace/home roots inside continuation."""
+        if not self._path_continuation:
+            return False
+        for prefix in (
+            *self._sanitizer.workspace_prefixes,
+            *self._sanitizer.workspaces_roots,
+            *self._sanitizer.data_roots,
+            *self._sanitizer.server_roots,
+            "/Users/",
+            "/Users",
+        ):
+            if prefix and (text.startswith(prefix) or prefix.startswith(text)):
+                return True
+        return False
+
     def _advance_continuation(self, chunk: str) -> None:
         """Track brackets/terminators while emitting a rewritten path token."""
         for char in chunk:
-            if char in _CONTINUATION_END_CHARS:
-                self._clear_continuation()
+            if not self._advance_continuation_char(char):
                 return
-            if char in "([{":
-                self._continuation_brackets.append(char)
-            elif char in ")]}":
-                if (
-                    self._continuation_brackets
-                    and _BRACKET_PAIRS[self._continuation_brackets[-1]] == char
-                ):
-                    self._continuation_brackets.pop()
-                elif char == ")" and self._continuation_link_target:
-                    self._continuation_link_target = False
-                else:
-                    self._clear_continuation()
-                    return
+
+    def _advance_continuation_char(self, char: str) -> bool:
+        """Advance continuation state by one char; False if it was cleared."""
+        if char in _CONTINUATION_END_CHARS:
+            self._clear_continuation()
+            return False
+        if char in "([{":
+            self._continuation_brackets.append(char)
+        elif char in ")]}":
+            if (
+                self._continuation_brackets
+                and _BRACKET_PAIRS[self._continuation_brackets[-1]] == char
+            ):
+                self._continuation_brackets.pop()
+            elif char == ")" and self._continuation_link_target:
+                self._continuation_link_target = False
+            else:
+                self._clear_continuation()
+                return False
+        return True
 
     def _clear_continuation(self) -> None:
         """Clear path-continuation tracking state."""
@@ -414,6 +611,13 @@ class StreamingAssistantPathSanitizer:
         continuation: bool = False,
     ) -> None:
         """Append one replacement and update the boundary state."""
+        if (
+            self._prev_char == "_"
+            and self._last_delimiter_kind == "closing"
+            and self._last_delimiter_char == "_"
+            and (not replacement or replacement[0].isalnum())
+        ):
+            replacement = "./" + replacement
         old_continuation = self._path_continuation
         recent_before = self._recent
         parts.append(replacement)
@@ -434,6 +638,8 @@ class StreamingAssistantPathSanitizer:
             self._prev_char = _BOUNDARY_SENTINEL
             self._prev_was_replacement_separator = continuation
             self._recent = ""
+        self._last_delimiter_kind = None
+        self._last_delimiter_char = None
 
     def _could_start_candidate(
         self,
@@ -502,8 +708,11 @@ class StreamingAssistantPathSanitizer:
         return candidate.startswith(text[index:].lower())
 
     def _emphasis_boundary_allowed(self) -> bool:
-        """Allow a path right after a Markdown emphasis ``_``/``~`` delimiter."""
-        return self._prev_char in ("_", "~")
+        """Allow a path right after a real Markdown emphasis delimiter run."""
+        return self._prev_char in ("_", "~") and self._last_delimiter_kind in (
+            "opening",
+            "closing",
+        )
 
     def _slash_start_allowed(self) -> bool:  # noqa: PLR0911
         """Return whether a ``/`` may begin a new absolute-path token."""
@@ -720,7 +929,9 @@ class StreamingAssistantPathSanitizer:
         """Try a candidate rewrite at the start of the pending text."""
         char = text[0]
         if char == "/":
-            if self._slash_start_allowed():
+            if self._slash_start_allowed() or self._continuation_known_root_allowed(
+                text,
+            ):
                 return self._match_absolute(text, final)
             if text.startswith("//"):
                 result = self._match_absolute(text[1:], final)
@@ -864,40 +1075,38 @@ class StreamingAssistantPathSanitizer:
         return _Match(INTERNAL_REDACTED, authority_end)
 
     @staticmethod
-    def _scan_file_authority(  # noqa: C901, PLR0911, PLR0912
+    def _scan_file_authority(
         text: str,
         start: int,
         final: bool,
     ) -> int | _NeedMoreType | None:
-        """Find the end of a ``file://`` authority token."""
-        if text[start] == "[":
-            close = text.find("]", start + 1)
-            if close == -1:
-                return _NEED_MORE if not final else None
-            end = close + 1
-            if end < len(text) and text[end] == ":":
-                port_end = end + 1
-                while port_end < len(text) and text[port_end].isdigit():
-                    port_end += 1
-                if port_end > end + 1:
-                    end = port_end
-            if end == len(text) and not final:
-                return _NEED_MORE
-            return end
-        if not (text[start].isascii() and text[start].isalnum()):
-            return None
+        """Scan one file:// authority token (userinfo, host/IPv6, port)."""
         end = start
-        while end < len(text) and _is_file_authority_char(text[end]):
-            end += 1
-        if end == len(text):
-            if not final:
-                return _NEED_MORE
-            while end > start and text[end - 1] in ".~":
-                end -= 1
-            return end if end > start else None
-        if text[end] != "/":
-            while end > start and text[end - 1] in ".~":
-                end -= 1
+        bracket_depth = 0
+        while end < len(text):
+            char = text[end]
+            if char == "[":
+                bracket_depth += 1
+                end += 1
+                continue
+            if char == "]":
+                if bracket_depth == 0:
+                    break
+                bracket_depth -= 1
+                end += 1
+                continue
+            if _is_file_authority_char(char):
+                end += 1
+                continue
+            break
+        if end == len(text) and not final:
+            return _NEED_MORE
+        if end == start:
+            return None
+        if end < len(text) and text[end] == "/":
+            return end
+        while end > start and text[end - 1] in ".~:":
+            end -= 1
         return end if end > start else None
 
     def _match_file_path(
