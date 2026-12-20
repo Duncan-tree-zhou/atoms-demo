@@ -275,11 +275,12 @@ async def test_qr_auth_unknown_and_malformed_404() -> None:
             assert missing.status_code == 404
             assert missing.json() == SESSION_NOT_FOUND
             assert missing.headers["cache-control"] == "no-store"
-            bad_query = await client.get(
-                f"/api/sessions/{session_id}/share/qr?format=jpg",
-            )
-            assert bad_query.status_code == 404
-            assert bad_query.headers["cache-control"] == "no-store"
+            for query in ("?format=jpg", "?size=127"):
+                bad_query = await client.get(
+                    f"/api/sessions/{session_id}/share/qr{query}",
+                )
+                assert bad_query.status_code == 404, (session_id, query)
+                assert bad_query.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.anyio
@@ -390,11 +391,18 @@ async def test_qr_query_validation_400_and_precedence() -> None:
         assert unknown.status_code == 404
         # Query validation precedes availability for an existing session.
         unpublished_id = await _create_session(client)
-        unpublished_invalid = await client.get(
-            f"/api/sessions/{unpublished_id}/share/qr?format=jpg",
-        )
-        assert unpublished_invalid.status_code == 400
-        assert unpublished_invalid.json()["error"]["code"] == "invalid_request"
+        for query in (
+            "format=jpg",
+            "size=127",
+            "size=abc",
+            "format=png&format=svg",
+        ):
+            unpublished_invalid = await client.get(
+                f"/api/sessions/{unpublished_id}/share/qr?{query}",
+            )
+            assert unpublished_invalid.status_code == 400, query
+            assert unpublished_invalid.json()["error"]["code"] == "invalid_request"
+            assert unpublished_invalid.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.anyio

@@ -992,6 +992,75 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   prompt-capture tests assert the guidance reaches planning and execution
   prompts; unit tests assert prefix content/order and template/legacy docs.
 
+## Share kit and QR endpoint precedence (issue #138)
+
+The backend implements the frozen share kit contract: publish normalizes staged
+`index.html` share/SEO metadata and fallback assets
+(`atoms_backend/assets/share-card.png` 1200x630 and `favicon.svg`), and exposes
+authenticated, read-only, `Cache-Control: no-store` endpoints
+`GET /api/sessions/{id}/share` and `GET /api/sessions/{id}/share/qr`.
+
+`GET /api/sessions/{id}/share/qr` validates errors in this exact order (PO
+confirmed on issue #138; no implementation change was made for this
+clarification):
+
+1. Authentication -> `401 not_authenticated`.
+2. Session existence and canonical session id -> `404 session_not_found`, even
+   when the query string is invalid (unknown or malformed session id always
+   wins over query validation).
+3. Query validation -> `400 invalid_request` for invalid `format` (allowed
+   `png` default, `svg`), invalid/non-integer/out-of-range `size` (integer
+   128-1024, default `512`), or duplicate query parameters. An existing
+   unpublished session with an invalid `format`/`size` returns `400`, not
+   `409`.
+4. Availability and route selection -> `409 share_unavailable` with the exact
+   message `The published site or selected route is not available.` for a
+   valid query when the session is unpublished/offline/deleting or the
+   selected route is unknown/removed. `route` is trimmed and must exactly
+   match a current `urls[].name`; omitted/empty selects the default session
+   UUID.
+5. Success -> `200 image/png` (default) or `image/svg+xml` for a published
+   online default route or current custom alias, encoding the exact absolute
+   selected share URL with a trailing slash.
+
+Focused tests: `uv run pytest -q tests/test_share_metadata.py
+tests/test_share_api.py tests/test_share_qr.py`. `tests/test_share_qr.py`
+covers unknown/malformed sessions with invalid queries -> `404`, existing
+unpublished sessions with invalid `format`/`size`/duplicate params -> `400`,
+valid-query unpublished/offline/deleting/unknown/removed-alias requests ->
+`409` with the exact envelope, and published default/alias PNG/SVG responses
+including dimensions, headers, and exact-URL matrix proof.
+
+Ops verification notes (authenticated `atoms_session` cookie; every share/QR
+response, including errors, must carry `Cache-Control: no-store`):
+
+- Unknown session with invalid query:
+  `GET /api/sessions/00000000-0000-4000-8000-000000000000/share/qr?format=jpg`
+  (or `?size=127`) -> `404` envelope
+  `{"error":{"code":"session_not_found","message":"Session not found."}}`;
+  the same 404 applies to a malformed session id.
+- Existing unpublished session with invalid format/size/duplicate params:
+  `GET /api/sessions/<unpublished-id>/share/qr?format=jpg`, `?size=127`, or
+  `?format=png&format=svg` -> `400` envelope
+  `{"error":{"code":"invalid_request","message":"The request is invalid."}}`.
+- Existing unpublished/offline/deleting session, or published session with an
+  unknown/removed alias, using a valid query:
+  `GET /api/sessions/<unpublished-id>/share/qr` or
+  `GET /api/sessions/<published-id>/share/qr?route=missing` -> `409` envelope
+  `{"error":{"code":"share_unavailable","message":"The published site or selected route is not available."}}`.
+- Published online session default route or alias:
+  `GET /api/sessions/<published-id>/share/qr?route=<alias>&format=png&size=512`
+  and `?format=svg&size=320` -> `200` with `Content-Type: image/png` or
+  `image/svg+xml`, `Cache-Control: no-store`,
+  `Content-Disposition: inline; filename="qr-<name>.<ext>"`, PNG exactly
+  `size`x`size`, and SVG intrinsic `size`x`size`; surrounding whitespace in
+  `route` trims to the same alias.
+- `GET /api/sessions/<id>/share` returns `200` with `published:false`,
+  `urls:[]`, and null metadata for never-published/offline/deletion statuses;
+  when published and online it returns normalized metadata plus custom aliases
+  in saved order followed by the default route. Unknown/malformed ids -> `404`;
+  missing authentication -> `401` with `Cache-Control: no-store`.
+
 ## Simple login gate (issue #81)
 
 The frozen contract ([`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md)
