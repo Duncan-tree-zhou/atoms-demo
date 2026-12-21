@@ -2,7 +2,6 @@
 
 import asyncio
 import email
-import json
 import logging
 import ssl
 import threading
@@ -15,22 +14,17 @@ from pytest import MonkeyPatch
 from atoms_backend.services import notification_delivery as delivery
 from atoms_backend.services.data_validation import compact_json
 from atoms_backend.services.notification_delivery import (
-    DEFAULT_TELEGRAM_API_BASE,
     EMAIL_BODY_MAX_LENGTH,
     EMAIL_SUBJECT_MAX_LENGTH,
     EMAIL_TIMEOUT_SECONDS,
     MAX_ACTIVE_DELIVERY_UNITS,
     MAX_DELIVERY_ATTEMPTS,
     RETRY_BACKOFF_SECONDS,
-    TELEGRAM_TEXT_MAX_LENGTH,
-    TELEGRAM_TIMEOUT_SECONDS,
     TRUNCATION_MARKER,
     WEBHOOK_TIMEOUT_SECONDS,
     EmailSmtpConfig,
     NotificationDeliveryEngine,
     NotificationEvent,
-    TelegramHttpRequest,
-    TelegramHttpResponse,
     WebhookHttpRequest,
     WebhookSecurityError,
     build_delivery_units,
@@ -43,8 +37,6 @@ from atoms_backend.services.notification_delivery import (
     smtp_send_blocking,
 )
 from atoms_backend.services.notification_settings import (
-    NormalizedNotificationSettings,
-    TelegramConfig,
     default_notification_settings,
 )
 from atoms_backend.settings import settings
@@ -65,8 +57,6 @@ def _notification_settings_defaults(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "smtp_password", "")
     monkeypatch.setattr(settings, "smtp_from", "")
     monkeypatch.setattr(settings, "smtp_starttls", True)
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
-    monkeypatch.setattr(settings, "telegram_api_base", "https://api.telegram.org")
 
 
 def _event(
@@ -922,284 +912,6 @@ async def test_email_delivery_retries_isolation_disabled_and_logs_safe(  # noqa:
     assert build_delivery_units(default_notification_settings()) == []
 
 
-class FakeTelegramTransport:
-    """Injectable Telegram HTTP transport with scripted responses."""
-
-    def __init__(self, responses: list[tuple[int, bytes | dict[str, Any]]]) -> None:
-        self.responses = responses
-        self.requests: list[TelegramHttpRequest] = []
-
-    async def __call__(self, request: TelegramHttpRequest) -> TelegramHttpResponse:
-        """Record one request and return the scripted status/body."""
-        self.requests.append(request)
-        index = min(len(self.requests) - 1, len(self.responses) - 1)
-        status, body = self.responses[index]
-        raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
-        return TelegramHttpResponse(status_code=status, body=raw)
-
-
-async def test_telegram_url_payload_text_truncation_and_success(
-    monkeypatch: MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Telegram URL/body/text exact, no parse_mode, truncation, no secret logs."""
-    monkeypatch.setattr(settings, "telegram_bot_token", "TG_TOKEN_SECRET_140")
-    monkeypatch.setattr(settings, "telegram_api_base", "https://tg.example/api/")
-    transport = FakeTelegramTransport([(200, {"ok": True})])
-    engine, sleeps = _engine()
-    engine.telegram_transport = transport
-    caplog.set_level(logging.DEBUG)
-    event = _event(
-        data={
-            "name": "Ada",
-            "nested": {"a": 1, "b": ["x", None]},
-            "unicode": "héllo 世界",
-        },
-    )
-    await engine.deliver_telegram(event, "-123456789")
-    assert len(transport.requests) == 1
-    assert sleeps == []
-    request = transport.requests[0]
-    assert request.url == ("https://tg.example/api/botTG_TOKEN_SECRET_140/sendMessage")
-    assert request.request_target == ("/api/botTG_TOKEN_SECRET_140/sendMessage")
-    assert request.host == "tg.example"
-    assert request.port == 443
-    headers = dict(request.headers)
-    assert headers["Content-Type"] == "application/json"
-    assert headers["User-Agent"] == "Aether-Notify/1.0"
-    assert headers["Host"] == "tg.example"
-    payload = json.loads(request.body.decode("utf-8"))
-    assert set(payload) == {"chat_id", "text"}
-    assert "parse_mode" not in payload
-    assert payload["chat_id"] == "-123456789"
-    text = payload["text"]
-    assert "Session: Petal & Pine" in text
-    assert "Collection: submissions" in text
-    assert f"Submitted at: {SUBMITTED_AT}" in text
-    assert f"Record ID: {RECORD_ID}" in text
-    assert "name: Ada" in text
-    assert 'nested: {"a":1,"b":["x",null]}' in text
-    assert "unicode: héllo 世界" in text
-    assert len(text) <= TELEGRAM_TEXT_MAX_LENGTH
-    for marker in ("TG_TOKEN_SECRET_140", "-123456789", "Ada", "Petal & Pine"):
-        assert marker not in caplog.text
-    assert "channel=telegram attempt=1 outcome=success status_class=2xx" in caplog.text
-
-    # Default API base when setting is empty.
-    monkeypatch.setattr(settings, "telegram_api_base", "")
-    transport.requests.clear()
-    await engine.deliver_telegram(event, "12345")
-    assert transport.requests[0].url == (
-        f"{DEFAULT_TELEGRAM_API_BASE}/botTG_TOKEN_SECRET_140/sendMessage"
-    )
-
-    # Oversized text is truncated to <=4096 with marker.
-    huge_transport = FakeTelegramTransport([(200, {"ok": True})])
-    engine.telegram_transport = huge_transport
-    await engine.deliver_telegram(_event(data={"blob": "y" * 10000}), "12345")
-    huge_text = json.loads(huge_transport.requests[0].body.decode())["text"]
-    assert len(huge_text) == TELEGRAM_TEXT_MAX_LENGTH
-    assert huge_text.endswith(TRUNCATION_MARKER)
-
-
-async def test_default_send_telegram_http_uses_direct_https_no_redirect(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    """Production Telegram sender posts directly, parses JSON, no redirects."""
-    engine, _sleeps = _engine()
-    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    writers: list[FakeWriter] = []
-    body = b'{"ok":true}'
-    response_payloads = [
-        (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: application/json\r\n"
-            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-        ),
-        (
-            b"HTTP/1.1 302 Found\r\n"
-            b"Location: https://evil.example/\r\n"
-            b"Content-Length: 0\r\n\r\n"
-        ),
-    ]
-
-    async def _fake_open_connection(*args: Any, **kwargs: Any) -> Any:
-        calls.append((args, kwargs))
-        writer = FakeWriter()
-        writers.append(writer)
-        payload = response_payloads.pop(0)
-        return FakeReader([payload]), writer
-
-    monkeypatch.setattr(delivery.asyncio, "open_connection", _fake_open_connection)
-    request = TelegramHttpRequest(
-        url="https://api.telegram.org/botTOKEN/sendMessage",
-        scheme="https",
-        host="api.telegram.org",
-        port=443,
-        request_target="/botTOKEN/sendMessage",
-        headers=(
-            ("Host", "api.telegram.org"),
-            ("Content-Type", "application/json"),
-            ("User-Agent", "Aether-Notify/1.0"),
-        ),
-        body=b'{"chat_id":"12345","text":"x"}',
-        timeout=5.0,
-    )
-    response = await engine.default_send_telegram_http(request)
-    assert response.status_code == 200
-    assert response.body == body
-    assert calls[0][0] == ("api.telegram.org", 443)
-    assert calls[0][1]["server_hostname"] == "api.telegram.org"
-    assert isinstance(calls[0][1]["ssl"], ssl.SSLContext)
-    sent = bytes(writers[0].data)
-    assert sent.startswith(
-        b"POST /botTOKEN/sendMessage HTTP/1.1\r\n"
-        b"Host: api.telegram.org\r\n"
-        b"Content-Type: application/json\r\n"
-        b"User-Agent: Aether-Notify/1.0\r\n"
-        b"Content-Length: 30\r\n"
-        b"Connection: close\r\n\r\n"
-        b'{"chat_id":"12345","text":"x"}',
-    )
-    redirect_response = await engine.default_send_telegram_http(request)
-    assert redirect_response.status_code == 302
-    assert len(calls) == 2
-    assert b"GET /" not in bytes(writers[1].data)
-
-
-async def test_telegram_responses_retries_backoff_no_redirects_and_timeouts(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    """Telegram success requires 2xx + ok:true; failures retry without redirect."""
-    monkeypatch.setattr(settings, "telegram_bot_token", "token")
-    event = _event()
-
-    async def _run(
-        responses: list[tuple[int, bytes | dict[str, Any]]],
-        *,
-        timeout: float = TELEGRAM_TIMEOUT_SECONDS,
-    ) -> tuple[list[TelegramHttpRequest], list[float]]:
-        transport = FakeTelegramTransport(responses)
-        engine, sleeps = _engine(telegram_timeout=timeout)
-        engine.telegram_transport = transport
-        await engine.deliver_telegram(event, "12345")
-        return transport.requests, sleeps
-
-    failure_cases: list[list[tuple[int, bytes | dict[str, Any]]]] = [
-        [(200, {"ok": False})],
-        [(200, b"not-json")],
-        [(200, {"ok": 1})],
-        [(400, b"")],
-        [(302, b"")],
-        [(500, b"")],
-    ]
-    for responses in failure_cases:
-        requests, sleeps = await _run(responses)
-        assert len(requests) == 3
-        assert sleeps == [0.5, 2.0]
-
-    # 302 redirect target is never requested; only original URL per attempt.
-    transport = FakeTelegramTransport([(302, b"")])
-    engine, sleeps = _engine()
-    engine.telegram_transport = transport
-    await engine.deliver_telegram(event, "12345")
-    assert len(transport.requests) == 3
-    assert sleeps == [0.5, 2.0]
-    assert all(
-        request.url == "https://api.telegram.org/bottoken/sendMessage"
-        for request in transport.requests
-    )
-    assert all("evil.example" not in request.url for request in transport.requests)
-
-    # Success on a later attempt stops retrying.
-    requests, sleeps = await _run([(500, b""), (200, {"ok": True})])
-    assert len(requests) == 2
-    assert sleeps == [0.5]
-
-    # Per-attempt timeout with tiny allowed timeout and fake backoff sleep.
-    class _SlowTransport:
-        async def __call__(
-            self,
-            request: TelegramHttpRequest,
-        ) -> TelegramHttpResponse:
-            del request
-            await asyncio.sleep(1)
-            return TelegramHttpResponse(200, b'{"ok":true}')
-
-    timeout_engine, timeout_sleeps = _engine(telegram_timeout=0.02)
-    timeout_engine.telegram_transport = _SlowTransport()
-    started = time.monotonic()
-    await timeout_engine.deliver_telegram(event, "12345")
-    assert time.monotonic() - started < 0.5
-    assert timeout_sleeps == [0.5, 2.0]
-
-
-async def test_telegram_per_chat_isolation_disabled_and_logs_safe(
-    monkeypatch: MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """One failing chat does not stop others; configured targets only."""
-    monkeypatch.setattr(settings, "telegram_bot_token", "TG_TOKEN_MARKER_140")
-    event = _event(data={"name": "TG_BODY_MARKER_140"})
-    caplog.set_level(logging.DEBUG)
-    calls: list[str] = []
-
-    class _PerChatTransport:
-        async def __call__(
-            self,
-            request: TelegramHttpRequest,
-        ) -> TelegramHttpResponse:
-            payload = json.loads(request.body.decode())
-            chat_id = str(payload["chat_id"])
-            calls.append(chat_id)
-            if chat_id == "11111":
-                return TelegramHttpResponse(500, b"error")
-            return TelegramHttpResponse(200, b'{"ok":true}')
-
-    engine, sleeps = _engine()
-    engine.telegram_transport = _PerChatTransport()
-    await asyncio.gather(
-        engine.run_unit("telegram", "11111", event),
-        engine.run_unit("telegram", "22222", event),
-    )
-    assert calls.count("11111") == 3
-    assert calls.count("22222") == 1
-    assert sleeps == [0.5, 2.0]
-    for marker in (
-        "TG_TOKEN_MARKER_140",
-        "11111",
-        "22222",
-        "TG_BODY_MARKER_140",
-    ):
-        assert marker not in caplog.text
-    assert "channel=telegram attempt=3 outcome=http_non_2xx" in caplog.text
-
-    # Unavailable Telegram produces no delivery units and no HTTP call.
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
-    disabled = default_notification_settings()
-    assert build_delivery_units(disabled) == []
-    enabled_but_unavailable = NormalizedNotificationSettings(
-        webhooks=(),
-        email=disabled.email,
-        telegram=TelegramConfig(enabled=True, chat_ids=("12345",)),
-    )
-    assert build_delivery_units(enabled_but_unavailable) == []
-    engine2, _sleeps2 = _engine()
-    no_requests: list[TelegramHttpRequest] = []
-
-    class _NeverTransport:
-        async def __call__(
-            self,
-            request: TelegramHttpRequest,
-        ) -> TelegramHttpResponse:
-            no_requests.append(request)
-            return TelegramHttpResponse(200, b'{"ok":true}')
-
-    engine2.telegram_transport = _NeverTransport()
-    await engine2.deliver_telegram(event, "12345")
-    assert no_requests == []
-
-
 async def test_bounded_concurrency_max_ten_active_units() -> None:
     """At most 10 delivery units run concurrently; all eventually complete."""
     assert MAX_ACTIVE_DELIVERY_UNITS == 10
@@ -1246,16 +958,13 @@ def test_constants_and_schedule_failures_are_safe(
     """Timeout/retry constants match the contract; scheduling never raises."""
     assert WEBHOOK_TIMEOUT_SECONDS == 5.0
     assert EMAIL_TIMEOUT_SECONDS == 10.0
-    assert TELEGRAM_TIMEOUT_SECONDS == 5.0
     assert MAX_DELIVERY_ATTEMPTS == 3
     assert RETRY_BACKOFF_SECONDS == (0.5, 2.0)
     assert EMAIL_BODY_MAX_LENGTH == 8000
-    assert TELEGRAM_TEXT_MAX_LENGTH == 4096
     assert EMAIL_SUBJECT_MAX_LENGTH == 200
     engine, _sleeps = _engine()
     assert engine.webhook_timeout == 5.0
     assert engine.email_timeout == 10.0
-    assert engine.telegram_timeout == 5.0
     assert engine.max_attempts == 3
     assert engine.backoff_seconds == (0.5, 2.0)
     assert engine.max_active_units == 10

@@ -316,3 +316,95 @@ def test_fresh_database_upgrade_and_downgrade_no_data_loss() -> None:
         assert asyncio.run(_table_exists(url, "session_notification_settings"))
     finally:
         _drop_scratch_database(db_name)
+
+
+def test_orm_writes_safely_omit_and_preserve_legacy_columns() -> None:
+    """No-migration ORM writes rely on legacy DB defaults and preserve values."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from atoms_backend.services.notification_settings import (
+        parse_notification_settings_payload,
+        replace_notification_settings,
+    )
+
+    db_name = "atoms_notification_migration_162_legacy"
+    _create_scratch_database(db_name)
+    url = _scratch_db_url(db_name)
+    session_id = str(uuid.uuid4())
+    now = datetime.now(UTC)
+    try:
+        upgrade = _run_alembic(db_name, "upgrade", "head")
+        assert upgrade.returncode == 0, upgrade.stderr
+        asyncio.run(
+            _execute(
+                url,
+                "INSERT INTO sessions (id, title, status, created_at, updated_at) "
+                "VALUES (:id, 'Legacy columns', 'idle', :now, :now)",
+                {"id": session_id, "now": now},
+            ),
+        )
+        first = parse_notification_settings_payload(
+            b'{"webhooks":[{"url":"https://hooks.example.com/a","enabled":true}],'
+            b'"email":{"enabled":false,"recipients":["owner@example.com"]}}',
+        )
+        second = parse_notification_settings_payload(
+            b'{"webhooks":[{"url":"https://hooks.example.com/b","enabled":false}],'
+            b'"email":{"enabled":false,"recipients":[]}}',
+        )
+
+        async def _write(config: Any) -> None:
+            engine = create_async_engine(url)
+            try:
+                factory = async_sessionmaker(engine, expire_on_commit=False)
+                async with factory() as db:
+                    await replace_notification_settings(
+                        db,
+                        uuid.UUID(session_id),
+                        config,
+                    )
+                    await db.commit()
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_write(first))
+        defaults = asyncio.run(
+            _scalar(
+                url,
+                "SELECT telegram_enabled = false "
+                "AND telegram_chat_ids = CAST('[]' AS jsonb) "
+                "FROM session_notification_settings WHERE session_id = :sid",
+                {"sid": session_id},
+            ),
+        )
+        assert defaults is True
+
+        # Seed legacy stored values directly, then update through the ORM path.
+        asyncio.run(
+            _execute(
+                url,
+                "UPDATE session_notification_settings SET "
+                "telegram_enabled = true, "
+                "telegram_chat_ids = CAST('[\"12345\"]' AS jsonb) "
+                "WHERE session_id = :sid",
+                {"sid": session_id},
+            ),
+        )
+        asyncio.run(_write(second))
+        preserved = asyncio.run(
+            _scalar(
+                url,
+                "SELECT telegram_enabled = true "
+                "AND telegram_chat_ids = CAST('[\"12345\"]' AS jsonb) "
+                "AND webhooks = CAST(:webhooks AS jsonb) "
+                "FROM session_notification_settings WHERE session_id = :sid",
+                {
+                    "sid": session_id,
+                    "webhooks": (
+                        '[{"url":"https://hooks.example.com/b","enabled":false}]'
+                    ),
+                },
+            ),
+        )
+        assert preserved is True
+    finally:
+        _drop_scratch_database(db_name)
