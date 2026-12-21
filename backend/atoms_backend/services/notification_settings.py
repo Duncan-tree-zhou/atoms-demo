@@ -1,7 +1,7 @@
 """Validation, serialization, and persistence for per-session notifications.
 
 All validation failures are generic and never echo submitted values. Platform
-SMTP/Telegram credentials are read from settings only when computing channel
+SMTP credentials are read from settings only when computing channel
 availability/delivery and are never persisted, returned, or logged.
 """
 
@@ -23,13 +23,7 @@ WEBHOOK_MAX_ENTRIES = 3
 WEBHOOK_URL_MAX_LENGTH = 512
 EMAIL_MAX_RECIPIENTS = 3
 EMAIL_MAX_LENGTH = 254
-TELEGRAM_MAX_CHAT_IDS = 3
 EMAIL_UNAVAILABLE_MESSAGE = "Email notifications are not configured on this deployment."
-TELEGRAM_UNAVAILABLE_MESSAGE = (
-    "Telegram notifications are not configured on this deployment."
-)
-
-TELEGRAM_CHAT_ID_PATTERN = re.compile(r"^-?[0-9]{5,20}$")
 _EMAIL_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
 _EMAIL_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 EMAIL_PATTERN = re.compile(
@@ -70,24 +64,11 @@ class EmailConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class TelegramConfig:
-    """Normalized Telegram notification configuration."""
-
-    enabled: bool
-    chat_ids: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return the persisted/API shape of the Telegram channel."""
-        return {"enabled": self.enabled, "chat_ids": list(self.chat_ids)}
-
-
-@dataclass(frozen=True, slots=True)
 class NormalizedNotificationSettings:
     """Validated full replacement payload for a session's notification config."""
 
     webhooks: tuple[WebhookConfig, ...]
     email: EmailConfig
-    telegram: TelegramConfig
 
 
 def default_notification_settings() -> NormalizedNotificationSettings:
@@ -95,7 +76,6 @@ def default_notification_settings() -> NormalizedNotificationSettings:
     return NormalizedNotificationSettings(
         webhooks=(),
         email=EmailConfig(enabled=False, recipients=()),
-        telegram=TelegramConfig(enabled=False, chat_ids=()),
     )
 
 
@@ -235,32 +215,6 @@ def _validate_email(value: Any) -> EmailConfig:
     return EmailConfig(enabled=enabled, recipients=tuple(recipients))
 
 
-def _validate_telegram(value: Any) -> TelegramConfig:
-    """Validate and normalize the required ``telegram`` object."""
-    if not isinstance(value, dict):
-        raise NotificationSettingsValidationError
-    if "enabled" not in value or "chat_ids" not in value:
-        raise NotificationSettingsValidationError
-    enabled = value["enabled"]
-    raw_chat_ids = value["chat_ids"]
-    if not isinstance(enabled, bool) or not isinstance(raw_chat_ids, list):
-        raise NotificationSettingsValidationError
-    if len(raw_chat_ids) > TELEGRAM_MAX_CHAT_IDS:
-        raise NotificationSettingsValidationError
-    chat_ids: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_chat_ids:
-        if not isinstance(raw, str) or not TELEGRAM_CHAT_ID_PATTERN.fullmatch(raw):
-            raise NotificationSettingsValidationError
-        if raw in seen:
-            raise NotificationSettingsValidationError
-        seen.add(raw)
-        chat_ids.append(raw)
-    if enabled and not chat_ids:
-        raise NotificationSettingsValidationError
-    return TelegramConfig(enabled=enabled, chat_ids=tuple(chat_ids))
-
-
 def parse_notification_settings_payload(raw: bytes) -> NormalizedNotificationSettings:
     """Parse and validate a PUT notifications JSON body strictly."""
     try:
@@ -283,13 +237,12 @@ def parse_notification_settings_payload(raw: bytes) -> NormalizedNotificationSet
         _check_json_clean(payload)
     except RecursionError as exc:
         raise NotificationSettingsValidationError from exc
-    for field_name in ("webhooks", "email", "telegram"):
+    for field_name in ("webhooks", "email"):
         if field_name not in payload:
             raise NotificationSettingsValidationError
     return NormalizedNotificationSettings(
         webhooks=_validate_webhooks(payload["webhooks"]),
         email=_validate_email(payload["email"]),
-        telegram=_validate_telegram(payload["telegram"]),
     )
 
 
@@ -297,11 +250,9 @@ def build_channel_availability() -> dict[str, bool]:
     """Compute channel availability from platform config for this request."""
     smtp_host = (settings.smtp_host or "").strip()
     smtp_from = (settings.smtp_from or "").strip()
-    telegram_token = (settings.telegram_bot_token or "").strip()
     return {
         "webhook": True,
         "email": bool(smtp_host and smtp_from),
-        "telegram": bool(telegram_token),
     }
 
 
@@ -310,18 +261,12 @@ def unavailable_channel_message(
     *,
     availability: dict[str, bool] | None = None,
 ) -> str | None:
-    """Return the deterministic unavailable-channel error message if any.
-
-    Precedence when multiple enabled channels are unavailable is email first,
-    then Telegram (matching the contract field order).
-    """
+    """Return the deterministic unavailable email-channel message if enabled."""
     available = (
         availability if availability is not None else build_channel_availability()
     )
     if config.email.enabled and not available["email"]:
         return EMAIL_UNAVAILABLE_MESSAGE
-    if config.telegram.enabled and not available["telegram"]:
-        return TELEGRAM_UNAVAILABLE_MESSAGE
     return None
 
 
@@ -334,7 +279,6 @@ def serialize_notification_settings(
         "session_id": str(session_id),
         "webhooks": [webhook.to_dict() for webhook in config.webhooks],
         "email": config.email.to_dict(),
-        "telegram": config.telegram.to_dict(),
         "available": build_channel_availability(),
     }
 
@@ -375,10 +319,6 @@ def config_from_stored_row(
             enabled=bool(row.email_enabled),
             recipients=_string_list(row.email_recipients, EMAIL_MAX_RECIPIENTS),
         ),
-        telegram=TelegramConfig(
-            enabled=bool(row.telegram_enabled),
-            chat_ids=_string_list(row.telegram_chat_ids, TELEGRAM_MAX_CHAT_IDS),
-        ),
     )
 
 
@@ -404,8 +344,6 @@ async def replace_notification_settings(
         webhooks=[webhook.to_dict() for webhook in config.webhooks],
         email_enabled=config.email.enabled,
         email_recipients=list(config.email.recipients),
-        telegram_enabled=config.telegram.enabled,
-        telegram_chat_ids=list(config.telegram.chat_ids),
     )
     statement = insert_stmt.on_conflict_do_update(
         index_elements=[SessionNotificationSettings.session_id],
@@ -413,8 +351,6 @@ async def replace_notification_settings(
             "webhooks": insert_stmt.excluded.webhooks,
             "email_enabled": insert_stmt.excluded.email_enabled,
             "email_recipients": insert_stmt.excluded.email_recipients,
-            "telegram_enabled": insert_stmt.excluded.telegram_enabled,
-            "telegram_chat_ids": insert_stmt.excluded.telegram_chat_ids,
         },
     )
     await db_session.execute(statement)

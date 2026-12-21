@@ -23,8 +23,6 @@ from atoms_backend.services.notification_delivery import (
     EmailSmtpConfig,
     NotificationDeliveryEngine,
     NotificationEvent,
-    TelegramHttpRequest,
-    TelegramHttpResponse,
     WebhookHttpRequest,
 )
 from atoms_backend.settings import settings
@@ -35,7 +33,6 @@ SESSION_TITLE = "Petal & Pine"
 DATA_MARKER = "DATA_VALUE_MARKER_140"
 WEBHOOK_QUERY_MARKER = "WEBHOOK_QUERY_MARKER_140"
 SMTP_PASSWORD_MARKER = "SMTP_PASSWORD_MARKER_140"  # noqa: S105
-TG_TOKEN_MARKER = "TG_TOKEN_MARKER_140"  # noqa: S105
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +44,6 @@ def _notification_env_defaults(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "smtp_password", "")
     monkeypatch.setattr(settings, "smtp_from", "")
     monkeypatch.setattr(settings, "smtp_starttls", True)
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
-    monkeypatch.setattr(settings, "telegram_api_base", "https://api.telegram.org")
     monkeypatch.setattr(settings, "data_rate_limit_per_minute", 60)
     client = SyncRedis.from_url(str(settings.redis_url), decode_responses=True)
     try:
@@ -139,39 +134,16 @@ class EmailRecorder:
                 await result
 
 
-class TelegramRecorder:
-    """Injectable Telegram HTTP transport that records message attempts."""
-
-    def __init__(self, handler: Any | None = None) -> None:
-        self.handler = handler
-        self.requests: list[TelegramHttpRequest] = []
-
-    async def __call__(
-        self,
-        request: TelegramHttpRequest,
-    ) -> TelegramHttpResponse:
-        """Record one Telegram request and return handler response."""
-        self.requests.append(request)
-        if self.handler is None:
-            return TelegramHttpResponse(200, b'{"ok":true}')
-        result = self.handler(request)
-        if asyncio.iscoroutine(result):
-            return await result
-        return result
-
-
 def _install_fakes(
     app: FastAPI,
     *,
     webhook: WebhookRecorder | None = None,
     email: EmailRecorder | None = None,
-    telegram: TelegramRecorder | None = None,
 ) -> tuple[
     NotificationDeliveryEngine,
     list[float],
     WebhookRecorder,
     EmailRecorder,
-    TelegramRecorder,
 ]:
     """Install deterministic delivery fakes and a no-wait recording sleep."""
     engine: NotificationDeliveryEngine = app.state.notification_delivery
@@ -184,30 +156,26 @@ def _install_fakes(
     engine.resolver = lambda host: ["93.184.216.34"]
     webhook_recorder = webhook or WebhookRecorder()
     email_recorder = email or EmailRecorder()
-    telegram_recorder = telegram or TelegramRecorder()
     engine.send_webhook_http = webhook_recorder
     engine.smtp_send = email_recorder
-    engine.telegram_transport = telegram_recorder
     return (
         engine,
         sleeps,
         webhook_recorder,
         email_recorder,
-        telegram_recorder,
     )
 
 
-def _enable_all_channels(monkeypatch: MonkeyPatch) -> None:
-    """Configure availability for email and Telegram channels."""
+def _enable_notification_channels(monkeypatch: MonkeyPatch) -> None:
+    """Configure email availability (webhooks need no platform config)."""
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
     monkeypatch.setattr(settings, "smtp_from", "noreply@example.com")
     monkeypatch.setattr(settings, "smtp_username", "smtp-user")
     monkeypatch.setattr(settings, "smtp_password", SMTP_PASSWORD_MARKER)
-    monkeypatch.setattr(settings, "telegram_bot_token", TG_TOKEN_MARKER)
 
 
 def _all_channel_payload() -> dict[str, Any]:
-    """Return a settings payload enabling all three channels."""
+    """Return a settings payload enabling webhooks and email."""
     return {
         "webhooks": [
             {
@@ -223,10 +191,6 @@ def _all_channel_payload() -> dict[str, Any]:
             "enabled": True,
             "recipients": ["owner@example.com", "second@example.com"],
         },
-        "telegram": {
-            "enabled": True,
-            "chat_ids": ["123456", "-987654321"],
-        },
     }
 
 
@@ -235,16 +199,10 @@ async def test_public_post_201_schedules_enabled_channels_and_payloads(  # noqa:
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Successful 201 triggers enabled targets only with exact payloads."""
-    _enable_all_channels(monkeypatch)
+    _enable_notification_channels(monkeypatch)
     caplog.set_level(logging.DEBUG)
     async with feature_client() as (app, client, _publish):
-        (
-            engine,
-            sleeps,
-            webhook,
-            email,
-            telegram,
-        ) = _install_fakes(app)
+        engine, sleeps, webhook, email = _install_fakes(app)
         session_id = await _create_session(client)
         put = await _put_notifications(
             client,
@@ -320,25 +278,6 @@ async def test_public_post_201_schedules_enabled_channels_and_payloads(  # noqa:
             assert config.starttls is True
             assert timeout == 10.0
 
-        assert len(telegram.requests) == 2
-        telegram_bodies = [
-            json.loads(request.body.decode("utf-8")) for request in telegram.requests
-        ]
-        assert sorted(item["chat_id"] for item in telegram_bodies) == [
-            "-987654321",
-            "123456",
-        ]
-        for telegram_request in telegram.requests:
-            assert telegram_request.url == (
-                f"https://api.telegram.org/bot{TG_TOKEN_MARKER}/sendMessage"
-            )
-            assert telegram_request.timeout == 5.0
-            body_text = json.loads(telegram_request.body.decode("utf-8"))
-            assert set(body_text) == {"chat_id", "text"}
-            assert "parse_mode" not in body_text
-            assert SESSION_TITLE in body_text["text"]
-            assert f"marker: {DATA_MARKER}" in body_text["text"]
-
         # Record is persisted and visible through the existing data API.
         stored = await client.get(f"/api/sessions/{session_id}/data")
         assert stored.status_code == 200
@@ -361,16 +300,11 @@ async def test_public_post_201_schedules_enabled_channels_and_payloads(  # noqa:
                     "enabled": True,
                     "recipients": ["new@example.com"],
                 },
-                "telegram": {
-                    "enabled": False,
-                    "chat_ids": ["123456"],
-                },
             },
         )
         assert updated.status_code == 200, updated.text
         webhook.requests.clear()
         email.calls.clear()
-        telegram.requests.clear()
         second = await _post_data(
             client,
             session_id,
@@ -379,7 +313,6 @@ async def test_public_post_201_schedules_enabled_channels_and_payloads(  # noqa:
         assert second.status_code == 201
         await engine.drain(timeout_seconds=2.0)
         assert webhook.requests == []
-        assert telegram.requests == []
         assert [str(call[0]["To"]) for call in email.calls] == [
             "new@example.com",
         ]
@@ -389,27 +322,24 @@ async def test_public_post_201_schedules_enabled_channels_and_payloads(  # noqa:
             DATA_MARKER,
             WEBHOOK_QUERY_MARKER,
             SMTP_PASSWORD_MARKER,
-            TG_TOKEN_MARKER,
             "owner@example.com",
             "second@example.com",
             "new@example.com",
-            "123456",
-            "-987654321",
             SESSION_TITLE,
         ):
             assert marker not in caplog.text
         assert "channel=webhook attempt=1 outcome=success" in caplog.text
         assert "channel=email attempt=1 outcome=success" in caplog.text
-        assert "channel=telegram attempt=1 outcome=success" in caplog.text
+        assert "channel=telegram" not in caplog.text
 
 
 async def test_public_post_201_not_blocked_by_settings_load_or_slow_delivery(  # noqa: PLR0915
     monkeypatch: MonkeyPatch,
 ) -> None:
     """201 returns promptly while background settings read/delivery is blocked."""
-    _enable_all_channels(monkeypatch)
+    _enable_notification_channels(monkeypatch)
     async with feature_client() as (app, client, _publish):
-        engine, _sleeps, webhook, _email, _telegram = _install_fakes(app)
+        engine, _sleeps, webhook, _email = _install_fakes(app)
         session_id = await _create_session(client)
         put = await _put_notifications(
             client,
@@ -422,7 +352,6 @@ async def test_public_post_201_not_blocked_by_settings_load_or_slow_delivery(  #
                     },
                 ],
                 "email": {"enabled": False, "recipients": []},
-                "telegram": {"enabled": False, "chat_ids": []},
             },
         )
         assert put.status_code == 200, put.text
@@ -503,9 +432,9 @@ async def test_failed_public_posts_and_deletion_trigger_no_notifications(  # noq
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Validation/rate-limit/quota/404/deletion failures trigger no delivery."""
-    _enable_all_channels(monkeypatch)
+    _enable_notification_channels(monkeypatch)
     async with feature_client() as (app, client, _publish):
-        engine, _sleeps, webhook, email, telegram = _install_fakes(app)
+        engine, _sleeps, webhook, email = _install_fakes(app)
         session_id = await _create_session(client)
         put = await _put_notifications(
             client,
@@ -560,7 +489,6 @@ async def test_failed_public_posts_and_deletion_trigger_no_notifications(  # noq
         await engine.drain(timeout_seconds=0.2)
         assert webhook.requests == []
         assert email.calls == []
-        assert telegram.requests == []
 
         # Deletion status: public POST 404; GET still works; PUT 409.
         async with app.state.db_session_factory() as db:
@@ -578,7 +506,6 @@ async def test_failed_public_posts_and_deletion_trigger_no_notifications(  # noq
         await engine.drain(timeout_seconds=0.2)
         assert webhook.requests == []
         assert email.calls == []
-        assert telegram.requests == []
         got = await client.get(f"/api/sessions/{session_id}/notifications")
         assert got.status_code == 200
         assert got.json()["webhooks"][0]["enabled"] is True
@@ -614,7 +541,6 @@ async def test_failed_public_posts_and_deletion_trigger_no_notifications(  # noq
         await engine.drain(timeout_seconds=0.2)
         assert webhook.requests == []
         assert email.calls == []
-        assert telegram.requests == []
         monkeypatch.setattr(
             session_data_storage,
             "COLLECTION_MAX_RECORDS",
@@ -640,10 +566,8 @@ async def test_failed_public_posts_and_deletion_trigger_no_notifications(  # noq
         await engine.drain(timeout_seconds=2.0)
         assert len(webhook.requests) == 1
         assert len(email.calls) == 2
-        assert len(telegram.requests) == 2
         webhook.requests.clear()
         email.calls.clear()
-        telegram.requests.clear()
         limited = await _post_data(
             client,
             rate_session,
@@ -655,7 +579,6 @@ async def test_failed_public_posts_and_deletion_trigger_no_notifications(  # noq
         await engine.drain(timeout_seconds=0.2)
         assert webhook.requests == []
         assert email.calls == []
-        assert telegram.requests == []
         stored = await client.get(f"/api/sessions/{rate_session}/data")
         assert stored.json()["total_records"] == 1
 
@@ -665,7 +588,7 @@ async def test_delivery_failures_isolated_and_logs_have_no_pii(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Failures isolate per target with bounded retries and sanitized logs."""
-    _enable_all_channels(monkeypatch)
+    _enable_notification_channels(monkeypatch)
 
     def _webhook_result(request: WebhookHttpRequest) -> int:
         if "/fail" in request.request_target:
@@ -679,24 +602,14 @@ async def test_delivery_failures_isolated_and_logs_have_no_pii(
         if str(message["To"]) == "bad@example.com":
             raise ConnectionError("EMAIL_EXCEPTION_SECRET_140")
 
-    def _telegram_result(
-        request: TelegramHttpRequest,
-    ) -> TelegramHttpResponse:
-        chat_id = json.loads(request.body.decode())["chat_id"]
-        if chat_id == "11111":
-            return TelegramHttpResponse(500, b"error")
-        return TelegramHttpResponse(200, b'{"ok":true}')
-
     webhook = WebhookRecorder(_webhook_result)
     email = EmailRecorder(_email_result)
-    telegram = TelegramRecorder(_telegram_result)
     caplog.set_level(logging.DEBUG)
     async with feature_client() as (app, client, _publish):
-        engine, sleeps, _, _, _ = _install_fakes(
+        engine, sleeps, _, _ = _install_fakes(
             app,
             webhook=webhook,
             email=email,
-            telegram=telegram,
         )
         session_id = await _create_session(client, title="TITLE_SECRET_140")
         payload = {
@@ -718,10 +631,6 @@ async def test_delivery_failures_isolated_and_logs_have_no_pii(
                 "enabled": True,
                 "recipients": ["good@example.com", "bad@example.com"],
             },
-            "telegram": {
-                "enabled": True,
-                "chat_ids": ["22222", "11111"],
-            },
         }
         put = await _put_notifications(client, session_id, payload)
         assert put.status_code == 200, put.text
@@ -742,24 +651,14 @@ async def test_delivery_failures_isolated_and_logs_have_no_pii(
         assert email_recipients.count("good@example.com") == 1
         assert email_recipients.count("bad@example.com") == 3
 
-        telegram_chats = [
-            json.loads(request.body.decode())["chat_id"]
-            for request in telegram.requests
-        ]
-        assert telegram_chats.count("22222") == 1
-        assert telegram_chats.count("11111") == 3
-
-        # 4 failing units * 2 backoff waits each = 8 sleeps (0.5 then 2.0).
-        assert sorted(sleeps) == [0.5, 0.5, 0.5, 0.5, 2.0, 2.0, 2.0, 2.0]
+        # 3 failing units (2 webhook + 1 email) * 2 backoff waits each = 6.
+        assert sorted(sleeps) == [0.5, 0.5, 0.5, 2.0, 2.0, 2.0]
 
         forbidden_markers = (
             "BODY_SECRET_140",
             "TITLE_SECRET_140",
             "good@example.com",
             "bad@example.com",
-            "22222",
-            "11111",
-            TG_TOKEN_MARKER,
             SMTP_PASSWORD_MARKER,
             "smtp-user",
             "Q_SECRET_OK",
@@ -772,7 +671,7 @@ async def test_delivery_failures_isolated_and_logs_have_no_pii(
             assert marker not in caplog.text
         assert "channel=webhook" in caplog.text
         assert "channel=email" in caplog.text
-        assert "channel=telegram" in caplog.text
+        assert "channel=telegram" not in caplog.text
         assert "outcome=timeout" in caplog.text
 
         stored = await client.get(f"/api/sessions/{session_id}/data")
@@ -785,10 +684,10 @@ async def test_scheduling_failure_never_breaks_public_201(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Scheduling failure/missing engine still returns unchanged 201 and stores."""
-    _enable_all_channels(monkeypatch)
+    _enable_notification_channels(monkeypatch)
     caplog.set_level(logging.DEBUG)
     async with feature_client() as (app, client, _publish):
-        engine, _sleeps, _webhook, _email, _telegram = _install_fakes(app)
+        engine, _sleeps, _webhook, _email = _install_fakes(app)
         session_id = await _create_session(client)
         put = await _put_notifications(
             client,
@@ -894,9 +793,9 @@ async def test_direct_empty_enabled_lists_trigger_no_delivery(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Corrupt/directly enabled channels with empty target lists send nothing."""
-    _enable_all_channels(monkeypatch)
+    _enable_notification_channels(monkeypatch)
     async with feature_client() as (app, client, _publish):
-        engine, _sleeps, webhook, email, telegram = _install_fakes(app)
+        engine, _sleeps, webhook, email = _install_fakes(app)
         session_id = await _create_session(client)
         async with app.state.db_session_factory() as db:
             db.add(
@@ -905,8 +804,6 @@ async def test_direct_empty_enabled_lists_trigger_no_delivery(
                     webhooks=[],
                     email_enabled=True,
                     email_recipients=[],
-                    telegram_enabled=True,
-                    telegram_chat_ids=[],
                 ),
             )
             await db.commit()
@@ -919,4 +816,45 @@ async def test_direct_empty_enabled_lists_trigger_no_delivery(
         await engine.drain(timeout_seconds=2.0)
         assert webhook.requests == []
         assert email.calls == []
-        assert telegram.requests == []
+
+
+async def test_legacy_telegram_payload_triggers_no_delivery_or_logs(
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Legacy telegram extra key is ignored and never triggers delivery."""
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    caplog.set_level(logging.DEBUG)
+    async with feature_client() as (app, client, _publish):
+        engine, _sleeps, webhook, email = _install_fakes(app)
+        session_id = await _create_session(client)
+        put = await _put_notifications(
+            client,
+            session_id,
+            {
+                "webhooks": [],
+                "email": {"enabled": False, "recipients": []},
+                "telegram": {
+                    "enabled": True,
+                    "chat_ids": ["123456", "-987654321"],
+                },
+            },
+        )
+        assert put.status_code == 200, put.text
+        assert "telegram" not in put.json()
+        assert put.json()["available"] == {"webhook": True, "email": False}
+        response = await _post_data(
+            client,
+            session_id,
+            data={"marker": "LEGACY_TELEGRAM_IGNORED_140"},
+        )
+        assert response.status_code == 201
+        await engine.drain(timeout_seconds=2.0)
+        assert webhook.requests == []
+        assert email.calls == []
+        assert "channel=telegram" not in caplog.text
+        assert "LEGACY_TELEGRAM_IGNORED_140" not in caplog.text
+        got = await client.get(f"/api/sessions/{session_id}/notifications")
+        assert got.status_code == 200
+        assert "telegram" not in got.json()

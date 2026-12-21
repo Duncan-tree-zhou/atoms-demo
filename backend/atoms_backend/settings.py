@@ -180,8 +180,7 @@ class Settings(BaseSettings):
     # Optional notification delivery configuration (issue #140). These use
     # explicit contract env names (no ATOMS_BACKEND_ prefix). Webhook delivery
     # needs no environment configuration; email is available only when host and
-    # from are set; Telegram only when a bot token is set. Credentials/tokens
-    # are never returned by the API or logged.
+    # from are set. Credentials are never returned by the API or logged.
     smtp_host: str = Field(
         default="",
         validation_alias=AliasChoices("ATOMS_SMTP_HOST"),
@@ -209,16 +208,6 @@ class Settings(BaseSettings):
         default=True,
         validation_alias=AliasChoices("ATOMS_SMTP_STARTTLS"),
     )
-    telegram_bot_token: str = Field(
-        default="",
-        repr=False,
-        validation_alias=AliasChoices("ATOMS_TELEGRAM_BOT_TOKEN"),
-    )
-    telegram_api_base: str = Field(
-        default="https://api.telegram.org",
-        validation_alias=AliasChoices("ATOMS_TELEGRAM_API_BASE"),
-    )
-
     # Public website data submission (issue #62)
     # Comma-separated IPv4/IPv6 CIDRs whose direct peer may supply X-Real-IP.
     # Empty/unset means no trusted proxy (always use the ASGI peer address).

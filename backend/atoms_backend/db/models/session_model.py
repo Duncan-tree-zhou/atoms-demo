@@ -421,7 +421,14 @@ class SessionUsage(Base):
 
 
 class SessionNotificationSettings(Base):
-    """Per-session new-submission notification configuration."""
+    """Per-session new-submission notification configuration.
+
+    The historical `session_notification_settings` table created by migration
+    `a3c9e5f7b2d4` retains two unmapped legacy channel columns. They are left
+    unused: database NOT NULL defaults satisfy inserts, updates preserve any
+    legacy stored values, and they are never read, returned, or acted on.
+    Re-enabling that channel later therefore needs no schema change.
+    """
 
     __tablename__ = "session_notification_settings"
 
@@ -443,18 +450,6 @@ class SessionNotificationSettings(Base):
         server_default=sa.text("false"),
     )
     email_recipients: Mapped[Any] = mapped_column(
-        _json_type(),
-        nullable=False,
-        default=list,
-        server_default=sa.text("'[]'::jsonb"),
-    )
-    telegram_enabled: Mapped[bool] = mapped_column(
-        sa.Boolean(),
-        nullable=False,
-        default=False,
-        server_default=sa.text("false"),
-    )
-    telegram_chat_ids: Mapped[Any] = mapped_column(
         _json_type(),
         nullable=False,
         default=list,

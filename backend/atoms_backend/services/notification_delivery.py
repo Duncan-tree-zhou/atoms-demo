@@ -1,12 +1,12 @@
 """In-process best-effort new-submission notification delivery (issue #140).
 
 Delivery is scheduled asynchronously after a successful public submission,
-bounded to 10 active delivery units (one per webhook/recipient/chat id), with
+bounded to 10 active delivery units (one per webhook/email recipient), with
 isolated failures, per-attempt timeouts, at most 3 attempts, and 0.5 s / 2 s
 backoff between attempts. Webhook delivery uses HTTPS only with DNS resolution
 validation, address pinning/re-checking (SSRF/DNS-rebinding protection), and
 no redirects or proxy environment usage. No record data, recipient address,
-webhook URL/query, chat id, credential/token, subject, or notification body is
+webhook URL/query, SMTP credential, subject, or notification body is
 ever logged: only sanitized channel/attempt/outcome/status-class summaries.
 """
 
@@ -14,7 +14,6 @@ import asyncio
 import contextlib
 import inspect
 import ipaddress
-import json
 import logging
 import re
 import smtplib
@@ -47,21 +46,17 @@ logger = logging.getLogger(__name__)
 
 WEBHOOK_TIMEOUT_SECONDS = 5.0
 EMAIL_TIMEOUT_SECONDS = 10.0
-TELEGRAM_TIMEOUT_SECONDS = 5.0
 MAX_DELIVERY_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = (0.5, 2.0)
 MAX_ACTIVE_DELIVERY_UNITS = 10
 WEBHOOK_USER_AGENT = "Aether-Notify/1.0"
-DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 EMAIL_SUBJECT_MAX_LENGTH = 200
 EMAIL_BODY_MAX_LENGTH = 8000
-TELEGRAM_TEXT_MAX_LENGTH = 4096
 TRUNCATION_MARKER = "\n...[truncated]"
 NOTIFICATION_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 2.0
 NOTIFICATION_SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
 _HTTP_STATUS_LINE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:\s+.*)?$")
 _NETWORK_MAX_HEADER_BYTES = 65536
-_TELEGRAM_MAX_RESPONSE_BYTES = 262144
 _DEPRECATED_SPECIAL_USE_IPV4 = ipaddress.IPv4Network("192.88.99.0/24")
 _DELETION_STATUSES = frozenset(
     {
@@ -98,28 +93,6 @@ class WebhookHttpRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class TelegramHttpRequest:
-    """One Telegram sendMessage request for the injectable transport."""
-
-    url: str
-    scheme: str
-    host: str
-    port: int
-    request_target: str
-    headers: tuple[tuple[str, str], ...]
-    body: bytes
-    timeout: float
-
-
-@dataclass(frozen=True, slots=True)
-class TelegramHttpResponse:
-    """Status code and body returned by a Telegram HTTP transport."""
-
-    status_code: int
-    body: bytes
-
-
-@dataclass(frozen=True, slots=True)
 class EmailSmtpConfig:
     """SMTP transport configuration read from platform settings."""
 
@@ -145,10 +118,6 @@ class WebhookProtocolError(Exception):
 
 class SmtpDeliveryRefusedError(Exception):
     """The SMTP server refused the recipient/message."""
-
-
-class TelegramInvalidResponseError(Exception):
-    """The Telegram response body was not valid JSON."""
 
 
 def _strip_header_controls(value: str) -> str:
@@ -177,7 +146,7 @@ def _format_field_value(value: Any) -> str:
 
 
 def build_notification_text(event: NotificationEvent, *, max_length: int) -> str:
-    """Build the plain-text body shared by email and Telegram."""
+    """Build the plain-text notification body shared by email delivery."""
     lines = [
         "New form submission",
         f"Session: {event.session_title}",
@@ -311,91 +280,6 @@ async def _read_http_status(reader: asyncio.StreamReader) -> int:
     raise WebhookProtocolError("invalid_response")
 
 
-async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
-    """Read a bounded HTTP chunked response body."""
-    chunks = bytearray()
-    while True:
-        size_line = await reader.readline()
-        if not size_line or len(size_line) > _NETWORK_MAX_HEADER_BYTES:
-            raise WebhookProtocolError("invalid_response")
-        try:
-            size = int(size_line.split(b";", 1)[0].strip(), 16)
-        except ValueError as exc:
-            raise WebhookProtocolError("invalid_response") from exc
-        if size == 0:
-            while True:
-                trailer = await reader.readline()
-                if not trailer or trailer in (b"\r\n", b"\n"):
-                    break
-            return bytes(chunks)
-        if size < 0 or len(chunks) + size > _TELEGRAM_MAX_RESPONSE_BYTES:
-            raise WebhookProtocolError("response_too_large")
-        chunks.extend(await reader.readexactly(size))
-        await reader.readexactly(2)
-
-
-async def _read_telegram_body(
-    reader: asyncio.StreamReader,
-    status: int,
-    headers: dict[str, str],
-) -> bytes:
-    """Read a bounded HTTP response body for Telegram JSON validation."""
-    if status in (204, 304) or status < 200:
-        return b""
-    if "chunked" in headers.get("transfer-encoding", "").lower():
-        return await _read_chunked_body(reader)
-    content_length = headers.get("content-length")
-    if content_length is not None:
-        try:
-            length = int(content_length)
-        except ValueError as exc:
-            raise WebhookProtocolError("invalid_response") from exc
-        if length < 0 or length > _TELEGRAM_MAX_RESPONSE_BYTES:
-            raise WebhookProtocolError("response_too_large")
-        return await reader.readexactly(length) if length else b""
-    body = bytearray()
-    while True:
-        chunk = await reader.read(4096)
-        if not chunk:
-            return bytes(body)
-        body.extend(chunk)
-        if len(body) > _TELEGRAM_MAX_RESPONSE_BYTES:
-            raise WebhookProtocolError("response_too_large")
-
-
-async def _read_telegram_response(
-    reader: asyncio.StreamReader,
-) -> tuple[int, bytes]:
-    """Read one HTTP response status, headers, and bounded JSON body."""
-    for _ in range(5):
-        status_line = await reader.readline()
-        if not status_line or len(status_line) > _NETWORK_MAX_HEADER_BYTES:
-            raise WebhookProtocolError("invalid_response")
-        match = _HTTP_STATUS_LINE.fullmatch(status_line.decode("latin-1").strip())
-        if match is None:
-            raise WebhookProtocolError("invalid_response")
-        status = int(match.group(1))
-        headers: dict[str, str] = {}
-        header_bytes = 0
-        while True:
-            line = await reader.readline()
-            if not line:
-                break
-            header_bytes += len(line)
-            if header_bytes > _NETWORK_MAX_HEADER_BYTES:
-                raise WebhookProtocolError("invalid_response")
-            if line in (b"\r\n", b"\n"):
-                break
-            decoded = line.decode("latin-1").rstrip("\r\n")
-            if ":" in decoded:
-                name, value = decoded.split(":", 1)
-                headers[name.strip().lower()] = value.strip()
-        if 100 <= status < 200:
-            continue
-        return status, await _read_telegram_body(reader, status, headers)
-    raise WebhookProtocolError("invalid_response")
-
-
 def smtp_send_blocking(
     message: EmailMessage,
     config: EmailSmtpConfig,
@@ -443,12 +327,6 @@ def build_delivery_units(
             units.append(("webhook", webhook.url))
     if config.email.enabled and config.email.recipients and availability["email"]:
         units.extend(("email", recipient) for recipient in config.email.recipients)
-    if (
-        config.telegram.enabled
-        and config.telegram.chat_ids
-        and availability["telegram"]
-    ):
-        units.extend(("telegram", chat_id) for chat_id in config.telegram.chat_ids)
     return units
 
 
@@ -466,7 +344,6 @@ class NotificationDeliveryEngine:
         backoff_seconds: tuple[float, ...] = RETRY_BACKOFF_SECONDS,
         webhook_timeout: float = WEBHOOK_TIMEOUT_SECONDS,
         email_timeout: float = EMAIL_TIMEOUT_SECONDS,
-        telegram_timeout: float = TELEGRAM_TIMEOUT_SECONDS,
         sleep: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         self.get_session_factory = get_session_factory
@@ -475,7 +352,6 @@ class NotificationDeliveryEngine:
         self.backoff_seconds = backoff_seconds
         self.webhook_timeout = webhook_timeout
         self.email_timeout = email_timeout
-        self.telegram_timeout = telegram_timeout
         if sleep is None:
 
             async def _default_sleep(delay: float) -> None:
@@ -490,9 +366,6 @@ class NotificationDeliveryEngine:
         ) = None
         self.smtp_send: (
             Callable[[EmailMessage, EmailSmtpConfig, float], Awaitable[None]] | None
-        ) = None
-        self.telegram_transport: (
-            Callable[[TelegramHttpRequest], Awaitable[TelegramHttpResponse]] | None
         ) = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._semaphore: asyncio.Semaphore | None = None
@@ -613,8 +486,6 @@ class NotificationDeliveryEngine:
                     await self.deliver_webhook(event, target)
                 elif channel == "email":
                     await self.deliver_email(event, target)
-                elif channel == "telegram":
-                    await self.deliver_telegram(event, target)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -833,145 +704,6 @@ class NotificationDeliveryEngine:
         """Send email in a worker thread so the event loop never blocks."""
         await asyncio.to_thread(smtp_send_blocking, message, config, timeout)
 
-    async def telegram_attempt(self, chat_id: str, text: str) -> str:
-        """POST one plain-text Telegram message and validate 2xx + ok:true."""
-        token = settings.telegram_bot_token.strip()
-        if not token:
-            raise WebhookSecurityError("unavailable")
-        base = (settings.telegram_api_base or "").strip().rstrip(
-            "/"
-        ) or DEFAULT_TELEGRAM_API_BASE
-        url = f"{base}/bot{token}/sendMessage"
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        if parsed.scheme not in {"http", "https"} or host is None:
-            raise WebhookSecurityError("invalid_url")
-        try:
-            explicit_port = parsed.port
-        except ValueError as exc:
-            raise WebhookSecurityError("invalid_url") from exc
-        port = explicit_port or (443 if parsed.scheme == "https" else 80)
-        request_target = parsed.path or "/"
-        if parsed.query:
-            request_target = f"{request_target}?{parsed.query}"
-        headers = (
-            (
-                "Host",
-                _format_host_header(
-                    host,
-                    port,
-                    explicit_port=explicit_port is not None,
-                ),
-            ),
-            ("Content-Type", "application/json"),
-            ("User-Agent", WEBHOOK_USER_AGENT),
-        )
-        body = compact_json({"chat_id": chat_id, "text": text}).encode("utf-8")
-        request = TelegramHttpRequest(
-            url=url,
-            scheme=parsed.scheme,
-            host=host,
-            port=port,
-            request_target=request_target,
-            headers=headers,
-            body=body,
-            timeout=self.telegram_timeout,
-        )
-        sender = (
-            self.telegram_transport
-            if self.telegram_transport is not None
-            else self.default_send_telegram_http
-        )
-        response = await sender(request)
-        if not (200 <= response.status_code < 300):
-            return "http_non_2xx"
-        try:
-            payload = json.loads(response.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            raise TelegramInvalidResponseError from exc
-        if not isinstance(payload, dict) or payload.get("ok") is not True:
-            return "not_ok"
-        return "success"
-
-    async def default_send_telegram_http(
-        self,
-        request: TelegramHttpRequest,
-    ) -> TelegramHttpResponse:
-        """POST over a direct connection (no redirects or environment proxy)."""
-        ssl_context = (
-            ssl.create_default_context() if request.scheme == "https" else None
-        )
-        writer: asyncio.StreamWriter | None = None
-
-        async def _send() -> TelegramHttpResponse:
-            nonlocal writer
-            reader, writer = await asyncio.open_connection(
-                request.host,
-                request.port,
-                ssl=ssl_context,
-                server_hostname=request.host if ssl_context else None,
-            )
-            try:
-                lines = [f"POST {request.request_target} HTTP/1.1"]
-                for name, value in request.headers:
-                    lines.append(f"{name}: {value}")
-                lines.append(f"Content-Length: {len(request.body)}")
-                lines.append("Connection: close")
-                head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
-                writer.write(head + request.body)
-                await writer.drain()
-                status, body = await _read_telegram_response(reader)
-                return TelegramHttpResponse(status_code=status, body=body)
-            finally:
-                if writer is not None:
-                    with contextlib.suppress(Exception):
-                        writer.close()
-                        await writer.wait_closed()
-
-        return await asyncio.wait_for(_send(), timeout=request.timeout)
-
-    async def deliver_telegram(self, event: NotificationEvent, chat_id: str) -> None:
-        """Send one Telegram chat message with retries/backoff."""
-        text = build_notification_text(event, max_length=TELEGRAM_TEXT_MAX_LENGTH)
-        for attempt in range(1, self.max_attempts + 1):
-            status_class = "none"
-            try:
-                outcome = await asyncio.wait_for(
-                    self.telegram_attempt(chat_id, text),
-                    timeout=self.telegram_timeout,
-                )
-                if outcome == "success":
-                    self._log_attempt(
-                        channel="telegram",
-                        attempt=attempt,
-                        outcome="success",
-                        status_class="2xx",
-                    )
-                    return
-                status_class = (
-                    "2xx" if outcome in {"not_ok", "invalid_response"} else "non_2xx"
-                )
-            except TimeoutError:
-                outcome = "timeout"
-            except WebhookSecurityError:
-                outcome = "unavailable"
-            except TelegramInvalidResponseError:
-                outcome = "invalid_response"
-                status_class = "2xx"
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                outcome = "error"
-            self._log_attempt(
-                channel="telegram",
-                attempt=attempt,
-                outcome=outcome,
-                status_class=status_class,
-            )
-            if attempt < self.max_attempts:
-                await self._sleep_before_retry(attempt)
-        return
-
     async def drain(self, *, timeout_seconds: float | None = None) -> None:
         """Drain tracked work with a bounded wait, cancelling leftovers."""
         timeout = (
@@ -1047,20 +779,15 @@ async def drain_notification_tasks(
 
 
 __all__ = [
-    "DEFAULT_TELEGRAM_API_BASE",
     "EMAIL_BODY_MAX_LENGTH",
     "EMAIL_SUBJECT_MAX_LENGTH",
     "EMAIL_TIMEOUT_SECONDS",
     "MAX_ACTIVE_DELIVERY_UNITS",
     "MAX_DELIVERY_ATTEMPTS",
     "RETRY_BACKOFF_SECONDS",
-    "TELEGRAM_TEXT_MAX_LENGTH",
-    "TELEGRAM_TIMEOUT_SECONDS",
     "WEBHOOK_TIMEOUT_SECONDS",
     "NotificationDeliveryEngine",
     "NotificationEvent",
-    "TelegramHttpRequest",
-    "TelegramHttpResponse",
     "build_delivery_units",
     "build_email_message",
     "build_email_subject",

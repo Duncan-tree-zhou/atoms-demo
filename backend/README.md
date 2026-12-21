@@ -992,6 +992,12 @@ no database migration is required (storage is filesystem JSONL, not DB rows).
   prompt-capture tests assert the guidance reaches planning and execution
   prompts; unit tests assert prefix content/order and template/legacy docs.
 
+### New-submission notification settings (issue #140; issue #162)
+
+- `GET/PUT /api/sessions/{id}/notifications` persists per-session notification settings (`session_notification_settings`) for **webhooks** and **email** only, plus computed `available` flags (`{webhook: true, email: ...}`). Telegram support was removed in issue #162: there is no availability flag, validation, env var, response key, delivery path, log channel, or error message for it. A legacy `telegram` extra key in `PUT` is ignored (only `webhooks`/`email` are validated and persisted; existing raw-JSON cleanliness rules still apply to the whole body), and `notification_channel_unavailable` reports the email-only message `Email notifications are not configured on this deployment.`.
+- Delivery is in-process async best-effort after a successful public `201` only: enabled HTTPS webhooks (SSRF-blocked, timeout 5 s, max 3 attempts, backoff 0.5 s/2 s) and enabled email when SMTP is configured (plain-text, timeout 10 s, max 3 attempts, same backoff), bounded to ≤10 active units with isolated failures; failures/timeouts/retries never delay, change, or roll back the `201` or stored record. Logs contain only sanitized channel/attempt/outcome/status summaries (no PII, URLs, recipients, or credentials). SMTP configuration uses the contract env names `ATOMS_SMTP_*` (no `ATOMS_BACKEND_` prefix; webhooks need no env).
+- No migration was added for issue #162; the historical migration file is untouched and Alembic head remains `a3c9e5f7b2d4`. The existing `session_notification_settings` table keeps its legacy `telegram_enabled`/`telegram_chat_ids` columns as unmapped compatibility artifacts: database NOT NULL server defaults (`false`/`[]`) satisfy ORM inserts, updates preserve any legacy stored values, and the backend never reads, returns, or acts on them, so re-enabling later needs no schema change.
+
 ## Share kit and QR endpoint precedence (issue #138)
 
 The backend implements the frozen share kit contract: publish normalizes staged
@@ -1285,6 +1291,12 @@ service deliberately does **not** load `.env`). See [`.env.example`](./.env.exam
 | `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` | unset/empty (production `172.30.0.2/32`) | API | Comma-separated IPv4/IPv6 CIDRs allowed to supply `X-Real-IP`; empty means peer IP only; production Ops #63 sets `172.30.0.2/32` on `api-proxy` `172.30.0.0/24`; malformed entries are ignored/never trusted (fail-closed) with a generic warning (no raw values/IPs) |
 | `ATOMS_BACKEND_DATA_RATE_LIMIT_PER_MINUTE` | `60` | API | Fixed-window website-data submissions per (client IP, session) per contract |
 | `ATOMS_BACKEND_DATA_GLOBAL_RATE_LIMIT_PER_MINUTE` | `300` | API | Global per-IP fixed-window website-data cap bounding random-session UUID/key-cardinality abuse |
+| `ATOMS_SMTP_HOST` | unset/empty | API | Optional notification email SMTP host (contract env name, no `ATOMS_BACKEND_` prefix); email is available iff both `ATOMS_SMTP_HOST` and `ATOMS_SMTP_FROM` are set |
+| `ATOMS_SMTP_PORT` | `587` | API | Optional notification email SMTP port |
+| `ATOMS_SMTP_USERNAME` | unset/empty | API | Optional notification email SMTP auth username (never returned/logged) |
+| `ATOMS_SMTP_PASSWORD` | unset/empty | API | Optional notification email SMTP auth password (never returned/logged) |
+| `ATOMS_SMTP_FROM` | unset/empty | API | Optional notification email From address; required with `ATOMS_SMTP_HOST` for email availability |
+| `ATOMS_SMTP_STARTTLS` | `true` | API | Optional notification email SMTP STARTTLS toggle |
 
 The `ATOMS_BACKEND_DB_PASS` default inside `settings.py` is the template's local
 development placeholder; do not use it outside local dev. No real `.env`,
@@ -2376,7 +2388,7 @@ first deployment, and a future migration cannot recover that lost provenance.
 ```bash
 cd backend
 uv run alembic upgrade head      # apply migrations to ATOMS_BACKEND_DB_BASE (idempotent)
-uv run alembic current           # show current revision (expected: d7f1a3c5e9b2 (head))
+uv run alembic current           # show current revision (expected: a3c9e5f7b2d4 (head))
 uv run alembic downgrade base    # revert all migrations
 uv run alembic revision --autogenerate -m "message"
 ```
@@ -2386,7 +2398,12 @@ schema migration: the `sessions.published_url`, `published_at`, `status`
 (`publishing`), and `last_error` columns/types already exist from #16. Issue
 #39 adds only enum values (`c3d5e7f9a1b2`) and no table/column changes. Issue
 #49 (progress reporting/snapshot replay) adds no schema migration: progress
-state and active-turn snapshots are in-memory only and never persisted.
+state and active-turn snapshots are in-memory only and never persisted. Issue
+#162 (remove Telegram notification channel) adds no schema migration and leaves
+the historical `a3c9e5f7b2d4` migration untouched: its legacy
+`session_notification_settings` Telegram columns stay unmapped/unused with
+database defaults and existing values preserved (see the notification settings
+section above).
 
 ## Local Docker Compose
 
@@ -2750,6 +2767,27 @@ locally; the limiter relies on standard INCR/TTL/EXPIRE/EVAL Lua support). No
 schema migration was added. Docker image/compose changes (`backend/docker-compose.yml`
 session-storage volume) remain statically reviewed locally and need Linux Ops
 verification in the batch deploy alongside #63/#64/#57/#58/#59.
+
+For issue #162 verification, focused notification settings/delivery/migration
+tests are:
+
+```bash
+cd backend
+uv run pytest -q tests/test_notification_settings_api.py \
+  tests/test_notification_delivery.py \
+  tests/test_notification_delivery_integration.py \
+  tests/test_notification_settings_migration.py
+```
+
+They cover GET/PUT shapes without a Telegram key, legacy `telegram` PUT payloads
+ignored across valid/invalid/arbitrary shapes (with exact Email-only 409 when
+email is enabled and unavailable), webhook/email delivery isolation/SSRF/retry/
+backoff/201 timing/concurrency unchanged, no Telegram env fields or logs, and
+the no-migration ORM compatibility with the historical legacy DB columns. At
+this head the four focused files collect 43 tests and the full backend suite
+collects 1348 tests (base `0ee13a9d` also collected 1348: 4 Telegram-specific
+delivery tests were removed and 4 legacy-ignore/no-migration/env regression
+tests were added).
 
 For issue #81 verification, focused auth tests are:
 

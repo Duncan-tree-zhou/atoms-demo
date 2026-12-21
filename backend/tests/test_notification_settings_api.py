@@ -20,7 +20,6 @@ from atoms_backend.db.models.session_model import (
 from atoms_backend.services import notification_settings as ns_module
 from atoms_backend.services.notification_settings import (
     EMAIL_UNAVAILABLE_MESSAGE,
-    TELEGRAM_UNAVAILABLE_MESSAGE,
     NotificationSettingsValidationError,
     normalize_webhook_url,
     parse_notification_settings_payload,
@@ -36,10 +35,8 @@ DELETION_STATUSES = (
 )
 SECRET_MARKERS = (
     "SMTP_SECRET_TOKEN_140",
-    "TG_SECRET_BOT_TOKEN_140",
     "webhook-secret-query-140",
     "PII_RECIPIENT_140@example.com",
-    "98765432109876543210",
     "SESSION_TITLE_SECRET_140",
 )
 
@@ -54,7 +51,6 @@ def _valid_payload() -> dict[str, Any]:
             },
         ],
         "email": {"enabled": False, "recipients": ["owner@example.com"]},
-        "telegram": {"enabled": False, "chat_ids": ["123456789"]},
     }
 
 
@@ -148,7 +144,6 @@ async def test_get_defaults_env_availability_auth_and_unknown(
     """GET returns defaults, computed availability, auth, no-store, and 404s."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     async with _unauth_client(fastapi_app) as unauth:
         unauth_get = await unauth.get(
             f"/api/sessions/{uuid.uuid4()}/notifications",
@@ -178,8 +173,7 @@ async def test_get_defaults_env_availability_auth_and_unknown(
         "session_id": session_id,
         "webhooks": [],
         "email": {"enabled": False, "recipients": []},
-        "telegram": {"enabled": False, "chat_ids": []},
-        "available": {"webhook": True, "email": False, "telegram": False},
+        "available": {"webhook": True, "email": False},
     }
 
     unknown = await client.get(f"/api/sessions/{uuid.uuid4()}/notifications")
@@ -188,25 +182,20 @@ async def test_get_defaults_env_availability_auth_and_unknown(
     _assert_error(invalid_id, 404, "session_not_found")
 
     combos = [
-        ("smtp.example.com", "", "", False, False),
-        ("", "noreply@example.com", "", False, False),
-        ("smtp.example.com", "noreply@example.com", "", True, False),
-        ("  smtp.example.com  ", "  noreply@example.com ", "", True, False),
-        ("   ", "noreply@example.com", "", False, False),
-        ("smtp.example.com", "noreply@example.com", "tg-token", True, True),
-        ("smtp.example.com", "noreply@example.com", "   ", True, False),
-        ("", "", "tg-token", False, True),
+        ("smtp.example.com", "", False),
+        ("", "noreply@example.com", False),
+        ("smtp.example.com", "noreply@example.com", True),
+        ("  smtp.example.com  ", "  noreply@example.com ", True),
+        ("   ", "noreply@example.com", False),
     ]
-    for host, sender, token, email_ok, telegram_ok in combos:
+    for host, sender, email_ok in combos:
         monkeypatch.setattr(settings, "smtp_host", host)
         monkeypatch.setattr(settings, "smtp_from", sender)
-        monkeypatch.setattr(settings, "telegram_bot_token", token)
         combo = await client.get(f"/api/sessions/{session_id}/notifications")
         assert combo.status_code == 200
         assert combo.json()["available"] == {
             "webhook": True,
             "email": email_ok,
-            "telegram": telegram_ok,
         }
 
 
@@ -219,7 +208,6 @@ async def test_put_valid_normalization_idempotence_persistence_and_metadata(
     """Valid PUT normalizes/persists, is idempotent, and never touches session."""
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
     monkeypatch.setattr(settings, "smtp_from", "noreply@example.com")
-    monkeypatch.setattr(settings, "telegram_bot_token", "tg-token-value")
     session_id = await _create_session(client)
     before = await client.get(f"/api/sessions/{session_id}")
     assert before.status_code == 200
@@ -242,10 +230,6 @@ async def test_put_valid_normalization_idempotence_persistence_and_metadata(
                 "third@example.com",
             ],
         },
-        "telegram": {
-            "enabled": True,
-            "chat_ids": ["12345", "-12345678901234567890", "999999999999"],
-        },
         "extra_top_level_ignored": {"anything": [1, 2, 3]},
     }
     first = await _put(client, session_id, payload)
@@ -266,11 +250,7 @@ async def test_put_valid_normalization_idempotence_persistence_and_metadata(
                 "third@example.com",
             ],
         },
-        "telegram": {
-            "enabled": True,
-            "chat_ids": ["12345", "-12345678901234567890", "999999999999"],
-        },
-        "available": {"webhook": True, "email": True, "telegram": True},
+        "available": {"webhook": True, "email": True},
     }
     assert first.json() == expected
     second = await _put(client, session_id, payload)
@@ -288,8 +268,6 @@ async def test_put_valid_normalization_idempotence_persistence_and_metadata(
     assert stored.webhooks == expected["webhooks"]
     assert stored.email_enabled is True
     assert stored.email_recipients == expected["email"]["recipients"]
-    assert stored.telegram_enabled is True
-    assert stored.telegram_chat_ids == expected["telegram"]["chat_ids"]
 
     after = await client.get(f"/api/sessions/{session_id}")
     assert after.status_code == 200
@@ -310,7 +288,6 @@ async def test_put_boundary_values_valid_and_invalid(
     """Validate all exact limits and normalization/duplicate rules."""
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
     monkeypatch.setattr(settings, "smtp_from", "noreply@example.com")
-    monkeypatch.setattr(settings, "telegram_bot_token", "tg-token")
     session_id = await _create_session(client)
     seeded = _valid_payload()
     seeded_response = await _put(client, session_id, seeded)
@@ -327,25 +304,18 @@ async def test_put_boundary_values_valid_and_invalid(
         {
             "webhooks": [{"url": exact_512_url, "enabled": True}],
             "email": {"enabled": True, "recipients": [exact_254_email]},
-            "telegram": {"enabled": True, "chat_ids": ["12345"]},
         },
         {
             "webhooks": [],
             "email": {"enabled": True, "recipients": [exact_254_email]},
-            "telegram": {
-                "enabled": True,
-                "chat_ids": ["-12345678901234567890"],
-            },
         },
         {
             "webhooks": [{"url": "https://h.example.com/a/../b?q=1", "enabled": False}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["a@b.co"]},
-            "telegram": {"enabled": False, "chat_ids": ["00000"]},
         },
     ]
     for case in valid_cases:
@@ -360,78 +330,61 @@ async def test_put_boundary_values_valid_and_invalid(
     too_long_url = base_url + "a" * (513 - len(base_url))
     too_long_email = "a" * (255 - len("@example.com")) + "@example.com"
     invalid_payloads: list[Any] = [
-        {
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
-        },
-        {"webhooks": [], "telegram": {"enabled": False, "chat_ids": []}},
-        {"webhooks": [], "email": {"enabled": False, "recipients": []}},
+        {"email": {"enabled": False, "recipients": []}},
+        {"webhooks": []},
         {
             "webhooks": {},
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": "x",
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "http://hooks.example.com/a", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "ftp://hooks.example.com/a", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https://", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https:///path", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [
                 {"url": "https://user:pass@hooks.example.com/a", "enabled": True}
             ],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https://@hooks.example.com/a", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": too_long_url, "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https://hooks.example.com/a b", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https://hooks.example.com/a\nb", "enabled": True}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https://hooks.example.com/a", "enabled": 1}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [{"url": "https://hooks.example.com/a"}],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [
@@ -439,7 +392,6 @@ async def test_put_boundary_values_valid_and_invalid(
                 {"url": "  https://hooks.example.com/a ", "enabled": False},
             ],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [
@@ -447,137 +399,70 @@ async def test_put_boundary_values_valid_and_invalid(
                 for i in range(4)
             ],
             "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": 1, "recipients": ["a@b.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": "a@b.co"},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": [123]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["not-an-email"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["a@b"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["@b.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["a@.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["a b@c.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["a..b@c.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": [too_long_email]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["A@B.co", " a@b.co "]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": False, "recipients": [f"u{i}@b.co" for i in range(4)]},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
             "email": {"enabled": True, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": []},
         },
         {
             "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": "12345"},
+            "email": {"enabled": False},
         },
         {
             "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": [12345]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": ["1234"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": ["123456789012345678901"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": ["+12345"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": ["--12345"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": ["1234a"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": [" 12345"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": ["12345", "12345"]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False, "chat_ids": [f"{i}12345" for i in range(4)]},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": True, "chat_ids": []},
-        },
-        {
-            "webhooks": [],
-            "email": {"enabled": False, "recipients": []},
-            "telegram": {"enabled": False},
+            "email": {"recipients": []},
         },
         {
             "webhooks": [{"url": "https://x.example.com/a", "enabled": True}],
             "email": None,
-            "telegram": {"enabled": False, "chat_ids": []},
         },
     ]
     for payload in invalid_payloads:
@@ -593,23 +478,20 @@ async def test_put_boundary_values_valid_and_invalid(
         b"[]",
         b'"str"',
         b"not json",
-        b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"telegram":{"enabled":false,"chat_ids":[]},"webhooks":[]}',
-        (
-            b'{"webhooks": NaN, "email": {"enabled": false, "recipients": []}, '
-            b'"telegram": {"enabled": false, "chat_ids": []}}'
-        ),
+        b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"email":{"enabled":false,"recipients":[]}}',
+        b'{"webhooks": NaN, "email": {"enabled": false, "recipients": []}}',
+        b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"extra":Infinity}',
     ):
         response = await _put(client, session_id, raw=raw)
         _assert_error(response, 400, "invalid_request")
 
 
-async def test_put_error_precedence_and_availability_messages(
+async def test_put_error_precedence_and_availability_messages(  # noqa: PLR0915
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Precedence: 404 -> 409 deleting -> 400 -> 409 unavailable -> 500."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     async with feature_client() as (app, client, _publish):
         unknown = await _put(client, str(uuid.uuid4()), raw=b"{bad")
         _assert_error(unknown, 404, "session_not_found")
@@ -632,72 +514,93 @@ async def test_put_error_precedence_and_availability_messages(
         invalid_with_unavailable = {
             "webhooks": [{"url": "http://hooks.example.com/x", "enabled": True}],
             "email": {"enabled": True, "recipients": ["a@b.co"]},
-            "telegram": {"enabled": True, "chat_ids": ["12345"]},
         }
         invalid = await _put(client, session_id, invalid_with_unavailable)
         _assert_error(invalid, 400, "invalid_request")
 
-        both_unavailable = {
+        email_unavailable = {
             "webhooks": [],
             "email": {"enabled": True, "recipients": ["a@b.co"]},
-            "telegram": {"enabled": True, "chat_ids": ["12345"]},
         }
-        email_first = await _put(client, session_id, both_unavailable)
+        unavailable = await _put(client, session_id, email_unavailable)
         _assert_error(
-            email_first,
+            unavailable,
             409,
             "notification_channel_unavailable",
             message=EMAIL_UNAVAILABLE_MESSAGE,
         )
         assert (
-            email_first.json()["error"]["message"]
+            unavailable.json()["error"]["message"]
             == "Email notifications are not configured on this deployment."
         )
 
-        telegram_only = {
+        # Legacy extra key with Telegram-like content is ignored even when
+        # email is enabled but unavailable: only the email 409 applies.
+        legacy_email_unavailable = {
+            "webhooks": [],
+            "email": {"enabled": True, "recipients": ["a@b.co"]},
+            "telegram": {"enabled": True, "chat_ids": ["12345"]},
+        }
+        legacy_unavailable = await _put(
+            client,
+            session_id,
+            legacy_email_unavailable,
+        )
+        _assert_error(
+            legacy_unavailable,
+            409,
+            "notification_channel_unavailable",
+            message=EMAIL_UNAVAILABLE_MESSAGE,
+        )
+
+        legacy_telegram_only = {
             "webhooks": [],
             "email": {"enabled": False, "recipients": []},
             "telegram": {"enabled": True, "chat_ids": ["12345"]},
         }
-        telegram_response = await _put(client, session_id, telegram_only)
-        _assert_error(
-            telegram_response,
-            409,
-            "notification_channel_unavailable",
-            message=TELEGRAM_UNAVAILABLE_MESSAGE,
-        )
-        assert (
-            telegram_response.json()["error"]["message"]
-            == "Telegram notifications are not configured on this deployment."
-        )
+        ignored_legacy = await _put(client, session_id, legacy_telegram_only)
+        assert ignored_legacy.status_code == 200, ignored_legacy.text
+        assert ignored_legacy.json() == {
+            "session_id": session_id,
+            "webhooks": [],
+            "email": {"enabled": False, "recipients": []},
+            "available": {"webhook": True, "email": False},
+        }
 
         monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
         monkeypatch.setattr(settings, "smtp_from", "noreply@example.com")
-        email_only = {
+        email_enabled = {
             "webhooks": [],
             "email": {"enabled": True, "recipients": ["a@b.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         }
-        seeded = await _put(client, session_id, email_only)
+        seeded = await _put(client, session_id, email_enabled)
         assert seeded.status_code == 200, seeded.text
         assert seeded.json()["available"] == {
             "webhook": True,
             "email": True,
-            "telegram": False,
         }
         previous = (
             await client.get(f"/api/sessions/{session_id}/notifications")
         ).json()
-        mixed_unavailable = await _put(client, session_id, both_unavailable)
+        assert "telegram" not in previous
+
+        # Email becomes unavailable again: 409 and previous settings unchanged.
+        monkeypatch.setattr(settings, "smtp_host", "")
+        monkeypatch.setattr(settings, "smtp_from", "")
+        now_unavailable = await _put(client, session_id, legacy_email_unavailable)
         _assert_error(
-            mixed_unavailable,
+            now_unavailable,
             409,
             "notification_channel_unavailable",
-            message=TELEGRAM_UNAVAILABLE_MESSAGE,
+            message=EMAIL_UNAVAILABLE_MESSAGE,
         )
-        assert (
+        unchanged = (
             await client.get(f"/api/sessions/{session_id}/notifications")
-        ).json() == previous
+        ).json()
+        assert unchanged["webhooks"] == previous["webhooks"]
+        assert unchanged["email"] == previous["email"]
+        assert unchanged["available"] == {"webhook": True, "email": False}
+        assert "telegram" not in unchanged
 
         # Unexpected persistence error -> 500 and previous settings unchanged.
         original_replace = notifications_api.replace_notification_settings
@@ -714,7 +617,6 @@ async def test_put_error_precedence_and_availability_messages(
         replacement = {
             "webhooks": [],
             "email": {"enabled": False, "recipients": ["new@b.co"]},
-            "telegram": {"enabled": False, "chat_ids": []},
         }
         failed = await _put(client, session_id, replacement)
         _assert_error(failed, 500, "internal_error")
@@ -726,7 +628,7 @@ async def test_put_error_precedence_and_availability_messages(
         )
         assert (
             await client.get(f"/api/sessions/{session_id}/notifications")
-        ).json() == previous
+        ).json() == unchanged
 
 
 async def test_get_and_load_errors_return_500(
@@ -772,7 +674,6 @@ async def test_deletion_statuses_get_readable_put_rejected(
     """Saved settings remain GET-readable while deletion statuses reject PUT."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     session_id = await _create_session(client)
     payload = _valid_payload()
     saved = await _put(client, session_id, payload)
@@ -805,7 +706,6 @@ async def test_settings_survive_new_app_instance_and_logs_have_no_pii(
     monkeypatch.setattr(settings, "smtp_from", "noreply@example.com")
     monkeypatch.setattr(settings, "smtp_password", SECRET_MARKERS[0])
     monkeypatch.setattr(settings, "smtp_username", "smtp-user-140")
-    monkeypatch.setattr(settings, "telegram_bot_token", SECRET_MARKERS[1])
     payload = {
         "webhooks": [
             {
@@ -817,7 +717,6 @@ async def test_settings_survive_new_app_instance_and_logs_have_no_pii(
             "enabled": True,
             "recipients": ["PII_RECIPIENT_140@example.com"],
         },
-        "telegram": {"enabled": True, "chat_ids": ["98765432109876543210"]},
     }
     caplog.set_level(logging.DEBUG)
     async with feature_client() as (_app, client, _publish):
@@ -825,7 +724,6 @@ async def test_settings_survive_new_app_instance_and_logs_have_no_pii(
         response = await _put(client, session_id, payload)
         assert response.status_code == 200, response.text
         assert SECRET_MARKERS[0] not in response.text
-        assert SECRET_MARKERS[1] not in response.text
         assert "smtp-user-140" not in response.text
     # Simulate a fresh app instance against the same committed PostgreSQL data.
     from atoms_backend.web.application import get_app
@@ -846,11 +744,10 @@ async def test_settings_survive_new_app_instance_and_logs_have_no_pii(
         assert got.status_code == 200, got.text
         assert got.json()["webhooks"] == payload["webhooks"]
         assert got.json()["email"] == payload["email"]
-        assert got.json()["telegram"] == payload["telegram"]
+        assert "telegram" not in got.json()
         assert got.json()["available"] == {
             "webhook": True,
             "email": True,
-            "telegram": True,
         }
     captured = caplog.text
     for marker in SECRET_MARKERS:
@@ -864,7 +761,6 @@ async def test_final_delete_removes_settings_and_get_404(
     """Final DELETE cascades notification settings; GET then returns 404."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     async with feature_client() as (app, client, _publish):
         session_id = await _create_session(client)
         saved = await _put(client, session_id, _valid_payload())
@@ -917,7 +813,6 @@ async def test_put_rejects_unpaired_surrogates_with_400_and_previous_unchanged(
     """Unpaired surrogates anywhere in the PUT body return 400, never 500."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     async with feature_client() as (_app, client, _publish):
         session_id = await _create_session(client)
         seeded = await _put(client, session_id, _valid_payload())
@@ -928,18 +823,15 @@ async def test_put_rejects_unpaired_surrogates_with_400_and_previous_unchanged(
         raw_cases = [
             (
                 b'{"webhooks":[{"url":"https://example.com/\\ud800",'
-                b'"enabled":true}],"email":{"enabled":false,"recipients":[]},'
-                b'"telegram":{"enabled":false,"chat_ids":[]}}'
+                b'"enabled":true}],"email":{"enabled":false,"recipients":[]}}'
             ),
             (
                 b'{"webhooks":[{"url":"https://exa\\ud800mple.com/hook",'
-                b'"enabled":true}],"email":{"enabled":false,"recipients":[]},'
-                b'"telegram":{"enabled":false,"chat_ids":[]}}'
+                b'"enabled":true}],"email":{"enabled":false,"recipients":[]}}'
             ),
             (
                 b'{"webhooks":[],"email":{"enabled":false,'
-                b'"recipients":["owner\\ud800@example.com"]},'
-                b'"telegram":{"enabled":false,"chat_ids":[]}}'
+                b'"recipients":["owner\\ud800@example.com"]}}'
             ),
             (
                 b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
@@ -947,19 +839,13 @@ async def test_put_rejects_unpaired_surrogates_with_400_and_previous_unchanged(
             ),
             (
                 b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
-                b'"telegram":{"enabled":false,"chat_ids":[]},'
                 b'"extra":"\\ud800"}'
             ),
             (
                 b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
-                b'"telegram":{"enabled":false,"chat_ids":[]},'
                 b'"extra":{"nested":["\\ud800"]}}'
             ),
-            (
-                b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
-                b'"telegram":{"enabled":false,"chat_ids":[]},'
-                b'"\\ud800":1}'
-            ),
+            (b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"\\ud800":1}'),
         ]
         for raw in raw_cases:
             response = await _put(client, session_id, raw=raw)
@@ -973,7 +859,6 @@ async def test_put_rejects_unpaired_surrogates_with_400_and_previous_unchanged(
         # remain accepted in ignored extra fields; webhook URLs are ASCII-only.
         paired = (
             b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},'
-            b'"telegram":{"enabled":false,"chat_ids":[]},'
             b'"extra":"\\ud83d\\ude00"}'
         )
         accepted = await _put(client, session_id, raw=paired)
@@ -1004,7 +889,6 @@ def _deep_known_body(field: str, depth: int, kind: str) -> bytes:
     fields = {
         "webhooks": "[]",
         "email": '{"enabled":false,"recipients":[]}',
-        "telegram": '{"enabled":false,"chat_ids":[]}',
     }
     fields[field] = nested
     body_fields = ",".join(f'"{name}":{value}' for name, value in fields.items())
@@ -1018,7 +902,6 @@ async def test_put_deeply_nested_json_never_500_and_previous_state_safe(
     """Deeply nested valid JSON returns deterministic 200/400, never 500."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     async with feature_client() as (_app, client, _publish):
         session_id = await _create_session(client)
         seeded = await _put(client, session_id, _valid_payload())
@@ -1044,7 +927,7 @@ async def test_put_deeply_nested_json_never_500_and_previous_state_safe(
                 assert (await client.get(path)).json() == seeded_json
 
         # Deeply nested known channel fields: invalid types -> 400, never 500.
-        for field in ("webhooks", "email", "telegram"):
+        for field in ("webhooks", "email"):
             for kind in ("arrays", "dicts"):
                 for depth in (960, 1000, 1200, 2000):
                     response = await _put(
@@ -1072,7 +955,7 @@ def test_parse_deeply_nested_json_iterative_and_no_recursion_error() -> None:
             _deep_extra_body(depth, "dicts"),
         )
         assert parsed_dict.email.enabled is False
-        for field in ("webhooks", "email", "telegram"):
+        for field in ("webhooks", "email"):
             for kind in ("arrays", "dicts"):
                 try:
                     parse_notification_settings_payload(
@@ -1092,7 +975,6 @@ async def test_put_rejects_non_ascii_webhook_urls_and_accepts_ascii_forms(
     """Non-ASCII/IDN webhook URLs are rejected; ASCII encoded forms work."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     invalid_urls = [
         "https://例え.テスト/hook",
         "https://example.com/路径?q=世界",
@@ -1141,7 +1023,6 @@ async def test_put_requires_application_json_content_type(
     """PUT matches config conventions: JSON Content-Type required (charset ok)."""
     monkeypatch.setattr(settings, "smtp_host", "")
     monkeypatch.setattr(settings, "smtp_from", "")
-    monkeypatch.setattr(settings, "telegram_bot_token", "")
     async with feature_client() as (_app, client, _publish):
         session_id = await _create_session(client)
         assert (await _put(client, session_id, _valid_payload())).status_code == 200
@@ -1187,7 +1068,6 @@ async def test_settings_validation_unit_helpers(monkeypatch: MonkeyPatch) -> Non
     """Normalization helpers enforce exact contract shapes."""
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
     monkeypatch.setattr(settings, "smtp_from", "noreply@example.com")
-    monkeypatch.setattr(settings, "telegram_bot_token", "token")
     parsed = ns_module.parse_notification_settings_payload(
         json.dumps(_valid_payload()).encode(),
     )
@@ -1195,7 +1075,6 @@ async def test_settings_validation_unit_helpers(monkeypatch: MonkeyPatch) -> Non
     assert ns_module.build_channel_availability() == {
         "webhook": True,
         "email": True,
-        "telegram": True,
     }
     serialized = ns_module.serialize_notification_settings("sid", parsed)
     assert "token" not in json.dumps(serialized)
@@ -1228,8 +1107,8 @@ async def test_settings_validation_unit_helpers(monkeypatch: MonkeyPatch) -> Non
         else:
             raise AssertionError(f"expected validation error for {bad_url!r}")
     for raw in (
-        b'{"webhooks":[{"url":"https://example.com/\\ud800","enabled":true}],"email":{"enabled":false,"recipients":[]},"telegram":{"enabled":false,"chat_ids":[]}}',
-        b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"telegram":{"enabled":false,"chat_ids":[]},"x":"\\udc00"}',
+        b'{"webhooks":[{"url":"https://example.com/\\ud800","enabled":true}],"email":{"enabled":false,"recipients":[]}}',
+        b'{"webhooks":[],"email":{"enabled":false,"recipients":[]},"x":"\\udc00"}',
     ):
         try:
             parse_notification_settings_payload(raw)
@@ -1237,3 +1116,101 @@ async def test_settings_validation_unit_helpers(monkeypatch: MonkeyPatch) -> Non
             pass
         else:
             raise AssertionError(f"expected validation error for {raw!r}")
+
+
+async def test_legacy_telegram_key_is_ignored_and_only_webhooks_email_persisted(
+    client: AsyncClient,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Legacy telegram extra keys are ignored regardless of their content."""
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    session_id = await _create_session(client)
+    path = f"/api/sessions/{session_id}/notifications"
+    base_payload = _valid_payload()
+    expected = {
+        "session_id": session_id,
+        "webhooks": base_payload["webhooks"],
+        "email": base_payload["email"],
+        "available": {"webhook": True, "email": False},
+    }
+    legacy_variants: list[Any] = [
+        {"enabled": False, "chat_ids": []},
+        {"enabled": True, "chat_ids": ["12345", "-10012345678901234567"]},
+        {"enabled": True, "chat_ids": []},
+        {"enabled": "yes", "chat_ids": "not-a-list"},
+        "legacy-string",
+        [1, 2, 3],
+        None,
+        {"nested": {"anything": [True, None, 7]}},
+    ]
+    for variant in legacy_variants:
+        payload = {**base_payload, "telegram": variant}
+        response = await _put(client, session_id, payload)
+        assert response.status_code == 200, (variant, response.text)
+        body = response.json()
+        assert body == expected
+        assert "telegram" not in body
+        got = await client.get(path)
+        assert got.status_code == 200
+        assert got.json() == expected
+        assert "telegram" not in got.json()
+        second = await _put(client, session_id, payload)
+        assert second.status_code == 200
+        assert second.json() == expected
+        clean = await _put(client, session_id, base_payload)
+        assert clean.status_code == 200
+        assert clean.json() == expected
+
+    # Legacy telegram enabled with email disabled triggers no 409; with email
+    # enabled and unavailable it returns the exact Email-only 409.
+    previous = (await client.get(path)).json()
+    legacy_enabled = {
+        **base_payload,
+        "webhooks": [],
+        "email": {"enabled": False, "recipients": []},
+        "telegram": {"enabled": True, "chat_ids": ["12345"]},
+    }
+    no_409 = await _put(client, session_id, legacy_enabled)
+    assert no_409.status_code == 200, no_409.text
+    assert no_409.json()["available"] == {"webhook": True, "email": False}
+    assert "telegram" not in no_409.json()
+
+    email_unavailable = {
+        **base_payload,
+        "webhooks": [],
+        "email": {"enabled": True, "recipients": ["owner@example.com"]},
+        "telegram": {"enabled": True, "chat_ids": ["12345"]},
+    }
+    blocked = await _put(client, session_id, email_unavailable)
+    _assert_error(
+        blocked,
+        409,
+        "notification_channel_unavailable",
+        message=EMAIL_UNAVAILABLE_MESSAGE,
+    )
+    assert (
+        blocked.json()["error"]["message"]
+        == "Email notifications are not configured on this deployment."
+    )
+    assert (await client.get(path)).json() == no_409.json()
+    assert previous != no_409.json()
+
+
+def test_telegram_env_vars_are_ignored_by_settings(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Removed ATOMS_TELEGRAM_* env vars do not create settings fields."""
+    from atoms_backend.settings import Settings
+
+    monkeypatch.setenv("ATOMS_TELEGRAM_BOT_TOKEN", "ignored-token")
+    monkeypatch.setenv("ATOMS_TELEGRAM_API_BASE", "https://ignored.example")
+    monkeypatch.setenv("ATOMS_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("ATOMS_SMTP_FROM", "noreply@example.com")
+    fresh = Settings()
+    assert fresh.smtp_host == "smtp.example.com"
+    assert fresh.smtp_from == "noreply@example.com"
+    assert not hasattr(fresh, "telegram_bot_token")
+    assert not hasattr(fresh, "telegram_api_base")
+    assert not hasattr(settings, "telegram_bot_token")
+    assert not hasattr(settings, "telegram_api_base")
