@@ -77,7 +77,6 @@ const putBody = (
     { url: 'https://hooks.example.com/aether-submissions', enabled: true },
   ],
   email: { enabled: false, recipients: ['owner@example.com'] },
-  telegram: { enabled: false, chat_ids: ['123456789'] },
   ...overrides,
 });
 
@@ -240,8 +239,7 @@ describe('MSW form data return handlers', () => {
       session_id: SESSION_ID,
       webhooks: [],
       email: { enabled: false, recipients: [] },
-      telegram: { enabled: false, chat_ids: [] },
-      available: { webhook: true, email: false, telegram: false },
+      available: { webhook: true, email: false },
     });
 
     const saved = makeSession({
@@ -256,37 +254,82 @@ describe('MSW form data return handlers', () => {
           enabled: false,
           recipients: ['disabled@example.com'],
         },
-        telegram: {
-          enabled: false,
-          chat_ids: ['00012345'],
-        },
-        available: { email: false, telegram: true },
+        available: { email: false },
       },
     });
     expect(await consoleApi.getSessionNotifications(OTHER_SESSION_ID)).toEqual({
       session_id: OTHER_SESSION_ID,
       webhooks: [{ url: 'https://hooks.example.com/saved', enabled: false }],
       email: { enabled: false, recipients: ['disabled@example.com'] },
-      telegram: { enabled: false, chat_ids: ['00012345'] },
-      available: { webhook: true, email: false, telegram: true },
+      available: { webhook: true, email: false },
     });
 
     const updated = await consoleApi.updateSessionNotifications(
       OTHER_SESSION_ID,
       putBody({
         webhooks: [{ url: ' https://hooks.example.com/new ', enabled: true }],
-        telegram: { enabled: true, chat_ids: [' -100999 '] },
       }),
     );
     expect(updated).toMatchObject({
       webhooks: [{ url: 'https://hooks.example.com/new', enabled: true }],
       email: { enabled: false, recipients: ['owner@example.com'] },
-      telegram: { enabled: true, chat_ids: ['-100999'] },
-      available: { webhook: true, email: false, telegram: true },
+      available: { webhook: true, email: false },
     });
+    expect(updated).not.toHaveProperty('telegram');
     expect(await consoleApi.getSessionNotifications(OTHER_SESSION_ID)).toEqual(
       updated,
     );
+
+    const legacy = makeSession({
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      title: 'Legacy payload app',
+    });
+    seedMockSession({
+      session: legacy,
+      notifications: {
+        rawGet: {
+          session_id: legacy.id,
+          webhooks: [
+            { url: 'https://hooks.example.com/legacy', enabled: true },
+          ],
+          email: { enabled: false, recipients: ['legacy@example.com'] },
+          telegram: { enabled: true, chat_ids: ['-100123456789'] },
+          available: { webhook: true, email: false, telegram: true },
+        },
+      },
+    });
+    const legacyParsed = await consoleApi.getSessionNotifications(legacy.id);
+    expect(legacyParsed).toEqual({
+      session_id: legacy.id,
+      webhooks: [{ url: 'https://hooks.example.com/legacy', enabled: true }],
+      email: { enabled: false, recipients: ['legacy@example.com'] },
+      available: { webhook: true, email: false },
+    });
+    expect(legacyParsed).not.toHaveProperty('telegram');
+    expect(legacyParsed.available).not.toHaveProperty('telegram');
+
+    const legacyPut = await fetch(
+      `${apiBase}/sessions/${legacy.id}/notifications`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...putBody(),
+          telegram: { enabled: true, chat_ids: ['-100999'] },
+        }),
+      },
+    );
+    expect(legacyPut.status).toBe(200);
+    const legacyPutBody = (await legacyPut.json()) as Record<string, unknown>;
+    expect(legacyPutBody).not.toHaveProperty('telegram');
+    expect(legacyPutBody).toMatchObject({
+      session_id: legacy.id,
+      webhooks: [
+        { url: 'https://hooks.example.com/aether-submissions', enabled: true },
+      ],
+      email: { enabled: false, recipients: ['owner@example.com'] },
+      available: { webhook: true, email: false },
+    });
 
     await expect(
       consoleApi.updateSessionNotifications(

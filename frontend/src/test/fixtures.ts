@@ -12,7 +12,6 @@ import type {
   Message,
   NotificationAvailability,
   NotificationEmailSettings,
-  NotificationTelegramSettings,
   NotificationWebhook,
   Plan,
   ProgressSnapshot,
@@ -402,23 +401,12 @@ export function makeNotificationEmail(
   };
 }
 
-export function makeNotificationTelegram(
-  overrides: Partial<NotificationTelegramSettings> = {},
-): NotificationTelegramSettings {
-  return {
-    enabled: false,
-    chat_ids: [],
-    ...overrides,
-  };
-}
-
 export function makeNotificationAvailability(
   overrides: Partial<NotificationAvailability> = {},
 ): NotificationAvailability {
   return {
     webhook: true,
     email: false,
-    telegram: false,
     ...overrides,
   };
 }
@@ -431,7 +419,6 @@ export function makeSessionNotifications(
     session_id: sessionId,
     webhooks: overrides.webhooks ?? [],
     email: overrides.email ?? makeNotificationEmail(),
-    telegram: overrides.telegram ?? makeNotificationTelegram(),
     available: overrides.available ?? makeNotificationAvailability(),
   };
 }

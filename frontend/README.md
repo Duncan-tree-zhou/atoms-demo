@@ -463,23 +463,23 @@ the client.
   Data tab loads `GET /api/sessions/{id}/notifications` on first open, session switch and
   after save (never on 5s data ticks), keeping close/reopen and data refresh edits intact.
   It edits 0–3 webhooks (`https://` URL without credentials, max 512, unique) with enabled
-  checkboxes, email (enabled toggle + 0–3 trimmed valid unique recipients case-insensitive,
-  max 254) and Telegram (enabled toggle + 0–3 unique `^-?[0-9]{5,20}$` chat ids kept as
-  strings); unavailable email/Telegram channels show “not configured on this deployment”
-  hints, lock their enable toggles off, still display saved disabled-channel values, and
-  surface saved enabled-while-unavailable config safely as disabled with a note. Inline
-  field errors use `aria-invalid`/`aria-describedby`, add/remove controls are keyboard
-  operable with labels/max-cap messages, and deletion statuses read-only disable editing
-  with an explanatory note. **Save** sends the exact full `PUT` body
-  `{webhooks, email, telegram}` (trimmed, no `available`/`session_id`), updates from the
-  response, re-fetches in the background, announces success in a polite `role="status"`,
-  disables while pending/invalid, and maps errors inline in `role="alert"` preserving
-  edits (`409 notification_channel_unavailable` exact server message, `400` field
-  message, `409 session_deleting` deletion note/disabled state, `404` unavailable,
-  network retry message, safe generic; runtime 401 follows the auth gate).
+  checkboxes and email (enabled toggle + 0–3 trimmed valid unique recipients
+  case-insensitive, max 254); the unavailable email channel shows a “not configured on
+  this deployment” hint, locks its enable toggle off, still displays saved values, and
+  surfaces saved enabled-while-unavailable config safely as disabled with a note. Legacy
+  or unknown extra response keys are ignored safely and never echoed into the request.
+  Inline field errors use `aria-invalid`/`aria-describedby`, add/remove controls are
+  keyboard operable with labels/max-cap messages, and deletion statuses read-only disable
+  editing with an explanatory note. **Save** sends the exact full `PUT` body
+  `{webhooks, email}` (trimmed, no `available`/`session_id`), updates from the response,
+  re-fetches in the background, announces success in a polite `role="status"`, disables
+  while pending/invalid, and maps errors inline in `role="alert"` preserving edits
+  (`409 notification_channel_unavailable` exact server message, `400` field message,
+  `409 session_deleting` deletion note/disabled state, `404` unavailable, network retry
+  message, safe generic; runtime 401 follows the auth gate).
   **Cancel/Revert** restores the last saved baseline and clears dirty/errors/status.
   Untrusted values render as plain React text (never `innerHTML`) and no
-  recipients/webhooks/chat ids are logged.
+  recipients/webhooks are logged.
 - **Admin console (Token usage monitoring)** — `/admin` is a token-usage-only
   monitoring page with no Sessions table, session column config, Manage routes links, or
   route configuration page. It keeps provider-aware token usage

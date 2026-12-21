@@ -3,17 +3,14 @@ import type {
   NotificationAvailability,
   NotificationEmailSettings,
   NotificationsPutBody,
-  NotificationTelegramSettings,
   NotificationWebhook,
   SessionNotifications,
 } from './types';
 
 export const MAX_WEBHOOKS = 3;
 export const MAX_EMAIL_RECIPIENTS = 3;
-export const MAX_TELEGRAM_CHAT_IDS = 3;
 export const MAX_WEBHOOK_URL_LENGTH = 512;
 export const MAX_EMAIL_LENGTH = 254;
-export const TELEGRAM_CHAT_ID_PATTERN = /^-?[0-9]{5,20}$/;
 export const EMAIL_RECIPIENT_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const NOTIFICATION_SAVED_MESSAGE = 'Notification settings saved.';
@@ -31,12 +28,8 @@ export const NOTIFICATION_CHANNEL_UNAVAILABLE_FALLBACK_MESSAGE =
   'The selected notification channel is not configured on this deployment.';
 export const EMAIL_UNAVAILABLE_HINT =
   'Email notifications are not configured on this deployment.';
-export const TELEGRAM_UNAVAILABLE_HINT =
-  'Telegram notifications are not configured on this deployment.';
 export const EMAIL_SAVED_ENABLED_UNAVAILABLE_NOTE =
   'Email notifications are enabled in saved settings but are not configured on this deployment; they are shown as disabled.';
-export const TELEGRAM_SAVED_ENABLED_UNAVAILABLE_NOTE =
-  'Telegram notifications are enabled in saved settings but are not configured on this deployment; they are shown as disabled.';
 
 export const WEBHOOK_REQUIRED_MESSAGE =
   'Enter a webhook URL or remove this row.';
@@ -58,17 +51,8 @@ export const RECIPIENT_DUPLICATE_MESSAGE =
   'Duplicate recipient. Each recipient email must be unique.';
 export const EMAIL_ENABLED_REQUIRED_MESSAGE =
   'Add at least one recipient when email notifications are enabled.';
-export const CHAT_ID_REQUIRED_MESSAGE =
-  'Enter a Telegram chat ID or remove this row.';
-export const CHAT_ID_FORMAT_MESSAGE =
-  'Enter a Telegram chat ID of 5-20 digits, optionally starting with -.';
-export const CHAT_ID_DUPLICATE_MESSAGE =
-  'Duplicate chat ID. Each chat ID must be unique.';
-export const TELEGRAM_ENABLED_REQUIRED_MESSAGE =
-  'Add at least one chat ID when Telegram notifications are enabled.';
 export const MAX_WEBHOOKS_MESSAGE = `Maximum of ${MAX_WEBHOOKS} webhooks reached.`;
 export const MAX_RECIPIENTS_MESSAGE = `Maximum of ${MAX_EMAIL_RECIPIENTS} recipients reached.`;
-export const MAX_CHAT_IDS_MESSAGE = `Maximum of ${MAX_TELEGRAM_CHAT_IDS} chat IDs reached.`;
 
 export interface NotificationWebhookRow {
   id: string;
@@ -87,21 +71,14 @@ export interface NotificationForm {
     enabled: boolean;
     recipients: NotificationTargetRow[];
   };
-  telegram: {
-    enabled: boolean;
-    chat_ids: NotificationTargetRow[];
-  };
 }
 
 export interface NotificationValidation {
   webhookErrors: Record<string, string>;
   recipientErrors: Record<string, string>;
-  chatIdErrors: Record<string, string>;
   emailEnabledError: string | null;
-  telegramEnabledError: string | null;
   webhookCountError: string | null;
   recipientCountError: string | null;
-  chatIdCountError: string | null;
   hasErrors: boolean;
   summary: string | null;
   body: NotificationsPutBody;
@@ -114,13 +91,11 @@ export interface NotificationSaveError {
 
 export interface NotificationSavedEnabledWhileUnavailable {
   email: boolean;
-  telegram: boolean;
 }
 
 export interface NotificationDraft {
   webhooks: { url: string; enabled: boolean }[];
   email: { enabled: boolean; recipients: string[] };
-  telegram: { enabled: boolean; chat_ids: string[] };
   savedEnabledWhileUnavailable: NotificationSavedEnabledWhileUnavailable;
 }
 
@@ -159,7 +134,9 @@ export interface ParseSessionNotificationsOptions {
  * Parses `GET/PUT /api/sessions/{id}/notifications`. Requires a non-empty
  * `session_id` matching the requested session; defaults/falls back safely for
  * missing or malformed channel fields so a partial payload never crashes the
- * panel. `available.webhook` is always true per the contract.
+ * panel. Legacy/unknown channel keys (including extra `available` entries) are
+ * ignored and never echoed into the PUT body. `available.webhook` is always
+ * true per the contract.
  */
 export function parseSessionNotifications(
   payload: unknown,
@@ -190,24 +167,16 @@ export function parseSessionNotifications(
     recipients: parseStringList(emailRecord.recipients),
   };
 
-  const telegramRecord = isRecord(payload.telegram) ? payload.telegram : {};
-  const telegram: NotificationTelegramSettings = {
-    enabled: telegramRecord.enabled === true,
-    chat_ids: parseStringList(telegramRecord.chat_ids),
-  };
-
   const availableRecord = isRecord(payload.available) ? payload.available : {};
   const available: NotificationAvailability = {
     webhook: true,
     email: availableRecord.email === true,
-    telegram: availableRecord.telegram === true,
   };
 
   return {
     session_id: sessionId,
     webhooks,
     email,
-    telegram,
     available,
   };
 }
@@ -219,8 +188,6 @@ export function notificationsToDraft(
   const savedEnabledWhileUnavailable: NotificationSavedEnabledWhileUnavailable =
     {
       email: !notifications.available.email && notifications.email.enabled,
-      telegram:
-        !notifications.available.telegram && notifications.telegram.enabled,
     };
   return {
     webhooks: notifications.webhooks.map((webhook) => ({
@@ -232,12 +199,6 @@ export function notificationsToDraft(
         ? notifications.email.enabled
         : false,
       recipients: [...notifications.email.recipients],
-    },
-    telegram: {
-      enabled: notifications.available.telegram
-        ? notifications.telegram.enabled
-        : false,
-      chat_ids: [...notifications.telegram.chat_ids],
     },
     savedEnabledWhileUnavailable,
   };
@@ -253,10 +214,6 @@ export function draftToPutBody(draft: NotificationDraft): NotificationsPutBody {
       enabled: draft.email.enabled,
       recipients: draft.email.recipients.map((recipient) => recipient.trim()),
     },
-    telegram: {
-      enabled: draft.telegram.enabled,
-      chat_ids: draft.telegram.chat_ids.map((chatId) => chatId.trim()),
-    },
   };
 }
 
@@ -271,10 +228,6 @@ export function buildNotificationsPutBody(
     email: {
       enabled: form.email.enabled,
       recipients: form.email.recipients.map((row) => row.value.trim()),
-    },
-    telegram: {
-      enabled: form.telegram.enabled,
-      chat_ids: form.telegram.chat_ids.map((row) => row.value.trim()),
     },
   };
 }
@@ -302,13 +255,6 @@ export function isNotificationsDirty(
   }
   for (const [index, recipient] of form.email.recipients.entries()) {
     if (recipient.value !== baseline.email.recipients[index]) return true;
-  }
-  if (form.telegram.enabled !== baseline.telegram.enabled) return true;
-  if (form.telegram.chat_ids.length !== baseline.telegram.chat_ids.length) {
-    return true;
-  }
-  for (const [index, chatId] of form.telegram.chat_ids.entries()) {
-    if (chatId.value !== baseline.telegram.chat_ids[index]) return true;
   }
   return false;
 }
@@ -344,14 +290,6 @@ function validateEmailRecipient(trimmed: string): string | null {
   return null;
 }
 
-function validateChatId(trimmed: string): string | null {
-  if (trimmed === '') return CHAT_ID_REQUIRED_MESSAGE;
-  if (!TELEGRAM_CHAT_ID_PATTERN.test(trimmed)) {
-    return CHAT_ID_FORMAT_MESSAGE;
-  }
-  return null;
-}
-
 function joinErrors(errors: (string | null)[]): string | undefined {
   const messages = errors.filter(
     (message): message is string => message !== null && message !== '',
@@ -362,8 +300,8 @@ function joinErrors(errors: (string | null)[]): string | undefined {
 /**
  * Client-side validation mirroring the frozen notification contract. Values
  * are normalized by trimming, and entries are validated even when their
- * channel/webhook is disabled; blank added rows surface inline errors. Enabled
- * email/Telegram channels require at least one target.
+ * channel/webhook is disabled; blank added rows surface inline errors. The
+ * enabled email channel requires at least one recipient.
  */
 export function validateNotificationForm(
   form: NotificationForm,
@@ -410,68 +348,34 @@ export function validateNotificationForm(
       ? EMAIL_ENABLED_REQUIRED_MESSAGE
       : null;
 
-  const chatIdErrors: Record<string, string> = {};
-  const chatIdCounts = new Map<string, number>();
-  const trimmedChatIds = form.telegram.chat_ids.map((row) => row.value.trim());
-  for (const chatId of trimmedChatIds) {
-    if (chatId === '') continue;
-    chatIdCounts.set(chatId, (chatIdCounts.get(chatId) ?? 0) + 1);
-  }
-  for (const [index, row] of form.telegram.chat_ids.entries()) {
-    const trimmed = trimmedChatIds[index] ?? '';
-    const duplicate =
-      trimmed !== '' && (chatIdCounts.get(trimmed) ?? 0) > 1
-        ? CHAT_ID_DUPLICATE_MESSAGE
-        : null;
-    const error = joinErrors([validateChatId(trimmed), duplicate]);
-    if (error !== undefined) chatIdErrors[row.id] = error;
-  }
-  const telegramEnabledError =
-    form.telegram.enabled && !trimmedChatIds.some((chatId) => chatId !== '')
-      ? TELEGRAM_ENABLED_REQUIRED_MESSAGE
-      : null;
-
   const webhookCountError =
     form.webhooks.length > MAX_WEBHOOKS ? MAX_WEBHOOKS_MESSAGE : null;
   const recipientCountError =
     form.email.recipients.length > MAX_EMAIL_RECIPIENTS
       ? MAX_RECIPIENTS_MESSAGE
       : null;
-  const chatIdCountError =
-    form.telegram.chat_ids.length > MAX_TELEGRAM_CHAT_IDS
-      ? MAX_CHAT_IDS_MESSAGE
-      : null;
 
   const hasErrors =
     Object.keys(webhookErrors).length > 0 ||
     Object.keys(recipientErrors).length > 0 ||
-    Object.keys(chatIdErrors).length > 0 ||
     emailEnabledError !== null ||
-    telegramEnabledError !== null ||
     webhookCountError !== null ||
-    recipientCountError !== null ||
-    chatIdCountError !== null;
+    recipientCountError !== null;
 
   const summary =
     webhookCountError ??
     recipientCountError ??
-    chatIdCountError ??
     Object.values(webhookErrors)[0] ??
     emailEnabledError ??
     Object.values(recipientErrors)[0] ??
-    telegramEnabledError ??
-    Object.values(chatIdErrors)[0] ??
     null;
 
   return {
     webhookErrors,
     recipientErrors,
-    chatIdErrors,
     emailEnabledError,
-    telegramEnabledError,
     webhookCountError,
     recipientCountError,
-    chatIdCountError,
     hasErrors,
     summary,
     body: buildNotificationsPutBody(form),

@@ -61,8 +61,7 @@ const savedNotifications = {
     { url: 'https://hooks.example.com/aether-submissions', enabled: true },
   ],
   email: { enabled: false, recipients: ['owner@example.com'] },
-  telegram: { enabled: true, chat_ids: ['-100123456789'] },
-  available: { webhook: true, email: false, telegram: true },
+  available: { webhook: true, email: false },
 };
 
 describe('Data stats REST client method', () => {
@@ -334,26 +333,38 @@ describe('Notification settings REST client methods', () => {
     });
   });
 
+  test('Should ignore legacy telegram fields in GET payloads safely', async () => {
+    const { api } = setupFetch(() =>
+      jsonResponse({
+        ...savedNotifications,
+        telegram: { enabled: true, chat_ids: ['-100123456789'] },
+        available: { webhook: true, email: false, telegram: true },
+      }),
+    );
+    const parsed = await api.getSessionNotifications(SESSION_ID);
+    expect(parsed).toEqual(savedNotifications);
+    expect(parsed).not.toHaveProperty('telegram');
+    expect(parsed.available).not.toHaveProperty('telegram');
+  });
+
   test('Should PUT the exact full body and parse the response', async () => {
     const body: NotificationsPutBody = {
       webhooks: [
         { url: 'https://hooks.example.com/aether-submissions', enabled: true },
       ],
       email: { enabled: false, recipients: ['owner@example.com'] },
-      telegram: { enabled: true, chat_ids: ['-100123456789'] },
     };
     const { api, calls } = setupFetch(() =>
       jsonResponse({
         ...savedNotifications,
         session_id: SESSION_ID,
-        available: { webhook: true, email: true, telegram: true },
+        available: { webhook: true, email: true },
       }),
     );
     const result = await api.updateSessionNotifications(SESSION_ID, body);
     expect(result.available).toEqual({
       webhook: true,
       email: true,
-      telegram: true,
     });
     expect(calls[0]?.url).toBe(`/api/sessions/${SESSION_ID}/notifications`);
     expect(calls[0]?.init?.method).toBe('PUT');
@@ -366,17 +377,13 @@ describe('Notification settings REST client methods', () => {
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
       webhooks: body.webhooks,
       email: body.email,
-      telegram: body.telegram,
     });
     const parsedBody = JSON.parse(String(calls[0]?.init?.body)) as Record<
       string,
       unknown
     >;
-    expect(Object.keys(parsedBody).sort()).toEqual([
-      'email',
-      'telegram',
-      'webhooks',
-    ]);
+    expect(Object.keys(parsedBody).sort()).toEqual(['email', 'webhooks']);
+    expect(parsedBody).not.toHaveProperty('telegram');
   });
 
   test('Should map notification load/save failures, malformed payloads, 401 and aborts', async () => {
@@ -391,7 +398,6 @@ describe('Notification settings REST client methods', () => {
       malformedSave.api.updateSessionNotifications(SESSION_ID, {
         webhooks: [],
         email: { enabled: false, recipients: [] },
-        telegram: { enabled: false, chat_ids: [] },
       }),
     ).rejects.toMatchObject({ code: 'internal_error', status: 200 });
 
@@ -411,7 +417,6 @@ describe('Notification settings REST client methods', () => {
         api.updateSessionNotifications(SESSION_ID, {
           webhooks: [],
           email: { enabled: false, recipients: [] },
-          telegram: { enabled: false, chat_ids: [] },
         }),
       ).rejects.toMatchObject({
         name: 'ConsoleApiError',

@@ -25,7 +25,6 @@ import {
   type NotificationAvailability,
   type NotificationEmailSettings,
   type NotificationsPutBody,
-  type NotificationTelegramSettings,
   type NotificationWebhook,
   type Plan,
   SESSION_LIMIT_DEFAULT,
@@ -71,7 +70,6 @@ interface MockSessionData {
 export interface MockSessionNotificationsSeed {
   webhooks?: NotificationWebhook[];
   email?: Partial<NotificationEmailSettings>;
-  telegram?: Partial<NotificationTelegramSettings>;
   available?: Partial<NotificationAvailability>;
   getFailure?: 'internal_error' | 'session_not_found';
   putFailure?: 'internal_error';
@@ -81,7 +79,6 @@ export interface MockSessionNotificationsSeed {
 interface MockSessionNotifications {
   webhooks: NotificationWebhook[];
   email: NotificationEmailSettings;
-  telegram: NotificationTelegramSettings;
   available: NotificationAvailability;
   getFailure?: 'internal_error' | 'session_not_found';
   putFailure?: 'internal_error';
@@ -267,7 +264,6 @@ function normalizeMockNotifications(
   const available: NotificationAvailability = {
     webhook: true,
     email: seed?.available?.email === true,
-    telegram: seed?.available?.telegram === true,
   };
   const hasRawGet = seed !== undefined && Object.hasOwn(seed, 'rawGet');
   return {
@@ -278,10 +274,6 @@ function normalizeMockNotifications(
     email: {
       enabled: seed?.email?.enabled === true,
       recipients: [...(seed?.email?.recipients ?? [])],
-    },
-    telegram: {
-      enabled: seed?.telegram?.enabled === true,
-      chat_ids: [...(seed?.telegram?.chat_ids ?? [])],
     },
     available,
     ...(seed?.getFailure !== undefined ? { getFailure: seed.getFailure } : {}),
@@ -733,8 +725,6 @@ function buildMockCsv(records: SiteDataRecord[]): string {
 
 const EMAIL_UNAVAILABLE_ERROR =
   'Email notifications are not configured on this deployment.';
-const TELEGRAM_UNAVAILABLE_ERROR =
-  'Telegram notifications are not configured on this deployment.';
 
 function serializeNotifications(
   record: MockSessionRecord,
@@ -746,10 +736,6 @@ function serializeNotifications(
     email: {
       enabled: saved.email.enabled,
       recipients: [...saved.email.recipients],
-    },
-    telegram: {
-      enabled: saved.telegram.enabled,
-      chat_ids: [...saved.telegram.chat_ids],
     },
     available: { ...saved.available },
   };
@@ -767,10 +753,10 @@ function parseNotificationsPutBody(
   if (!isPlainRecord(body)) {
     return { ok: false, message: 'Body must be a JSON object.' };
   }
-  if (!('webhooks' in body) || !('email' in body) || !('telegram' in body)) {
+  if (!('webhooks' in body) || !('email' in body)) {
     return {
       ok: false,
-      message: 'webhooks, email, and telegram are required.',
+      message: 'webhooks and email are required.',
     };
   }
   if (!Array.isArray(body.webhooks)) {
@@ -813,29 +799,9 @@ function parseNotificationsPutBody(
     }
     recipientRows.push({ id: `recipient-${index}`, value: item });
   }
-  if (!isPlainRecord(body.telegram)) {
-    return { ok: false, message: 'telegram must be an object.' };
-  }
-  if (typeof body.telegram.enabled !== 'boolean') {
-    return { ok: false, message: 'telegram.enabled must be a boolean.' };
-  }
-  if (!Array.isArray(body.telegram.chat_ids)) {
-    return { ok: false, message: 'telegram.chat_ids must be an array.' };
-  }
-  const chatIdRows: NotificationForm['telegram']['chat_ids'] = [];
-  for (const [index, item] of body.telegram.chat_ids.entries()) {
-    if (typeof item !== 'string') {
-      return {
-        ok: false,
-        message: `telegram.chat_ids[${index}] must be a string.`,
-      };
-    }
-    chatIdRows.push({ id: `chat-${index}`, value: item });
-  }
   const form: NotificationForm = {
     webhooks: webhookRows,
     email: { enabled: body.email.enabled, recipients: recipientRows },
-    telegram: { enabled: body.telegram.enabled, chat_ids: chatIdRows },
   };
   const validation = validateNotificationForm(form);
   if (validation.hasErrors) {
@@ -1265,18 +1231,10 @@ export const sessionsHandlers = [
         EMAIL_UNAVAILABLE_ERROR,
       );
     }
-    if (parsed.normalized.telegram.enabled && !available.telegram) {
-      return errorResponse(
-        409,
-        'notification_channel_unavailable',
-        TELEGRAM_UNAVAILABLE_ERROR,
-      );
-    }
     record.notifications = {
       ...record.notifications,
       webhooks: parsed.normalized.webhooks,
       email: parsed.normalized.email,
-      telegram: parsed.normalized.telegram,
     };
     return HttpResponse.json(serializeNotifications(record), {
       headers: noStoreHeaders,

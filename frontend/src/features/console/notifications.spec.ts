@@ -1,13 +1,10 @@
 import { ConsoleApiError } from './errors';
 import {
   buildNotificationsPutBody,
-  CHAT_ID_DUPLICATE_MESSAGE,
-  CHAT_ID_FORMAT_MESSAGE,
-  CHAT_ID_REQUIRED_MESSAGE,
+  draftToPutBody,
   EMAIL_ENABLED_REQUIRED_MESSAGE,
   EMAIL_RECIPIENT_PATTERN,
   isNotificationsDirty,
-  MAX_CHAT_IDS_MESSAGE,
   MAX_RECIPIENTS_MESSAGE,
   MAX_WEBHOOKS_MESSAGE,
   mapNotificationSaveError,
@@ -24,8 +21,6 @@ import {
   RECIPIENT_FORMAT_MESSAGE,
   RECIPIENT_MAX_LENGTH_MESSAGE,
   RECIPIENT_REQUIRED_MESSAGE,
-  TELEGRAM_CHAT_ID_PATTERN,
-  TELEGRAM_ENABLED_REQUIRED_MESSAGE,
   validateNotificationForm,
   WEBHOOK_CREDENTIALS_MESSAGE,
   WEBHOOK_DUPLICATE_MESSAGE,
@@ -41,7 +36,6 @@ function emptyForm(): NotificationForm {
   return {
     webhooks: [],
     email: { enabled: false, recipients: [] },
-    telegram: { enabled: false, chat_ids: [] },
   };
 }
 
@@ -53,18 +47,13 @@ function recipientRow(id: string, value: string) {
   return { id, value };
 }
 
-function chatRow(id: string, value: string) {
-  return { id, value };
-}
-
 const savedNotifications: SessionNotifications = {
   session_id: SESSION_ID,
   webhooks: [
     { url: 'https://hooks.example.com/aether-submissions', enabled: true },
   ],
   email: { enabled: false, recipients: ['owner@example.com'] },
-  telegram: { enabled: true, chat_ids: ['-100123456789'] },
-  available: { webhook: true, email: false, telegram: true },
+  available: { webhook: true, email: false },
 };
 
 describe('Notification contract parsing', () => {
@@ -72,59 +61,91 @@ describe('Notification contract parsing', () => {
     expect(
       parseSessionNotifications(savedNotifications, { sessionId: SESSION_ID }),
     ).toEqual(savedNotifications);
-    expect(
-      parseSessionNotifications(
+    const parsed = parseSessionNotifications(
+      {
+        ...savedNotifications,
+        available: { webhook: false, email: true },
+      },
+      { sessionId: SESSION_ID },
+    );
+    expect(parsed).toMatchObject({
+      available: { webhook: true, email: true },
+    });
+    expect(parsed?.available).not.toHaveProperty('telegram');
+    expect(Object.keys(parsed?.available ?? {}).sort()).toEqual([
+      'email',
+      'webhook',
+    ]);
+  });
+
+  test('Should ignore legacy telegram payload fields safely and never echo them in a PUT body', () => {
+    for (const legacyChannel of [
+      { enabled: true, chat_ids: ['-100123456789'] },
+      ['-100123456789'],
+      null,
+    ]) {
+      const parsed = parseSessionNotifications(
         {
           ...savedNotifications,
-          available: { webhook: false, email: true, telegram: false },
+          telegram: legacyChannel,
+          available: {
+            webhook: true,
+            email: false,
+            telegram: true,
+            future_channel: true,
+          },
         },
         { sessionId: SESSION_ID },
-      ),
-    ).toMatchObject({
-      available: { webhook: true, email: true, telegram: false },
-    });
+      );
+      expect(parsed).toEqual(savedNotifications);
+      expect(parsed).not.toHaveProperty('telegram');
+      expect(parsed?.available).not.toHaveProperty('telegram');
+      expect(parsed?.available).not.toHaveProperty('future_channel');
+
+      const draft = notificationsToDraft(parsed ?? savedNotifications);
+      const body = draftToPutBody(draft);
+      expect(body).toEqual({
+        webhooks: savedNotifications.webhooks,
+        email: savedNotifications.email,
+      });
+      expect(Object.keys(body).sort()).toEqual(['email', 'webhooks']);
+    }
   });
 
   test('Should apply safe defaults and skip malformed entries', () => {
-    expect(
-      parseSessionNotifications(
-        {
-          session_id: SESSION_ID,
-          webhooks: [
-            null,
-            { url: '   ', enabled: true },
-            { url: ' https://hooks.example.com/a ', enabled: true },
-            { url: 'https://hooks.example.com/b', enabled: 'yes' },
-          ],
-          email: {
-            enabled: 'true',
-            recipients: [' a@example.com ', '', 5, null],
-          },
-          telegram: {
-            enabled: true,
-            chat_ids: [' 12345 ', '', 12_345, null],
-          },
-          available: { webhook: false, email: 1, telegram: true },
+    const parsed = parseSessionNotifications(
+      {
+        session_id: SESSION_ID,
+        webhooks: [
+          null,
+          { url: '   ', enabled: true },
+          { url: ' https://hooks.example.com/a ', enabled: true },
+          { url: 'https://hooks.example.com/b', enabled: 'yes' },
+        ],
+        email: {
+          enabled: 'true',
+          recipients: [' a@example.com ', '', 5, null],
         },
-        { sessionId: SESSION_ID },
-      ),
-    ).toEqual({
+        available: { webhook: false, email: 1 },
+      },
+      { sessionId: SESSION_ID },
+    );
+    expect(parsed).toEqual({
       session_id: SESSION_ID,
       webhooks: [
         { url: 'https://hooks.example.com/a', enabled: true },
         { url: 'https://hooks.example.com/b', enabled: false },
       ],
       email: { enabled: false, recipients: ['a@example.com'] },
-      telegram: { enabled: true, chat_ids: ['12345'] },
-      available: { webhook: true, email: false, telegram: true },
+      available: { webhook: true, email: false },
     });
+    expect(parsed).not.toHaveProperty('telegram');
 
     expect(parseSessionNotifications({ session_id: SESSION_ID })).toEqual({
       session_id: SESSION_ID,
       webhooks: [],
       email: { enabled: false, recipients: [] },
-      telegram: { enabled: false, chat_ids: [] },
-      available: { webhook: true, email: false, telegram: false },
+      available: { webhook: true, email: false },
     });
   });
 
@@ -158,50 +179,40 @@ describe('Notification contract parsing', () => {
         { url: 'https://hooks.example.com/aether-submissions', enabled: true },
       ],
       email: { enabled: false, recipients: ['owner@example.com'] },
-      telegram: { enabled: true, chat_ids: ['-100123456789'] },
-      savedEnabledWhileUnavailable: { email: false, telegram: false },
+      savedEnabledWhileUnavailable: { email: false },
     });
 
     const savedEnabledUnavailable = notificationsToDraft({
       ...savedNotifications,
       email: { enabled: true, recipients: ['owner@example.com'] },
-      telegram: { enabled: true, chat_ids: ['12345'] },
-      available: { webhook: true, email: false, telegram: false },
+      available: { webhook: true, email: false },
     });
     expect(savedEnabledUnavailable.email).toEqual({
       enabled: false,
       recipients: ['owner@example.com'],
     });
-    expect(savedEnabledUnavailable.telegram).toEqual({
-      enabled: false,
-      chat_ids: ['12345'],
-    });
     expect(savedEnabledUnavailable.savedEnabledWhileUnavailable).toEqual({
       email: true,
-      telegram: true,
     });
-    expect(
-      buildNotificationsPutBody({
-        webhooks: [webhookRow('w1', '  https://hooks.example.com/x  ', true)],
-        email: {
-          enabled: true,
-          recipients: [recipientRow('r1', ' owner@example.com ')],
-        },
-        telegram: {
-          enabled: true,
-          chat_ids: [chatRow('c1', ' 00012345 ')],
-        },
-      }),
-    ).toEqual({
+
+    const body = buildNotificationsPutBody({
+      webhooks: [webhookRow('w1', '  https://hooks.example.com/x  ', true)],
+      email: {
+        enabled: true,
+        recipients: [recipientRow('r1', ' owner@example.com ')],
+      },
+    });
+    expect(body).toEqual({
       webhooks: [{ url: 'https://hooks.example.com/x', enabled: true }],
       email: { enabled: true, recipients: ['owner@example.com'] },
-      telegram: { enabled: true, chat_ids: ['00012345'] },
     });
+    expect(Object.keys(body).sort()).toEqual(['email', 'webhooks']);
+    expect(body).not.toHaveProperty('telegram');
   });
 });
 
 describe('Notification validation', () => {
-  test('Should validate valid forms, trim values and keep chat ids as strings', () => {
+  test('Should validate valid forms, trim values and preserve email strings', () => {
     const form: NotificationForm = {
       webhooks: [
         webhookRow('w1', ' https://hooks.example.com/aether ', true),
@@ -210,13 +221,6 @@ describe('Notification validation', () => {
       email: {
         enabled: true,
         recipients: [recipientRow('r1', ' Owner@Example.com ')],
-      },
-      telegram: {
-        enabled: true,
-        chat_ids: [
-          chatRow('c1', ' 00012345 '),
-          chatRow('c2', '-10012345678901234567'),
-        ],
       },
     };
     const validation = validateNotificationForm(form);
@@ -228,14 +232,10 @@ describe('Notification validation', () => {
         { url: 'https://hooks.example.com/disabled', enabled: false },
       ],
       email: { enabled: true, recipients: ['Owner@Example.com'] },
-      telegram: {
-        enabled: true,
-        chat_ids: ['00012345', '-10012345678901234567'],
-      },
     });
-    expect(validation.body.telegram.chat_ids[0]).toBe('00012345');
-    expect(TELEGRAM_CHAT_ID_PATTERN.test('00012345')).toBe(true);
     expect(EMAIL_RECIPIENT_PATTERN.test('Owner@Example.com')).toBe(true);
+    expect(Object.keys(validation.body).sort()).toEqual(['email', 'webhooks']);
+    expect(validation.body).not.toHaveProperty('telegram');
   });
 
   test('Should enforce all webhook URL rules', () => {
@@ -343,54 +343,10 @@ describe('Notification validation', () => {
     );
   });
 
-  test('Should enforce Telegram chat id pattern, duplicates and required targets', () => {
-    const form = emptyForm();
-    form.telegram = {
-      enabled: false,
-      chat_ids: [
-        chatRow('blank', ''),
-        chatRow('short', '1234'),
-        chatRow('long', '1'.repeat(21)),
-        chatRow('alpha', '12345a'),
-        chatRow('plus', '+12345'),
-        chatRow('dup1', '123456'),
-        chatRow('dup2', ' 123456 '),
-        chatRow('validNeg', '-12345'),
-      ],
-    };
-    const validation = validateNotificationForm(form);
-    expect(validation.chatIdErrors.blank).toContain(CHAT_ID_REQUIRED_MESSAGE);
-    for (const key of ['short', 'long', 'alpha', 'plus']) {
-      expect(validation.chatIdErrors[key]).toContain(CHAT_ID_FORMAT_MESSAGE);
-    }
-    expect(validation.chatIdErrors.dup1).toContain(CHAT_ID_DUPLICATE_MESSAGE);
-    expect(validation.chatIdErrors.dup2).toContain(CHAT_ID_DUPLICATE_MESSAGE);
-    expect(validation.chatIdErrors.validNeg).toBeUndefined();
-
-    const enabledNoTargets = emptyForm();
-    enabledNoTargets.telegram = { enabled: true, chat_ids: [] };
-    const enabledValidation = validateNotificationForm(enabledNoTargets);
-    expect(enabledValidation.telegramEnabledError).toBe(
-      TELEGRAM_ENABLED_REQUIRED_MESSAGE,
-    );
-
-    const overMax = emptyForm();
-    overMax.telegram = {
-      enabled: false,
-      chat_ids: ['1', '2', '3', '4'].map((value, index) =>
-        chatRow(`${index}`, value.padStart(5, '0')),
-      ),
-    };
-    expect(validateNotificationForm(overMax).chatIdCountError).toBe(
-      MAX_CHAT_IDS_MESSAGE,
-    );
-  });
-
   test('Should detect raw dirty tracking for whitespace edits while saving trimmed values', () => {
     const baseline: NotificationsPutBody = {
       webhooks: savedNotifications.webhooks,
       email: savedNotifications.email,
-      telegram: savedNotifications.telegram,
     };
     const exactForm: NotificationForm = {
       webhooks: [
@@ -399,10 +355,6 @@ describe('Notification validation', () => {
       email: {
         enabled: false,
         recipients: [recipientRow('r1', 'owner@example.com')],
-      },
-      telegram: {
-        enabled: true,
-        chat_ids: [chatRow('c1', '-100123456789')],
       },
     };
     expect(isNotificationsDirty(exactForm, baseline)).toBe(false);
@@ -419,10 +371,6 @@ describe('Notification validation', () => {
         enabled: false,
         recipients: [recipientRow('r1', ' owner@example.com ')],
       },
-      telegram: {
-        enabled: true,
-        chat_ids: [chatRow('c1', ' -100123456789 ')],
-      },
     };
     expect(isNotificationsDirty(whitespaceOnlyForm, baseline)).toBe(true);
     expect(buildNotificationsPutBody(whitespaceOnlyForm)).toEqual(baseline);
@@ -436,14 +384,13 @@ describe('Notification validation', () => {
     };
     expect(isNotificationsDirty(recipientSpaceOnly, baseline)).toBe(true);
 
-    const chatSpaceOnly: NotificationForm = {
+    const webhookSpaceOnly: NotificationForm = {
       ...exactForm,
-      telegram: {
-        enabled: true,
-        chat_ids: [chatRow('c1', '-100123456789 ')],
-      },
+      webhooks: [
+        webhookRow('w1', 'https://hooks.example.com/aether-submissions ', true),
+      ],
     };
-    expect(isNotificationsDirty(chatSpaceOnly, baseline)).toBe(true);
+    expect(isNotificationsDirty(webhookSpaceOnly, baseline)).toBe(true);
 
     const changedForm: NotificationForm = {
       webhooks: [webhookRow('w1', 'https://hooks.example.com/other', true)],
@@ -451,7 +398,6 @@ describe('Notification validation', () => {
         enabled: true,
         recipients: [recipientRow('r1', 'owner@example.com')],
       },
-      telegram: { enabled: true, chat_ids: [chatRow('c1', '-100123456789')] },
     };
     expect(isNotificationsDirty(changedForm, baseline)).toBe(true);
   });
@@ -484,6 +430,19 @@ describe('Notification save error mapping', () => {
     ).toEqual({
       code: 'notification_channel_unavailable',
       message: NOTIFICATION_CHANNEL_UNAVAILABLE_FALLBACK_MESSAGE,
+    });
+    expect(
+      mapNotificationSaveError(
+        new ConsoleApiError(
+          'notification_channel_unavailable',
+          'ignored',
+          409,
+          'Unknown notification channel is unavailable.',
+        ),
+      ),
+    ).toEqual({
+      code: 'notification_channel_unavailable',
+      message: 'Unknown notification channel is unavailable.',
     });
   });
 
