@@ -13,9 +13,13 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 
 ## What the console does
 
-- **Login and auth gate** — `/login` is a public route with a centered Aether-branded
-  card, labeled **Username** (`autocomplete="username"`, `autoCapitalize="none"`,
-  spellcheck off) and **Password** (`type="password"`,
+- **Login and auth gate** — `/login` is a public route with a minimal warm-neutral
+  Aether entry page: a brand lockup, the hero slogan 「好想法，值得一个真实的地址。」
+  with the English counter-line `Every idea deserves a real address.` and supporting
+  Chinese copy, capability chips, and an integrated sign-in card (two-column on
+  desktop, stacked on mobile; semantic `main`, one `h1`, and a labelled sign-in
+  region). The card has labeled **Username** (`autocomplete="username"`,
+  `autoCapitalize="none"`, spellcheck off) and **Password** (`type="password"`,
   `autocomplete="current-password"`) inputs, and a **Sign in** submit button. Enter
   submits; inputs and the button are disabled/busy (`Signing in…`) while
   `POST /api/auth/login` (JSON `{username, password}`, same-origin credentials) is in
@@ -571,9 +575,11 @@ browser still talks to the same-origin `/api` base without CORS.
   `/me` boot gate and `auth: 'unauthenticated'` for login-page tests. Tests override
   handlers per scenario to return fixtures, 409/500/401 envelopes, deferred responses,
   etc. No real backend is required. Auth coverage lives in `src/features/auth/*.spec.ts`,
-  `src/features/auth/components/LoginPage.spec.tsx` (form labels/autocomplete/Enter/busy,
-  exact invalid-credentials error without echo, 429/503/500/400/network mapping, safe and
-  unsafe `next`, authenticated `/login` redirect, 390px overflow),
+  `src/features/auth/components/LoginPage.spec.tsx` (hero slogan/counter-line/supporting
+  copy/brand lockup, one `h1` + sign-in region, form labels/autocomplete/Enter/busy/focus
+  ring, exact invalid-credentials error without echo, 429/503/500/400/network mapping,
+  safe and unsafe `next`, authenticated `/login` redirect, 1280x900 two-column and
+  390px stacked layout/overflow),
   `AuthGate.spec.tsx` (checking state/no session calls before `/me`, 200 username +
   Sign out, 401 next/replace redirect, 500/503/network Retry, desktop/mobile chrome),
   `SignOut.spec.tsx` (204/401 success clearing state and re-login with no stale data,

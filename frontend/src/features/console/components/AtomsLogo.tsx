@@ -39,14 +39,20 @@ export function AtomsMark({ className }: { className?: string }) {
 export function AtomsWordmark({
   className,
   markClassName,
+  labelClassName,
 }: {
   className?: string;
   markClassName?: string;
+  labelClassName?: string;
 }) {
   return (
     <span className={cn('inline-flex items-center gap-2', className)}>
       <AtomsMark className={cn('size-6 text-primary', markClassName)} />
-      <span className="text-base font-semibold tracking-tight">Aether</span>
+      <span
+        className={cn('text-base font-semibold tracking-tight', labelClassName)}
+      >
+        Aether
+      </span>
     </span>
   );
 }
