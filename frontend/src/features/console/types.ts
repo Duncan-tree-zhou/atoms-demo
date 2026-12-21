@@ -139,29 +139,21 @@ export interface NotificationEmailSettings {
   recipients: string[];
 }
 
-export interface NotificationTelegramSettings {
-  enabled: boolean;
-  chat_ids: string[];
-}
-
 export interface NotificationAvailability {
   webhook: boolean;
   email: boolean;
-  telegram: boolean;
 }
 
 export interface SessionNotifications {
   session_id: string;
   webhooks: NotificationWebhook[];
   email: NotificationEmailSettings;
-  telegram: NotificationTelegramSettings;
   available: NotificationAvailability;
 }
 
 export interface NotificationsPutBody {
   webhooks: NotificationWebhook[];
   email: NotificationEmailSettings;
-  telegram: NotificationTelegramSettings;
 }
 
 export type MessageRole = 'user' | 'assistant';

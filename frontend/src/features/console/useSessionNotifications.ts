@@ -35,13 +35,11 @@ export type NotificationsLoadState =
 const EMPTY_FORM: NotificationForm = {
   webhooks: [],
   email: { enabled: false, recipients: [] },
-  telegram: { enabled: false, chat_ids: [] },
 };
 
 const DEFAULT_AVAILABILITY: NotificationAvailability = {
   webhook: true,
   email: false,
-  telegram: false,
 };
 
 export interface UseSessionNotificationsParams {
@@ -67,7 +65,6 @@ export interface UseSessionNotificationsResult {
   savedEnabledWhileUnavailable: NotificationSavedEnabledWhileUnavailable;
   atMaxWebhooks: boolean;
   atMaxRecipients: boolean;
-  atMaxChatIds: boolean;
   retry: () => void;
   save: () => Promise<void>;
   cancel: () => void;
@@ -78,10 +75,6 @@ export interface UseSessionNotificationsResult {
   updateRecipient: (id: string, value: string) => void;
   removeRecipient: (id: string) => void;
   setEmailEnabled: (enabled: boolean) => void;
-  addChatId: () => void;
-  updateChatId: (id: string, value: string) => void;
-  removeChatId: (id: string) => void;
-  setTelegramEnabled: (enabled: boolean) => void;
 }
 
 export function useSessionNotifications({
@@ -98,7 +91,6 @@ export function useSessionNotifications({
   const [savedEnabledWhileUnavailable, setSavedEnabledWhileUnavailable] =
     useState<NotificationSavedEnabledWhileUnavailable>({
       email: false,
-      telegram: false,
     });
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -152,13 +144,6 @@ export function useSessionNotifications({
           value,
         })),
       },
-      telegram: {
-        enabled: draft.telegram.enabled,
-        chat_ids: draft.telegram.chat_ids.map((value) => ({
-          id: nextRowId('chat'),
-          value,
-        })),
-      },
     }),
     [nextRowId],
   );
@@ -174,13 +159,6 @@ export function useSessionNotifications({
         enabled: saved.email.enabled,
         recipients: saved.email.recipients.map((value) => ({
           id: nextRowId('recipient'),
-          value,
-        })),
-      },
-      telegram: {
-        enabled: saved.telegram.enabled,
-        chat_ids: saved.telegram.chat_ids.map((value) => ({
-          id: nextRowId('chat'),
           value,
         })),
       },
@@ -222,7 +200,7 @@ export function useSessionNotifications({
     setNotifications(null);
     setForm(EMPTY_FORM);
     setBaseline(null);
-    setSavedEnabledWhileUnavailable({ email: false, telegram: false });
+    setSavedEnabledWhileUnavailable({ email: false });
     setSaving(false);
     setLoadError(null);
     setSaveError(null);
@@ -245,7 +223,7 @@ export function useSessionNotifications({
       setNotifications(null);
       setBaseline(null);
       baselineRef.current = null;
-      setSavedEnabledWhileUnavailable({ email: false, telegram: false });
+      setSavedEnabledWhileUnavailable({ email: false });
       setServerDeleting(false);
       try {
         const payload = await apiRef.current.getSessionNotifications(
@@ -465,71 +443,6 @@ export function useSessionNotifications({
     [available.email, clearFeedback, editingLocked, updateForm],
   );
 
-  const addChatId = useCallback(() => {
-    if (editingLocked()) return;
-    if (formRef.current.telegram.chat_ids.length >= 3) return;
-    clearFeedback();
-    updateForm((current) =>
-      current.telegram.chat_ids.length >= 3
-        ? current
-        : {
-            ...current,
-            telegram: {
-              ...current.telegram,
-              chat_ids: [
-                ...current.telegram.chat_ids,
-                { id: nextRowId('chat'), value: '' },
-              ],
-            },
-          },
-    );
-  }, [clearFeedback, editingLocked, nextRowId, updateForm]);
-
-  const updateChatId = useCallback(
-    (id: string, value: string) => {
-      if (editingLocked()) return;
-      clearFeedback();
-      updateForm((current) => ({
-        ...current,
-        telegram: {
-          ...current.telegram,
-          chat_ids: current.telegram.chat_ids.map((row) =>
-            row.id === id ? { ...row, value } : row,
-          ),
-        },
-      }));
-    },
-    [clearFeedback, editingLocked, updateForm],
-  );
-
-  const removeChatId = useCallback(
-    (id: string) => {
-      if (editingLocked()) return;
-      clearFeedback();
-      updateForm((current) => ({
-        ...current,
-        telegram: {
-          ...current.telegram,
-          chat_ids: current.telegram.chat_ids.filter((row) => row.id !== id),
-        },
-      }));
-    },
-    [clearFeedback, editingLocked, updateForm],
-  );
-
-  const setTelegramEnabled = useCallback(
-    (enabled: boolean) => {
-      if (editingLocked()) return;
-      if (enabled && !available.telegram) return;
-      clearFeedback();
-      updateForm((current) => ({
-        ...current,
-        telegram: { ...current.telegram, enabled },
-      }));
-    },
-    [available.telegram, clearFeedback, editingLocked, updateForm],
-  );
-
   const cancel = useCallback(() => {
     if (editingLocked()) return;
     const saved = baselineRef.current;
@@ -660,7 +573,6 @@ export function useSessionNotifications({
     savedEnabledWhileUnavailable,
     atMaxWebhooks: form.webhooks.length >= 3,
     atMaxRecipients: form.email.recipients.length >= 3,
-    atMaxChatIds: form.telegram.chat_ids.length >= 3,
     retry,
     save,
     cancel,
@@ -671,9 +583,5 @@ export function useSessionNotifications({
     updateRecipient,
     removeRecipient,
     setEmailEnabled,
-    addChatId,
-    updateChatId,
-    removeChatId,
-    setTelegramEnabled,
   };
 }

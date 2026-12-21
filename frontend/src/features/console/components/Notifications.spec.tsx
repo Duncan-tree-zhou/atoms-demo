@@ -7,7 +7,6 @@ import { seedMockSession } from '@/mocks/handlers';
 import {
   makeNotificationAvailability,
   makeNotificationEmail,
-  makeNotificationTelegram,
   makeNotificationWebhook,
   makeSession,
   makeSessionNotifications,
@@ -29,7 +28,6 @@ import {
   NOTIFICATION_SAVE_NETWORK_MESSAGE,
   NOTIFICATION_SAVED_MESSAGE,
   NOTIFICATION_SESSION_UNAVAILABLE_MESSAGE,
-  TELEGRAM_UNAVAILABLE_HINT,
 } from '../notifications';
 import type { SessionNotifications } from '../types';
 import { DataPanel, type DataPanelProps } from './DataPanel';
@@ -75,7 +73,6 @@ const sampleStats = makeSiteDataStatsResponse({
 const allAvailable = makeNotificationAvailability({
   webhook: true,
   email: true,
-  telegram: true,
 });
 
 function savedNotifications(
@@ -101,7 +98,6 @@ function mockApi(overrides: Partial<ConsoleApi> = {}): ConsoleApi {
         session_id: id,
         webhooks: body.webhooks,
         email: body.email,
-        telegram: body.telegram,
         available: allAvailable,
       }),
     ),
@@ -234,10 +230,6 @@ describe('Notification settings panel', () => {
             enabled: false,
             recipients: ['owner@example.com'],
           }),
-          telegram: makeNotificationTelegram({
-            enabled: true,
-            chat_ids: ['123456789'],
-          }),
         }),
       );
     });
@@ -248,35 +240,34 @@ describe('Notification settings panel', () => {
     expect(
       within(panel).getByRole('checkbox', { name: 'Enable webhook 1' }),
     ).toBeChecked();
-    expect(within(panel).getByLabelText('Recipient 1')).toHaveValue(
-      'owner@example.com',
-    );
+    const recipientInput = within(panel).getByLabelText('Recipient 1');
+    expect(recipientInput).toHaveValue('owner@example.com');
     expect(
       within(panel).getByRole('checkbox', {
         name: 'Enable email notifications',
       }),
     ).not.toBeChecked();
+    expect(panel.textContent).not.toMatch(/telegram/i);
     expect(
-      within(panel).getByRole('checkbox', {
-        name: 'Enable Telegram notifications',
-      }),
-    ).toBeChecked();
-    expect(within(panel).getByLabelText('Telegram chat ID 1')).toHaveValue(
-      '123456789',
-    );
+      within(panel).queryByRole('checkbox', { name: /telegram/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).queryByRole('heading', { name: /telegram/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      panel.querySelector('[data-notifications-unavailable="telegram"]'),
+    ).toBeNull();
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeDisabled();
     expect(
       within(panel).getByRole('button', { name: 'Cancel' }),
     ).toBeDisabled();
 
-    // Whitespace-only visible edits are dirty (Save is enabled) even though
-    // Save normalizes trimmed values.
-    const chatIdInput = within(panel).getByLabelText('Telegram chat ID 1');
-    await user.type(chatIdInput, ' ');
+    // Edits enable Save/Cancel, and restoring the saved value clears dirty.
+    await user.type(recipientInput, 'x');
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeEnabled();
     expect(within(panel).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    await user.clear(chatIdInput);
-    await user.type(chatIdInput, '123456789');
+    await user.clear(recipientInput);
+    await user.type(recipientInput, 'owner@example.com');
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeDisabled();
 
     await user.clear(webhookInput);
@@ -509,10 +500,6 @@ describe('Notification settings panel', () => {
             enabled: true,
             recipients: ['owner@example.com'],
           }),
-          telegram: makeNotificationTelegram({
-            enabled: false,
-            chat_ids: [],
-          }),
         }),
       );
     renderPanel({
@@ -578,11 +565,9 @@ describe('Notification settings panel', () => {
         session_id: id,
         webhooks: body.webhooks,
         email: body.email,
-        telegram: body.telegram,
         available: makeNotificationAvailability({
           webhook: true,
           email: false,
-          telegram: false,
         }),
       }),
     );
@@ -593,7 +578,6 @@ describe('Notification settings panel', () => {
             available: makeNotificationAvailability({
               webhook: true,
               email: false,
-              telegram: false,
             }),
             webhooks: [
               makeNotificationWebhook({
@@ -604,10 +588,6 @@ describe('Notification settings panel', () => {
             email: makeNotificationEmail({
               enabled: true,
               recipients: ['kept@example.com'],
-            }),
-            telegram: makeNotificationTelegram({
-              enabled: true,
-              chat_ids: ['123456789'],
             }),
           }),
         ),
@@ -620,29 +600,19 @@ describe('Notification settings panel', () => {
     const emailToggle = within(panel).getByRole('checkbox', {
       name: 'Enable email notifications',
     });
-    const telegramToggle = within(panel).getByRole('checkbox', {
-      name: 'Enable Telegram notifications',
-    });
     expect(emailToggle).toBeDisabled();
     expect(emailToggle).not.toBeChecked();
-    expect(telegramToggle).toBeDisabled();
-    expect(telegramToggle).not.toBeChecked();
     expect(within(panel).getByText(EMAIL_UNAVAILABLE_HINT)).toBeInTheDocument();
-    expect(
-      within(panel).getByText(TELEGRAM_UNAVAILABLE_HINT),
-    ).toBeInTheDocument();
     expect(within(panel).getByLabelText('Recipient 1')).toHaveValue(
       'kept@example.com',
-    );
-    expect(within(panel).getByLabelText('Telegram chat ID 1')).toHaveValue(
-      '123456789',
     );
     expect(
       panel.querySelector('[data-notifications-saved-unavailable="email"]'),
     ).not.toBeNull();
     expect(
       panel.querySelector('[data-notifications-saved-unavailable="telegram"]'),
-    ).not.toBeNull();
+    ).toBeNull();
+    expect(panel.textContent).not.toMatch(/telegram/i);
     expect(emailToggle).toHaveAccessibleDescription(
       new RegExp(EMAIL_UNAVAILABLE_HINT),
     );
@@ -658,10 +628,11 @@ describe('Notification settings panel', () => {
     expect(body).toEqual({
       webhooks: [{ url: 'https://hooks.example.com/b', enabled: false }],
       email: { enabled: false, recipients: ['kept@example.com'] },
-      telegram: { enabled: false, chat_ids: ['123456789'] },
     });
+    expect(Object.keys(body ?? {}).sort()).toEqual(['email', 'webhooks']);
     expect(body).not.toHaveProperty('available');
     expect(body).not.toHaveProperty('session_id');
+    expect(body).not.toHaveProperty('telegram');
   });
 
   test('Should validate and manage webhooks: add/remove, max cap, blank/insecure/credentials/duplicates and exact Save body', async () => {
@@ -673,7 +644,6 @@ describe('Notification settings panel', () => {
         session_id: id,
         webhooks: body.webhooks,
         email: body.email,
-        telegram: body.telegram,
         available: allAvailable,
       }),
     );
@@ -768,8 +738,10 @@ describe('Notification settings panel', () => {
         { url: 'https://hooks.example.com/third', enabled: true },
       ],
       email: { enabled: false, recipients: [] },
-      telegram: { enabled: false, chat_ids: [] },
     });
+    expect(
+      Object.keys(updateSessionNotifications.mock.calls[0]?.[1] ?? {}).sort(),
+    ).toEqual(['email', 'webhooks']);
   });
 
   test('Should validate and manage email recipients: required enabled targets, format/max/duplicates, max cap and Save body', async () => {
@@ -781,7 +753,6 @@ describe('Notification settings panel', () => {
         session_id: id,
         webhooks: body.webhooks,
         email: body.email,
-        telegram: body.telegram,
         available: allAvailable,
       }),
     );
@@ -875,94 +846,9 @@ describe('Notification settings panel', () => {
         'third@example.com',
       ],
     });
-  });
-
-  test('Should validate and manage Telegram chat ids: pattern/duplicates/required/max and preserve strings', async () => {
-    const user = userEvent.setup();
-    const updateSessionNotifications = vi.fn<
-      ConsoleApi['updateSessionNotifications']
-    >(async (id, body) =>
-      makeSessionNotifications({
-        session_id: id,
-        webhooks: body.webhooks,
-        email: body.email,
-        telegram: body.telegram,
-        available: allAvailable,
-      }),
-    );
-    renderPanel({ api: mockApi({ updateSessionNotifications }) });
-    const panel = await openPanel(user);
-    await waitForForm(panel);
-    const telegramToggle = within(panel).getByRole('checkbox', {
-      name: 'Enable Telegram notifications',
-    });
-    await user.click(telegramToggle);
     expect(
-      within(panel).getByText(
-        'Add at least one chat ID when Telegram notifications are enabled.',
-      ),
-    ).toBeInTheDocument();
-    expect(within(panel).getByRole('button', { name: 'Save' })).toBeDisabled();
-
-    await user.click(
-      within(panel).getByRole('button', { name: 'Add chat ID' }),
-    );
-    const chatInput = within(panel).getByLabelText('Telegram chat ID 1');
-    expect(chatInput).toHaveAttribute('aria-invalid', 'true');
-    for (const invalid of ['1234', '12345a', '+12345', '1'.repeat(21)]) {
-      await user.clear(chatInput);
-      await user.type(chatInput, invalid);
-      expect(
-        within(panel).getByText(
-          'Enter a Telegram chat ID of 5-20 digits, optionally starting with -.',
-        ),
-      ).toBeInTheDocument();
-    }
-    await user.clear(chatInput);
-    await user.type(chatInput, ' 00012345 ');
-    await user.click(
-      within(panel).getByRole('button', { name: 'Add chat ID' }),
-    );
-    const secondInput = within(panel).getByLabelText('Telegram chat ID 2');
-    await user.type(secondInput, '00012345');
-    expect(within(panel).getAllByText(/Duplicate chat ID/i).length).toBe(2);
-    await user.click(
-      within(panel).getByRole('button', { name: 'Remove chat ID 2' }),
-    );
-    expect(
-      within(panel).queryByText(/Duplicate chat ID/i),
-    ).not.toBeInTheDocument();
-
-    await user.click(
-      within(panel).getByRole('button', { name: 'Add chat ID' }),
-    );
-    await user.type(
-      within(panel).getByLabelText('Telegram chat ID 2'),
-      ' -10012345678901234567 ',
-    );
-    await user.click(
-      within(panel).getByRole('button', { name: 'Add chat ID' }),
-    );
-    await user.type(
-      within(panel).getByLabelText('Telegram chat ID 3'),
-      '99999',
-    );
-    expect(
-      within(panel).getByRole('button', { name: 'Add chat ID' }),
-    ).toBeDisabled();
-    expect(
-      within(panel).getByText('Maximum of 3 chat IDs reached.'),
-    ).toBeInTheDocument();
-    expect(within(panel).getByText('3 of 3')).toBeInTheDocument();
-
-    await user.click(within(panel).getByRole('button', { name: 'Save' }));
-    await waitFor(() =>
-      expect(updateSessionNotifications).toHaveBeenCalledTimes(1),
-    );
-    expect(updateSessionNotifications.mock.calls[0]?.[1].telegram).toEqual({
-      enabled: true,
-      chat_ids: ['00012345', '-10012345678901234567', '99999'],
-    });
+      Object.keys(updateSessionNotifications.mock.calls[0]?.[1] ?? {}).sort(),
+    ).toEqual(['email', 'webhooks']);
   });
 
   test('Should Save the full PUT body, update from the response, announce politely, refetch and support Cancel/Revert', async () => {
@@ -996,10 +882,6 @@ describe('Notification settings panel', () => {
             enabled: true,
             recipients: ['new@example.com'],
           }),
-          telegram: makeNotificationTelegram({
-            enabled: true,
-            chat_ids: ['-100999'],
-          }),
         }),
       );
     const updateSessionNotifications = vi.fn<
@@ -1022,18 +904,6 @@ describe('Notification settings panel', () => {
     await user.clear(recipientInput);
     await user.type(recipientInput, ' new@example.com ');
     await user.click(
-      within(panel).getByRole('button', { name: 'Add chat ID' }),
-    );
-    await user.type(
-      within(panel).getByLabelText('Telegram chat ID 1'),
-      ' -100999 ',
-    );
-    await user.click(
-      within(panel).getByRole('checkbox', {
-        name: 'Enable Telegram notifications',
-      }),
-    );
-    await user.click(
       within(panel).getByRole('checkbox', { name: 'Enable webhook 1' }),
     );
 
@@ -1051,13 +921,9 @@ describe('Notification settings panel', () => {
     expect(savedBody).toEqual({
       webhooks: [{ url: 'https://hooks.example.com/saved', enabled: false }],
       email: { enabled: true, recipients: ['new@example.com'] },
-      telegram: { enabled: true, chat_ids: ['-100999'] },
     });
-    expect(Object.keys(savedBody ?? {}).sort()).toEqual([
-      'email',
-      'telegram',
-      'webhooks',
-    ]);
+    expect(Object.keys(savedBody ?? {}).sort()).toEqual(['email', 'webhooks']);
+    expect(savedBody).not.toHaveProperty('telegram');
 
     await act(async () => {
       updateRequest.resolve(
@@ -1071,10 +937,6 @@ describe('Notification settings panel', () => {
           email: makeNotificationEmail({
             enabled: true,
             recipients: ['new@example.com'],
-          }),
-          telegram: makeNotificationTelegram({
-            enabled: true,
-            chat_ids: ['-100999'],
           }),
         }),
       );
@@ -1091,9 +953,6 @@ describe('Notification settings panel', () => {
     ).not.toBeChecked();
     expect(within(panel).getByLabelText('Recipient 1')).toHaveValue(
       'new@example.com',
-    );
-    expect(within(panel).getByLabelText('Telegram chat ID 1')).toHaveValue(
-      '-100999',
     );
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeDisabled();
     expect(
@@ -1379,7 +1238,6 @@ describe('Notification settings panel', () => {
       '<img src=x onerror="alert(1)"> <script>alert(2)</script>';
     const webhook = 'https://hooks.example.com/aether?token=secret-token-value';
     const recipient = '<script>alert(1)</script>@example.com';
-    const chatId = '12345678901234567890';
     const updateSessionNotifications = vi
       .fn<ConsoleApi['updateSessionNotifications']>()
       .mockRejectedValue(
@@ -1401,10 +1259,6 @@ describe('Notification settings panel', () => {
               enabled: false,
               recipients: [recipient],
             }),
-            telegram: makeNotificationTelegram({
-              enabled: false,
-              chat_ids: [chatId],
-            }),
           }),
         ),
         updateSessionNotifications,
@@ -1415,9 +1269,6 @@ describe('Notification settings panel', () => {
 
     expect(within(panel).getByLabelText('Webhook URL 1')).toHaveValue(webhook);
     expect(within(panel).getByLabelText('Recipient 1')).toHaveValue(recipient);
-    expect(within(panel).getByLabelText('Telegram chat ID 1')).toHaveValue(
-      chatId,
-    );
     expect(panel.querySelector('img')).toBeNull();
     expect(panel.querySelector('script')).toBeNull();
     expect(container.querySelector('img')).toBeNull();
@@ -1443,7 +1294,6 @@ describe('Notification settings panel', () => {
       expect(log).not.toContain('secret-token-value');
       expect(log).not.toContain('owner@example.com');
       expect(log).not.toContain('kept@example.com');
-      expect(log).not.toContain(chatId);
       expect(log).not.toContain('alert(1)');
     }
   });
@@ -1465,10 +1315,6 @@ describe('Notification settings panel', () => {
                 email: makeNotificationEmail({
                   enabled: false,
                   recipients: ['owner@example.com'],
-                }),
-                telegram: makeNotificationTelegram({
-                  enabled: false,
-                  chat_ids: ['123456789'],
                 }),
               }),
             ),
@@ -1507,9 +1353,6 @@ describe('Notification settings panel', () => {
     expect(within(panel).getByLabelText('Recipient 1')).toHaveValue(
       'owner@example.com',
     );
-    expect(within(panel).getByLabelText('Telegram chat ID 1')).toHaveValue(
-      '123456789',
-    );
     expect(
       within(panel).getByRole('checkbox', { name: 'Enable webhook 1' }),
     ).toBeChecked();
@@ -1518,11 +1361,13 @@ describe('Notification settings panel', () => {
         name: 'Enable email notifications',
       }),
     ).toBeEnabled();
+    expect(panel.textContent).not.toMatch(/telegram/i);
     expect(
-      within(panel).getByRole('checkbox', {
-        name: 'Enable Telegram notifications',
-      }),
-    ).toBeEnabled();
+      within(panel).queryByRole('checkbox', { name: /telegram/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).queryByRole('button', { name: /chat/i }),
+    ).not.toBeInTheDocument();
 
     await page.viewport(390, 844);
     await user.click(trigger);
@@ -1599,7 +1444,7 @@ describe('Notification settings panel', () => {
       notifications: {
         webhooks: [{ url: 'https://hooks.example.com/aether', enabled: true }],
         email: { enabled: false, recipients: ['kept@example.com'] },
-        available: { email: false, telegram: true },
+        available: { email: false },
       },
     });
     const user = userEvent.setup();
@@ -1673,7 +1518,7 @@ describe('Notification settings panel', () => {
       },
       notifications: {
         webhooks: [{ url: 'https://hooks.example.com/a', enabled: true }],
-        available: { email: false, telegram: false },
+        available: { email: false },
       },
     });
     const user = userEvent.setup();
@@ -1695,5 +1540,95 @@ describe('Notification settings panel', () => {
     expect(
       within(panel).getByRole('button', { name: 'Cancel' }),
     ).toBeDisabled();
+  });
+
+  test('Should ignore legacy telegram fields in MSW GET responses without Telegram UI and drop them from Save', async () => {
+    const session = makeSession({ id: SESSION_ID, title: 'Legacy notify app' });
+    seedMockSession({
+      session,
+      data: {
+        records: [makeSiteDataRecord({ id: 'r1', data: { name: 'Ada' } })],
+      },
+      notifications: {
+        rawGet: {
+          session_id: SESSION_ID,
+          webhooks: [
+            { url: 'https://hooks.example.com/legacy', enabled: true },
+          ],
+          email: { enabled: false, recipients: ['legacy@example.com'] },
+          telegram: { enabled: true, chat_ids: ['-100123456789'] },
+          available: { webhook: true, email: false, telegram: true },
+        },
+      },
+    });
+    const capturedBodies: unknown[] = [];
+    worker.use(
+      http.put(notificationsUrl(SESSION_ID), async ({ request }) => {
+        capturedBodies.push(await request.clone().json());
+        return HttpResponse.json({
+          session_id: SESSION_ID,
+          webhooks: [
+            { url: 'https://hooks.example.com/legacy-edited', enabled: true },
+          ],
+          email: { enabled: false, recipients: ['legacy@example.com'] },
+          available: { webhook: true, email: false },
+        });
+      }),
+    );
+    const user = userEvent.setup();
+    renderPanel();
+    expect(await screen.findByText('Ada')).toBeInTheDocument();
+    const panel = await openPanel(user);
+    await waitForForm(panel);
+    expect(within(panel).getByLabelText('Webhook URL 1')).toHaveValue(
+      'https://hooks.example.com/legacy',
+    );
+    expect(within(panel).getByLabelText('Recipient 1')).toHaveValue(
+      'legacy@example.com',
+    );
+    expect(
+      within(panel).getByRole('checkbox', {
+        name: 'Enable email notifications',
+      }),
+    ).toBeDisabled();
+    expect(within(panel).getByText(EMAIL_UNAVAILABLE_HINT)).toBeInTheDocument();
+    expect(panel.textContent).not.toMatch(/telegram/i);
+    expect(
+      within(panel).queryByRole('checkbox', { name: /telegram/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).queryByRole('heading', { name: /telegram/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).queryByLabelText(/telegram|chat id/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).queryByRole('button', { name: /telegram|chat id/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      panel.querySelector('[data-notifications-unavailable="telegram"]'),
+    ).toBeNull();
+    expect(
+      panel.querySelector('[data-notifications-saved-unavailable="telegram"]'),
+    ).toBeNull();
+
+    const webhookInput = within(panel).getByLabelText('Webhook URL 1');
+    await user.clear(webhookInput);
+    await user.type(webhookInput, 'https://hooks.example.com/legacy-edited');
+    await user.click(within(panel).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(1));
+    expect(capturedBodies[0]).toEqual({
+      webhooks: [
+        { url: 'https://hooks.example.com/legacy-edited', enabled: true },
+      ],
+      email: { enabled: false, recipients: ['legacy@example.com'] },
+    });
+    expect(
+      Object.keys(capturedBodies[0] as Record<string, unknown>).sort(),
+    ).toEqual(['email', 'webhooks']);
+    expect(capturedBodies[0]).not.toHaveProperty('telegram');
+    expect(
+      await within(panel).findByText(NOTIFICATION_SAVED_MESSAGE),
+    ).toBeInTheDocument();
   });
 });
