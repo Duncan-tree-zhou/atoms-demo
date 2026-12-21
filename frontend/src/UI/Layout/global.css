@@ -156,3 +156,95 @@
     @apply bg-background text-foreground;
   }
 }
+
+/*
+ * Login entry page: scoped warm-neutral editorial tokens. These variables only
+ * affect the `.login-shell` subtree, so the console keeps its existing tokens.
+ */
+.login-shell {
+  --background: oklch(0.975 0.008 85);
+  --foreground: oklch(0.23 0.012 65);
+  --card: oklch(0.995 0.003 85);
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: oklch(0.24 0.012 65);
+  --primary-foreground: oklch(0.985 0.004 85);
+  --secondary: oklch(0.96 0.006 85);
+  --secondary-foreground: var(--foreground);
+  --muted: oklch(0.96 0.006 85);
+  --muted-foreground: oklch(0.46 0.012 70);
+  --accent: oklch(0.94 0.02 80);
+  --accent-foreground: var(--foreground);
+  --destructive: oklch(0.52 0.2 27.325);
+  --border: oklch(0.9 0.008 80);
+  --input: oklch(0.64 0.018 72);
+  --ring: oklch(0.22 0.022 65);
+  --login-accent: oklch(0.72 0.115 68);
+  --login-dot: oklch(0.58 0.02 72 / 0.14);
+  --login-glow: oklch(0.9 0.045 78 / 0.55);
+  position: relative;
+  isolation: isolate;
+  overflow-x: clip;
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+.login-shell::before {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  content: "";
+  background-image: radial-gradient(var(--login-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+  -webkit-mask-image: radial-gradient(
+    ellipse 88% 82% at 22% 16%,
+    black 0%,
+    transparent 72%
+  );
+  mask-image: radial-gradient(
+    ellipse 88% 82% at 22% 16%,
+    black 0%,
+    transparent 72%
+  );
+}
+
+.login-shell::after {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  content: "";
+  background:
+    radial-gradient(
+      ellipse 55% 55% at 84% 12%,
+      var(--login-glow),
+      transparent 72%
+    ),
+    radial-gradient(
+      ellipse 44% 48% at 2% 100%,
+      oklch(0.93 0.028 235 / 0.35),
+      transparent 74%
+    );
+}
+
+.login-accent {
+  background-color: var(--login-accent);
+}
+
+.login-card {
+  box-shadow:
+    0 1px 2px oklch(0.25 0.02 65 / 0.04),
+    0 26px 64px -30px oklch(0.25 0.02 65 / 0.28);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .login-shell *,
+  .login-shell *::before,
+  .login-shell *::after {
+    transition-duration: 0s;
+    animation-duration: 0s;
+    animation-iteration-count: 1;
+  }
+}

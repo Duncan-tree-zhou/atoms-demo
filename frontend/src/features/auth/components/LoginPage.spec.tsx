@@ -23,30 +23,86 @@ function fillCredentials(username: string, password: string) {
   };
 }
 
+const SLOGAN = '好想法，值得一个真实的地址。';
+const ENGLISH_COUNTER_LINE = 'Every idea deserves a real address.';
+const SUPPORTING_COPY =
+  '和 Aether 聊聊你想做的东西，它会一步步帮你把它变成可以访问的网站。';
+
 describe('Login page', () => {
-  test('Should render an accessible branded login card with labeled inputs and submit button', () => {
+  test('Should render the minimal Aether entry hero with exact copy, brand lockup, one h1 and a labeled sign-in region', () => {
     renderRoutes(createRoutes, { route: '/login', auth: 'unauthenticated' });
 
+    expect(document.title).toBe('Sign in | Aether');
+    expect(screen.getByRole('main')).toBeVisible();
+
+    const h1s = screen.getAllByRole('heading', { level: 1 });
+    expect(h1s).toHaveLength(1);
+    const slogan = screen.getByRole('heading', { level: 1, name: SLOGAN });
+    expect(slogan).toBeVisible();
+    expect(slogan.textContent).toBe(SLOGAN);
+    expect(slogan).toHaveAttribute('lang', 'zh-Hans');
+
+    const counterLine = screen.getByText(ENGLISH_COUNTER_LINE);
+    expect(counterLine).toBeVisible();
+    const supportingCopy = screen.getByText(SUPPORTING_COPY);
+    expect(supportingCopy).toBeVisible();
+    expect(supportingCopy).toHaveAttribute('lang', 'zh-Hans');
+
+    const wordmark = screen.getByText('Aether', { selector: 'span' });
+    expect(wordmark).toBeVisible();
+    expect(screen.getAllByText('Aether', { selector: 'span' })).toHaveLength(1);
+    const lockup = wordmark.parentElement;
+    expect(lockup).not.toBeNull();
+    const mark = lockup?.querySelector('svg');
+    expect(mark).not.toBeNull();
+    expect(mark).toHaveAttribute('aria-hidden', 'true');
+
+    const capabilities = screen.getByRole('list', {
+      name: 'Aether capabilities',
+    });
     expect(
-      screen.getByRole('heading', { name: 'Sign in to Aether' }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText('Aether', { selector: 'span' }),
-    ).toBeInTheDocument();
+      within(capabilities)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent),
+    ).toEqual(['Plan first', 'Sandboxed agent', 'Publish in a click']);
+
+    const signInHeading = screen.getByRole('heading', {
+      level: 2,
+      name: 'Sign in to Aether',
+    });
+    expect(signInHeading).toBeVisible();
+    expect(screen.getAllByRole('heading', { level: 2 })).toHaveLength(1);
+    const signInRegion = screen.getByRole('region', {
+      name: 'Sign in to Aether',
+    });
+    expect(signInRegion).toBeVisible();
+    expect(signInRegion).toHaveAttribute('aria-labelledby', signInHeading.id);
+    const descriptionId = signInRegion.getAttribute('aria-describedby');
+    expect(descriptionId).toBeTruthy();
+    expect(document.getElementById(descriptionId ?? '')?.textContent).toBe(
+      'Use your Aether account to open the console.',
+    );
 
     const username = screen.getByLabelText('Username');
     expect(username).toBeVisible();
     expect(username).toHaveAttribute('type', 'text');
+    expect(username).toHaveAttribute('name', 'username');
     expect(username).toHaveAttribute('autocomplete', 'username');
     expect(username).toHaveAttribute('autocapitalize', 'none');
     expect(username).toHaveAttribute('spellcheck', 'false');
+    expect(username).toHaveAttribute('required');
+    expect(username).not.toHaveAttribute('placeholder');
     expect(username).toBeEnabled();
 
     const password = screen.getByLabelText('Password');
     expect(password).toBeVisible();
     expect(password).toHaveAttribute('type', 'password');
+    expect(password).toHaveAttribute('name', 'password');
     expect(password).toHaveAttribute('autocomplete', 'current-password');
+    expect(password).toHaveAttribute('required');
+    expect(password).not.toHaveAttribute('placeholder');
     expect(password).toBeEnabled();
+    expect(username.id).not.toBe(password.id);
 
     const submit = screen.getByRole('button', { name: 'Sign in' });
     expect(submit).toBeVisible();
@@ -67,18 +123,29 @@ describe('Login page', () => {
       auth: 'unauthenticated',
     });
 
-    await user.tab();
-    expect(screen.getByLabelText('Username')).toHaveFocus();
-    await user.tab();
-    expect(screen.getByLabelText('Password')).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole('button', { name: 'Sign in' })).toHaveFocus();
+    const username = screen.getByLabelText('Username');
+    const password = screen.getByLabelText('Password');
+    const submit = screen.getByRole('button', { name: 'Sign in' });
+    const unfocusedUsername = {
+      border: getComputedStyle(username).borderColor,
+      shadow: getComputedStyle(username).boxShadow,
+    };
 
-    await user.type(screen.getByLabelText('Username'), 'fixture-user');
-    await user.type(
-      screen.getByLabelText('Password'),
-      `${MOCK_FIXTURE_PASSWORD}{Enter}`,
-    );
+    await user.tab();
+    expect(username).toHaveFocus();
+    expect(username.className).toContain('focus-visible:ring-3');
+    const focusedUsername = getComputedStyle(username);
+    expect(focusedUsername.borderColor).not.toBe(unfocusedUsername.border);
+    expect(focusedUsername.boxShadow).not.toBe(unfocusedUsername.shadow);
+    await user.tab();
+    expect(password).toHaveFocus();
+    expect(password.className).toContain('focus-visible:ring-3');
+    await user.tab();
+    expect(submit).toHaveFocus();
+    expect(submit.className).toContain('focus-visible:ring');
+
+    await user.type(username, 'fixture-user');
+    await user.type(password, `${MOCK_FIXTURE_PASSWORD}{Enter}`);
 
     expect(await screen.findByText('No sessions yet')).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/');
@@ -458,24 +525,107 @@ describe('Login page', () => {
     expect(unauthenticated.router.state.location.pathname).toBe('/login');
   });
 
-  test('Should render the login card at 390px without horizontal overflow', async () => {
+  test('Should compose the hero and sign-in card as two columns at 1280x900 without page overflow', async () => {
+    await page.viewport(1280, 900);
+    renderRoutes(createRoutes, { route: '/login', auth: 'unauthenticated' });
+
+    const hero = document.querySelector<HTMLElement>('[data-login-hero]');
+    const card = document.querySelector<HTMLElement>('[data-login-card]');
+    expect(hero).not.toBeNull();
+    expect(card).not.toBeNull();
+    if (!hero || !card) throw new Error('Login layout markers missing');
+
+    // DOM order keeps hero before the sign-in card on every viewport.
+    expect(
+      hero.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const heroRect = hero.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    expect(heroRect.width).toBeGreaterThan(cardRect.width);
+    expect(cardRect.left).toBeGreaterThanOrEqual(heroRect.right);
+    expect(cardRect.right).toBeLessThanOrEqual(1280 - 48);
+    expect(heroRect.left).toBeGreaterThanOrEqual(48);
+    expect(cardRect.width).toBeLessThanOrEqual(392 + 1);
+    expect(cardRect.width).toBeGreaterThanOrEqual(352 - 1);
+    const heroCenter = (heroRect.top + heroRect.bottom) / 2;
+    const cardCenter = (cardRect.top + cardRect.bottom) / 2;
+    expect(Math.abs(heroCenter - cardCenter)).toBeLessThan(16);
+
+    const doc = document.documentElement;
+    expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth + 1);
+    expect(doc.scrollHeight).toBeLessThanOrEqual(window.innerHeight + 1);
+    expect(window.scrollY).toBe(0);
+  });
+
+  test('Should stack the hero above the sign-in card at 390x844 with touch targets, no horizontal overflow and no blank scroll area', async () => {
     await page.viewport(390, 844);
     const user = userEvent.setup();
     renderRoutes(createRoutes, { route: '/login', auth: 'unauthenticated' });
 
-    expect(screen.getByLabelText('Username')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Sign in' })).toBeVisible();
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-      document.documentElement.clientWidth + 1,
+    const hero = document.querySelector<HTMLElement>('[data-login-hero]');
+    const card = document.querySelector<HTMLElement>('[data-login-card]');
+    expect(hero).not.toBeNull();
+    expect(card).not.toBeNull();
+    if (!hero || !card) throw new Error('Login layout markers missing');
+
+    const heroRect = hero.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    expect(cardRect.top).toBeGreaterThanOrEqual(heroRect.bottom);
+    expect(heroRect.left).toBeGreaterThanOrEqual(0);
+    expect(cardRect.left).toBeGreaterThanOrEqual(0);
+    expect(cardRect.right).toBeLessThanOrEqual(390);
+
+    for (const element of [
+      screen.getByRole('heading', { level: 1, name: SLOGAN }),
+      screen.getByText(ENGLISH_COUNTER_LINE),
+      screen.getByText(SUPPORTING_COPY),
+      screen.getByText('Aether', { selector: 'span' }),
+    ]) {
+      expect(element).toBeVisible();
+      const rect = element.getBoundingClientRect();
+      expect(rect.left).toBeGreaterThanOrEqual(0);
+      expect(rect.right).toBeLessThanOrEqual(390);
+      expect(element.scrollWidth).toBeLessThanOrEqual(element.clientWidth + 1);
+    }
+
+    const username = screen.getByLabelText('Username');
+    const password = screen.getByLabelText('Password');
+    const submit = screen.getByRole('button', { name: 'Sign in' });
+    expect(username.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    expect(password.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    expect(submit.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    expect(submit).toBeVisible();
+
+    const doc = document.documentElement;
+    const main = screen.getByRole('main');
+    const expectNoOverflowOrBlankScroll = () => {
+      expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth + 1);
+      expect(main.scrollWidth).toBeLessThanOrEqual(main.clientWidth + 1);
+      // The page may scroll naturally when content is taller than the
+      // viewport, but the document must end at the app shell (#156).
+      expect(doc.scrollHeight).toBeLessThanOrEqual(
+        Math.max(
+          window.innerHeight,
+          Math.ceil(main.getBoundingClientRect().height),
+        ) + 1,
+      );
+      expect(window.scrollY).toBe(0);
+    };
+
+    expect(getComputedStyle(doc).overscrollBehaviorY).toBe('none');
+    expect(getComputedStyle(main).position).toBe('relative');
+    expectNoOverflowOrBlankScroll();
+    window.scrollTo(0, doc.scrollHeight);
+    expect(window.scrollY).toBeLessThanOrEqual(
+      Math.max(0, doc.scrollHeight - window.innerHeight) + 1,
     );
+    window.scrollTo(0, 0);
 
     await fillCredentials('ghost-user', 'wrong-password')(user);
-    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    await user.click(submit);
     expect(await screen.findByRole('alert')).toBeVisible();
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-      document.documentElement.clientWidth + 1,
-    );
-    const main = screen.getByRole('main');
-    expect(main.scrollWidth).toBeLessThanOrEqual(main.clientWidth + 1);
+    expect(cardRect.bottom).toBeLessThanOrEqual(doc.scrollHeight + 1);
+    expectNoOverflowOrBlankScroll();
   });
 });
