@@ -60,6 +60,7 @@ const usageRow: SessionUsage = {
 const usagePayload: UsageSessionsResponse = {
   providers: ['deepseek'],
   sessions: [usageRow],
+  session_token_limit: 100_000_000,
 };
 
 const configPayload: SessionRouteConfig = {
@@ -246,6 +247,23 @@ describe('Admin REST client methods', () => {
 });
 
 describe('Admin contract response parsers', () => {
+  test('Should parse the optional fixed session_token_limit and fall back when absent', () => {
+    expect(
+      parseUsageSessionsResponse({ providers: ['deepseek'], sessions: [] }),
+    ).toEqual({ providers: ['deepseek'], sessions: [] });
+    expect(
+      parseUsageSessionsResponse({
+        providers: ['deepseek'],
+        sessions: [],
+        session_token_limit: 100_000_000,
+      }),
+    ).toEqual({
+      providers: ['deepseek'],
+      sessions: [],
+      session_token_limit: 100_000_000,
+    });
+  });
+
   test('Should parse multi-provider, unknown-provider and zero usage responses', () => {
     const payload: UsageSessionsResponse = {
       providers: ['deepseek', 'future-provider'],
@@ -276,6 +294,11 @@ describe('Admin contract response parsers', () => {
       { providers: [1], sessions: [] },
       { providers: ['deepseek'], sessions: null },
       { providers: ['deepseek'], sessions: [null] },
+      { providers: ['deepseek'], sessions: [], session_token_limit: 0 },
+      { providers: ['deepseek'], sessions: [], session_token_limit: -1 },
+      { providers: ['deepseek'], sessions: [], session_token_limit: 1.5 },
+      { providers: ['deepseek'], sessions: [], session_token_limit: '100' },
+      { providers: ['deepseek'], sessions: [], session_token_limit: null },
       { providers: ['deepseek'], sessions: [{ ...usageRow, session_id: '' }] },
       {
         providers: ['deepseek'],

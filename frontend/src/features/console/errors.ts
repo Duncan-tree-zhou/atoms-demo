@@ -2,6 +2,10 @@ import { SESSION_LIMIT_DEFAULT } from './types';
 
 const UNKNOWN_ERROR_MESSAGE = 'Something went wrong. Please try again.';
 
+export const SESSION_TOKEN_LIMIT_REACHED_CODE = 'session_token_limit_reached';
+export const SESSION_TOKEN_LIMIT_REACHED_MESSAGE =
+  'This session has reached its 100M token limit. Start a new session to continue.';
+
 export function sessionLimitReachedMessage(limit: number): string {
   return `Session limit reached (${limit}). Delete a session before creating a new one.`;
 }
@@ -48,9 +52,14 @@ export function messageForErrorCode(
   code: string | null | undefined,
   fallback?: string | null,
 ): string {
+  const serverMessage = fallback?.trim();
+  // The backend's token-limit message is authoritative for this code; keep
+  // it verbatim instead of replacing it with local copy.
+  if (code === SESSION_TOKEN_LIMIT_REACHED_CODE) {
+    return serverMessage ? serverMessage : SESSION_TOKEN_LIMIT_REACHED_MESSAGE;
+  }
   const known = code ? errorMessages[code] : undefined;
   if (known !== undefined) return known;
-  const serverMessage = fallback?.trim();
   return serverMessage ? serverMessage : UNKNOWN_ERROR_MESSAGE;
 }
 
@@ -139,6 +148,13 @@ export function isUnauthorizedError(error: unknown): boolean {
 export function isSessionLimitReachedError(error: unknown): boolean {
   return (
     error instanceof ConsoleApiError && error.code === 'session_limit_reached'
+  );
+}
+
+export function isSessionTokenLimitReachedError(error: unknown): boolean {
+  return (
+    error instanceof ConsoleApiError &&
+    error.code === SESSION_TOKEN_LIMIT_REACHED_CODE
   );
 }
 

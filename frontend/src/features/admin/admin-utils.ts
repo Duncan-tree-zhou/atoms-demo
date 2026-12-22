@@ -182,6 +182,23 @@ export function safeHttpUrl(value: string | null | undefined): string | null {
   }
 }
 
+/**
+ * A session has reached the fixed per-session token limit when its cumulative
+ * total is greater than or equal to the server-provided limit (inclusive).
+ * Missing/invalid limits or non-finite totals are treated as not reached.
+ */
+export function isSessionTokenLimitReached(
+  totalTokens: number | null | undefined,
+  sessionTokenLimit: number | null | undefined,
+): boolean {
+  return (
+    isFiniteNumber(totalTokens) &&
+    typeof sessionTokenLimit === 'number' &&
+    Number.isFinite(sessionTokenLimit) &&
+    totalTokens >= sessionTokenLimit
+  );
+}
+
 export function formatUpdatedTime(timestamp: number | null): string | null {
   if (timestamp === null) return null;
   return new Date(timestamp).toISOString().slice(11, 19);

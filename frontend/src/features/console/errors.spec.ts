@@ -6,9 +6,12 @@ import {
   isAbortError,
   isSessionLimitReachedError,
   isSessionNotFoundError,
+  isSessionTokenLimitReachedError,
   messageForErrorCode,
   messageForWsError,
   networkError,
+  SESSION_TOKEN_LIMIT_REACHED_CODE,
+  SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
   sessionLimitReachedMessage,
   sessionLimitReachedMessageForError,
 } from './errors';
@@ -195,5 +198,71 @@ describe('Console error messages', () => {
     expect(
       messageForWsError({ code: 'turn_in_progress', message: '' }),
     ).toMatch(/turn is already in progress/i);
+  });
+});
+
+describe('Session token limit errors', () => {
+  test('Should preserve the server token-limit message verbatim for this code', () => {
+    expect(SESSION_TOKEN_LIMIT_REACHED_CODE).toBe(
+      'session_token_limit_reached',
+    );
+    expect(SESSION_TOKEN_LIMIT_REACHED_MESSAGE).toBe(
+      'This session has reached its 100M token limit. Start a new session to continue.',
+    );
+    const serverMessage = 'Custom token cap message from backend.';
+    const error = errorFromEnvelope(
+      {
+        error: {
+          code: 'session_token_limit_reached',
+          message: serverMessage,
+        },
+      },
+      409,
+    );
+    expect(error).toMatchObject({
+      code: 'session_token_limit_reached',
+      status: 409,
+      message: serverMessage,
+      serverMessage,
+    });
+    expect(isSessionTokenLimitReachedError(error)).toBe(true);
+    expect(
+      isSessionTokenLimitReachedError(new ConsoleApiError('other', 'x', 409)),
+    ).toBe(false);
+    expect(isSessionTokenLimitReachedError(new Error('x'))).toBe(false);
+    expect(
+      messageForErrorCode('session_token_limit_reached', serverMessage),
+    ).toBe(serverMessage);
+    expect(messageForErrorCode('session_token_limit_reached', '   ')).toBe(
+      SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+    );
+    expect(messageForErrorCode('session_token_limit_reached')).toBe(
+      SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+    );
+    expect(messageForErrorCode('session_token_limit_reached', null)).toBe(
+      SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+    );
+  });
+
+  test('Should prefer the WS token-limit message and fall back to the exact contract copy', () => {
+    const serverMessage = 'Backend cap reached.';
+    expect(
+      messageForWsError({
+        code: 'session_token_limit_reached',
+        message: serverMessage,
+      }),
+    ).toBe(serverMessage);
+    expect(
+      messageForWsError({
+        code: 'session_token_limit_reached',
+        message: '   ',
+      }),
+    ).toBe(SESSION_TOKEN_LIMIT_REACHED_MESSAGE);
+    expect(
+      messageForWsError({
+        code: 'session_token_limit_reached',
+        message: '',
+      }),
+    ).toBe(SESSION_TOKEN_LIMIT_REACHED_MESSAGE);
   });
 });

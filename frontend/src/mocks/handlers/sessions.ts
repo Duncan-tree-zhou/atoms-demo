@@ -12,7 +12,11 @@ import {
   isValidDataLimit,
 } from '@/features/console/data';
 import { exportCsvFallbackFilename } from '@/features/console/data-export';
-import { sessionLimitReachedMessage } from '@/features/console/errors';
+import {
+  SESSION_TOKEN_LIMIT_REACHED_CODE,
+  SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+  sessionLimitReachedMessage,
+} from '@/features/console/errors';
 import {
   buildNotificationsPutBody,
   type NotificationForm,
@@ -137,7 +141,11 @@ export interface MockAdminConfig {
   providers?: string[];
   /** Public origin used to build route config default/custom URLs. */
   publicOrigin?: string;
+  /** Fixed per-session token limit; pass null to omit the field (old fixture). */
+  sessionTokenLimit?: number | null;
 }
+
+export const MOCK_SESSION_TOKEN_LIMIT = 100_000_000;
 
 const DEFAULT_PROVIDERS = ['deepseek'];
 const DEFAULT_PUBLIC_ORIGIN = 'https://atoms.treezh.com';
@@ -149,6 +157,7 @@ const noStoreHeaders = { 'Cache-Control': 'no-store' };
 
 let mockProviders = [...DEFAULT_PROVIDERS];
 let mockPublicOrigin = DEFAULT_PUBLIC_ORIGIN;
+let mockSessionTokenLimit: number | null = MOCK_SESSION_TOKEN_LIMIT;
 
 export interface MockSessionsConfig {
   /** Enforced retained-session limit for GET and POST. */
@@ -192,6 +201,7 @@ export function resetMockStore() {
   forceSessionLimitReached = false;
   mockProviders = [...DEFAULT_PROVIDERS];
   mockPublicOrigin = DEFAULT_PUBLIC_ORIGIN;
+  mockSessionTokenLimit = MOCK_SESSION_TOKEN_LIMIT;
 }
 
 export function configureMockAdmin(config: MockAdminConfig = {}) {
@@ -200,6 +210,9 @@ export function configureMockAdmin(config: MockAdminConfig = {}) {
   }
   if (config.publicOrigin !== undefined) {
     mockPublicOrigin = config.publicOrigin;
+  }
+  if (config.sessionTokenLimit !== undefined) {
+    mockSessionTokenLimit = config.sessionTokenLimit;
   }
 }
 
@@ -440,6 +453,11 @@ function errorResponse(status: number, code: string, message: string) {
     { error: { code, message } },
     { status, headers: { 'Cache-Control': 'no-store' } },
   );
+}
+
+function sessionTokenLimitReached(record: MockSessionRecord): boolean {
+  const limit = mockSessionTokenLimit ?? MOCK_SESSION_TOKEN_LIMIT;
+  return record.usage.total_tokens >= limit;
 }
 
 function findRecord(id: string): MockSessionRecord | undefined {
@@ -847,6 +865,9 @@ export const sessionsHandlers = [
     const response: UsageSessionsResponse = {
       providers: [...mockProviders],
       sessions,
+      ...(mockSessionTokenLimit !== null
+        ? { session_token_limit: mockSessionTokenLimit }
+        : {}),
     };
     return HttpResponse.json(response, { headers: noStoreHeaders });
   }),
@@ -1069,6 +1090,80 @@ export const sessionsHandlers = [
     return HttpResponse.json({
       messages: record.messages.map(cloneMessage),
     });
+  }),
+
+  http.post(`${sessionsUrl}/:id/messages`, async ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorResponse(400, 'invalid_request', 'Malformed JSON body.');
+    }
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      Array.isArray(body) ||
+      typeof (body as { text?: unknown }).text !== 'string' ||
+      (body as { text: string }).text.trim() === ''
+    ) {
+      return errorResponse(
+        400,
+        'invalid_request',
+        'user_message requires non-empty text.',
+      );
+    }
+    const { session } = record;
+    if (isDeletionStatus(session.status)) {
+      return errorResponse(
+        409,
+        'session_deleting',
+        'Chat is disabled during deletion.',
+      );
+    }
+    if (session.status === 'publishing') {
+      return errorResponse(
+        409,
+        'publish_in_progress',
+        'This session is already publishing.',
+      );
+    }
+    if (session.status === 'queued' || session.status === 'generating') {
+      return errorResponse(
+        409,
+        'turn_in_progress',
+        'A turn is already in progress for this session.',
+      );
+    }
+    if (sessionTokenLimitReached(record)) {
+      return errorResponse(
+        409,
+        SESSION_TOKEN_LIMIT_REACHED_CODE,
+        SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+      );
+    }
+    const now = nextTimestamp(session.updated_at);
+    const message: Message = {
+      id: nextUuid('message'),
+      role: 'user',
+      content: (body as { text: string }).text.trim(),
+      turn_id: nextUuid('turn'),
+      created_at: now,
+    };
+    record.messages.push(message);
+    record.session = {
+      ...session,
+      status: 'generating',
+      last_error: null,
+      updated_at: now,
+    };
+    return HttpResponse.json(
+      { message: cloneMessage(message) },
+      { status: 202, headers: noStoreHeaders },
+    );
   }),
 
   http.get(`${sessionsUrl}/:id/data/stats`, ({ params }) => {
@@ -1302,6 +1397,13 @@ export const sessionsHandlers = [
         409,
         'plan_not_pending',
         'Plan is not the current pending plan.',
+      );
+    }
+    if (sessionTokenLimitReached(record)) {
+      return errorResponse(
+        409,
+        SESSION_TOKEN_LIMIT_REACHED_CODE,
+        SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
       );
     }
     const now = nextTimestamp(session.updated_at);

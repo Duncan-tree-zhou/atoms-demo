@@ -3,7 +3,12 @@ import {
   deleteProgressFromFrame,
   isConsistentDeleteProgress,
 } from './deletion';
-import { messageForErrorCode, messageForWsError } from './errors';
+import {
+  messageForErrorCode,
+  messageForWsError,
+  SESSION_TOKEN_LIMIT_REACHED_CODE,
+  SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+} from './errors';
 import { isOlderSessionSnapshot } from './sessions-state';
 import {
   type DeleteProgress,
@@ -1560,10 +1565,12 @@ function applyTurnFinishedFrame(
 
   const message =
     frame.error?.message.trim() ||
-    messageForErrorCode(
-      frame.error?.code,
-      'The turn failed. Please try again.',
-    );
+    (frame.error?.code === SESSION_TOKEN_LIMIT_REACHED_CODE
+      ? SESSION_TOKEN_LIMIT_REACHED_MESSAGE
+      : messageForErrorCode(
+          frame.error?.code,
+          'The turn failed. Please try again.',
+        ));
 
   return {
     ...base,

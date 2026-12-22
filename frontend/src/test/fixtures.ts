@@ -463,12 +463,15 @@ export function makeSessionUsage(
   };
 }
 
+export const SESSION_TOKEN_LIMIT = 100_000_000;
+
 export function makeUsageSessionsResponse(
   overrides: Partial<UsageSessionsResponse> = {},
 ): UsageSessionsResponse {
   return {
     providers: ['deepseek'],
     sessions: [],
+    session_token_limit: SESSION_TOKEN_LIMIT,
     ...overrides,
   };
 }

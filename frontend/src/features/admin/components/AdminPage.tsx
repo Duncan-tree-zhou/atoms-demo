@@ -10,7 +10,11 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
-import { formatUpdatedTime, providerLabel } from '../admin-utils';
+import {
+  formatTokenCount,
+  formatUpdatedTime,
+  providerLabel,
+} from '../admin-utils';
 import {
   readStoredUsageColumns,
   resetStoredUsageColumns,
@@ -167,6 +171,15 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
             visibleColumns={visibleUsageColumns}
           />
         </div>
+
+        {usage?.session_token_limit !== undefined && (
+          <p
+            className="text-xs leading-relaxed text-muted-foreground"
+            data-admin-fixed-token-limit="true"
+          >
+            {`Fixed limit: ${formatTokenCount(usage.session_token_limit)} tokens per session`}
+          </p>
+        )}
 
         {admin.usageState === 'loading' && <UsageSkeleton />}
 

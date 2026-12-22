@@ -4,6 +4,7 @@ import {
   formatNumber,
   formatTokenCount,
   formatUpdatedTime,
+  isSessionTokenLimitReached,
   MISSING_COUNT_LABEL,
   NEVER_USED_LABEL,
   providerLabel,
@@ -238,5 +239,32 @@ describe('Admin formatting helpers', () => {
     expect(formatUpdatedTime(Date.parse('2026-12-20T08:09:10Z'))).toBe(
       '08:09:10',
     );
+  });
+});
+
+describe('Admin fixed token limit helper', () => {
+  test('Should treat totals greater than or equal to the server limit as reached', () => {
+    expect(isSessionTokenLimitReached(100_000_000, 100_000_000)).toBe(true);
+    expect(isSessionTokenLimitReached(100_000_001, 100_000_000)).toBe(true);
+    expect(isSessionTokenLimitReached(160_000_000, 100_000_000)).toBe(true);
+    expect(isSessionTokenLimitReached(99_999_999, 100_000_000)).toBe(false);
+    expect(isSessionTokenLimitReached(0, 100_000_000)).toBe(false);
+    expect(isSessionTokenLimitReached(100, 100)).toBe(true);
+    expect(isSessionTokenLimitReached(99, 100)).toBe(false);
+  });
+
+  test('Should not report reached when the limit or total is missing or non-finite', () => {
+    expect(isSessionTokenLimitReached(100_000_000, undefined)).toBe(false);
+    expect(isSessionTokenLimitReached(100_000_000, null)).toBe(false);
+    expect(isSessionTokenLimitReached(null, 100_000_000)).toBe(false);
+    expect(isSessionTokenLimitReached(undefined, 100_000_000)).toBe(false);
+    expect(isSessionTokenLimitReached(Number.NaN, 100_000_000)).toBe(false);
+    expect(
+      isSessionTokenLimitReached(Number.POSITIVE_INFINITY, 100_000_000),
+    ).toBe(false);
+    expect(isSessionTokenLimitReached(100_000_000, Number.NaN)).toBe(false);
+    expect(
+      isSessionTokenLimitReached(100_000_000, Number.POSITIVE_INFINITY),
+    ).toBe(false);
   });
 });

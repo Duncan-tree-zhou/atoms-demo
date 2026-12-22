@@ -28,6 +28,7 @@ import {
   deleteFailureMessage,
   deriveDeleteView,
 } from './deletion';
+import { SESSION_TOKEN_LIMIT_REACHED_MESSAGE } from './errors';
 import type {
   DeleteProgress,
   Message,
@@ -4077,5 +4078,84 @@ describe('Plan-first and persisted turn history state', () => {
     expect(fatal.turnOrder).toEqual([]);
     expect(fatal.messageTurnByMessageId).toEqual({});
     expect(fatal.planApprovePending).toBeNull();
+  });
+});
+
+describe('Session token limit frames', () => {
+  test('Should surface WS session_token_limit_reached errors, clear pending send and fall back to the exact contract copy', () => {
+    const base = {
+      ...readyState(makeSession()),
+      pendingSend: true,
+    };
+    const custom = apply(base, {
+      type: 'error',
+      code: 'session_token_limit_reached',
+      message: 'Backend cap message.',
+    });
+    expect(custom.actionError).toBe('Backend cap message.');
+    expect(custom.pendingSend).toBe(false);
+
+    const fallback = apply(base, {
+      type: 'error',
+      code: 'session_token_limit_reached',
+      message: '   ',
+    });
+    expect(fallback.actionError).toBe(SESSION_TOKEN_LIMIT_REACHED_MESSAGE);
+    expect(fallback.pendingSend).toBe(false);
+
+    const missing = apply(base, {
+      type: 'error',
+      code: 'session_token_limit_reached',
+      message: '',
+    });
+    expect(missing.actionError).toBe(SESSION_TOKEN_LIMIT_REACHED_MESSAGE);
+    expect(missing.pendingSend).toBe(false);
+
+    const other = apply(base, {
+      type: 'error',
+      code: 'invalid_request',
+      message: 'Bad frame',
+    });
+    expect(other.actionError).toBe('Bad frame');
+    expect(other.pendingSend).toBe(false);
+  });
+
+  test('Should handle turn_finished session_token_limit_reached error and last_error through the failure state', () => {
+    const base = activeTurnState(makeSession({ status: 'generating' }));
+    const failed = apply(base, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'error',
+      error: {
+        code: 'session_token_limit_reached',
+        message: 'Backend turn cap message.',
+      },
+    });
+    expect(failed.activeTurnId).toBeNull();
+    expect(failed.actionError).toBe('Backend turn cap message.');
+    expect(failed.session?.status).toBe('failed');
+    expect(failed.session?.last_error).toBe('Backend turn cap message.');
+    expect(failed.pendingSend).toBe(false);
+    expect(failed.messages).toHaveLength(1);
+
+    const fallback = apply(base, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'error',
+      error: { code: 'session_token_limit_reached', message: '   ' },
+    });
+    expect(fallback.actionError).toBe(SESSION_TOKEN_LIMIT_REACHED_MESSAGE);
+    expect(fallback.session?.status).toBe('failed');
+    expect(fallback.session?.last_error).toBe(
+      SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+    );
+
+    const generic = apply(base, {
+      type: 'turn_finished',
+      turn_id: 't1',
+      finish_reason: 'error',
+      error: { code: 'agent_error', message: ' ' },
+    });
+    expect(generic.actionError).toBe('The turn failed. Please try again.');
   });
 });

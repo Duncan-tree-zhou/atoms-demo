@@ -77,6 +77,11 @@ export interface ConsoleApi {
   createSession: (signal?: AbortSignal) => Promise<Session>;
   getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
+  sendMessage: (
+    id: string,
+    text: string,
+    signal?: AbortSignal,
+  ) => Promise<void>;
   getTurns: (id: string, signal?: AbortSignal) => Promise<TurnRecord[]>;
   getSessionData: (
     id: string,
@@ -243,6 +248,22 @@ export function createConsoleApi(
       const messages = payload.messages;
       if (!messages.every(isMessage)) throw malformedResponseError();
       return messages;
+    },
+
+    async sendMessage(id, text, signal) {
+      const trimmed = text.trim();
+      if (trimmed === '') {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      await request(`/sessions/${encodeURIComponent(id)}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ text: trimmed }),
+        signal,
+      });
     },
 
     async getTurns(id, signal) {
