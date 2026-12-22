@@ -67,7 +67,7 @@ describe('Admin routes, auth gate and navigation', () => {
       expect(router.state.location.search).toBe(expectedSearch);
       expect(router.state.historyAction).toBe('REPLACE');
       expect(
-        await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+        await screen.findByRole('heading', { name: '登录 Aether' }),
       ).toBeInTheDocument();
       expect(
         screen.queryByRole('heading', { name: 'Admin console' }),
@@ -274,7 +274,7 @@ describe('Admin routes, auth gate and navigation', () => {
     worker.resetHandlers();
     await user.click(screen.getByRole('button', { name: 'Sign out' }));
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(view.router.state.location.pathname).toBe('/login');
     expect(view.router.state.location.search).toBe('');

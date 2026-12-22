@@ -98,7 +98,7 @@ describe('Auth gate', () => {
     expect(router.state.location.search).toBe('?next=%2F');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('complementary', { name: 'Session sidebar' }),
@@ -156,7 +156,7 @@ describe('Auth gate', () => {
       screen.queryByRole('complementary', { name: 'Session sidebar' }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole('heading', { name: 'Sign in to Aether' }),
+      screen.queryByRole('heading', { name: '登录 Aether' }),
     ).not.toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/');
     expect(router.state.location.search).toBe('');
@@ -209,7 +209,7 @@ describe('Auth gate', () => {
         scenario.name,
       ).not.toBeInTheDocument();
       expect(
-        screen.queryByRole('heading', { name: 'Sign in to Aether' }),
+        screen.queryByRole('heading', { name: '登录 Aether' }),
         scenario.name,
       ).not.toBeInTheDocument();
 
@@ -301,7 +301,7 @@ describe('Auth gate', () => {
     expect(router.state.location.search).toBe('?next=%2Fmissing');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('heading', { name: /page not found/i }),
@@ -321,7 +321,7 @@ describe('Auth gate', () => {
     );
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
   });
 

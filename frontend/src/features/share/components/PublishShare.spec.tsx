@@ -314,7 +314,7 @@ describe('PublishPanel Share & QR integration in console and runtime auth', () =
     await user.click(within(panel).getByRole('button', { name: 'Share & QR' }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');

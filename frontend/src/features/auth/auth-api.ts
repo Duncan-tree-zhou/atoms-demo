@@ -29,12 +29,19 @@ export const LOGOUT_ERROR_MESSAGE = 'Could not sign out. Please try again.';
 export class AuthApiError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly retryAfterSeconds: number | null;
 
-  constructor(code: string, message: string, status = 0) {
+  constructor(
+    code: string,
+    message: string,
+    status = 0,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(message);
     this.name = 'AuthApiError';
     this.code = code;
     this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -233,13 +240,21 @@ export function createAuthApi(
 
     if (!response.ok) {
       const envelope = extractErrorEnvelope(payload);
+      const retryAfter = response.headers.get('retry-after');
       const mapped = authErrorMessageFor(
         operation,
         response.status,
         envelope,
-        response.headers.get('retry-after'),
+        retryAfter,
       );
-      throw new AuthApiError(mapped.code, mapped.message, response.status);
+      throw new AuthApiError(
+        mapped.code,
+        mapped.message,
+        response.status,
+        operation === 'login' && response.status === 429
+          ? retryAfterSeconds(retryAfter)
+          : null,
+      );
     }
     return { status: response.status, payload };
   }
