@@ -3,6 +3,8 @@
 import codecs
 import contextlib
 import json
+import logging
+import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -10,7 +12,10 @@ import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from atoms_backend.constants import MODEL_PROVIDER_DEEPSEEK
+from atoms_backend.constants import (
+    MODEL_PROVIDER_DEEPSEEK,
+    SESSION_TOKEN_LIMIT_MESSAGE,
+)
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.internal_auth import (
     extract_internal_token_from_headers,
@@ -18,6 +23,7 @@ from atoms_backend.internal_auth import (
 )
 from atoms_backend.services.usage import (
     TokenUsage,
+    is_session_token_limit_reached,
     merge_usage_fields,
     normalize_usage,
     schedule_usage_persistence,
@@ -27,6 +33,8 @@ from atoms_backend.services.workspace import (
     parse_session_id,
 )
 from atoms_backend.settings import settings
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -427,6 +435,51 @@ def _prepare_upstream_body(  # noqa: PLR0911
         return body
 
 
+async def _enforce_session_token_limit(
+    request: Request,
+    session_id: str,
+) -> None:
+    """Refuse a session-attributed upstream model call at/above the fixed cap.
+
+    This runs before any upstream transport call so no model tokens can be
+    spent once the session's recorded cumulative usage reaches 100M. A missing
+    or failing database connection fails closed without forwarding upstream.
+    """
+    factory = getattr(request.app.state, "db_session_factory", None)
+    if factory is None:
+        logger.error("Model gateway token-limit check unavailable")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The model gateway is unavailable.",
+        )
+    try:
+        async with factory() as db_session:
+            reached = await is_session_token_limit_reached(
+                db_session,
+                uuid.UUID(session_id),
+            )
+    except Exception as exc:
+        logger.error("Model gateway token-limit check failed")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The model gateway is unavailable.",
+        ) from exc
+    if reached:
+        logger.warning(
+            "Session token limit reached before model call: "
+            "event=session_token_limit_blocked session_id=%s",
+            session_id,
+        )
+        raise ApiError(
+            409,
+            ErrorCode.SESSION_TOKEN_LIMIT_REACHED,
+            SESSION_TOKEN_LIMIT_MESSAGE,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 async def _proxy(
     request: Request,
     *,
@@ -435,8 +488,11 @@ async def _proxy(
     provider_headers: Callable[[str], dict[str, str]],
     session_id: str | None = None,
     stream_capture: bool = False,
+    enforce_token_limit: bool = False,
 ) -> StreamingResponse:
     """Forward a request to the provider with the real API key."""
+    if session_id is not None and enforce_token_limit:
+        await _enforce_session_token_limit(request, session_id)
     api_key = _real_api_key()
     body = await request.body()
     upstream_body = _prepare_upstream_body(
@@ -539,6 +595,7 @@ async def proxy_session_messages(
         upstream_url=settings.deepseek_messages_url,
         provider_headers=lambda api_key: {"x-api-key": api_key},
         session_id=canonical_session_id,
+        enforce_token_limit=True,
     )
 
 
@@ -571,6 +628,7 @@ async def proxy_session_chat_completions(
         provider_headers=lambda api_key: {"Authorization": f"Bearer {api_key}"},
         session_id=canonical_session_id,
         stream_capture=True,
+        enforce_token_limit=True,
     )
 
 

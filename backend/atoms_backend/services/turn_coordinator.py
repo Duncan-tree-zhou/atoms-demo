@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from atoms_backend.constants import (
     DEFAULT_SESSION_TITLE,
     MAX_AUTO_TITLE_LENGTH,
+    SESSION_TOKEN_LIMIT_MESSAGE,
 )
 from atoms_backend.db.models.session_model import (
     Message,
@@ -91,11 +92,16 @@ from atoms_backend.services.serialization import (
     serialize_session,
 )
 from atoms_backend.services.session_hub import SessionHub
+from atoms_backend.services.session_limit import (
+    SESSION_TOKEN_LIMIT_CODE,
+    is_session_token_limit_error,
+)
 from atoms_backend.services.task_context import (
     build_execution_task_context,
     build_planning_task_context,
     extract_requirement_history,
 )
+from atoms_backend.services.usage import is_session_token_limit_reached
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import settings
 from atoms_backend.time_utils import format_iso_utc, next_after, utc_now
@@ -444,7 +450,7 @@ class TurnCoordinator:
                 if self._accepting == 0:
                     self._accept_idle.set()
 
-    async def _accept_message_impl(  # noqa: PLR0915
+    async def _accept_message_impl(  # noqa: C901, PLR0915
         self,
         session_id: str,
         text: str,
@@ -478,6 +484,11 @@ class TurnCoordinator:
                         rejection = self._validate_session_accept(session)
                         if rejection is not None:
                             return rejection
+                        if await is_session_token_limit_reached(db, session.id):
+                            return (
+                                ErrorCode.SESSION_TOKEN_LIMIT_REACHED.value,
+                                SESSION_TOKEN_LIMIT_MESSAGE,
+                            )
                         pending_plan = await db.scalar(
                             select(Plan)
                             .where(
@@ -849,6 +860,13 @@ class TurnCoordinator:
                         409,
                         ErrorCode.PLAN_NOT_PENDING,
                         "The plan is not awaiting approval.",
+                    )
+                if await is_session_token_limit_reached(db, session.id):
+                    raise ApiError(
+                        409,
+                        ErrorCode.SESSION_TOKEN_LIMIT_REACHED,
+                        SESSION_TOKEN_LIMIT_MESSAGE,
+                        headers={"Cache-Control": "no-store"},
                     )
                 planning_turn = await db.get(Turn, plan.turn_id)
                 history = extract_requirement_history(
@@ -1348,8 +1366,30 @@ class TurnCoordinator:
             task.add_done_callback(self._tasks.discard)
         return True
 
+    async def _session_token_limit_reached(self, session_id: str) -> bool:
+        """Check the recorded cumulative token usage before turn execution."""
+        try:
+            async with self._db() as db:
+                return await is_session_token_limit_reached(
+                    db,
+                    uuid.UUID(session_id),
+                )
+        except Exception:
+            logger.error("Failed to check session token limit before turn")
+            return False
+
     async def _run_turn(self, turn: ActiveTurn) -> None:
         """Execute one generating turn and finalize its outcome."""
+        if await self._session_token_limit_reached(turn.session_id):
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=SESSION_TOKEN_LIMIT_CODE,
+                    error_message=SESSION_TOKEN_LIMIT_MESSAGE,
+                ),
+            )
+            return
         if turn.kind != "planning":
             try:
                 await self._workspace_ready(turn)
@@ -2327,7 +2367,13 @@ class TurnCoordinator:
             outcome = TurnOutcome(kind="cancelled")
         elif raw.error is not None:
             code = self._valid_error_code(raw.error.code)
-            if is_model_request_too_large(
+            if is_session_token_limit_error(
+                code=raw.error.code,
+                message=raw.error.message,
+            ):
+                code = SESSION_TOKEN_LIMIT_CODE
+                message = SESSION_TOKEN_LIMIT_MESSAGE
+            elif is_model_request_too_large(
                 code=raw.error.code,
                 message=raw.error.message,
             ):
@@ -2669,7 +2715,13 @@ class TurnCoordinator:
     ) -> list[dict[str, object]]:
         """Persist a failed turn's session state and error frames."""
         code = self._valid_error_code(outcome.error_code or "internal_error")
-        if code == "planning_guard_unavailable":
+        if is_session_token_limit_error(
+            code=code,
+            message=outcome.error_message,
+        ):
+            code = SESSION_TOKEN_LIMIT_CODE
+            message = SESSION_TOKEN_LIMIT_MESSAGE
+        elif code == "planning_guard_unavailable":
             message = PLANNING_GUARD_UNAVAILABLE_MESSAGE
         elif code == "plan_missing":
             message = PLAN_MISSING_MESSAGE

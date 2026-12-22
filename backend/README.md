@@ -86,7 +86,7 @@ The internal API is intentionally not part of the public frontend contract.
       supervisor/engine and never fail the turn.
     - Terminal: `{"type":"result","outcome":"completed","final_text":"..."}`,
       `{"type":"result","outcome":"cancelled"}`, or
-      `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error|planning_guard_unavailable|plan_missing","message":"..."}`.
+      `{"type":"result","outcome":"error","code":"agent_error|model_error|timeout|internal_error|planning_guard_unavailable|plan_missing|session_token_limit_reached","message":"..."}`.
     The supervisor validates activity/progress/plan line shapes and relays valid
     lines unchanged, skipping malformed or unrecognized lines. Calls to the
     control tools `report_progress`/`propose_plan` are not relayed as
@@ -157,8 +157,9 @@ The internal API is intentionally not part of the public frontend contract.
 - Backend API error codes (public `/api` endpoints) keep the frozen envelope:
   `400 invalid_request`, `404 session_not_found`, `404 not_found`,
   `405 method_not_allowed`, `409 turn_in_progress`, `409 publish_in_progress`,
-  `409 publish_busy`, `409 session_deleting`, `409 plan_pending`,
-  `409 plan_not_pending`, `404 plan_not_found`, `413 payload_too_large`,
+  `409 publish_busy`, `409 session_token_limit_reached`, `409 session_deleting`,
+  `409 plan_pending`, `409 plan_not_pending`, `404 plan_not_found`,
+  `413 payload_too_large`,
   `413 storage_quota_exceeded`, `429 rate_limited`, `500 internal_error`,
   `503 service_unavailable` (not used for `GET /api/health`, which keeps
   `{"status":"ok"}` / `{"status":"error"}`).
@@ -240,6 +241,17 @@ The internal API is intentionally not part of the public frontend contract.
   default limit works without an env change (optional override
   `ATOMS_BACKEND_MAX_LLM_REQUEST_BODY_BYTES`). Deploy in the Ops batch after
   merge and coordinate recovery of session `16912c04`; #94 is queued next.
+
+### Fixed per-session token limit (issue #168)
+
+- **Fixed constant, not configurable:** `constants.SESSION_TOKEN_LIMIT_TOKENS = 100_000_000` and the exact contract message `constants.SESSION_TOKEN_LIMIT_MESSAGE` are code constants. There is **no** `ATOMS_*`/settings env var, API request/response field, admin/UI control, or file override; extra limit-like request fields are ignored per the extra-field rule. No new dependency and **no schema migration** (Alembic head stays `a3c9e5f7b2d4`).
+- **Usage for the cap:** `services/usage.py` adds `get_session_total_tokens` / `is_session_token_limit_reached`, summing recorded `session_usage.input_tokens + output_tokens` across all providers (same persisted provider-reported rows as `GET /api/usage/sessions`; cached input is a subset of input and is not double counted). The cap is reached at `total >= 100_000_000`; below allows. Existing sessions are subject immediately and a new session gets its own fresh cap.
+- **Admission enforcement:** WS `user_message` (via `TurnCoordinator.handle_user_message`) checks the cap after existing validation/session-status checks and before persisting the user message / superseding a pending plan / creating a turn / changing status, title, `last_error`, or `updated_at`; rejection is the WS error frame with exact code `session_token_limit_reached` and the exact message, connection stays open, nothing persisted. `POST /api/sessions/{id}/plans/{plan_id}/approve` checks after existing session/status/plan precedence and before approving/persisting/creating the execution turn; rejection is `409` envelope exact code/message with `Cache-Control: no-store`, plan stays `pending`, session stays `awaiting_plan`, nothing persisted. Chat intake is WebSocket-only; there is no HTTP `POST /api/sessions/{id}/messages` route.
+- **Model-call / turn-start gates:** session-attributed internal gateway model calls (`POST /internal/llm/sessions/{id}/v1/messages`, `.../v1/chat/completions`) check the session's recorded cumulative total before forwarding **each** upstream call; at/above the cap they return a controlled `409` `session_token_limit_reached` envelope without calling DeepSeek (and fail closed `503 service_unavailable` if the check itself cannot read the DB). `TurnCoordinator._run_turn` also checks at turn start before any workspace/model/tool execution, covering queued turns accepted before the cap was reached. Gateway/worker error propagation maps to the allowed engine code `session_token_limit_reached` with the exact message through `worker/harness_child.py`, `worker/supervisor.py`, `services/engine.py`, and `services/turn_coordinator.py`.
+- **Deterministic turn failure:** final `progress` status `error`, `turn_finished` error code `session_token_limit_reached` with exact message, session `failed` with matching `last_error`, no assistant message row; planning turns supersede any pending plan (abnormal planning ordering) and make no workspace mutation; execution turns retain earlier completed tool work/activity and make no further model/tool calls after the gate rejects. After a cap-failed turn the session stays `failed` and further WS chat attempts return the cap error; approval precedence is unchanged (a valid pending plan at cap returns `409 session_token_limit_reached`; decided/non-pending plans still return `plan_not_pending`).
+- **Overshoot / persistence:** provider-reported usage arrives after an upstream call completes, so an in-flight call when the cap is reached may finish and push recorded total slightly above 100M (at most that in-flight call); once recorded total >= 100M no new upstream model call is forwarded. Usage persistence remains best-effort and never delays or changes model responses; usage is never derived from message text or client input.
+- **Read-only exposure / allowed operations:** `GET /api/usage/sessions` always includes top-level `"session_token_limit": 100000000` (integer, read-only; `sessions` shape unchanged). Admin displays the fixed cap read-only; login bilingual zh/en docs are in `docs/API_CONTRACT.md` (frontend #169). Reading sessions/messages/turns/data, config, share/QR, notifications, usage monitoring, publish, and staged/final delete remain allowed at the cap; publish/build does not call models.
+- **Tests:** `tests/test_session_token_limit.py` and `tests/test_session_token_limit_gateway.py` cover seeded usage boundaries (<100M, ==100M, >100M; multi-provider; cached not double counted), WS `user_message` rejection no-side-effects/connection-open, revision/awaiting_plan and failed-state preservation, precedence (validation, status conflicts, approve auth/404/status/plan-state before cap), approve 409 exact/no-store/bench, below-cap acceptance, gateway no-forward at/above cap + allowed below + overshoot-then-block, real Harness SDK 409 envelope mapping, supervisor/engine error preservation, mid-turn execution/planning failure semantics (progress error, turn_finished error, session failed `last_error`, pending plan superseded, activity retained, no assistant row), queued-turn start gate (no engine run), post-failure rejection, new-session fresh cap, extra limit-like fields ignored, constant not env-configurable, usage top-level field always present, and non-model operations allowed at cap.
 
 ### Assistant message path sanitization (issue #29)
 
@@ -2403,7 +2415,9 @@ state and active-turn snapshots are in-memory only and never persisted. Issue
 the historical `a3c9e5f7b2d4` migration untouched: its legacy
 `session_notification_settings` Telegram columns stay unmapped/unused with
 database defaults and existing values preserved (see the notification settings
-section above).
+section above). Issue #168 (fixed 100M per-session token limit) adds no schema
+migration and leaves Alembic head at `a3c9e5f7b2d4`; it enforces the cap from
+existing `session_usage` rows.
 
 ## Local Docker Compose
 
@@ -2788,6 +2802,29 @@ this head the four focused files collect 43 tests and the full backend suite
 collects 1348 tests (base `0ee13a9d` also collected 1348: 4 Telegram-specific
 delivery tests were removed and 4 legacy-ignore/no-migration/env regression
 tests were added).
+
+For issue #168 verification, focused token-limit tests are:
+
+```bash
+cd backend
+uv run pytest -q tests/test_session_token_limit.py \
+  tests/test_session_token_limit_gateway.py tests/test_usage_api.py \
+  tests/test_usage_capture.py tests/test_worker_engine.py \
+  tests/test_worker_service.py tests/test_plan_flow.py
+```
+
+They cover the fixed non-configurable 100M constant/absence of env knob,
+multi-provider usage sum/cached-subset boundary, WS message/plan-approve
+precedence and no-side-effect rejections, gateway no-forward at/above cap,
+real Harness SDK 409-envelope mapping, deterministic mid-turn/planning/queued
+failure semantics, post-failure rejection, new-session reset, extra-field
+ignore, always-present usage top-level field, and non-model operations allowed
+at the cap. At this head the full backend suite collects 1382 tests (base
+latest main `cd577df9` collects 1348; 33 new tests in the two issue #168 files
+plus 1 supervisor token-limit mapping test). Local gates used an ephemeral
+loopback PostgreSQL 16.16 (scram-sha-256) and Redis 8.12.2 (the locally
+installed Redis; no 7.2.5 binary was present in this environment); no
+migration was added and Alembic head remains `a3c9e5f7b2d4`.
 
 For issue #81 verification, focused auth tests are:
 

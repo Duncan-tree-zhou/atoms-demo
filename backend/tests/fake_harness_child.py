@@ -103,6 +103,19 @@ def _run_prompt(  # noqa: C901, PLR0912, PLR0915
                 "message": "Fake worker model error",
             },
         )
+    elif "fake-session-token-limit" in prompt:
+        emit({"type": "delta", "text": "fake-limit "})
+        emit(
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "session_token_limit_reached",
+                "message": (
+                    "This session has reached its 100M token limit. "
+                    "Start a new session to continue."
+                ),
+            },
+        )
     elif "fake-llm-too-large" in prompt:
         emit({"type": "delta", "text": "fake-too-large "})
         emit(

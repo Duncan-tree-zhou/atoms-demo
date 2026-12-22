@@ -18,6 +18,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pytest import MonkeyPatch
 
+from atoms_backend.constants import SESSION_TOKEN_LIMIT_MESSAGE
 from atoms_backend.services.model_errors import MODEL_REQUEST_TOO_LARGE_MESSAGE
 from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.workspace import WorkspaceService
@@ -1062,6 +1063,36 @@ async def test_supervisor_maps_child_error_result(
             "outcome": "error",
             "code": "model_error",
             "message": "Fake worker model error",
+        },
+    ]
+    assert supervisor.active_count() == 0
+
+
+async def test_supervisor_preserves_session_token_limit_child_error(
+    tmp_path: Path,
+    worker_settings: None,
+) -> None:
+    """The child's session token limit error keeps its exact contract shape."""
+    service = _make_service(tmp_path)
+    session_id = uuid.uuid4()
+    service.create_session_workspace(session_id)
+    supervisor = _supervisor(service)
+
+    frames = [
+        frame
+        async for frame in await supervisor.start_turn(
+            str(session_id),
+            str(uuid.uuid4()),
+            "fake-session-token-limit",
+        )
+    ]
+    assert frames == [
+        {"type": "delta", "text": "fake-limit "},
+        {
+            "type": "result",
+            "outcome": "error",
+            "code": "session_token_limit_reached",
+            "message": SESSION_TOKEN_LIMIT_MESSAGE,
         },
     ]
     assert supervisor.active_count() == 0
