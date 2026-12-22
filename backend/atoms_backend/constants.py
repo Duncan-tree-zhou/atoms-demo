@@ -15,6 +15,9 @@ SESSION_TOKEN_LIMIT_MESSAGE = (
     "This session has reached its 100M token limit. "  # noqa: S105
     "Start a new session to continue."
 )
+SESSION_TOKEN_LIMIT_UNAVAILABLE_MESSAGE = (
+    "The session token limit could not be verified."  # noqa: S105
+)
 PUBLISH_METADATA_FILENAME = "publish.json"
 PUBLISH_BUILD_HOME_DIRNAME = ".publish-home"
 PUBLISH_LOG_PREFIX = "publish-"

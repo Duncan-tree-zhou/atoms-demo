@@ -1,6 +1,9 @@
 """Gateway and worker error-mapping tests for the fixed session token limit (#168)."""
 
+import asyncio
+import contextlib
 import json
+import logging
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +24,7 @@ from atoms_backend.time_utils import utc_now
 from atoms_backend.worker import harness_child
 from tests.feature_helpers import (
     WORKER_TOKEN,
+    ChunkedAsyncStream,
     configure_gateway,
     feature_client,
     install_upstream,
@@ -190,10 +194,10 @@ async def test_gateway_limit_check_unavailable_fails_closed(
         install_upstream(app, handler)
         session_id = await _create_session(client)
 
-        async def boom(*_args: object, **_kwargs: object) -> bool:
+        async def boom(*_args: object, **_kwargs: object) -> int:
             raise RuntimeError("db-secret-limit-detail")
 
-        monkeypatch.setattr(llm_api, "is_session_token_limit_reached", boom)
+        monkeypatch.setattr(llm_api, "get_session_total_tokens", boom)
         response = await client.post(
             f"/internal/llm/sessions/{session_id}/v1/messages",
             content=b'{"model":"deepseek-flash","stream":false}',
@@ -208,6 +212,243 @@ async def test_gateway_limit_check_unavailable_fails_closed(
         }
         assert "db-secret-limit-detail" not in response.text
         assert captured == []
+
+
+@pytest.mark.anyio
+async def test_gateway_serializes_session_calls_under_delayed_persistence(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Delayed usage write never lets a second upstream call forward.
+
+    Holds a row lock to keep the first call's best-effort usage persistence
+    pending while two gateway calls race. The first call returns 200 without
+    waiting for the DB write; the second waits for the per-session gate, sees
+    the in-process usage floor, and is rejected 409 with no second upstream
+    hit. Releasing the lock yields the documented single-call overshoot total.
+    """
+    configure_gateway(monkeypatch)
+    async with feature_client() as (app, client, _publish):
+        captured: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=json.dumps(
+                    {
+                        "id": "chatcmpl-delayed",
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 3,
+                            "completion_tokens": 2,
+                            "prompt_cache_hit_tokens": 0,
+                        },
+                    },
+                ).encode(),
+            )
+
+        install_upstream(app, handler)
+        session_id = await _create_session(client)
+        # Cached input is a subset and not double counted: total 99,999,998.
+        await _seed_usage(
+            app,
+            session_id,
+            [("deepseek", 60_000_000, 39_999_998, 10_000_000, 3)],
+        )
+        path = f"/internal/llm/sessions/{session_id}/v1/chat/completions"
+        payload = b'{"model":"deepseek-flash","stream":false}'
+        async with app.state.db_session_factory() as lock_db:
+            locked = await lock_db.scalar(
+                select(SessionUsage)
+                .where(SessionUsage.session_id == uuid.UUID(session_id))
+                .with_for_update(),
+            )
+            assert locked is not None
+            first, second = await asyncio.gather(
+                client.post(path, content=payload, headers=_worker_headers()),
+                client.post(path, content=payload, headers=_worker_headers()),
+            )
+            assert sorted([first.status_code, second.status_code]) == [200, 409]
+            assert len(captured) == 1
+            rejected = first if first.status_code == 409 else second
+            assert rejected.json() == {
+                "error": {
+                    "code": SESSION_TOKEN_LIMIT_CODE,
+                    "message": SESSION_TOKEN_LIMIT_MESSAGE,
+                },
+            }
+            # Persistence is still blocked on the row lock: the first response
+            # already completed and the persisted total is still the old value.
+            assert app.state.usage_tasks
+            current = (await client.get("/api/usage/sessions")).json()
+            entry = next(
+                item for item in current["sessions"] if item["session_id"] == session_id
+            )
+            assert entry["total_tokens"] == 99_999_998
+            await lock_db.rollback()
+        await drain_usage_tasks(app)
+        usage = (await client.get("/api/usage/sessions")).json()
+        entry = next(
+            item for item in usage["sessions"] if item["session_id"] == session_id
+        )
+        assert entry["total_tokens"] == 100_000_003
+        assert len(captured) == 1
+
+
+@pytest.mark.anyio
+async def test_gateway_write_failure_keeps_in_process_usage_floor(
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A swallowed usage write still blocks further upstream calls in-process."""
+    import atoms_backend.services.usage as usage_service
+
+    configure_gateway(monkeypatch)
+    async with feature_client() as (app, client, _publish):
+        captured: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=(
+                    b'{"id":"chatcmpl-write-fail","choices":[],"usage":'
+                    b'{"prompt_tokens":3,"completion_tokens":2}}'
+                ),
+            )
+
+        install_upstream(app, handler)
+        session_id = await _create_session(client)
+        await _seed_usage(
+            app,
+            session_id,
+            [("deepseek", 60_000_000, 39_999_998, 10_000_000, 3)],
+        )
+
+        async def failing_record_usage(
+            *_args: object,
+            **_kwargs: object,
+        ) -> None:
+            raise RuntimeError("db-write-secret-detail")
+
+        monkeypatch.setattr(usage_service, "record_usage", failing_record_usage)
+        path = f"/internal/llm/sessions/{session_id}/v1/chat/completions"
+        payload = b'{"model":"deepseek-flash","stream":false}'
+        with caplog.at_level(logging.WARNING):
+            first = await client.post(
+                path,
+                content=payload,
+                headers=_worker_headers(),
+            )
+            assert first.status_code == 200
+            assert len(captured) == 1
+            await drain_usage_tasks(app)
+            second = await client.post(
+                path,
+                content=payload,
+                headers=_worker_headers(),
+            )
+            third = await client.post(
+                path,
+                content=payload,
+                headers=_worker_headers(),
+            )
+        assert second.status_code == 409
+        assert third.status_code == 409
+        assert second.json() == {
+            "error": {
+                "code": SESSION_TOKEN_LIMIT_CODE,
+                "message": SESSION_TOKEN_LIMIT_MESSAGE,
+            },
+        }
+        assert len(captured) == 1
+        assert "db-write-secret-detail" not in caplog.text
+        assert "event=usage_persist_failed" in caplog.text
+        usage = (await client.get("/api/usage/sessions")).json()
+        entry = next(
+            item for item in usage["sessions"] if item["session_id"] == session_id
+        )
+        # Persisted rows remain best-effort/undercounted, while the in-process
+        # floor still prevents any further upstream spend.
+        assert entry["total_tokens"] == 99_999_998
+
+
+@pytest.mark.anyio
+async def test_gateway_releases_session_gate_after_errors_and_cancellation(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Failed, aborted, or cancelled calls never deadlock later calls."""
+    configure_gateway(monkeypatch)
+    async with feature_client() as (app, client, _publish):
+        mode = {"value": "connect_error"}
+        captured: list[httpx.Request] = []
+        partial_sse = (
+            b'event: message_start\ndata: {"type":"message_start",'
+            b'"message":{"usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+        )
+        stream_gate = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            if mode["value"] == "connect_error":
+                raise httpx.ConnectError("upstream-detail")
+            if mode["value"] == "stream_abort":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=ChunkedAsyncStream([partial_sse], fail_after=0),
+                )
+            if mode["value"] == "cancel":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=ChunkedAsyncStream([partial_sse], gate=stream_gate),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"id":"ok","choices":[]}',
+            )
+
+        install_upstream(app, handler)
+        session_id = await _create_session(client)
+        path = f"/internal/llm/sessions/{session_id}/v1/messages"
+        stream_payload = b'{"model":"deepseek-flash","stream":true}'
+
+        failed = await client.post(
+            path,
+            content=stream_payload,
+            headers=_worker_headers(),
+        )
+        assert failed.status_code == 502
+        assert len(captured) == 1
+
+        mode["value"] = "stream_abort"
+        with contextlib.suppress(httpx.HTTPError):
+            await client.post(path, content=stream_payload, headers=_worker_headers())
+        assert len(captured) == 2
+
+        mode["value"] = "cancel"
+        cancelled_task = asyncio.create_task(
+            client.post(path, content=stream_payload, headers=_worker_headers()),
+        )
+        await asyncio.sleep(0.05)
+        cancelled_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cancelled_task
+        stream_gate.set()
+        assert len(captured) == 3
+
+        mode["value"] = "ok"
+        ok = await client.post(
+            path,
+            content=b'{"model":"deepseek-flash","stream":false}',
+            headers=_worker_headers(),
+        )
+        assert ok.status_code == 200
+        assert len(captured) == 4
 
 
 def _turn_end_event(

@@ -19,6 +19,7 @@ from atoms_backend.constants import (
     DEFAULT_SESSION_TITLE,
     MAX_AUTO_TITLE_LENGTH,
     SESSION_TOKEN_LIMIT_MESSAGE,
+    SESSION_TOKEN_LIMIT_UNAVAILABLE_MESSAGE,
 )
 from atoms_backend.db.models.session_model import (
     Message,
@@ -1368,19 +1369,32 @@ class TurnCoordinator:
 
     async def _session_token_limit_reached(self, session_id: str) -> bool:
         """Check the recorded cumulative token usage before turn execution."""
-        try:
-            async with self._db() as db:
-                return await is_session_token_limit_reached(
-                    db,
-                    uuid.UUID(session_id),
-                )
-        except Exception:
-            logger.error("Failed to check session token limit before turn")
-            return False
+        async with self._db() as db:
+            return await is_session_token_limit_reached(
+                db,
+                uuid.UUID(session_id),
+            )
 
     async def _run_turn(self, turn: ActiveTurn) -> None:
         """Execute one generating turn and finalize its outcome."""
-        if await self._session_token_limit_reached(turn.session_id):
+        try:
+            token_limit_reached = await self._session_token_limit_reached(
+                turn.session_id,
+            )
+        except Exception:
+            # Fail closed: if usage cannot be verified, do not start any
+            # workspace/model/tool execution for this turn.
+            logger.error("Failed to check session token limit before turn")
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=ErrorCode.INTERNAL_ERROR.value,
+                    error_message=SESSION_TOKEN_LIMIT_UNAVAILABLE_MESSAGE,
+                ),
+            )
+            return
+        if token_limit_reached:
             await self._finish_turn(
                 turn,
                 TurnOutcome(

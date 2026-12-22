@@ -1,5 +1,6 @@
 """Internal OpenAI/Anthropic-compatible model gateway used only by the worker."""
 
+import asyncio
 import codecs
 import contextlib
 import json
@@ -11,19 +12,22 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from atoms_backend.constants import (
     MODEL_PROVIDER_DEEPSEEK,
     SESSION_TOKEN_LIMIT_MESSAGE,
+    SESSION_TOKEN_LIMIT_TOKENS,
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.internal_auth import (
     extract_internal_token_from_headers,
     tokens_match,
 )
+from atoms_backend.services.session_limit import SessionGatewayLimiter
 from atoms_backend.services.usage import (
     TokenUsage,
-    is_session_token_limit_reached,
+    get_session_total_tokens,
     merge_usage_fields,
     normalize_usage,
     schedule_usage_persistence,
@@ -435,15 +439,27 @@ def _prepare_upstream_body(  # noqa: PLR0911
         return body
 
 
+def _session_gateway_limiter(request: Request) -> SessionGatewayLimiter:
+    """Return the app's process-local per-session gateway limiter."""
+    limiter = getattr(request.app.state, "session_gateway_limiter", None)
+    if not isinstance(limiter, SessionGatewayLimiter):
+        limiter = SessionGatewayLimiter()
+        request.app.state.session_gateway_limiter = limiter
+    return limiter
+
+
 async def _enforce_session_token_limit(
     request: Request,
     session_id: str,
-) -> None:
-    """Refuse a session-attributed upstream model call at/above the fixed cap.
+    limiter: SessionGatewayLimiter,
+) -> int:
+    """Check the fixed cap and return the usage base for this upstream call.
 
-    This runs before any upstream transport call so no model tokens can be
-    spent once the session's recorded cumulative usage reaches 100M. A missing
-    or failing database connection fails closed without forwarding upstream.
+    The effective total is the higher of persisted provider-reported usage and
+    the process-local in-flight/completed-call usage floor. The session lock is
+    already held by the caller, so no other session-attributed upstream call
+    can be in flight while this check runs. A missing or failing database
+    connection fails closed without forwarding upstream.
     """
     factory = getattr(request.app.state, "db_session_factory", None)
     if factory is None:
@@ -455,7 +471,7 @@ async def _enforce_session_token_limit(
         )
     try:
         async with factory() as db_session:
-            reached = await is_session_token_limit_reached(
+            recorded_total = await get_session_total_tokens(
                 db_session,
                 uuid.UUID(session_id),
             )
@@ -466,7 +482,8 @@ async def _enforce_session_token_limit(
             ErrorCode.SERVICE_UNAVAILABLE,
             "The model gateway is unavailable.",
         ) from exc
-    if reached:
+    effective_total = limiter.effective_total(session_id, recorded_total)
+    if effective_total >= SESSION_TOKEN_LIMIT_TOKENS:
         logger.warning(
             "Session token limit reached before model call: "
             "event=session_token_limit_blocked session_id=%s",
@@ -478,9 +495,38 @@ async def _enforce_session_token_limit(
             SESSION_TOKEN_LIMIT_MESSAGE,
             headers={"Cache-Control": "no-store"},
         )
+    return effective_total
 
 
-async def _proxy(
+class _ReleasingStreamingResponse(StreamingResponse):
+    """StreamingResponse that releases the session gate even on disconnect."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        *,
+        on_close: Callable[[], None],
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Run the response and always invoke the idempotent cleanup callback."""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
+async def _proxy(  # noqa: C901, PLR0915
     request: Request,
     *,
     method: str,
@@ -490,81 +536,121 @@ async def _proxy(
     stream_capture: bool = False,
     enforce_token_limit: bool = False,
 ) -> StreamingResponse:
-    """Forward a request to the provider with the real API key."""
+    """Forward a request to the provider with the real API key.
+
+    Session-attributed model calls are serialized per session by an in-process
+    asyncio lock held until the upstream response stream finishes and its
+    provider-reported usage is added to the conservative in-memory floor. The
+    next call's pre-check therefore sees at least the previous call's recorded
+    usage even if the best-effort DB write is delayed or fails; the current
+    response is never delayed waiting for that write.
+    """
+    limiter: SessionGatewayLimiter | None = None
+    lock: asyncio.Lock | None = None
+    usage_base_total: int | None = None
+    released = False
+
+    def release_lock() -> None:
+        nonlocal released
+        if lock is not None and not released:
+            released = True
+            lock.release()
+
     if session_id is not None and enforce_token_limit:
-        await _enforce_session_token_limit(request, session_id)
-    api_key = _real_api_key()
-    body = await request.body()
-    upstream_body = _prepare_upstream_body(
-        body,
-        session_id=session_id,
-        stream_capture=stream_capture,
-    )
-    headers = _filtered_request_headers(request)
-    headers.update(provider_headers(api_key))
-
-    transport: httpx.AsyncBaseTransport | None = getattr(
-        request.app.state,
-        "llm_transport",
-        None,
-    )
-    client = httpx.AsyncClient(
-        transport=transport,
-        timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
-        follow_redirects=False,
-        trust_env=False,
-    )
+        limiter = _session_gateway_limiter(request)
+        lock = limiter.lock_for(session_id)
+        await lock.acquire()
     try:
-        upstream_request = client.build_request(
-            method,
-            upstream_url,
-            headers=headers,
-            content=upstream_body if upstream_body else None,
+        if session_id is not None and enforce_token_limit and limiter is not None:
+            usage_base_total = await _enforce_session_token_limit(
+                request,
+                session_id,
+                limiter,
+            )
+        api_key = _real_api_key()
+        body = await request.body()
+        upstream_body = _prepare_upstream_body(
+            body,
+            session_id=session_id,
+            stream_capture=stream_capture,
         )
-        upstream_response = await client.send(upstream_request, stream=True)
-    except httpx.HTTPError as exc:
-        await client.aclose()
-        raise ApiError(
-            502,
-            ErrorCode.UPSTREAM_UNAVAILABLE,
-            "The model provider is unavailable.",
-        ) from exc
+        headers = _filtered_request_headers(request)
+        headers.update(provider_headers(api_key))
 
-    capture = _UsageCapture(
-        content_type=upstream_response.headers.get("content-type"),
-        status_code=upstream_response.status_code,
-    )
-
-    async def stream_body() -> AsyncIterator[bytes]:
-        completed_normally = False
+        transport: httpx.AsyncBaseTransport | None = getattr(
+            request.app.state,
+            "llm_transport",
+            None,
+        )
+        client = httpx.AsyncClient(
+            transport=transport,
+            timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
+            follow_redirects=False,
+            trust_env=False,
+        )
         try:
-            async for chunk in upstream_response.aiter_bytes():
-                if chunk:
-                    capture.feed(chunk)
-                    yield chunk
-            completed_normally = True
-        finally:
-            usage = capture.finish_completed() if completed_normally else None
-            if usage is not None and session_id is not None:
-                with contextlib.suppress(Exception):
-                    schedule_usage_persistence(
-                        request.app,
-                        session_id=session_id,
-                        provider=MODEL_PROVIDER_DEEPSEEK,
-                        usage=usage,
-                    )
-            try:
-                await upstream_response.aclose()
-            finally:
-                await client.aclose()
+            upstream_request = client.build_request(
+                method,
+                upstream_url,
+                headers=headers,
+                content=upstream_body if upstream_body else None,
+            )
+            upstream_response = await client.send(upstream_request, stream=True)
+        except httpx.HTTPError as exc:
+            await client.aclose()
+            raise ApiError(
+                502,
+                ErrorCode.UPSTREAM_UNAVAILABLE,
+                "The model provider is unavailable.",
+            ) from exc
 
-    response_headers = _filtered_response_headers(upstream_response)
-    return StreamingResponse(
-        stream_body(),
-        status_code=upstream_response.status_code,
-        headers=response_headers,
-        media_type=upstream_response.headers.get("content-type"),
-    )
+        capture = _UsageCapture(
+            content_type=upstream_response.headers.get("content-type"),
+            status_code=upstream_response.status_code,
+        )
+
+        async def stream_body() -> AsyncIterator[bytes]:
+            completed_normally = False
+            try:
+                async for chunk in upstream_response.aiter_bytes():
+                    if chunk:
+                        capture.feed(chunk)
+                        yield chunk
+                completed_normally = True
+            finally:
+                try:
+                    usage = capture.finish_completed() if completed_normally else None
+                    if usage is not None and session_id is not None:
+                        if limiter is not None and usage_base_total is not None:
+                            limiter.account_provider_usage(
+                                session_id,
+                                usage_base_total,
+                                usage.input_tokens + usage.output_tokens,
+                            )
+                        with contextlib.suppress(Exception):
+                            schedule_usage_persistence(
+                                request.app,
+                                session_id=session_id,
+                                provider=MODEL_PROVIDER_DEEPSEEK,
+                                usage=usage,
+                            )
+                finally:
+                    try:
+                        await upstream_response.aclose()
+                    finally:
+                        await client.aclose()
+
+        response_headers = _filtered_response_headers(upstream_response)
+        return _ReleasingStreamingResponse(
+            stream_body(),
+            on_close=release_lock,
+            status_code=upstream_response.status_code,
+            headers=response_headers,
+            media_type=upstream_response.headers.get("content-type"),
+        )
+    except BaseException:
+        release_lock()
+        raise
 
 
 @router.post("/v1/messages")

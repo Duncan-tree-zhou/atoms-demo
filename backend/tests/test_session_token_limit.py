@@ -215,6 +215,11 @@ def test_fixed_limit_constant_and_not_configurable(monkeypatch: MonkeyPatch) -> 
         ("HTTP_409", f"HTTP 409: {SESSION_TOKEN_LIMIT_MESSAGE}", True),
         ("model_error", "The request body is too large.", False),
         ("agent_error", "User wrote 100M token limit? no", False),
+        (
+            "agent_error",
+            "provider error: session token limit reached",
+            False,
+        ),
         (None, None, False),
     ],
 )
@@ -826,6 +831,53 @@ def test_queued_turn_start_gate_fails_without_engine_execution(
         assert "hello-queued" not in fake.run_keys
         assert [r.turn_kind for r in fake.run_requests] == ["planning"]
         assert [m["role"] for m in get_messages(client, queued["id"])] == ["user"]
+
+
+def test_turn_start_usage_check_db_error_fails_closed(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Turn start fails closed before engine execution if usage cannot be read."""
+    prepare_test_database()
+    app, fake = make_ws_app()
+    coordinator = app.state.turn_coordinator
+
+    async def broken_check(_session_id: str) -> bool:
+        raise RuntimeError("db-secret-turn-start")
+
+    monkeypatch.setattr(
+        coordinator,
+        "_session_token_limit_reached",
+        broken_check,
+    )
+    with authenticated_test_client(app) as client:
+        session = create_ws_session(client, title="Turn start fail closed")
+        sid = session["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/ws") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"type": "user_message", "text": "should not run"})
+            frames = recv_status(ws, "failed")
+        finished = next(
+            frame for frame in frames if frame.get("type") == "turn_finished"
+        )
+        assert finished["finish_reason"] == "error"
+        assert finished["error"] == {
+            "code": "internal_error",
+            "message": "The session token limit could not be verified.",
+        }
+        progress_frames = [frame for frame in frames if frame.get("type") == "progress"]
+        assert progress_frames[-1]["progress"]["status"] == "error"
+        assert not any(frame.get("type") == "assistant_message" for frame in frames)
+        stored = get_session(client, sid)
+        assert stored["status"] == "failed"
+        assert stored["last_error"] == (
+            "The session token limit could not be verified."
+        )
+        assert [m["role"] for m in get_messages(client, sid)] == ["user"]
+        turns = client.get(f"/api/sessions/{sid}/turns").json()["turns"]
+        assert turns[0]["status"] == "error"
+        assert turns[0]["progress"]["status"] == "error"
+        assert fake.run_requests == []
+        assert fake.run_keys == []
 
 
 def test_new_session_has_fresh_cap_unaffected_by_capped_session() -> None:
