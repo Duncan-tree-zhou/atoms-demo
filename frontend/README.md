@@ -169,8 +169,10 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   feedback while in flight, handles the `plan` approved frame + approval user message +
   execution turn progress/answer, and on 404/409/500/network errors shows a clear mapped
   message, refreshes session/turns, and ensures stale approve buttons are no longer
-  enabled. The fixed per-session token cap `409 session_token_limit_reached` (HTTP
-  envelope or WS `error` frame) preserves the backend's returned message verbatim in the
+  enabled. Chat sends use the WebSocket `user_message` frame only (`GET` messages stays
+  read-only history). The fixed per-session
+  token cap `session_token_limit_reached` — WS `error` frame for chat sends, HTTP `409`
+  envelope for plan approval — preserves the backend's returned message verbatim in the
   inline `role="alert"` area (never replaced by generic copy/local cap), clears pending
   sending/approving state (the approve buttons re-enable after the post-error refresh on
   a still-pending plan), and leaves the session usable for read/Data, publish, delete and

@@ -1,5 +1,5 @@
 import { createConsoleApi } from './api';
-import { ConsoleApiError, SESSION_TOKEN_LIMIT_REACHED_MESSAGE } from './errors';
+import { ConsoleApiError } from './errors';
 import type { Session } from './types';
 
 const session: Session = {
@@ -546,87 +546,7 @@ describe('Console REST client', () => {
   });
 });
 
-describe('Console message send endpoint', () => {
-  test('Should POST a trimmed message body and map HTTP 409 session_token_limit_reached without swallowing the server message', async () => {
-    const message = SESSION_TOKEN_LIMIT_REACHED_MESSAGE;
-    const { api, calls } = setupFetch(() =>
-      jsonResponse({ message: { id: 'm1' } }, 202),
-    );
-    await expect(
-      api.sendMessage('s/1', '  hello there  '),
-    ).resolves.toBeUndefined();
-    expect(calls[0]?.url).toBe('/api/sessions/s%2F1/messages');
-    expect(calls[0]?.init?.method).toBe('POST');
-    expect(calls[0]?.init?.credentials).toBe('same-origin');
-    expect(calls[0]?.init?.body).toBe(JSON.stringify({ text: 'hello there' }));
-    expect(calls[0]?.init?.headers).toMatchObject({
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    });
-
-    const serverMessage = 'Custom server token limit copy.';
-    const limited = setupFetch(() =>
-      jsonResponse(
-        {
-          error: {
-            code: 'session_token_limit_reached',
-            message: serverMessage,
-          },
-        },
-        409,
-      ),
-    ).api;
-    await expect(limited.sendMessage('s1', 'hello')).rejects.toMatchObject({
-      name: 'ConsoleApiError',
-      code: 'session_token_limit_reached',
-      status: 409,
-      serverMessage,
-      message: serverMessage,
-    });
-
-    const blankMessage = setupFetch(() =>
-      jsonResponse(
-        {
-          error: {
-            code: 'session_token_limit_reached',
-            message: '',
-          },
-        },
-        409,
-      ),
-    ).api;
-    await expect(blankMessage.sendMessage('s1', 'hello')).rejects.toMatchObject(
-      {
-        code: 'session_token_limit_reached',
-        status: 409,
-        message,
-      },
-    );
-
-    const exact = setupFetch(() =>
-      jsonResponse(
-        {
-          error: {
-            code: 'session_token_limit_reached',
-            message,
-          },
-        },
-        409,
-      ),
-    ).api;
-    await expect(exact.sendMessage('s1', 'hello')).rejects.toMatchObject({
-      code: 'session_token_limit_reached',
-      status: 409,
-      message,
-    });
-
-    const empty = setupFetch(() => jsonResponse({}, 202)).api;
-    await expect(empty.sendMessage('s1', '   ')).rejects.toMatchObject({
-      code: 'invalid_request',
-      status: 0,
-    });
-  });
-
+describe('Console plan approve token limit error', () => {
   test('Should map plan approve 409 session_token_limit_reached preserving the server message', async () => {
     const serverMessage =
       'This session has reached its 100M token limit. Start a new session to continue.';

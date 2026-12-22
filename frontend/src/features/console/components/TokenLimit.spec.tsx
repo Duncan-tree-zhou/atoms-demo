@@ -115,7 +115,7 @@ const emptyData = () =>
   });
 
 describe('Console session token cap handling', () => {
-  test('Should return HTTP 409 session_token_limit_reached from MSW for send-message and plan approve without changing state', async () => {
+  test('Should return HTTP 409 session_token_limit_reached from MSW for plan approve at/above the cap without changing state', async () => {
     const capped = makeSession({
       title: 'HTTP cap app',
       status: 'awaiting_plan',
@@ -137,15 +137,6 @@ describe('Console session token cap handling', () => {
     });
 
     await expect(
-      consoleApi.sendMessage(capped.id, 'hello'),
-    ).rejects.toMatchObject({
-      name: 'ConsoleApiError',
-      code: 'session_token_limit_reached',
-      status: 409,
-      message: CAP_MESSAGE,
-      serverMessage: CAP_MESSAGE,
-    });
-    await expect(
       consoleApi.approvePlan(capped.id, PLAN_ID),
     ).rejects.toMatchObject({
       name: 'ConsoleApiError',
@@ -162,30 +153,63 @@ describe('Console session token cap handling', () => {
     expect(unchangedTurns[0]?.plan?.status).toBe('pending');
     expect(unchangedSession.last_error).toBeNull();
 
-    const underCap = makeSession({
-      id: '55555555-5555-4555-8555-555555555555',
-      title: 'Under cap app',
-    });
-    seedMockSession({ session: underCap, usage: capUsage(CAP_TOKENS - 1) });
-    await expect(
-      consoleApi.sendMessage(underCap.id, 'hello under cap'),
-    ).resolves.toBeUndefined();
-    expect((await consoleApi.getSession(underCap.id)).status).toBe(
-      'generating',
-    );
-
     const overCap = makeSession({
-      id: '66666666-6666-4666-8666-666666666666',
+      id: '55555555-5555-4555-8555-555555555555',
       title: 'Over cap app',
+      status: 'awaiting_plan',
+      updated_at: '2026-12-19T04:10:00Z',
     });
-    seedMockSession({ session: overCap, usage: capUsage(CAP_TOKENS + 1) });
+    seedMockSession({
+      session: overCap,
+      messages: [
+        makeMessage(
+          'u1',
+          'user',
+          'Build a tea shop',
+          '2026-12-19T04:00:00Z',
+          't1',
+        ),
+      ],
+      turns: [planningTurn()],
+      usage: capUsage(CAP_TOKENS + 1),
+    });
     await expect(
-      consoleApi.sendMessage(overCap.id, 'hello over cap'),
+      consoleApi.approvePlan(overCap.id, PLAN_ID),
     ).rejects.toMatchObject({
       code: 'session_token_limit_reached',
       status: 409,
       message: CAP_MESSAGE,
     });
+    expect((await consoleApi.getSession(overCap.id)).status).toBe(
+      'awaiting_plan',
+    );
+
+    const underCap = makeSession({
+      id: '66666666-6666-4666-8666-666666666666',
+      title: 'Under cap app',
+      status: 'awaiting_plan',
+      updated_at: '2026-12-19T04:10:00Z',
+    });
+    seedMockSession({
+      session: underCap,
+      messages: [
+        makeMessage(
+          'u1',
+          'user',
+          'Build a tea shop',
+          '2026-12-19T04:00:00Z',
+          't1',
+        ),
+      ],
+      turns: [planningTurn()],
+      usage: capUsage(CAP_TOKENS - 1),
+    });
+    await expect(
+      consoleApi.approvePlan(underCap.id, PLAN_ID),
+    ).resolves.toMatchObject({ status: 'generating' });
+    expect((await consoleApi.getSession(underCap.id)).status).toBe(
+      'generating',
+    );
   });
 
   test('Should display a WS session_token_limit_reached error in role=alert, clear pending send and keep the session usable', async () => {
