@@ -8,7 +8,10 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from atoms_backend.constants import CONFIGURED_MODEL_PROVIDERS
+from atoms_backend.constants import (
+    CONFIGURED_MODEL_PROVIDERS,
+    SESSION_TOKEN_LIMIT_TOKENS,
+)
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session
 from atoms_backend.errors import ApiError, ErrorCode
@@ -46,6 +49,7 @@ async def get_usage_sessions(
         status_code=200,
         content={
             "providers": list(CONFIGURED_MODEL_PROVIDERS),
+            "session_token_limit": SESSION_TOKEN_LIMIT_TOKENS,
             "sessions": session_usage,
         },
         headers={"Cache-Control": "no-store"},

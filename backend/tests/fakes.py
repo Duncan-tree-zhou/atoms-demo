@@ -7,6 +7,7 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from typing import cast
 
+from atoms_backend.constants import SESSION_TOKEN_LIMIT_MESSAGE
 from atoms_backend.services.engine import (
     EngineCancelled,
     EngineCompleted,
@@ -21,6 +22,7 @@ from atoms_backend.services.engine import (
     EngineToolResult,
     TurnRequest,
 )
+from atoms_backend.services.session_limit import SESSION_TOKEN_LIMIT_CODE
 from atoms_backend.services.task_context import TASK_DATA_END, TASK_DATA_FENCE
 from atoms_backend.settings import settings
 
@@ -165,6 +167,7 @@ class FakeEngine:
             "slow": self._script_slow,
             "activity": self._script_activity,
             "activity-error": self._script_activity_error,
+            "token-limit-mid-turn": self._script_token_limit_mid_turn,
             "activity-secret": lambda: self._script_activity_secret(request),
             "activity-redaction-json": self._script_activity_redaction_json,
             "activity-redaction-folded": self._script_activity_redaction_folded,
@@ -300,6 +303,25 @@ class FakeEngine:
         yield EngineToolCall(1, "toolu_e", "bash", "{}")
         yield EngineToolResult(1, "toolu_e", "bash", True, "boom")
         yield EngineError("model_error", "Activity failed.")
+
+    async def _script_token_limit_mid_turn(self) -> AsyncIterator[EngineEvent]:
+        """Emit completed tool activity then fail at the session token limit."""
+        yield EngineThinkingDelta(1, "plan ")
+        yield EngineThinkingEnd(1)
+        yield EngineToolCall(
+            1,
+            "toolu_limit",
+            "read",
+            '{"file_path":"requirements.md"}',
+        )
+        yield EngineToolResult(
+            1,
+            "toolu_limit",
+            "read",
+            False,
+            "requirements text",
+        )
+        yield EngineError(SESSION_TOKEN_LIMIT_CODE, SESSION_TOKEN_LIMIT_MESSAGE)
 
     async def _script_activity_secret(
         self, request: TurnRequest
@@ -836,6 +858,7 @@ class FakeEngine:
             ),
             "plan-then-timeout": self._script_plan_then_timeout,
             "plan-then-error": self._script_plan_then_error,
+            "token-limit-plan": self._script_token_limit_plan,
             "plan-guard-unavailable": self._script_plan_guard_unavailable,
             "plan-invalid": self._script_plan_invalid,
             "plan-missing": lambda: self._script_completed("No plan final"),
@@ -1055,6 +1078,15 @@ class FakeEngine:
             steps=[{"id": "step", "title": "Step one", "detail": None}],
         )
         yield EngineError("model_error", "Planning failed after plan.")
+
+    async def _script_token_limit_plan(self) -> AsyncIterator[EngineEvent]:
+        """Emit an accepted plan then fail the planning turn at the token cap."""
+        yield EnginePlan(
+            title="Plan before token limit",
+            summary="Plan proposed before the fixed per-session token cap.",
+            steps=[{"id": "step", "title": "Step one", "detail": None}],
+        )
+        yield EngineError(SESSION_TOKEN_LIMIT_CODE, SESSION_TOKEN_LIMIT_MESSAGE)
 
     async def _script_plan_guard_unavailable(self) -> AsyncIterator[EngineEvent]:
         """Fail with the planning guard unavailable error code."""

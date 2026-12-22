@@ -12,7 +12,10 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from atoms_backend.constants import CONFIGURED_MODEL_PROVIDERS
+from atoms_backend.constants import (
+    CONFIGURED_MODEL_PROVIDERS,
+    SESSION_TOKEN_LIMIT_TOKENS,
+)
 from atoms_backend.db.models.session_model import Session, SessionUsage
 from atoms_backend.time_utils import format_iso_utc, utc_now
 
@@ -217,6 +220,36 @@ def serialize_session_usage(
         ),
         "by_provider": by_provider,
     }
+
+
+async def get_session_total_tokens(
+    db_session: AsyncSession,
+    session_id: uuid.UUID,
+) -> int:
+    """Return recorded cumulative total_tokens summed across all providers.
+
+    Uses the same persisted provider-reported rows exposed by
+    ``GET /api/usage/sessions``: per-provider total_tokens is input + output,
+    and cached input is a subset of input so it is never double counted.
+    """
+    result = await db_session.execute(
+        sa.select(
+            sa.func.coalesce(
+                sa.func.sum(SessionUsage.input_tokens + SessionUsage.output_tokens),
+                0,
+            ),
+        ).where(SessionUsage.session_id == session_id),
+    )
+    return int(result.scalar_one())
+
+
+async def is_session_token_limit_reached(
+    db_session: AsyncSession,
+    session_id: uuid.UUID,
+) -> bool:
+    """Return whether recorded cumulative usage is at or above the fixed cap."""
+    total = await get_session_total_tokens(db_session, session_id)
+    return total >= SESSION_TOKEN_LIMIT_TOKENS
 
 
 async def record_usage(

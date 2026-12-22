@@ -22,6 +22,7 @@ ALLOWED_ENGINE_ERROR_CODES = frozenset(
         "internal_error",
         "plan_missing",
         "planning_guard_unavailable",
+        "session_token_limit_reached",
     },
 )
 

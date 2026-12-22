@@ -54,6 +54,17 @@ def _script_lines(prompt: str) -> list[dict[str, object]]:
                 "message": "Odd.",
             },
         ],
+        "session-token-limit": [
+            {
+                "type": "result",
+                "outcome": "error",
+                "code": "session_token_limit_reached",
+                "message": (
+                    "This session has reached its 100M token limit. "
+                    "Start a new session to continue."
+                ),
+            },
+        ],
         "no-result": [{"type": "delta", "text": "only"}],
         "activity": [
             {"type": "thinking_delta", "step": 1, "text": "plan "},
@@ -298,6 +309,24 @@ async def test_worker_engine_streams_completed_turn_and_auth_header() -> None:
             TurnRequest(session_id="s1", turn_id="t4", prompt="bad-code"),
         )
         assert bad_code == [EngineError("internal_error", "Odd.")]
+
+        token_limit = await _collect(
+            engine,
+            TurnRequest(
+                session_id="s1",
+                turn_id="t4b",
+                prompt="session-token-limit",
+            ),
+        )
+        assert token_limit == [
+            EngineError(
+                "session_token_limit_reached",
+                (
+                    "This session has reached its 100M token limit. "
+                    "Start a new session to continue."
+                ),
+            ),
+        ]
 
         missing = await _collect(
             engine,

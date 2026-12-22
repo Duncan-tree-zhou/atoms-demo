@@ -664,31 +664,14 @@ async def test_gateway_failed_aborted_and_no_usage_calls_not_counted(  # noqa: C
         assert usage["by_provider"] == []
 
 
-class _BlockingFailingFactory:
-    """Async session factory context manager that blocks then raises."""
-
-    def __init__(self) -> None:
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
-
-    def __call__(self) -> "_BlockingFailingFactory":
-        return self
-
-    async def __aenter__(self) -> Any:
-        self.entered.set()
-        await self.release.wait()
-        raise RuntimeError("db-secret-detail-do-not-log")
-
-    async def __aexit__(self, *_args: object) -> bool:
-        return False
-
-
 @pytest.mark.anyio
 async def test_gateway_usage_persistence_failure_never_affects_response(
     monkeypatch: MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A slow/failing DB write does not delay or alter the model response."""
+    import atoms_backend.services.usage as usage_service
+
     configure_gateway(monkeypatch)
     app, _publish = await make_feature_app()
     sse_body = _sse(
@@ -745,9 +728,15 @@ async def test_gateway_usage_persistence_failure_never_affects_response(
         ) as client,
     ):
         session_id = await _create_session(client)
-        blocking_factory = _BlockingFailingFactory()
-        original_factory = app.state.db_session_factory
-        app.state.db_session_factory = blocking_factory
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_record_usage(*_args: object, **_kwargs: object) -> None:
+            entered.set()
+            await release.wait()
+            raise RuntimeError("db-secret-detail-do-not-log")
+
+        monkeypatch.setattr(usage_service, "record_usage", blocking_record_usage)
         with caplog.at_level(logging.WARNING):
             streamed = await client.post(
                 f"/internal/llm/sessions/{session_id}/v1/messages",
@@ -760,11 +749,11 @@ async def test_gateway_usage_persistence_failure_never_affects_response(
             assert streamed.status_code == 200
             assert streamed.content == sse_body
             assert await asyncio.wait_for(
-                blocking_factory.entered.wait(),
+                entered.wait(),
                 timeout=1.0,
             )
-            assert not blocking_factory.release.is_set()
-            blocking_factory.release.set()
+            assert not release.is_set()
+            release.set()
             await drain_usage_tasks(app)
             fail_mode["value"] = True
             non_streamed = await client.post(
@@ -777,7 +766,6 @@ async def test_gateway_usage_persistence_failure_never_affects_response(
                 b'{"usage":{"prompt_tokens":1,"completion_tokens":1}}'
             )
             await drain_usage_tasks(app)
-        app.state.db_session_factory = original_factory
         combined_logs = caplog.text
         assert "db-secret-detail-do-not-log" not in combined_logs
         assert REAL_KEY not in combined_logs

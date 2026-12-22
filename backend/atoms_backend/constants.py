@@ -7,6 +7,17 @@ MAX_RETAINED_SESSIONS = 10
 SESSION_CREATION_ADVISORY_LOCK_KEY = 0x61746F6D73536573
 MAX_TITLE_LENGTH = 200
 MAX_AUTO_TITLE_LENGTH = 60
+# Fixed per-session cumulative token cap across all providers (issue #168).
+# Deliberately a code constant: not configurable via env, settings, API, UI,
+# admin or file override.
+SESSION_TOKEN_LIMIT_TOKENS = 100_000_000
+SESSION_TOKEN_LIMIT_MESSAGE = (
+    "This session has reached its 100M token limit. "  # noqa: S105
+    "Start a new session to continue."
+)
+SESSION_TOKEN_LIMIT_UNAVAILABLE_MESSAGE = (
+    "The session token limit could not be verified."  # noqa: S105
+)
 PUBLISH_METADATA_FILENAME = "publish.json"
 PUBLISH_BUILD_HOME_DIRNAME = ".publish-home"
 PUBLISH_LOG_PREFIX = "publish-"

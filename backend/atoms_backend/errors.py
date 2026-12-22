@@ -27,6 +27,7 @@ class ErrorCode(enum.StrEnum):
     PUBLISH_IN_PROGRESS = "publish_in_progress"
     PUBLISH_BUSY = "publish_busy"
     SESSION_LIMIT_REACHED = "session_limit_reached"
+    SESSION_TOKEN_LIMIT_REACHED = "session_token_limit_reached"  # noqa: S105
     SESSION_DELETING = "session_deleting"
     ROUTE_NAME_CONFLICT = "route_name_conflict"
     NOTIFICATION_CHANNEL_UNAVAILABLE = "notification_channel_unavailable"

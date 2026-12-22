@@ -89,8 +89,10 @@ async def test_usage_sessions_contract_shape_order_and_deletion_statuses() -> No
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["content-type"].startswith("application/json")
         payload = response.json()
-        assert set(payload) == {"providers", "sessions"}
+        assert set(payload) == {"providers", "sessions", "session_token_limit"}
         assert payload["providers"] == ["deepseek"]
+        assert payload["session_token_limit"] == 100_000_000
+        assert type(payload["session_token_limit"]) is int
         sessions = payload["sessions"]
         assert [item["session_id"] for item in sessions] == before_order
         assert before_order == [
