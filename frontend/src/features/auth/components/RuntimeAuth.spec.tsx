@@ -6,7 +6,7 @@ import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
 import { AuthProvider, useAuth } from '@/features/auth/AuthProvider';
 import { consoleApi } from '@/features/console/api';
-import { seedMockSession } from '@/mocks/handlers';
+import { MOCK_FIXTURE_PASSWORD, seedMockSession } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
   authMeUrl,
@@ -77,8 +77,10 @@ describe('Runtime 401 handling', () => {
     });
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
+    expect(document.title).toBe('登录 | Aether');
+    expect(document.documentElement.lang).toBe('zh-Hans');
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F%3Ffrom%3Dsession');
     expect(router.state.historyAction).toBe('REPLACE');
@@ -111,7 +113,7 @@ describe('Runtime 401 handling', () => {
     );
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -144,7 +146,7 @@ describe('Runtime 401 handling', () => {
     await user.click(screen.getByRole('tab', { name: 'Data' }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -172,7 +174,7 @@ describe('Runtime 401 handling', () => {
       await screen.findByRole('button', { name: 'Notifications' }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -196,7 +198,7 @@ describe('Runtime 401 handling', () => {
     await user.click(screen.getByRole('tab', { name: 'Data' }));
     await user.click(await screen.findByRole('button', { name: 'Export CSV' }));
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -225,7 +227,7 @@ describe('Runtime 401 handling', () => {
     const socket = await openSession(user, session);
     await user.click(screen.getByRole('button', { name: 'Publish' }));
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(publishView.router.state.location.pathname).toBe('/login');
     expect(publishView.router.state.location.search).toBe('?next=%2F');
@@ -249,7 +251,7 @@ describe('Runtime 401 handling', () => {
       await screen.findByRole('button', { name: 'Start a new session' }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(createView.router.state.location.pathname).toBe('/login');
     expect(createView.router.state.location.search).toBe('?next=%2F');
@@ -283,7 +285,7 @@ describe('Runtime 401 handling', () => {
       }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(cleanupView.router.state.location.pathname).toBe('/login');
     expect(cleanupView.router.state.location.search).toBe('?next=%2F');
@@ -322,7 +324,7 @@ describe('Runtime 401 handling', () => {
       }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(finalView.router.state.location.pathname).toBe('/login');
     expect(finalView.router.state.location.search).toBe('?next=%2F');
@@ -357,7 +359,7 @@ describe('WebSocket auth expiry handling', () => {
       socket.serverClose();
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -516,7 +518,7 @@ describe('WebSocket auth expiry handling', () => {
       targetSocket.serverClose();
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2F');
@@ -644,7 +646,7 @@ describe('Auth gate 401 duplicate suppression', () => {
       await screen.findByRole('button', { name: /^Concurrent/ }),
     );
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 40));
@@ -653,10 +655,39 @@ describe('Auth gate 401 duplicate suppression', () => {
     expect(router.state.location.search).toBe('?next=%2F');
     expect(router.state.historyAction).toBe('REPLACE');
     expect(
-      screen.getAllByRole('heading', { name: 'Sign in to Aether' }),
+      screen.getAllByRole('heading', { name: '登录 Aether' }),
     ).toHaveLength(1);
     expect(
       screen.queryByText(/Authentication required/i),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe('Login locale metadata across auth redirects', () => {
+  test('Should apply the stored login locale on runtime 401 and restore console metadata after re-auth', async () => {
+    localStorage.setItem('atoms.login.locale.v1', 'en');
+    worker.use(http.get(sessionsUrl, notAuthenticated));
+    const { router } = renderRoutes(createRoutes, {
+      route: '/admin?view=usage',
+    });
+
+    expect(
+      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/login');
+    expect(router.state.location.search).toBe('?next=%2Fadmin%3Fview%3Dusage');
+    expect(document.title).toBe('Sign in | Aether');
+    expect(document.documentElement.lang).toBe('en');
+
+    worker.resetHandlers();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Username'), 'fixture-user');
+    await user.type(screen.getByLabelText('Password'), MOCK_FIXTURE_PASSWORD);
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Admin console' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Admin console | Aether');
+    expect(document.documentElement.lang).toBe('en');
   });
 });

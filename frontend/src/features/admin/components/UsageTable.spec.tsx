@@ -513,3 +513,70 @@ describe('Token usage table token formatting', () => {
     );
   });
 });
+
+describe('Token usage table fixed limit indicators', () => {
+  test('Should show Limit reached only for sessions at or above the response limit', () => {
+    const atId = SESSION_ID;
+    const overId = '33333333-3333-4333-8333-333333333333';
+    const belowId = '44444444-4444-4444-8444-444444444444';
+    const usage = makeUsageSessionsResponse({
+      session_token_limit: 1000,
+      sessions: [
+        makeSessionUsage({ session_id: atId, total_tokens: 1000 }),
+        makeSessionUsage({ session_id: overId, total_tokens: 1001 }),
+        makeSessionUsage({ session_id: belowId, total_tokens: 999 }),
+      ],
+    });
+    const sessions = new Map<string, ReturnType<typeof makeSession>>([
+      [atId, makeSession({ id: atId, title: 'At limit' })],
+      [overId, makeSession({ id: overId, title: 'Over limit' })],
+      [belowId, makeSession({ id: belowId, title: 'Below limit' })],
+    ]);
+    renderWithProviders(
+      <UsageTable
+        sessionMap={sessions}
+        usage={usage}
+        visibleColumns={ALL_COLUMNS}
+      />,
+    );
+    const rowFor = (title: string) => {
+      const row = screen.getByText(title).closest('tr');
+      if (!row) throw new Error(`Missing row for ${title}`);
+      return row;
+    };
+    expect(within(rowFor('At limit')).getByText('Limit reached')).toBeVisible();
+    expect(
+      within(rowFor('Over limit')).getByText('Limit reached'),
+    ).toBeVisible();
+    expect(
+      within(rowFor('Below limit')).queryByText('Limit reached'),
+    ).not.toBeInTheDocument();
+    expect(
+      document.querySelectorAll('[data-usage-limit-reached="true"]'),
+    ).toHaveLength(2);
+  });
+
+  test('Should omit every Limit reached indicator when an old response has no session_token_limit', () => {
+    const usage = {
+      providers: ['deepseek'],
+      sessions: [makeSessionUsage({ total_tokens: 999_999_999 })],
+    };
+    renderWithProviders(
+      <UsageTable
+        sessionMap={
+          new Map([[SESSION_ID, makeSession({ title: 'Legacy row' })]])
+        }
+        usage={usage}
+        visibleColumns={ALL_COLUMNS}
+      />,
+    );
+    expect(
+      within(
+        screen.getByText('Legacy row').closest('tr') as HTMLElement,
+      ).queryByText('Limit reached'),
+    ).not.toBeInTheDocument();
+    expect(
+      document.querySelectorAll('[data-usage-limit-reached="true"]'),
+    ).toHaveLength(0);
+  });
+});

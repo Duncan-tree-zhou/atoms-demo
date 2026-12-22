@@ -1443,6 +1443,236 @@ describe('Admin console page', () => {
     );
   });
 
+  test('Should show the fixed read-only token limit note and Limit reached indicator only at or above the limit', async () => {
+    const atLimit = makeSession({
+      id: SESSION_ID,
+      title: 'At limit app',
+      updated_at: '2026-12-20T09:00:00Z',
+    });
+    const overLimit = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Over limit app',
+      updated_at: '2026-12-20T08:00:00Z',
+    });
+    const belowId = '33333333-3333-4333-8333-333333333333';
+    const belowLimit = makeSession({
+      id: belowId,
+      title: 'Below limit app',
+      updated_at: '2026-12-20T07:00:00Z',
+    });
+    const seed = (
+      session: ReturnType<typeof makeSession>,
+      totalTokens: number,
+    ) => {
+      seedMockSession({
+        session,
+        usage: {
+          total_tokens: totalTokens,
+          input_tokens: totalTokens,
+          output_tokens: 0,
+          cached_input_tokens: 0,
+          request_count: 1,
+          last_used_at: '2026-12-20T08:00:00Z',
+          by_provider: [
+            makeProviderUsage({
+              provider: 'deepseek',
+              input_tokens: totalTokens,
+              output_tokens: 0,
+              cached_input_tokens: 0,
+              total_tokens: totalTokens,
+              request_count: 1,
+            }),
+          ],
+        },
+      });
+    };
+    seed(atLimit, 100_000_000);
+    seed(overLimit, 160_000_000);
+    seed(belowLimit, 99_999_999);
+    const user = userEvent.setup();
+
+    renderRoutes(createRoutes, { route: '/admin' });
+    await screen.findByRole('table', { name: 'Token usage by session' });
+
+    const note = await screen.findByText(
+      'Fixed limit: 100M tokens per session',
+    );
+    expect(note).toBeVisible();
+    expect(note).toHaveAttribute('data-admin-fixed-token-limit', 'true');
+    expect(note.tagName).toBe('P');
+    expect(note.querySelector('input, button, select, textarea')).toBeNull();
+    expect(document.querySelectorAll('input, select, textarea')).toHaveLength(
+      0,
+    );
+    const limitEditControls = screen
+      .getAllByRole('button')
+      .filter((button) =>
+        /(edit|change|update|configure|save|apply).*(limit|cap)|(limit|cap).*(edit|change|update|configure|save|apply)/i.test(
+          `${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`,
+        ),
+      );
+    expect(limitEditControls).toHaveLength(0);
+    expect(
+      document.querySelectorAll('[data-usage-limit-reached="true"]'),
+    ).toHaveLength(2);
+
+    const atRow = usageRowFor('At limit app');
+    const overRow = usageRowFor('Over limit app');
+    const belowRow = usageRowFor('Below limit app');
+    expect(within(atRow).getByText('Limit reached')).toBeVisible();
+    expect(within(overRow).getByText('Limit reached')).toBeVisible();
+    expect(
+      within(belowRow).queryByText('Limit reached'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(belowRow).queryByText('Limit reached'),
+    ).not.toBeInTheDocument();
+
+    // Existing compact table controls remain intact and read-only.
+    await user.click(
+      within(atRow).getByRole('button', {
+        name: 'Show provider breakdown for At limit app',
+      }),
+    );
+    expect(
+      await screen.findByRole('table', {
+        name: 'Token usage by provider for At limit app',
+      }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: 'Token usage columns' }),
+    );
+    await user.click(screen.getByRole('checkbox', { name: 'Providers' }));
+    expect(usageHeaders()).toContain('Providers');
+    await user.keyboard('{Escape}');
+    const refresh = screen.getByRole('button', { name: 'Refresh' });
+    expect(refresh).toBeVisible();
+    expect(refresh).toBeEnabled();
+    expect(
+      screen.getByText('Fixed limit: 100M tokens per session'),
+    ).toBeVisible();
+    expect(
+      within(usageRowFor('At limit app')).getByText('Limit reached'),
+    ).toBeVisible();
+    expectNoSessionsManagementUi();
+  });
+
+  test('Should hide the fixed limit note and reached indicators when an older response omits session_token_limit', async () => {
+    configureMockAdmin({ sessionTokenLimit: null });
+    const session = makeSession({
+      id: SESSION_ID,
+      title: 'Legacy usage app',
+      updated_at: '2026-12-20T09:00:00Z',
+    });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 150_000_000,
+        input_tokens: 150_000_000,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        request_count: 2,
+        last_used_at: '2026-12-20T08:00:00Z',
+        by_provider: [
+          makeProviderUsage({
+            provider: 'deepseek',
+            input_tokens: 150_000_000,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            total_tokens: 150_000_000,
+            request_count: 2,
+          }),
+        ],
+      },
+    });
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, { route: '/admin' });
+    await screen.findByRole('table', { name: 'Token usage by session' });
+    await waitFor(() => usageRowFor('Legacy usage app'));
+
+    expect(screen.queryByText(/Fixed limit:/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Limit reached')).not.toBeInTheDocument();
+    expect(
+      document.querySelector('[data-admin-fixed-token-limit="true"]'),
+    ).toBeNull();
+    expect(
+      document.querySelectorAll('[data-usage-limit-reached="true"]'),
+    ).toHaveLength(0);
+
+    await user.click(
+      within(usageRowFor('Legacy usage app')).getByRole('button', {
+        name: 'Show provider breakdown for Legacy usage app',
+      }),
+    );
+    expect(
+      await screen.findByRole('table', {
+        name: 'Token usage by provider for Legacy usage app',
+      }),
+    ).toBeInTheDocument();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+  });
+
+  test('Should keep the fixed limit note and reached indicator inside the mobile layout with local table scroll', async () => {
+    await page.viewport(390, 844);
+    const session = makeSession({
+      id: SESSION_ID,
+      title: 'Mobile limit app',
+      updated_at: '2026-12-20T09:00:00Z',
+    });
+    seedMockSession({
+      session,
+      usage: {
+        total_tokens: 100_000_000,
+        input_tokens: 100_000_000,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        request_count: 1,
+        last_used_at: '2026-12-20T08:00:00Z',
+        by_provider: [
+          makeProviderUsage({
+            provider: 'deepseek',
+            input_tokens: 100_000_000,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            total_tokens: 100_000_000,
+            request_count: 1,
+          }),
+        ],
+      },
+    });
+    renderRoutes(createRoutes, { route: '/admin' });
+    const table = await screen.findByRole('table', {
+      name: 'Token usage by session',
+    });
+    const note = await screen.findByText(
+      'Fixed limit: 100M tokens per session',
+    );
+    expect(note).toBeVisible();
+    expect(
+      within(usageRowFor('Mobile limit app')).getByText('Limit reached'),
+    ).toBeVisible();
+    const noteRect = note.getBoundingClientRect();
+    expect(noteRect.left).toBeGreaterThanOrEqual(0);
+    expect(noteRect.right).toBeLessThanOrEqual(390);
+    const scrollContainer = table.closest<HTMLElement>(
+      '[data-admin-usage-scroll="true"]',
+    );
+    expect(scrollContainer).not.toBeNull();
+    if (!scrollContainer) throw new Error('Missing usage scroll container');
+    expect(scrollContainer.className).toContain('overflow-auto');
+    expect(scrollContainer.scrollWidth).toBeGreaterThan(
+      scrollContainer.clientWidth,
+    );
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth + 1,
+    );
+    expect(
+      screen.getByRole('button', { name: 'Token usage columns' }),
+    ).toBeVisible();
+  });
+
   test('Should redirect to login with the admin path when admin requests return 401', async () => {
     worker.use(
       http.get(usageUrl, () =>
@@ -1453,7 +1683,7 @@ describe('Admin console page', () => {
       route: '/admin?view=usage',
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/login');
     expect(router.state.location.search).toBe('?next=%2Fadmin%3Fview%3Dusage');

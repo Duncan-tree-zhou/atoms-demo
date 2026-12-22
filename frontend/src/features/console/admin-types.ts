@@ -22,6 +22,8 @@ export interface SessionUsage {
 export interface UsageSessionsResponse {
   providers: string[];
   sessions: SessionUsage[];
+  /** Fixed read-only per-session token cap from GET /api/usage/sessions. */
+  session_token_limit?: number;
 }
 
 export interface SessionRoute {
@@ -48,6 +50,10 @@ function isNonEmptyString(value: unknown): value is string {
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
 }
 
 function isNullableTimestamp(value: unknown): value is string | null {
@@ -127,7 +133,18 @@ export function parseUsageSessionsResponse(
     if (!parsed) return null;
     sessions.push(parsed);
   }
-  return { providers, sessions };
+  let sessionTokenLimit: number | undefined;
+  if (payload.session_token_limit !== undefined) {
+    if (!isPositiveInteger(payload.session_token_limit)) return null;
+    sessionTokenLimit = payload.session_token_limit;
+  }
+  return {
+    providers,
+    sessions,
+    ...(sessionTokenLimit !== undefined
+      ? { session_token_limit: sessionTokenLimit }
+      : {}),
+  };
 }
 
 function parseSessionRoute(value: unknown): SessionRoute | null {

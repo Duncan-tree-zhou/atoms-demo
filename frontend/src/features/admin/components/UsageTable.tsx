@@ -10,6 +10,7 @@ import type { Session } from '@/features/console/types';
 import {
   formatLastUsed,
   formatNumber,
+  isSessionTokenLimitReached,
   providerLabel,
   shortSessionId,
 } from '../admin-utils';
@@ -215,12 +216,14 @@ function UsageRow({
   session,
   visibleColumns,
   expanded,
+  sessionTokenLimit,
   onToggleProviders,
 }: {
   usage: SessionUsage;
   session: Session | undefined;
   visibleColumns: readonly UsageColumnDefinition[];
   expanded: boolean;
+  sessionTokenLimit?: number;
   onToggleProviders: () => void;
 }) {
   const providerRowId = useId();
@@ -228,6 +231,10 @@ function UsageRow({
   const fullId = usage.session_id;
   const shortId = shortSessionId(fullId);
   const providerCount = usage.by_provider.length;
+  const limitReached = isSessionTokenLimitReached(
+    usage.total_tokens,
+    sessionTokenLimit,
+  );
 
   return (
     <>
@@ -268,6 +275,18 @@ function UsageRow({
                 Providers{providerCount > 0 ? ` (${providerCount})` : ''}
               </span>
             </button>
+            {limitReached && (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-destructive"
+                data-usage-limit-reached="true"
+              >
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 shrink-0 rounded-full bg-destructive"
+                />
+                Limit reached
+              </span>
+            )}
           </div>
         </th>
         {visibleColumns
@@ -305,6 +324,7 @@ export function UsageTable({
     () => new Set(),
   );
   const columns = orderedVisibleUsageColumns(visibleColumns);
+  const sessionTokenLimit = usage.session_token_limit;
 
   const handleToggleProviders = (sessionId: string) => {
     setExpandedSessions((current) => {
@@ -352,6 +372,7 @@ export function UsageTable({
                   expanded={expanded}
                   onToggleProviders={() => handleToggleProviders(sessionId)}
                   session={sessionMap.get(sessionId)}
+                  sessionTokenLimit={sessionTokenLimit}
                   usage={sessionUsage}
                   visibleColumns={columns}
                 />

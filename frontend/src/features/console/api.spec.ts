@@ -545,3 +545,28 @@ describe('Console REST client', () => {
     });
   });
 });
+
+describe('Console plan approve token limit error', () => {
+  test('Should map plan approve 409 session_token_limit_reached preserving the server message', async () => {
+    const serverMessage =
+      'This session has reached its 100M token limit. Start a new session to continue.';
+    const { api } = setupFetch(() =>
+      jsonResponse(
+        {
+          error: {
+            code: 'session_token_limit_reached',
+            message: serverMessage,
+          },
+        },
+        409,
+      ),
+    );
+    await expect(api.approvePlan('s1', 'p1')).rejects.toMatchObject({
+      name: 'ConsoleApiError',
+      code: 'session_token_limit_reached',
+      status: 409,
+      serverMessage,
+      message: serverMessage,
+    });
+  });
+});

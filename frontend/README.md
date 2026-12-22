@@ -14,21 +14,34 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 ## What the console does
 
 - **Login and auth gate** — `/login` is a public route with a minimal warm-neutral
-  Aether entry page: a brand lockup, the hero slogan 「好想法，值得一个真实的地址。」
-  with the English counter-line `Every idea deserves a real address.` and supporting
-  Chinese copy, capability chips, and an integrated sign-in card (two-column on
-  desktop, stacked on mobile; semantic `main`, one `h1`, and a labelled sign-in
-  region). The card has labeled **Username** (`autocomplete="username"`,
-  `autoCapitalize="none"`, spellcheck off) and **Password** (`type="password"`,
-  `autocomplete="current-password"`) inputs, and a **Sign in** submit button. Enter
-  submits; inputs and the button are disabled/busy (`Signing in…`) while
-  `POST /api/auth/login` (JSON `{username, password}`, same-origin credentials) is in
-  flight. Server/auth errors render inline in a single `role="alert"` region: `401
-  invalid_credentials` shows the exact generic `Invalid username or password.` (without
-  echoing the submitted username or password), `429 rate_limited` shows a retry wait
-  using `Retry-After` when present, `503`/`500` show a retryable unavailable message,
-  `400 invalid_request` shows a validation message, and network failures show a
-  connection message. Stale errors clear on edit/resubmit and the form stays usable to
+  Aether entry page supporting a persistent **Chinese/English** toggle: default **Chinese
+  (`zh`)**, toggle to English (`en`), stored only under `localStorage`
+  `atoms.login.locale.v1` (values `zh`/`en`; missing/invalid values and blocked storage
+  fall back to `zh`; no credentials/tokens stored). The accessible segmented toggle
+  (`切换语言` / `Switch language`, `aria-pressed`, 44px targets, visible focus ring)
+  updates all login copy, card/chips/footer/aria labels, inline error copy (structured
+  error code/status/`Retry-After` kept so visible errors re-render on toggle),
+  `document.documentElement.lang` (`zh-Hans`/`en`) and the document title (`登录 | Aether`
+  / `Sign in | Aether`); redirects to the console/Admin restore the English/default
+  console language and route title, and runtime-401 redirects re-apply the stored/default
+  login locale. Chinese preserves the hero slogan 「好想法，值得一个真实的地址。」 with the
+  English counter-line `Every idea deserves a real address.`; English translates the
+  whole page (`Every idea deserves a real address.`, `Sign in to Aether`, etc.) with
+  responsive balanced headline wrapping at 1280×900 and 390×844. The page has a brand
+  lockup, capability chips, and an integrated sign-in card (two-column on desktop,
+  stacked on mobile; semantic `main`, one `h1`, and a labelled sign-in region). The card
+  has labeled username (`autocomplete="username"`, `autoCapitalize="none"`,
+  spellcheck off) and password (`type="password"`, `autocomplete="current-password"`)
+  inputs, and a submit button. Enter submits; inputs and the button are
+  disabled/busy (`正在登录…` / `Signing in…`) while `POST /api/auth/login` (JSON
+  `{username, password}`, same-origin credentials) is in flight. Server/auth errors
+  render inline in a single `role="alert"` region using localized copy: zh `401
+  invalid_credentials` shows `用户名或密码无效。`, `429 rate_limited` shows
+  `登录尝试过于频繁，请稍后再试。`, and `503`/`500`/`400`/network show
+  `暂时无法登录，请稍后重试。`; English preserves the exact existing messages
+  (`Invalid username or password.`, Retry-After-aware rate-limit wait, retryable
+  unavailable, validation and connection messages) without echoing the submitted
+  username or password. Stale errors clear on edit/resubmit and the form stays usable to
   retry. On boot (for `/`, console routes and unknown paths, and while `/login` resolves)
   the app calls `GET /api/auth/me` with same-origin credentials before rendering the
   console, sidebar,
@@ -156,7 +169,16 @@ the technical baseline is [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
   feedback while in flight, handles the `plan` approved frame + approval user message +
   execution turn progress/answer, and on 404/409/500/network errors shows a clear mapped
   message, refreshes session/turns, and ensures stale approve buttons are no longer
-  enabled. Pending plans during an active planning turn or legacy pending plans on a
+  enabled. Chat sends use the WebSocket `user_message` frame only (`GET` messages stays
+  read-only history). The fixed per-session
+  token cap `session_token_limit_reached` — WS `error` frame for chat sends, HTTP `409`
+  envelope for plan approval — preserves the backend's returned message verbatim in the
+  inline `role="alert"` area (never replaced by generic copy/local cap), clears pending
+  sending/approving state (the approve buttons re-enable after the post-error refresh on
+  a still-pending plan), and leaves the session usable for read/Data, publish, delete and
+  starting a new session; a `turn_finished` error with code `session_token_limit_reached`
+  and matching session `last_error` renders through the existing failure alert without
+  stuck state. Pending plans during an active planning turn or legacy pending plans on a
   non-`awaiting_plan` session show a historical/disabled state with no active buttons;
   approved/superseded plans are immutable historical cards with no buttons. Modify plan
   focuses (and scrolls to) the composer with the `Describe changes to the plan…` hint/
@@ -511,8 +533,15 @@ the client.
   a hover-opened one; Escape closes it and suppresses it until pointer re-entry or
   refocus, while blur closes focus-only tooltips. The tooltip is clamped to the viewport,
   wraps long exact values, and never changes table layout or causes page overflow.
-  Default visible columns are the common fields (Session, Total tokens, Input
-  tokens, Output tokens, Requests, Last used); column definitions/defaults
+  `GET /api/usage/sessions` also carries the fixed read-only
+  top-level `session_token_limit` (100,000,000): when present the page shows the subtle
+  read-only note `Fixed limit: 100M tokens per session` (compact formatter, e.g. `100M`)
+  and a compact accessible `Limit reached` indicator on session rows whose cumulative
+  `total_tokens >= session_token_limit` (inclusive), with no input/button/control to edit
+  the cap anywhere; older responses omitting `session_token_limit` hide the note and
+  indicators gracefully without crashing. Default visible columns are the common fields
+  (Session, Total tokens, Input tokens, Output tokens, Requests, Last used); column
+  definitions/defaults
   live in `src/features/admin/usage-columns.ts`, and a keyboard-accessible **Columns**
   popover toggles Cached input tokens, Providers and the other columns, keeps Session
   locked, offers Reset to defaults, and persists the sanitized selection under the
@@ -526,7 +555,9 @@ the client.
   the legacy `/admin/sessions/:sessionId` redirect route live behind `RequireAuth` with
   the same runtime-401 flow; the chat console chrome links to `/admin` on desktop and
   mobile. Mock admin handlers live in `src/mocks/handlers/sessions.ts`
-  (`seedMockSession({ routeNames, usage })`, `configureMockAdmin({ providers })`).
+  (`seedMockSession({ routeNames, usage })`,
+  `configureMockAdmin({ providers, sessionTokenLimit })`; `sessionTokenLimit: null`
+  simulates an older response without the fixed limit field).
 
 ## Commands
 

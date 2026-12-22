@@ -915,7 +915,7 @@ describe('Console Site config tab', () => {
       route: `/?session=${SESSION_ID}&tab=site-config`,
     });
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(getView.router.state.location.pathname).toBe('/login');
     expect(getView.router.state.location.search).toBe(
@@ -943,7 +943,7 @@ describe('Console Site config tab', () => {
     await user.type(screen.getByLabelText('Route name 1'), 'new-shop');
     await user.click(screen.getByRole('button', { name: 'Save route names' }));
     expect(
-      await screen.findByRole('heading', { name: 'Sign in to Aether' }),
+      await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();
     expect(putView.router.state.location.pathname).toBe('/login');
     expect(putView.router.state.location.search).toBe('?next=%2F');
