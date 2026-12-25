@@ -74,7 +74,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ```
 
 - `id`: server-generated UUIDv4.
-- `title`: optional caller-provided title on create (trimmed; empty/whitespace treated as absent); otherwise `"New session"` until the first user message is accepted, when the backend sets it to the first 60 characters of that message text (trimmed, single line).
+- `title`: optional caller-provided title on create (trimmed; empty/whitespace treated as absent); otherwise `"New session"` until the first user message is accepted, when the backend sets it to the first 60 characters of that message text (trimmed, single line). It can be changed at any time via `PATCH /api/sessions/{id}`; a caller-defined title sets caller provenance so a later first-message auto-title does not overwrite it, and a successful rename bumps `updated_at`.
 - `status` (one of): `idle` (no turn or publish running; implementation finished or no pending plan), `queued` (turn accepted, waiting for a global generation slot), `generating` (turn running), `awaiting_plan` (a plan was proposed and the session is waiting for the user to approve it or request changes; no turn running; chat is allowed and starts a new planning turn that supersedes the pending plan; publish is rejected with `409 plan_pending`; staged deletion is allowed), `publishing` (manual publish build running), `failed` (last turn or publish failed; see `last_error`), `deleting` (staged deletion cleanup running), `delete_ready` (cleanup completed; session row awaits the final `DELETE` confirmation), `delete_failed` (a staged deletion cleanup step failed; see `last_error`; retry allowed). A new accepted turn, plan approval, or publish clears `failed`/`last_error`. While `status` is `deleting`, `delete_ready`, or `delete_failed`, chat turns and publish are rejected (`409 session_deleting`) and `POST /api/sessions/{id}/delete` starts or retries cleanup. After a successful final `DELETE`, the session no longer exists (`GET` returns `404 session_not_found`).
 - `published_url`: `null` until the first successful publish; afterwards the last successful publication URL (`https://atoms.treezh.com/p/<id>/` by default).
 - `published_at`: `null` or ISO 8601 UTC time of the last successful publish.
@@ -458,6 +458,23 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Error responses:
   - `404 session_not_found`; `500 internal_error`.
 
+### PATCH /api/sessions/{id}
+
+- Purpose: rename a session.
+- Auth: requires valid `atoms_session` cookie (see Authentication); unauthenticated requests return `401 not_authenticated` via the auth middleware.
+- Request: path parameter `id` (session UUID); `Content-Type: application/json` (a `charset` parameter is allowed); JSON object body `{"title": "<string>"}` (extra fields ignored). `title` must be a string that trims to 1–200 characters (same `MAX_TITLE_LENGTH=200` bound as `POST /api/sessions`).
+- Behavior: serialize with the per-session ordering lock (`session_order_lock`) so rename is ordered with turn/publish/deletion mutations; set `session.title` to the trimmed title, set `session.title_source = TitleSource.CALLER` (preventing a later first-message auto-title from overwriting it), bump `updated_at` strictly after its previous value, commit, broadcast the existing WebSocket frame `{"type":"session","session": <Session>}` once per connected client of that session, and return the updated Session object.
+- Error precedence: (1) invalid UUID path parameter or missing session → `404 session_not_found`; (2) session status `deleting`, `delete_ready`, or `delete_failed` → `409 session_deleting`; (3) missing/invalid `Content-Type`, malformed JSON/`NaN`/`Infinity`, non-object body, or missing/non-string/empty-after-trim/over-200-character `title` → `400 invalid_request`; (4) unexpected DB failure → `500 internal_error`.
+- Success response:
+  - Status: `200`
+  - Header: `Cache-Control: no-store`.
+  - Body: standard Session object.
+- Error responses:
+  - `400 invalid_request`; `401 not_authenticated`; `404 session_not_found`; `409 session_deleting`; `500 internal_error`.
+- Acceptance examples:
+  - `PATCH {"title":"  Test Bakery Site  "}` → `200` with `title: "Test Bakery Site"`, bumped `updated_at`, and a `{"type":"session",...}` WebSocket frame.
+  - `PATCH {"title":"   "}` → `400 invalid_request`; `PATCH` on a `delete_ready` session → `409 session_deleting`.
+
 ### GET /api/sessions/{id}/messages
 
 - Purpose: full message history for rendering a session after reload.
@@ -470,6 +487,24 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `404 session_not_found`; `500 internal_error`.
 - Acceptance example:
   - After one completed turn: `200` `{"messages":[{"id":"...","role":"user","content":"...","turn_id":"...","created_at":"..."},{"id":"...","role":"assistant","content":"...","turn_id":"...","created_at":"..."}]}`.
+
+### GET /api/sessions/{id}/transcript.md
+
+- Purpose: download the session's conversation as a Markdown attachment.
+- Auth: requires valid `atoms_session` cookie (see Authentication).
+- Request: path parameter `id`; no body/query.
+- Behavior: validate the UUID and session existence (`404 session_not_found` otherwise); load all `Message` rows for the session oldest-first (`created_at asc, id asc`); sanitize assistant message content with `AssistantPathSanitizer.for_workspace(...)` exactly like `GET /api/sessions/{id}/messages`; render deterministic UTF-8 Markdown:
+  - first line `# <title>` where the session title has CR/LF/control line breaks stripped or collapsed to spaces (single-line heading);
+  - blank line, then the metadata line `> Session <session id> · Exported <ISO 8601 UTC timestamp>`;
+  - for each message in order: blank line, `## You` for user / `## Aether` for assistant, blank line, `_<created_at ISO 8601 UTC>_`, blank line, the message content, and a trailing blank line;
+  - an empty session returns `# <title>` + blank line + `_No messages yet._` + newline.
+- Allowed for every retained session status (including deletion statuses) until the final `DELETE`.
+- Success response:
+  - Status: `200`
+  - Headers: `Content-Type: text/markdown; charset=utf-8`; `Content-Disposition: attachment; filename="aether-<first-8-hex-chars-of-session-id>-transcript.md"`; `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: Markdown transcript bytes.
+- Error responses: `401 not_authenticated`, `404 session_not_found`, `500 internal_error`.
+- Acceptance example: a session with one user message and one assistant message returns `200` Markdown with `# <title>`, the metadata line, `## You`, `## Aether`, and chronological content; assistant server paths are sanitized; an unknown/invalid session id → `404 session_not_found`.
 
 ### GET /api/sessions/{id}/turns
 
