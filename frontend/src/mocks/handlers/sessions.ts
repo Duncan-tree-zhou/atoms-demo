@@ -11,7 +11,10 @@ import {
   isDataCollectionSlug,
   isValidDataLimit,
 } from '@/features/console/data';
-import { exportCsvFallbackFilename } from '@/features/console/data-export';
+import {
+  exportCsvFallbackFilename,
+  exportCsvShortSessionId,
+} from '@/features/console/data-export';
 import {
   SESSION_TOKEN_LIMIT_REACHED_CODE,
   SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
@@ -741,6 +744,52 @@ function buildMockCsv(records: SiteDataRecord[]): string {
   return `\uFEFF${lines.join('\r\n')}\r\n`;
 }
 
+function transcriptTitle(title: string): string {
+  let singleLine = '';
+  for (const character of title) {
+    const code = character.charCodeAt(0);
+    const isLineBreakOrControl = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+    singleLine += isLineBreakOrControl ? ' ' : character;
+  }
+  const normalized = singleLine.replace(/\s+/g, ' ').trim();
+  return normalized === '' ? 'Untitled session' : normalized;
+}
+
+function compareTranscriptMessages(a: Message, b: Message): number {
+  const timeA = Date.parse(a.created_at);
+  const timeB = Date.parse(b.created_at);
+  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+    return timeA - timeB;
+  }
+  if (a.created_at !== b.created_at) {
+    return a.created_at < b.created_at ? -1 : 1;
+  }
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
+}
+
+function buildMockTranscript(
+  record: MockSessionRecord,
+  exportedAt: string,
+): string {
+  const title = transcriptTitle(record.session.title);
+  if (record.messages.length === 0) {
+    return `# ${title}\n\n_No messages yet._\n`;
+  }
+  const messages = [...record.messages].sort(compareTranscriptMessages);
+  const blocks = [
+    `# ${title}`,
+    `> Session ${record.session.id} · Exported ${exportedAt}`,
+    ...messages.map(
+      (message) =>
+        `${message.role === 'user' ? '## You' : '## Aether'}\n\n_${
+          message.created_at
+        }_\n\n${message.content}`,
+    ),
+  ];
+  return `${blocks.join('\n\n')}\n`;
+}
+
 const EMAIL_UNAVAILABLE_ERROR =
   'Email notifications are not configured on this deployment.';
 
@@ -943,6 +992,65 @@ export const sessionsHandlers = [
     return HttpResponse.json({ ...record.session });
   }),
 
+  http.patch(`${sessionsUrl}/:id`, async ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const { session } = record;
+    if (isDeletionStatus(session.status)) {
+      return errorResponse(
+        409,
+        'session_deleting',
+        'Session is in deletion; it cannot be renamed.',
+      );
+    }
+    const contentType = (
+      request.headers.get('content-type') ?? ''
+    ).toLowerCase();
+    const mediaType = contentType.split(';')[0]?.trim();
+    if (mediaType !== 'application/json') {
+      return errorResponse(
+        400,
+        'invalid_request',
+        'Content-Type must be application/json.',
+      );
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorResponse(400, 'invalid_request', 'Malformed JSON body.');
+    }
+    if (!isPlainRecord(body)) {
+      return errorResponse(400, 'invalid_request', 'Body must be an object.');
+    }
+    const rawTitle = body.title;
+    if (typeof rawTitle !== 'string') {
+      return errorResponse(400, 'invalid_request', 'Title must be a string.');
+    }
+    const title = rawTitle.trim();
+    if (title === '') {
+      return errorResponse(400, 'invalid_request', 'Title cannot be empty.');
+    }
+    if (title.length > 200) {
+      return errorResponse(
+        400,
+        'invalid_request',
+        'Title must be at most 200 characters.',
+      );
+    }
+    record.session = {
+      ...session,
+      title,
+      updated_at: nextTimestamp(session.updated_at),
+    };
+    return HttpResponse.json(
+      { ...record.session },
+      { headers: noStoreHeaders },
+    );
+  }),
+
   http.get(`${sessionsUrl}/:id/config`, ({ params }) => {
     const denied = requireMockAuth();
     if (denied) return denied;
@@ -1089,6 +1197,28 @@ export const sessionsHandlers = [
     if (!record) return sessionNotFound();
     return HttpResponse.json({
       messages: record.messages.map(cloneMessage),
+    });
+  }),
+
+  http.get(`${sessionsUrl}/:id/transcript.md`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record) return sessionNotFound();
+    const bytes = new TextEncoder().encode(
+      buildMockTranscript(record, new Date().toISOString()),
+    );
+    const filename = `aether-${exportCsvShortSessionId(
+      record.session.id,
+    )}-transcript.md`;
+    return new HttpResponse(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
     });
   }),
 

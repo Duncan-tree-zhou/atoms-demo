@@ -1,4 +1,10 @@
-import { createConsoleApi } from './api';
+import { setUnauthorizedHandler } from '@/features/auth/auth-session';
+import {
+  createConsoleApi,
+  resolveTranscriptFilename,
+  sanitizeTranscriptFilename,
+  transcriptFallbackFilename,
+} from './api';
 import { ConsoleApiError } from './errors';
 import type { Session } from './types';
 
@@ -568,5 +574,311 @@ describe('Console plan approve token limit error', () => {
       serverMessage,
       message: serverMessage,
     });
+  });
+});
+
+const transcriptMarkdown = '# Test Bakery Site\n\n> Session s/1\n';
+
+function transcriptResponse(headers: Record<string, string> = {}): Response {
+  return new Response(transcriptMarkdown, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Content-Disposition':
+        'attachment; filename="aether-11111111-transcript.md"',
+      ...headers,
+    },
+  });
+}
+
+describe('Console session rename client', () => {
+  test('Should rename a session with PATCH JSON and return the validated session', async () => {
+    const renamed = {
+      ...session,
+      title: 'Renamed app',
+      updated_at: '2026-12-20T08:00:00Z',
+    };
+    const controller = new AbortController();
+    const { api, calls } = setupFetch(() => jsonResponse(renamed));
+    await expect(
+      api.renameSession('s/1', '  Renamed app  ', controller.signal),
+    ).resolves.toEqual(renamed);
+    expect(calls[0]?.url).toBe('/api/sessions/s%2F1');
+    expect(calls[0]?.init?.method).toBe('PATCH');
+    expect(calls[0]?.init?.body).toBe(
+      JSON.stringify({ title: '  Renamed app  ' }),
+    );
+    expect(calls[0]?.init?.credentials).toBe('same-origin');
+    expect(calls[0]?.init?.cache).toBe('no-store');
+    expect(calls[0]?.init?.signal).toBe(controller.signal);
+    expect(calls[0]?.init?.headers).toMatchObject({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('Should map rename 400/401/404/409/500, network, abort and malformed payload errors', async () => {
+    const cases = [
+      [400, 'invalid_request'],
+      [401, 'not_authenticated'],
+      [404, 'session_not_found'],
+      [409, 'session_deleting'],
+      [500, 'internal_error'],
+    ] as const;
+    for (const [status, code] of cases) {
+      const { api } = setupFetch(() =>
+        jsonResponse({ error: { code, message: 'server detail' } }, status),
+      );
+      await expect(api.renameSession('s1', 'Title')).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        code,
+        status,
+        serverMessage: 'server detail',
+      });
+    }
+
+    const malformed = setupFetch(() => jsonResponse({ id: 'missing' })).api;
+    await expect(malformed.renameSession('s1', 'Title')).rejects.toMatchObject({
+      code: 'internal_error',
+    });
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(
+      network.api.renameSession('s1', 'Title'),
+    ).rejects.toMatchObject({ code: 'network_error', status: 0 });
+
+    const abortError = new DOMException('Aborted', 'AbortError');
+    const aborted = setupFetch(() => {
+      throw abortError;
+    });
+    await expect(aborted.api.renameSession('s1', 'Title')).rejects.toBe(
+      abortError,
+    );
+  });
+});
+
+describe('Console transcript export client', () => {
+  test('Should fetch the transcript blob with authenticated GET and parsed filename', async () => {
+    const controller = new AbortController();
+    const { api, calls } = setupFetch(() =>
+      transcriptResponse({
+        'Content-Disposition':
+          "attachment; filename*=UTF-8''custom%20transcript.md",
+      }),
+    );
+    const result = await api.exportSessionTranscript('s/1', controller.signal);
+    expect(calls[0]?.url).toBe('/api/sessions/s%2F1/transcript.md');
+    expect(calls[0]?.init?.method).toBe('GET');
+    expect(calls[0]?.init?.credentials).toBe('same-origin');
+    expect(calls[0]?.init?.cache).toBe('no-store');
+    expect(calls[0]?.init?.signal).toBe(controller.signal);
+    expect(calls[0]?.init?.headers).toMatchObject({
+      Accept: 'text/markdown',
+    });
+    expect(result.filename).toBe('custom-transcript.md');
+    expect(result.blob).toBeInstanceOf(Blob);
+    await expect(result.blob.text()).resolves.toBe(transcriptMarkdown);
+  });
+
+  test('Should sanitize Content-Disposition filenames and fall back to the contract name', async () => {
+    const cases: {
+      headers: Record<string, string>;
+      expected: string;
+    }[] = [
+      {
+        headers: { 'Content-Disposition': 'attachment; filename="report.md"' },
+        expected: 'report.md',
+      },
+      {
+        headers: {
+          'Content-Disposition': 'attachment; filename="../../evil.md"',
+        },
+        expected: 'evil.md',
+      },
+      {
+        headers: { 'Content-Disposition': 'attachment; filename="CON.md"' },
+        expected: 'aether-11111111-transcript.md',
+      },
+      {
+        headers: {
+          'Content-Disposition':
+            "attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.md",
+        },
+        expected: 'aether-11111111-transcript.md',
+      },
+      {
+        headers: {},
+        expected: 'aether-11111111-transcript.md',
+      },
+    ];
+    for (const testCase of cases) {
+      const { api } = setupFetch(() => transcriptResponse(testCase.headers));
+      const result = await api.exportSessionTranscript(
+        '11111111-1111-4111-8111-111111111111',
+      );
+      expect(result.filename).toBe(testCase.expected);
+    }
+  });
+
+  test('Should map transcript export errors and reject malformed or empty responses', async () => {
+    for (const [status, code] of [
+      [401, 'not_authenticated'],
+      [404, 'session_not_found'],
+      [500, 'internal_error'],
+    ] as const) {
+      const { api } = setupFetch(() =>
+        jsonResponse({ error: { code, message: 'server detail' } }, status),
+      );
+      await expect(api.exportSessionTranscript('s1')).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        code,
+        status,
+        serverMessage: 'server detail',
+      });
+    }
+
+    const network = setupFetch(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(
+      network.api.exportSessionTranscript('s1'),
+    ).rejects.toMatchObject({ code: 'network_error', status: 0 });
+
+    const abortError = new DOMException('Aborted', 'AbortError');
+    const aborted = setupFetch(() => {
+      throw abortError;
+    });
+    await expect(aborted.api.exportSessionTranscript('s1')).rejects.toBe(
+      abortError,
+    );
+
+    const wrongContentType = setupFetch(
+      () =>
+        new Response(transcriptMarkdown, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    await expect(
+      wrongContentType.api.exportSessionTranscript('s1'),
+    ).rejects.toMatchObject({ code: 'internal_error' });
+
+    const emptyBlob = setupFetch(
+      () =>
+        new Response('', {
+          status: 200,
+          headers: { 'Content-Type': 'text/markdown; charset=utf-8' },
+        }),
+    );
+    await expect(
+      emptyBlob.api.exportSessionTranscript('s1'),
+    ).rejects.toMatchObject({ code: 'internal_error' });
+  });
+});
+
+describe('Console rename and transcript 401 notifications', () => {
+  test('Should notify unauthorized listeners on rename and transcript 401s', async () => {
+    const events: string[] = [];
+    const unregister = setUnauthorizedHandler(() =>
+      events.push('unauthorized'),
+    );
+    const unauthorized = () =>
+      jsonResponse(
+        {
+          error: {
+            code: 'not_authenticated',
+            message: 'Authentication required.',
+          },
+        },
+        401,
+      );
+
+    const rename = setupFetch(unauthorized);
+    await expect(rename.api.renameSession('s1', 'Title')).rejects.toMatchObject(
+      { status: 401, code: 'not_authenticated' },
+    );
+
+    const transcript = setupFetch(unauthorized);
+    await expect(
+      transcript.api.exportSessionTranscript('s1'),
+    ).rejects.toMatchObject({ status: 401, code: 'not_authenticated' });
+
+    expect(events).toEqual(['unauthorized', 'unauthorized']);
+    unregister();
+  });
+});
+
+describe('Transcript export filename helpers', () => {
+  test('Should derive the contract fallback filename from the session id', () => {
+    expect(
+      transcriptFallbackFilename('11111111-1111-4111-8111-111111111111'),
+    ).toBe('aether-11111111-transcript.md');
+    expect(
+      transcriptFallbackFilename('ABCDEF01-1111-4111-8111-111111111111'),
+    ).toBe('aether-abcdef01-transcript.md');
+    expect(transcriptFallbackFilename('s/1')).toBe('aether-s1-transcript.md');
+    expect(transcriptFallbackFilename('///')).toBe(
+      'aether-session-transcript.md',
+    );
+  });
+
+  test('Should sanitize unsafe transcript filenames into a safe .md basename', () => {
+    const fallback = 'aether-11111111-transcript.md';
+    expect(sanitizeTranscriptFilename('good-name.md', fallback)).toBe(
+      'good-name.md',
+    );
+    expect(sanitizeTranscriptFilename('REPORT.MD', fallback)).toBe('REPORT.md');
+    expect(sanitizeTranscriptFilename('no-extension', fallback)).toBe(
+      'no-extension.md',
+    );
+    expect(sanitizeTranscriptFilename('../../etc/passwd', fallback)).toBe(
+      'etc-passwd.md',
+    );
+    expect(
+      sanitizeTranscriptFilename('..\\..\\windows\\evil.md', fallback),
+    ).toBe('windows-evil.md');
+    expect(sanitizeTranscriptFilename('bad\u0000\nname.md', fallback)).toBe(
+      'badname.md',
+    );
+    expect(sanitizeTranscriptFilename('\u202Ereport.md', fallback)).toBe(
+      'report.md',
+    );
+    expect(sanitizeTranscriptFilename('a<b>c?.md', fallback)).toBe('a-b-c.md');
+    expect(sanitizeTranscriptFilename('', fallback)).toBe(fallback);
+    expect(sanitizeTranscriptFilename(null, fallback)).toBe(fallback);
+    expect(sanitizeTranscriptFilename('..', fallback)).toBe(fallback);
+    expect(sanitizeTranscriptFilename('报告.md', fallback)).toBe(fallback);
+    for (const reserved of ['CON.md', 'con.md', 'COM1.md', 'NUL.report.md']) {
+      expect(sanitizeTranscriptFilename(reserved, fallback)).toBe(fallback);
+    }
+    const long = sanitizeTranscriptFilename(`${'x'.repeat(200)}.md`, fallback);
+    expect(long.length).toBeLessThanOrEqual(120);
+    expect(long.endsWith('.md')).toBe(true);
+  });
+
+  test('Should resolve transcript filenames from Content-Disposition headers', () => {
+    expect(
+      resolveTranscriptFilename(
+        'attachment; filename="aether-11111111-transcript.md"',
+        '11111111-1111-4111-8111-111111111111',
+      ),
+    ).toBe('aether-11111111-transcript.md');
+    expect(
+      resolveTranscriptFilename(
+        "attachment; filename*=UTF-8''custom%20name.md",
+        '11111111-1111-4111-8111-111111111111',
+      ),
+    ).toBe('custom-name.md');
+    expect(
+      resolveTranscriptFilename(null, '11111111-1111-4111-8111-111111111111'),
+    ).toBe('aether-11111111-transcript.md');
+    expect(
+      resolveTranscriptFilename(
+        'attachment; filename="../../evil.sh"',
+        '11111111-1111-4111-8111-111111111111',
+      ),
+    ).toBe('evil.sh.md');
   });
 });

@@ -25,6 +25,8 @@ import {
 import {
   buildDataExportCsvPath,
   type ExportedSessionDataCsv,
+  exportCsvShortSessionId,
+  parseContentDispositionFilename,
   resolveExportCsvFilename,
 } from './data-export';
 import {
@@ -72,10 +74,20 @@ export interface ExportSessionDataCsvOptions {
   signal?: AbortSignal;
 }
 
+export interface ExportedSessionTranscript {
+  blob: Blob;
+  filename: string;
+}
+
 export interface ConsoleApi {
   listSessions: (signal?: AbortSignal) => Promise<SessionListResponse>;
   createSession: (signal?: AbortSignal) => Promise<Session>;
   getSession: (id: string, signal?: AbortSignal) => Promise<Session>;
+  renameSession: (
+    id: string,
+    title: string,
+    signal?: AbortSignal,
+  ) => Promise<Session>;
   getMessages: (id: string, signal?: AbortSignal) => Promise<Message[]>;
   getTurns: (id: string, signal?: AbortSignal) => Promise<TurnRecord[]>;
   getSessionData: (
@@ -90,6 +102,10 @@ export interface ConsoleApi {
     id: string,
     options?: ExportSessionDataCsvOptions,
   ) => Promise<ExportedSessionDataCsv>;
+  exportSessionTranscript: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<ExportedSessionTranscript>;
   getSessionNotifications: (
     id: string,
     signal?: AbortSignal,
@@ -146,6 +162,120 @@ export function parseSessionLimit(value: unknown): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1
     ? value
     : SESSION_LIMIT_DEFAULT;
+}
+
+const TRANSCRIPT_MAX_FILENAME_LENGTH = 120;
+const TRANSCRIPT_PATH_SEPARATOR_PATTERN = /[\\/]+/g;
+const TRANSCRIPT_UNSAFE_FILENAME_CHAR_PATTERN = /[^A-Za-z0-9._-]+/g;
+const TRANSCRIPT_MULTIPLE_HYPHEN_PATTERN = /-{2,}/g;
+const TRANSCRIPT_SAFE_STEM_CHAR_PATTERN = /[A-Za-z0-9]/;
+const TRANSCRIPT_RESERVED_WINDOWS_NAME_PATTERN =
+  /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const SAFE_TRANSCRIPT_FILENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
+
+function isStrippedFilenameControlCode(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x06_1c ||
+    (code >= 0x20_0b && code <= 0x20_0f) ||
+    (code >= 0x20_2a && code <= 0x20_2e) ||
+    (code >= 0x20_60 && code <= 0x20_6f) ||
+    code === 0xfe_ff
+  );
+}
+
+function stripFilenameControlCharacters(value: string): string {
+  let result = '';
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    if (isStrippedFilenameControlCode(code)) continue;
+    result += character;
+  }
+  return result;
+}
+
+/** Contract fallback filename `aether-<first-8-hex-chars>-transcript.md`. */
+export function transcriptFallbackFilename(sessionId: string): string {
+  return `aether-${exportCsvShortSessionId(sessionId)}-transcript.md`;
+}
+
+function safeFallbackTranscriptFilename(fallback: string): string {
+  const stripped = stripFilenameControlCharacters(fallback)
+    .replace(TRANSCRIPT_PATH_SEPARATOR_PATTERN, '-')
+    .trim()
+    .replace(TRANSCRIPT_UNSAFE_FILENAME_CHAR_PATTERN, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(TRANSCRIPT_MULTIPLE_HYPHEN_PATTERN, '-')
+    .replace(/^[.-]+/, '')
+    .replace(/[.-]+$/, '');
+  const stem = /\.md$/i.test(stripped) ? stripped.slice(0, -3) : stripped;
+  if (!TRANSCRIPT_SAFE_STEM_CHAR_PATTERN.test(stem)) return 'download.md';
+  let value = `${stem
+    .slice(0, TRANSCRIPT_MAX_FILENAME_LENGTH - 3)
+    .replace(/[.-]+$/, '')}.md`;
+  if (!TRANSCRIPT_SAFE_STEM_CHAR_PATTERN.test(value.slice(0, -3))) {
+    return 'download.md';
+  }
+  if (!SAFE_TRANSCRIPT_FILENAME_PATTERN.test(value)) value = 'download.md';
+  return value;
+}
+
+/**
+ * Sanitizes a candidate transcript download filename into a single safe `.md`
+ * basename following the same rules as the CSV export sanitizer: removes
+ * control/bidi/format characters and path separators, replaces unsafe
+ * characters, rejects dot-only/traversal/reserved device-name results,
+ * requires a meaningful ASCII stem (otherwise falls back), forces `.md`, and
+ * caps the length.
+ */
+export function sanitizeTranscriptFilename(
+  raw: string | null | undefined,
+  fallback: string,
+): string {
+  const safeFallback = safeFallbackTranscriptFilename(fallback);
+  if (typeof raw !== 'string') return safeFallback;
+  const cleaned = stripFilenameControlCharacters(raw)
+    .replace(TRANSCRIPT_PATH_SEPARATOR_PATTERN, '-')
+    .trim();
+  if (cleaned === '') return safeFallback;
+  const withoutExtension = /\.md$/i.test(cleaned)
+    ? cleaned.slice(0, -3)
+    : cleaned;
+  let stem = withoutExtension
+    .replace(TRANSCRIPT_UNSAFE_FILENAME_CHAR_PATTERN, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(TRANSCRIPT_MULTIPLE_HYPHEN_PATTERN, '-')
+    .replace(/^[.-]+/, '')
+    .replace(/[.-]+$/, '');
+  if (!TRANSCRIPT_SAFE_STEM_CHAR_PATTERN.test(stem)) return safeFallback;
+  const reservedCandidate = stem.split('.')[0] ?? '';
+  if (TRANSCRIPT_RESERVED_WINDOWS_NAME_PATTERN.test(reservedCandidate.trim())) {
+    return safeFallback;
+  }
+  if (stem.length > TRANSCRIPT_MAX_FILENAME_LENGTH - 3) {
+    stem = stem
+      .slice(0, TRANSCRIPT_MAX_FILENAME_LENGTH - 3)
+      .replace(/[.-]+$/, '');
+  }
+  if (!TRANSCRIPT_SAFE_STEM_CHAR_PATTERN.test(stem)) return safeFallback;
+  const value = `${stem}.md`;
+  if (!SAFE_TRANSCRIPT_FILENAME_PATTERN.test(value)) return safeFallback;
+  return value;
+}
+
+/**
+ * Resolves the transcript download filename from the response header,
+ * sanitizing it and falling back to the contract filename when
+ * missing/unsafe.
+ */
+export function resolveTranscriptFilename(
+  header: string | null | undefined,
+  sessionId: string,
+): string {
+  const fallback = transcriptFallbackFilename(sessionId);
+  const parsed = parseContentDispositionFilename(header);
+  return sanitizeTranscriptFilename(parsed, fallback);
 }
 
 export function createConsoleApi(
@@ -227,6 +357,17 @@ export function createConsoleApi(
     async getSession(id, signal) {
       const payload = await request(`/sessions/${encodeURIComponent(id)}`, {
         signal,
+      });
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
+    },
+
+    async renameSession(id, title, signal) {
+      const payload = await request(`/sessions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+        signal,
+        cache: 'no-store',
       });
       if (!isSession(payload)) throw malformedResponseError();
       return payload;
@@ -361,6 +502,67 @@ export function createConsoleApi(
         response.headers.get('Content-Disposition'),
         id,
         collection,
+      );
+      return { blob, filename };
+    },
+
+    async exportSessionTranscript(id, signal) {
+      const requestEpoch = currentAuthEpoch();
+      const exportUrl = url(
+        `/sessions/${encodeURIComponent(id)}/transcript.md`,
+      );
+      let response: Response;
+      try {
+        response = await fetchImpl(exportUrl, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Accept: 'text/markdown' },
+          signal,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw networkError();
+      }
+
+      if (!response.ok) {
+        let payload: unknown = null;
+        try {
+          const text = await response.text();
+          if (text !== '') {
+            try {
+              payload = JSON.parse(text);
+            } catch {
+              payload = null;
+            }
+          }
+        } catch {
+          payload = null;
+        }
+        const error = errorFromEnvelope(payload, response.status);
+        if (response.status === 401) {
+          notifyUnauthorized(requestEpoch);
+        }
+        throw error;
+      }
+
+      const contentType = (
+        response.headers.get('Content-Type') ?? ''
+      ).toLowerCase();
+      if (contentType !== '' && !contentType.includes('text/markdown')) {
+        throw malformedResponseError();
+      }
+      let blob: Blob;
+      try {
+        blob = await response.blob();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw malformedResponseError();
+      }
+      if (blob.size === 0) throw malformedResponseError();
+      const filename = resolveTranscriptFilename(
+        response.headers.get('Content-Disposition'),
+        id,
       );
       return { blob, filename };
     },
