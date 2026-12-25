@@ -1,5 +1,7 @@
 """Serialization helpers for session, message, plan, and turn API objects."""
 
+import unicodedata
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -50,6 +52,58 @@ def serialize_message(
         "turn_id": str(message.turn_id) if message.turn_id is not None else None,
         "created_at": format_iso_utc(message.created_at),
     }
+
+
+def _is_control_line_break(char: str) -> bool:
+    """Return whether a character is CR/LF or a control/line-break char."""
+    return char in "\r\n\v\f\x85\u2028\u2029" or unicodedata.category(char) == "Cc"
+
+
+def _transcript_heading_title(title: str) -> str:
+    """Collapse CR/LF and control line breaks while keeping other spaces."""
+    parts: list[str] = []
+    in_control_run = False
+    for char in title:
+        if _is_control_line_break(char):
+            if not in_control_run:
+                parts.append(" ")
+                in_control_run = True
+            continue
+        parts.append(char)
+        in_control_run = False
+    return "".join(parts).strip()
+
+
+def render_session_transcript_markdown(
+    session: Session,
+    messages: Sequence[Message],
+    *,
+    assistant_path_sanitizer: AssistantPathSanitizer | None = None,
+    exported_at: datetime | None = None,
+) -> bytes:
+    """Render a session conversation as deterministic UTF-8 Markdown bytes."""
+    title = _transcript_heading_title(session.title)
+    export_time = format_iso_utc(exported_at if exported_at is not None else utc_now())
+    ordered_messages = sorted(
+        messages,
+        key=lambda message: (message.created_at, str(message.id)),
+    )
+    if not ordered_messages:
+        return f"# {title}\n\n_No messages yet._\n".encode()
+    parts = [
+        f"# {title}\n\n> Session {session.id} · Exported {export_time}\n\n",
+    ]
+    for message in ordered_messages:
+        content = message.content
+        if (
+            assistant_path_sanitizer is not None
+            and message.role == MessageRole.ASSISTANT
+        ):
+            content = assistant_path_sanitizer.sanitize(content)
+        heading = "## Aether" if message.role == MessageRole.ASSISTANT else "## You"
+        created_at = format_iso_utc(message.created_at)
+        parts.append(f"{heading}\n\n_{created_at}_\n\n{content}\n\n")
+    return "".join(parts).encode("utf-8")
 
 
 def serialize_plan(plan: Plan) -> dict[str, Any]:

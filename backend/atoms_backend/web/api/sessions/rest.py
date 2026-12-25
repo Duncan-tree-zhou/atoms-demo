@@ -2,13 +2,14 @@
 
 import contextlib
 import json
+import logging
 import shutil
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,8 +31,10 @@ from atoms_backend.db.models.session_model import (
     TurnProgress,
 )
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.activity_sanitize import has_unpaired_surrogate
 from atoms_backend.services.path_sanitizer import AssistantPathSanitizer
 from atoms_backend.services.serialization import (
+    render_session_transcript_markdown,
     serialize_message,
     serialize_session,
     serialize_turn,
@@ -43,11 +46,21 @@ from atoms_backend.services.workspace import (
     WorkspaceService,
     parse_session_id,
 )
-from atoms_backend.time_utils import utc_now
+from atoms_backend.time_utils import next_after, utc_now
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 _MISSING = object()
+_DELETION_STATUSES = frozenset(
+    {
+        SessionStatus.DELETING,
+        SessionStatus.DELETE_READY,
+        SessionStatus.DELETE_FAILED,
+    },
+)
+_DELETING_MESSAGE = "This session is being deleted."
 
 
 def get_workspace_service(request: Request) -> WorkspaceService:
@@ -99,6 +112,91 @@ async def _parse_create_body(request: Request) -> str | None:
     title = raw_title.strip()
     if not title:
         return None
+    if len(title) > MAX_TITLE_LENGTH:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"title must be at most {MAX_TITLE_LENGTH} characters.",
+        )
+    return title
+
+
+def _reject_json_constant(value: str) -> Any:
+    """Reject non-standard JSON NaN/Infinity constants."""
+    raise ValueError(value)
+
+
+def _is_json_content_type(content_type: str | None) -> bool:
+    """Return whether Content-Type is application/json (charset allowed)."""
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == "application/json"
+
+
+async def _parse_rename_body(request: Request) -> str:
+    """Parse and validate the PATCH /api/sessions/{id} rename title."""
+    if not _is_json_content_type(request.headers.get("content-type")):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Content-Type must be application/json.",
+        )
+    raw_body = await request.body()
+    if not raw_body:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Request body must be valid JSON.",
+        )
+    try:
+        payload: Any = json.loads(
+            raw_body,
+            parse_constant=_reject_json_constant,
+        )
+    except (
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Request body must be valid JSON.",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Request body must be a JSON object.",
+        )
+    raw_title = payload.get("title", _MISSING)
+    if raw_title is _MISSING:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "title is required.",
+        )
+    if not isinstance(raw_title, str):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "title must be a string.",
+        )
+    title = raw_title.strip()
+    if not title:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "title must not be empty.",
+        )
+    if has_unpaired_surrogate(title) or "\x00" in title:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "title contains invalid characters.",
+        )
     if len(title) > MAX_TITLE_LENGTH:
         raise ApiError(
             400,
@@ -202,6 +300,59 @@ async def get_session(
     return serialize_session(session)
 
 
+@router.patch("/sessions/{session_id}")
+async def rename_session(
+    session_id: str,
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Rename a session and broadcast the updated Session frame."""
+    parsed = _parse_session_id_or_404(session_id)
+    coordinator: TurnCoordinator = request.app.state.turn_coordinator
+    session_hub = request.app.state.session_hub
+    async with coordinator.session_order_lock(str(parsed)):
+        try:
+            session = await db_session.get(Session, parsed)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await db_session.rollback()
+            logger.error("Failed to load session for rename")
+            raise ApiError(
+                500,
+                ErrorCode.INTERNAL_ERROR,
+                "Internal server error.",
+            ) from exc
+        if session is None:
+            raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+        if session.status in _DELETION_STATUSES:
+            raise ApiError(409, ErrorCode.SESSION_DELETING, _DELETING_MESSAGE)
+        title = await _parse_rename_body(request)
+        session.title = title
+        session.title_source = TitleSource.CALLER
+        session.updated_at = next_after(session.updated_at, utc_now())
+        payload = serialize_session(session)
+        try:
+            await db_session.commit()
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await db_session.rollback()
+            logger.error("Failed to commit session rename")
+            raise ApiError(
+                500,
+                ErrorCode.INTERNAL_ERROR,
+                "Internal server error.",
+            ) from exc
+        await session_hub.broadcast(
+            str(parsed),
+            {"type": "session", "session": payload},
+        )
+    return JSONResponse(
+        status_code=200,
+        content=payload,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get("/sessions/{session_id}/messages")
 async def list_session_messages(
     session_id: str,
@@ -236,6 +387,69 @@ async def list_session_messages(
             for message in messages
         ],
     }
+
+
+@router.get("/sessions/{session_id}/transcript.md")
+async def export_session_transcript(
+    session_id: str,
+    db_session: AsyncSession = Depends(get_db_session),
+    workspace_service: WorkspaceService = Depends(get_workspace_service),
+) -> Response:
+    """Download a session's conversation as a Markdown attachment."""
+    parsed = _parse_session_id_or_404(session_id)
+    try:
+        session = await db_session.get(Session, parsed)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Failed to load session for transcript export")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    if session is None:
+        raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+    try:
+        rows = await db_session.execute(
+            select(Message)
+            .where(Message.session_id == parsed)
+            .order_by(Message.created_at.asc(), Message.id.asc()),
+        )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Failed to load messages for transcript export")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    messages = list(rows.scalars().fetchall())
+    workspace_path: Path | None = None
+    with contextlib.suppress(Exception):
+        workspace_path = workspace_service.workspace_path(parsed)
+    assistant_sanitizer = AssistantPathSanitizer.for_workspace(
+        workspace_path=workspace_path,
+        session_id=str(parsed),
+        data_dir=workspace_service.data_dir,
+    )
+    content = render_session_transcript_markdown(
+        session,
+        messages,
+        assistant_path_sanitizer=assistant_sanitizer,
+    )
+    return Response(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="aether-{str(parsed)[:8]}-transcript.md"'
+            ),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/sessions/{session_id}/turns")
