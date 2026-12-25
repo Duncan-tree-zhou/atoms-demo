@@ -4,6 +4,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -23,6 +24,7 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
+import { consoleApi } from '../api';
 import {
   type ChatState,
   type ProgressCardModel,
@@ -30,6 +32,11 @@ import {
   progressCardsForState,
   type TurnActivity,
 } from '../chat-state';
+import {
+  describeConsoleError,
+  isAbortError,
+  isUnauthorizedError,
+} from '../errors';
 import {
   readTechnicalDetailsPreference,
   writeTechnicalDetailsPreference,
@@ -53,6 +60,7 @@ import {
   ChatIcon,
   CloseIcon,
   DatabaseIcon,
+  DownloadIcon,
   GlobeIcon,
   RetryIcon,
   SparkleIcon,
@@ -96,6 +104,8 @@ const CONSOLE_TAB_ORDER: readonly ConsoleTab[] = [
   'data',
   'site-config',
 ];
+
+const OBJECT_URL_REVOKE_DELAY_MS = 750;
 
 const statusBannerConfig: Record<
   Exclude<SessionStatus, 'failed' | 'delete_failed'>,
@@ -254,6 +264,78 @@ export function ChatView({
   const dataTabRef = useRef<HTMLButtonElement | null>(null);
   const siteConfigTabRef = useRef<HTMLButtonElement | null>(null);
 
+  const [renaming, setRenaming] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [renamePending, setRenamePending] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [titleOverride, setTitleOverride] = useState<{
+    sessionId: string;
+    baseTitle: string;
+    title: string;
+  } | null>(null);
+  const [exportingTranscript, setExportingTranscript] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [shouldFocusRename, setShouldFocusRename] = useState(false);
+  const titleInputId = useId();
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameButtonRef = useRef<HTMLButtonElement | null>(null);
+  const renameAbortRef = useRef<AbortController | null>(null);
+  const renamePendingRef = useRef(false);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const exportPendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const pendingUrlsRef = useRef<Map<ReturnType<typeof setTimeout>, string>>(
+    new Map(),
+  );
+  const lastSessionIdRef = useRef(sessionId);
+
+  const revokePendingUrls = useCallback(() => {
+    for (const [timer, objectUrl] of pendingUrlsRef.current) {
+      clearTimeout(timer);
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // Ignore environments without object URL support.
+      }
+    }
+    pendingUrlsRef.current.clear();
+  }, []);
+
+  const triggerDownload = useCallback((blob: Blob, filename: string) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.rel = 'noopener';
+    anchor.style.display = 'none';
+    let clicked = false;
+    document.body.appendChild(anchor);
+    try {
+      anchor.click();
+      clicked = true;
+    } finally {
+      anchor.remove();
+      if (!clicked) {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore environments without object URL support.
+        }
+      }
+    }
+    if (clicked) {
+      const timer = setTimeout(() => {
+        pendingUrlsRef.current.delete(timer);
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore environments without object URL support.
+        }
+      }, OBJECT_URL_REVOKE_DELAY_MS);
+      pendingUrlsRef.current.set(timer, objectUrl);
+    }
+  }, []);
+
   const handleTabKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>, current: ConsoleTab) => {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -289,8 +371,89 @@ export function ChatView({
   );
   const session = state.session;
   const status = session?.status;
+  const sessionTitle = session
+    ? titleOverride?.sessionId === session.id &&
+      session.title === titleOverride.baseTitle
+      ? titleOverride.title
+      : session.title
+    : '';
   const messageCount = state.messages.length;
   const progressCards = progressCardsForState(state);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      renameAbortRef.current?.abort();
+      renameAbortRef.current = null;
+      renamePendingRef.current = false;
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      exportPendingRef.current = false;
+      revokePendingUrls();
+    };
+  }, [revokePendingUrls]);
+
+  useEffect(() => {
+    if (lastSessionIdRef.current === sessionId) return;
+    lastSessionIdRef.current = sessionId;
+    renameAbortRef.current?.abort();
+    renameAbortRef.current = null;
+    renamePendingRef.current = false;
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    exportPendingRef.current = false;
+    setRenaming(false);
+    setTitleDraft('');
+    setRenamePending(false);
+    setRenameError(null);
+    setTitleOverride(null);
+    setExportingTranscript(false);
+    setExportError(null);
+    setShouldFocusRename(false);
+    revokePendingUrls();
+  }, [sessionId, revokePendingUrls]);
+
+  useEffect(() => {
+    if (!renaming) return;
+    const input = renameInputRef.current;
+    if (!input) return;
+    input.focus();
+    const end = input.value.length;
+    try {
+      input.setSelectionRange(end, end);
+    } catch {
+      // setSelectionRange may be unavailable in minimal environments.
+    }
+  }, [renaming]);
+
+  useEffect(() => {
+    if (!titleOverride) return;
+    if (
+      session?.id !== titleOverride.sessionId ||
+      session.title !== titleOverride.baseTitle
+    ) {
+      setTitleOverride(null);
+    }
+  }, [session, titleOverride]);
+
+  useEffect(() => {
+    if (isDeletionStatus(status)) {
+      renameAbortRef.current?.abort();
+      renameAbortRef.current = null;
+      renamePendingRef.current = false;
+      setRenaming(false);
+      setRenamePending(false);
+      setRenameError(null);
+      setTitleDraft('');
+    }
+  }, [status]);
+
+  useEffect(() => {
+    if (renaming || !shouldFocusRename) return;
+    setShouldFocusRename(false);
+    renameButtonRef.current?.focus();
+  }, [renaming, shouldFocusRename]);
 
   const activityScrollKey = Object.values(state.activitiesByTurn)
     .map(
@@ -363,6 +526,95 @@ export function ChatView({
     },
     [sendMessage],
   );
+
+  const startRename = useCallback(() => {
+    if (!session || isDeletionStatus(session.status)) return;
+    setTitleDraft(sessionTitle);
+    setRenameError(null);
+    setRenamePending(false);
+    setRenaming(true);
+  }, [session, sessionTitle]);
+
+  const cancelRename = useCallback(() => {
+    if (renamePendingRef.current) return;
+    renameAbortRef.current?.abort();
+    renameAbortRef.current = null;
+    setRenameError(null);
+    setRenaming(false);
+    setTitleDraft('');
+    setShouldFocusRename(true);
+  }, []);
+
+  const submitRename = useCallback(async () => {
+    if (renamePendingRef.current) return;
+    const current = state.session;
+    if (!current || isDeletionStatus(current.status)) return;
+    const trimmed = titleDraft.trim();
+    if (trimmed === '' || trimmed.length > 200 || trimmed === sessionTitle) {
+      return;
+    }
+    const controller = new AbortController();
+    renameAbortRef.current = controller;
+    renamePendingRef.current = true;
+    setRenamePending(true);
+    setRenameError(null);
+    try {
+      const updated = await consoleApi.renameSession(
+        current.id,
+        trimmed,
+        controller.signal,
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (renameAbortRef.current === controller) renameAbortRef.current = null;
+      renamePendingRef.current = false;
+      setRenamePending(false);
+      setRenaming(false);
+      setRenameError(null);
+      setTitleDraft('');
+      setTitleOverride({
+        sessionId: current.id,
+        baseTitle: current.title,
+        title: updated.title,
+      });
+      setShouldFocusRename(true);
+      onSessionSnapshot(updated);
+    } catch (error) {
+      if (renameAbortRef.current === controller) renameAbortRef.current = null;
+      renamePendingRef.current = false;
+      if (!mountedRef.current) return;
+      setRenamePending(false);
+      if (isAbortError(error)) return;
+      setRenameError(describeConsoleError(error));
+    }
+  }, [state.session, titleDraft, sessionTitle, onSessionSnapshot]);
+
+  const handleExportTranscript = useCallback(async () => {
+    const current = state.session;
+    if (!current || exportPendingRef.current) return;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    exportPendingRef.current = true;
+    setExportingTranscript(true);
+    setExportError(null);
+    try {
+      const result = await consoleApi.exportSessionTranscript(
+        current.id,
+        controller.signal,
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (exportAbortRef.current === controller) exportAbortRef.current = null;
+      exportPendingRef.current = false;
+      setExportingTranscript(false);
+      triggerDownload(result.blob, result.filename);
+    } catch (error) {
+      if (exportAbortRef.current === controller) exportAbortRef.current = null;
+      exportPendingRef.current = false;
+      if (!mountedRef.current) return;
+      setExportingTranscript(false);
+      if (isAbortError(error) || isUnauthorizedError(error)) return;
+      setExportError(describeConsoleError(error));
+    }
+  }, [state.session, triggerDownload]);
 
   const turnGroups = useMemo(() => {
     if (!session) return null;
@@ -572,6 +824,13 @@ export function ChatView({
   }
 
   const currentStatus = session.status;
+  const renameDisabled = isDeletionStatus(currentStatus);
+  const trimmedDraftTitle = titleDraft.trim();
+  const canSaveRename =
+    !renamePending &&
+    trimmedDraftTitle.length > 0 &&
+    trimmedDraftTitle.length <= 200 &&
+    trimmedDraftTitle !== sessionTitle;
   const visibleActionError =
     state.actionError && state.actionError !== session.last_error
       ? state.actionError
@@ -675,10 +934,83 @@ export function ChatView({
   );
 
   return (
-    <section aria-label="Session chat" className="flex min-h-0 flex-1 flex-col">
+    <section
+      aria-label="Session chat"
+      className="flex min-h-0 min-w-0 flex-1 flex-col"
+    >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-6">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h1 className="truncate text-base font-semibold">{session.title}</h1>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          {renaming ? (
+            <form
+              className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submitRename();
+              }}
+            >
+              <label className="sr-only" htmlFor={titleInputId}>
+                Session title
+              </label>
+              <input
+                className="h-8 min-w-32 flex-1 rounded-md border border-input bg-background px-2.5 text-sm font-semibold transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 sm:max-w-xs"
+                disabled={renamePending}
+                id={titleInputId}
+                maxLength={200}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    cancelRename();
+                    return;
+                  }
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    if (canSaveRename) void submitRename();
+                  }
+                }}
+                ref={renameInputRef}
+                type="text"
+                value={titleDraft}
+              />
+              <Button disabled={!canSaveRename} size="sm" type="submit">
+                {renamePending ? 'Saving…' : 'Save'}
+              </Button>
+              <Button
+                disabled={renamePending}
+                onClick={cancelRename}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                Cancel
+              </Button>
+            </form>
+          ) : (
+            <>
+              <h1
+                className="truncate text-base font-semibold"
+                title={sessionTitle}
+              >
+                {sessionTitle}
+              </h1>
+              <Button
+                aria-label="Rename session"
+                disabled={renameDisabled}
+                onClick={startRename}
+                ref={renameButtonRef}
+                size="sm"
+                title={
+                  renameDisabled
+                    ? 'Renaming is disabled while the session is being deleted.'
+                    : undefined
+                }
+                type="button"
+                variant="outline"
+              >
+                Rename
+              </Button>
+            </>
+          )}
           <SessionStatusBadge status={currentStatus} />
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
@@ -706,7 +1038,23 @@ export function ChatView({
             </Button>
           )}
           <Button
-            aria-label={`Delete session ${session.title}`}
+            aria-busy={exportingTranscript}
+            aria-label={
+              exportingTranscript ? 'Exporting transcript' : 'Export transcript'
+            }
+            disabled={exportingTranscript}
+            onClick={() => {
+              void handleExportTranscript();
+            }}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            <DownloadIcon className="size-3.5" />
+            {exportingTranscript ? 'Exporting…' : 'Export'}
+          </Button>
+          <Button
+            aria-label={`Delete session ${sessionTitle}`}
             onClick={() => onDeleteSession(session)}
             size="sm"
             type="button"
@@ -717,6 +1065,23 @@ export function ChatView({
           </Button>
         </div>
       </header>
+
+      {(renameError || exportError) && (
+        <div className="flex flex-col gap-2 px-4 pt-3 sm:px-6">
+          {renameError && (
+            <Alert variant="destructive">
+              <AlertTitle>Could not rename session</AlertTitle>
+              <AlertDescription>{renameError}</AlertDescription>
+            </Alert>
+          )}
+          {exportError && (
+            <Alert variant="destructive">
+              <AlertTitle>Could not export transcript</AlertTitle>
+              <AlertDescription>{exportError}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+      )}
 
       <div
         aria-label="Console views"
@@ -872,7 +1237,7 @@ export function ChatView({
           <PublishPanel
             publishedAt={session.published_at}
             sessionId={session.id}
-            sessionTitle={session.title}
+            sessionTitle={sessionTitle}
             status={session.status}
             url={session.published_url}
           />
