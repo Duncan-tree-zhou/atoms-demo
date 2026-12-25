@@ -40,6 +40,11 @@ def _parse_iso_utc(value: str) -> datetime:
     return parsed
 
 
+_DEEP_NESTING = 20000
+_DEEP_NESTED_ARRAY = "[" * _DEEP_NESTING + "]" * _DEEP_NESTING
+_DEEP_NESTED_EXTRA_FIELD = f'{{"title":"Valid","ignored":{_DEEP_NESTED_ARRAY}}}'
+
+
 class _StubDbSession:
     """Minimal DB session double for unexpected-error response tests."""
 
@@ -56,6 +61,7 @@ class _StubDbSession:
         self._fail_get = fail_get
         self._fail_execute = fail_execute
         self._fail_commit = fail_commit
+        self.rollback_calls = 0
 
     async def get(self, *_args: object, **_kwargs: object) -> Session | None:
         """Return the configured row or simulate a DB read failure."""
@@ -70,7 +76,8 @@ class _StubDbSession:
         raise AssertionError("unexpected execute call")
 
     async def rollback(self) -> None:
-        """No-op rollback for the stub session."""
+        """Record rollback calls for 500-path assertions."""
+        self.rollback_calls += 1
 
     async def commit(self) -> None:
         """Simulate a DB commit failure when configured."""
@@ -432,6 +439,20 @@ async def test_patch_session_rename_accepts_200_char_trimmed_title(
     assert response.json()["title"] == max_title
 
 
+async def test_patch_session_rename_accepts_valid_unicode_pair(
+    client: AsyncClient,
+) -> None:
+    """Valid Unicode and paired UTF-16 escapes remain accepted titles."""
+    created = (await client.post("/api/sessions")).json()
+    response = await client.patch(
+        f"/api/sessions/{created['id']}",
+        content=b'{"title": "Caf\\u00e9 \\ud83d\\ude00"}',
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 200
+    assert response.json()["title"] == "Café 😀"
+
+
 @pytest.mark.parametrize(
     ("content_type", "content"),
     [
@@ -456,17 +477,38 @@ async def test_patch_session_rename_accepts_200_char_trimmed_title(
         ("application/json", b'{"title": true}'),
         ("application/json", b'{"title": ""}'),
         ("application/json", b'{"title": "   \\t\\n  "}'),
+        ("application/json", b'{"title": "\\ud800"}'),
+        ("application/json", b'{"title": "\\udfff"}'),
+        ("application/json", b'{"title": "a\\u0000b"}'),
+        ("application/json", b'{"title": "a\x00b"}'),
         ("application/json", json.dumps({"title": "x" * 201}).encode()),
         ("application/json", b'{"title": "\xff"}'),
+        ("application/json", _DEEP_NESTED_ARRAY.encode()),
+        ("application/json", _DEEP_NESTED_EXTRA_FIELD.encode()),
     ],
 )
 async def test_patch_session_rename_rejects_invalid_requests(
     client: AsyncClient,
+    fastapi_app: FastAPI,
+    monkeypatch: MonkeyPatch,
     content_type: str | None,
     content: bytes,
 ) -> None:
     """Invalid Content-Type, JSON, and title bodies return 400 and change nothing."""
     created = (await client.post("/api/sessions", json={"title": "Keep"})).json()
+    broadcast_calls: list[tuple[str, dict[str, object]]] = []
+
+    async def _record_broadcast(
+        session_id: str,
+        frame: dict[str, object],
+    ) -> None:
+        broadcast_calls.append((session_id, frame))
+
+    monkeypatch.setattr(
+        fastapi_app.state.session_hub,
+        "broadcast",
+        _record_broadcast,
+    )
     headers = {} if content_type is None else {"content-type": content_type}
     response = await client.patch(
         f"/api/sessions/{created['id']}",
@@ -479,8 +521,10 @@ async def test_patch_session_rename_rejects_invalid_requests(
     assert data["error"]["code"] == "invalid_request"
     assert isinstance(data["error"]["message"], str)
     assert data["error"]["message"]
+    assert "internal_error" not in response.text
     fetched = await client.get(f"/api/sessions/{created['id']}")
     assert fetched.json() == created
+    assert broadcast_calls == []
 
 
 async def test_patch_session_rename_not_found_and_error_precedence(
@@ -570,9 +614,8 @@ async def test_patch_rename_maps_unexpected_db_errors_to_500(
 ) -> None:
     """Unexpected DB errors during load or commit map to 500 internal_error."""
     transport = ASGITransport(fastapi_app, raise_app_exceptions=False)
-    fastapi_app.dependency_overrides[get_db_session] = lambda: _StubDbSession(
-        fail_get=True,
-    )
+    load_stub = _StubDbSession(fail_get=True)
+    fastapi_app.dependency_overrides[get_db_session] = lambda: load_stub
     async with authenticated_async_client(
         transport=transport,
         base_url="http://test",
@@ -584,6 +627,7 @@ async def test_patch_rename_maps_unexpected_db_errors_to_500(
         assert load_failure.status_code == 500
         assert load_failure.json()["error"]["code"] == "internal_error"
         assert "db unavailable" not in load_failure.text
+    assert load_stub.rollback_calls == 1
 
     now = datetime.now(UTC)
     session_row = Session(
@@ -610,10 +654,8 @@ async def test_patch_rename_maps_unexpected_db_errors_to_500(
         "broadcast",
         _record_broadcast,
     )
-    fastapi_app.dependency_overrides[get_db_session] = lambda: _StubDbSession(
-        session=session_row,
-        fail_commit=True,
-    )
+    commit_stub = _StubDbSession(session=session_row, fail_commit=True)
+    fastapi_app.dependency_overrides[get_db_session] = lambda: commit_stub
     async with authenticated_async_client(
         transport=transport,
         base_url="http://test",
@@ -626,6 +668,7 @@ async def test_patch_rename_maps_unexpected_db_errors_to_500(
         assert commit_failure.json()["error"]["code"] == "internal_error"
         assert "db unavailable" not in commit_failure.text
     assert broadcast_calls == []
+    assert commit_stub.rollback_calls == 1
 
 
 async def test_transcript_maps_unexpected_db_errors_to_500(
@@ -634,9 +677,8 @@ async def test_transcript_maps_unexpected_db_errors_to_500(
     """Unexpected session/message DB failures map to 500 internal_error."""
     transport = ASGITransport(fastapi_app, raise_app_exceptions=False)
     session_id = uuid.uuid4()
-    fastapi_app.dependency_overrides[get_db_session] = lambda: _StubDbSession(
-        fail_get=True,
-    )
+    load_stub = _StubDbSession(fail_get=True)
+    fastapi_app.dependency_overrides[get_db_session] = lambda: load_stub
     async with authenticated_async_client(
         transport=transport,
         base_url="http://test",
@@ -645,6 +687,7 @@ async def test_transcript_maps_unexpected_db_errors_to_500(
         assert load_failure.status_code == 500
         assert load_failure.json()["error"]["code"] == "internal_error"
         assert "db unavailable" not in load_failure.text
+    assert load_stub.rollback_calls == 1
 
     now = datetime.now(UTC)
     session_row = Session(
@@ -658,10 +701,8 @@ async def test_transcript_maps_unexpected_db_errors_to_500(
         created_at=now,
         updated_at=now,
     )
-    fastapi_app.dependency_overrides[get_db_session] = lambda: _StubDbSession(
-        session=session_row,
-        fail_execute=True,
-    )
+    query_stub = _StubDbSession(session=session_row, fail_execute=True)
+    fastapi_app.dependency_overrides[get_db_session] = lambda: query_stub
     async with authenticated_async_client(
         transport=transport,
         base_url="http://test",
@@ -670,6 +711,7 @@ async def test_transcript_maps_unexpected_db_errors_to_500(
         assert query_failure.status_code == 500
         assert query_failure.json()["error"]["code"] == "internal_error"
         assert "db unavailable" not in query_failure.text
+    assert query_stub.rollback_calls == 1
 
 
 async def test_transcript_markdown_format_and_assistant_sanitization(
@@ -772,6 +814,52 @@ async def test_transcript_markdown_format_and_assistant_sanitization(
     assert body == expected
 
 
+async def test_transcript_orders_equal_timestamp_messages_by_id_asc(
+    client: AsyncClient,
+    dbsession: AsyncSession,
+) -> None:
+    """Messages with equal created_at render in ascending message-id order."""
+    created = (await client.post("/api/sessions", json={"title": "Ties"})).json()
+    session_id = uuid.UUID(created["id"])
+    same_time = datetime.now(UTC)
+    low_id = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    high_id = uuid.UUID("00000000-0000-4000-8000-000000000002")
+    dbsession.add_all(
+        [
+            Message(
+                id=high_id,
+                session_id=session_id,
+                role=MessageRole.USER,
+                content="Higher id inserted first.",
+                created_at=same_time,
+            ),
+            Message(
+                id=low_id,
+                session_id=session_id,
+                role=MessageRole.USER,
+                content="Lower id inserted second.",
+                created_at=same_time,
+            ),
+        ],
+    )
+    await dbsession.flush()
+
+    messages_response = await client.get(
+        f"/api/sessions/{created['id']}/messages",
+    )
+    assert messages_response.status_code == 200
+    assert [item["id"] for item in messages_response.json()["messages"]] == [
+        str(low_id),
+        str(high_id),
+    ]
+    response = await client.get(f"/api/sessions/{created['id']}/transcript.md")
+    assert response.status_code == 200
+    body = response.content.decode("utf-8")
+    assert body.index("Lower id inserted second.") < body.index(
+        "Higher id inserted first."
+    )
+
+
 async def test_transcript_empty_session_and_control_char_title(
     client: AsyncClient,
     dbsession: AsyncSession,
@@ -789,6 +877,33 @@ async def test_transcript_empty_session_and_control_char_title(
     multiline = await client.get(f"/api/sessions/{created['id']}/transcript.md")
     assert multiline.status_code == 200
     assert multiline.content == b"# Line1 Line2 Line3\n\n_No messages yet._\n"
+
+
+def test_render_session_transcript_markdown_preserves_ordinary_spaces() -> None:
+    """Only CR/LF/control line breaks collapse; ordinary spaces are preserved."""
+    now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+    for raw_title, expected_heading in [
+        ("Foo  Bar", "# Foo  Bar"),
+        ("  Foo  Bar  ", "# Foo  Bar"),
+        ("A\r\nB\x07C", "# A B C"),
+    ]:
+        session = Session(
+            id=uuid.UUID("8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f"),
+            title=raw_title,
+            title_source=TitleSource.DEFAULT,
+            status=SessionStatus.IDLE,
+            published_url=None,
+            published_at=None,
+            last_error=None,
+            created_at=now,
+            updated_at=now,
+        )
+        rendered = render_session_transcript_markdown(
+            session,
+            [],
+            exported_at=now,
+        )
+        assert rendered.decode("utf-8").splitlines()[0] == expected_heading
 
 
 def test_render_session_transcript_markdown_strips_control_characters() -> None:

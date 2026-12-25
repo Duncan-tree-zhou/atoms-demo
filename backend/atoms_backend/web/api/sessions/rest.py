@@ -31,6 +31,7 @@ from atoms_backend.db.models.session_model import (
     TurnProgress,
 )
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.activity_sanitize import has_unpaired_surrogate
 from atoms_backend.services.path_sanitizer import AssistantPathSanitizer
 from atoms_backend.services.serialization import (
     render_session_transcript_markdown,
@@ -153,7 +154,12 @@ async def _parse_rename_body(request: Request) -> str:
             raw_body,
             parse_constant=_reject_json_constant,
         )
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+    except (
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         raise ApiError(
             400,
             ErrorCode.INVALID_REQUEST,
@@ -184,6 +190,12 @@ async def _parse_rename_body(request: Request) -> str:
             400,
             ErrorCode.INVALID_REQUEST,
             "title must not be empty.",
+        )
+    if has_unpaired_surrogate(title) or "\x00" in title:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "title contains invalid characters.",
         )
     if len(title) > MAX_TITLE_LENGTH:
         raise ApiError(

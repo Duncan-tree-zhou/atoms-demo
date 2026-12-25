@@ -54,15 +54,24 @@ def serialize_message(
     }
 
 
+def _is_control_line_break(char: str) -> bool:
+    """Return whether a character is CR/LF or a control/line-break char."""
+    return char in "\r\n\v\f\x85\u2028\u2029" or unicodedata.category(char) == "Cc"
+
+
 def _transcript_heading_title(title: str) -> str:
-    """Collapse CR/LF and control line breaks into one single-line title."""
-    collapsed = "".join(
-        " "
-        if char in "\r\n\v\f\x85\u2028\u2029" or unicodedata.category(char) == "Cc"
-        else char
-        for char in title
-    )
-    return " ".join(collapsed.split())
+    """Collapse CR/LF and control line breaks while keeping other spaces."""
+    parts: list[str] = []
+    in_control_run = False
+    for char in title:
+        if _is_control_line_break(char):
+            if not in_control_run:
+                parts.append(" ")
+                in_control_run = True
+            continue
+        parts.append(char)
+        in_control_run = False
+    return "".join(parts).strip()
 
 
 def render_session_transcript_markdown(
