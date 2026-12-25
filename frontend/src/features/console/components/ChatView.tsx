@@ -943,6 +943,13 @@ export function ChatView({
           {renaming ? (
             <form
               className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  cancelRename();
+                }
+              }}
               onSubmit={(event) => {
                 event.preventDefault();
                 void submitRename();
@@ -958,11 +965,7 @@ export function ChatView({
                 maxLength={200}
                 onChange={(event) => setTitleDraft(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Escape') {
-                    event.preventDefault();
-                    cancelRename();
-                    return;
-                  }
+                  if (event.nativeEvent.isComposing) return;
                   if (event.key === 'Enter') {
                     event.preventDefault();
                     if (canSaveRename) void submitRename();

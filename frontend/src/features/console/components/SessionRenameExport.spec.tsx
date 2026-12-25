@@ -1,4 +1,11 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
@@ -320,30 +327,91 @@ describe('Chat header session rename', () => {
     }
   });
 
-  test('Should support keyboard activation for rename and cancel, returning focus to the trigger', async () => {
+  test('Should support keyboard activation and cancel with Escape from the input, Save and Cancel', async () => {
     const user = userEvent.setup();
     const session = makeSession({ title: 'Keyboard bakery' });
+    let patchCalls = 0;
+    worker.use(
+      http.patch(sessionUrl(SESSION_ID), () => {
+        patchCalls += 1;
+        return HttpResponse.json({ ...session, title: 'Should not happen' });
+      }),
+    );
     renderChatView({ session });
     await waitForHeading('Keyboard bakery');
+    const getRenameButton = () =>
+      screen.getByRole('button', { name: 'Rename session' });
 
-    const renameButton = screen.getByRole('button', {
-      name: 'Rename session',
-    });
-    renameButton.focus();
-    expect(renameButton).toHaveFocus();
+    getRenameButton().focus();
+    expect(getRenameButton()).toHaveFocus();
     await user.keyboard('{Enter}');
-
-    const input = await screen.findByLabelText('Session title');
+    let input = await screen.findByLabelText('Session title');
     await waitFor(() => expect(input).toHaveFocus());
     expect(input).toHaveValue('Keyboard bakery');
     await user.keyboard('{Escape}');
-
     expect(screen.queryByLabelText('Session title')).not.toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        screen.getByRole('button', { name: 'Rename session' }),
-      ).toHaveFocus(),
+    await waitFor(() => expect(getRenameButton()).toHaveFocus());
+
+    await user.keyboard('{Enter}');
+    input = await screen.findByLabelText('Session title');
+    await waitFor(() => expect(input).toHaveFocus());
+    await user.clear(input);
+    await user.type(input, 'Updated from Save');
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByLabelText('Session title')).not.toBeInTheDocument();
+    await waitFor(() => expect(getRenameButton()).toHaveFocus());
+
+    await user.keyboard('{Enter}');
+    input = await screen.findByLabelText('Session title');
+    await waitFor(() => expect(input).toHaveFocus());
+    await user.clear(input);
+    await user.type(input, 'Updated from Cancel');
+    await user.tab();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByLabelText('Session title')).not.toBeInTheDocument();
+    await waitFor(() => expect(getRenameButton()).toHaveFocus());
+    expect(patchCalls).toBe(0);
+  });
+
+  test('Should ignore Enter and Escape while an IME composition is active', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ title: 'IME bakery' });
+    let patchCalls = 0;
+    worker.use(
+      http.patch(sessionUrl(SESSION_ID), () => {
+        patchCalls += 1;
+        return HttpResponse.json({
+          ...session,
+          title: 'Committed title',
+          updated_at: '2026-12-20T08:00:00Z',
+        });
+      }),
     );
+    renderChatView({ session });
+    await waitForHeading('IME bakery');
+    await user.click(screen.getByRole('button', { name: 'Rename session' }));
+    const input = screen.getByLabelText('Session title');
+    await user.clear(input);
+    await user.type(input, '新しい');
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(screen.getByLabelText('Session title')).toBeInTheDocument();
+    expect(patchCalls).toBe(0);
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(screen.getByLabelText('Session title')).toBeInTheDocument();
+    expect(patchCalls).toBe(0);
+
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(patchCalls).toBe(1));
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Committed title',
+      }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -670,8 +738,10 @@ describe('Session rename and transcript MSW handlers', () => {
       updated_at: '2026-12-18T12:00:00Z',
     });
     const messages = [
-      makeMessage('u1', 'user', 'Build a bakery', '2026-12-18T12:01:00Z'),
+      makeMessage('u2', 'user', 'Follow-up', '2026-12-18T12:02:00Z'),
+      makeMessage('a2', 'assistant', 'All done.', '2026-12-18T12:03:00Z'),
       makeMessage('a1', 'assistant', 'Built it.', '2026-12-18T12:02:00Z'),
+      makeMessage('u1', 'user', 'Build a bakery', '2026-12-18T12:01:00Z'),
     ];
     seedMockSession({ session, messages });
 
@@ -688,15 +758,22 @@ describe('Session rename and transcript MSW handlers', () => {
     const markdown = await response.text();
     expect(markdown.startsWith('# Bakery Site\n\n')).toBe(true);
     expect(markdown).toContain(`> Session ${SESSION_ID} · Exported `);
+    expect(markdown.match(/^## (?:You|Aether)$/gm)).toEqual([
+      '## You',
+      '## Aether',
+      '## You',
+      '## Aether',
+    ]);
     expect(markdown).toContain(
-      '## You\n\n_2026-12-18T12:01:00Z_\n\nBuild a bakery',
+      '## You\n\n_2026-12-18T12:01:00Z_\n\nBuild a bakery\n\n## Aether\n\n_2026-12-18T12:02:00Z_\n\nBuilt it.',
     );
     expect(markdown).toContain(
-      '## Aether\n\n_2026-12-18T12:02:00Z_\n\nBuilt it.',
+      'Built it.\n\n## You\n\n_2026-12-18T12:02:00Z_\n\nFollow-up',
     );
-    expect(markdown.indexOf('## You')).toBeLessThan(
-      markdown.indexOf('## Aether'),
+    expect(markdown).toContain(
+      'Follow-up\n\n## Aether\n\n_2026-12-18T12:03:00Z_\n\nAll done.\n',
     );
+    expect(markdown).not.toContain('\n\n\n');
 
     seedMockSession({
       session: makeSession({ title: 'Empty session' }),

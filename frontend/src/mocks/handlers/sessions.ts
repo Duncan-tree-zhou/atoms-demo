@@ -755,6 +755,19 @@ function transcriptTitle(title: string): string {
   return normalized === '' ? 'Untitled session' : normalized;
 }
 
+function compareTranscriptMessages(a: Message, b: Message): number {
+  const timeA = Date.parse(a.created_at);
+  const timeB = Date.parse(b.created_at);
+  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+    return timeA - timeB;
+  }
+  if (a.created_at !== b.created_at) {
+    return a.created_at < b.created_at ? -1 : 1;
+  }
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
+}
+
 function buildMockTranscript(
   record: MockSessionRecord,
   exportedAt: string,
@@ -763,23 +776,18 @@ function buildMockTranscript(
   if (record.messages.length === 0) {
     return `# ${title}\n\n_No messages yet._\n`;
   }
-  const lines = [
+  const messages = [...record.messages].sort(compareTranscriptMessages);
+  const blocks = [
     `# ${title}`,
-    '',
     `> Session ${record.session.id} · Exported ${exportedAt}`,
+    ...messages.map(
+      (message) =>
+        `${message.role === 'user' ? '## You' : '## Aether'}\n\n_${
+          message.created_at
+        }_\n\n${message.content}`,
+    ),
   ];
-  for (const message of record.messages) {
-    lines.push(
-      '',
-      message.role === 'user' ? '## You' : '## Aether',
-      '',
-      `_${message.created_at}_`,
-      '',
-      message.content,
-      '',
-    );
-  }
-  return `${lines.join('\n')}\n`;
+  return `${blocks.join('\n\n')}\n`;
 }
 
 const EMAIL_UNAVAILABLE_ERROR =
