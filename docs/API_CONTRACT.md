@@ -1,6 +1,6 @@
 # API Contract
 
-Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced by the PO and both Dev souls. Updated 2026-12-18 (issue #13) for the core Atoms website flow.
+Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced by the PO and both Dev souls. Updated 2026-12-18 (issue #13) for the core Atoms website flow; extended 2026-12-30 (issue #179) for custom session image and MP4 media assets.
 
 ## Rules
 
@@ -45,11 +45,20 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 409 | `plan_pending` | session is `awaiting_plan`; approve or revise the plan before publishing |
   | 409 | `plan_not_pending` | plan cannot be approved (not the current pending plan, already decided, or session not `awaiting_plan`) |
   | 404 | `plan_not_found` | no plan with that id in this session |
-  | 413 | `payload_too_large` | request body exceeds the server limit |
+  | 404 | `asset_not_found` | no active media asset (or applicable variant) with that id in this session |
+  | 404 | `upload_not_found` | no open, unexpired media upload with that id in this session |
+  | 409 | `asset_quota_exceeded` | uploading or retaining the asset would exceed the per-session media quota (300 MiB or 100 assets) |
+  | 409 | `asset_not_ready` | requested asset variant or operation is unavailable for the asset's current status (`uploading`, `processing`, or `failed`) |
+  | 409 | `upload_incomplete` | upload completion requested with missing/non-contiguous parts, total byte count mismatch, or SHA-256 mismatch |
+  | 413 | `payload_too_large` | request body, single media file (>15 MiB image / >100 MiB MP4), or upload part (>8 MiB) exceeds the server limit |
   | 413 | `storage_quota_exceeded` | website data storage quota exceeded for this session/collection |
-  | 429 | `rate_limited` | public data submission rate limit exceeded (retry later) |
+  | 415 | `unsupported_media_type` | declared or inspected media MIME type, container, or codec is disallowed (including SVG in MVP, non-H.264/AAC MP4, or magic-byte mismatch) |
+  | 416 | `range_not_satisfiable` | requested HTTP `Range` header cannot be satisfied for the media variant |
+  | 422 | `media_validation_failed` | media file failed decode or safety validation (corrupt file, >40 MP image decompression guard, or MP4 duration >5 minutes) |
+  | 429 | `rate_limited` | request rate limit exceeded (public data submission, login, or media asset upload/preview; retry later) |
   | 500 | `internal_error` | unexpected server error |
   | 503 | `service_unavailable` | backend dependency unavailable (not used for `GET /api/health`, which uses `{"status":"error"}`) |
+  | 507 | `insufficient_storage` | host media/data disk free space is below the 20% safety watermark; new uploads are rejected |
 
 - Auth: **simple login required** for the console and every `/api/*` endpoint except the explicit public allowlist (see Authentication). A successful login sets the `atoms_session` cookie (HttpOnly); unauthenticated protected requests return `401 not_authenticated`. The console and API are served from the same public origin; published sites under `/p/<id>/` and the public website-data submit endpoint remain publicly accessible without login (session UUID still appears in published site URLs).
 - WebSocket endpoint upgrades through the same reverse proxy under `/api`.
@@ -322,6 +331,187 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - **Email:** when email is enabled and available, send one plain-text email per recipient through platform SMTP configured by env `ATOMS_SMTP_HOST`, `ATOMS_SMTP_PORT` (default `587`), `ATOMS_SMTP_USERNAME`, `ATOMS_SMTP_PASSWORD`, `ATOMS_SMTP_FROM`, `ATOMS_SMTP_STARTTLS` (default `true`). Subject `[Aether] New submission: <session_title> (<collection>)` (strip CR/LF from interpolated values, cap length); plain-text body with session title, collection, `submitted_at`, record id, and top-level `field: value` lines (nested values compact JSON), truncated to ≤8000 characters. No HTML. Timeout 10 s per attempt; max 3 attempts with the same backoff; success = SMTP accepts the message. Failure for one recipient does not stop other recipients or channels.
 - Public submissions are still rate-limited and quota-checked exactly as before; notification work must not delay the response or the rate-limit limiter and must not change 201 response fields/headers.
 
+### MediaAssetVariant
+
+```json
+{
+  "name": "web",
+  "mime_type": "image/webp",
+  "size_bytes": 184320,
+  "width": 2048,
+  "height": 1365,
+  "duration_ms": null,
+  "content_url": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=web"
+}
+```
+
+- `name` (one of): `"source"` | `"web"` | `"thumb"` | `"poster"` | `"agent_preview"`.
+  - Ready `image` assets produce: `source` (EXIF-normalized, metadata/GPS-stripped canonical original format), `web` (WebP, longest edge ≤2048 px without upscaling; animated GIFs produce animated WebP ≤2048 px or retain sanitized GIF if frame limits apply), `thumb` (static WebP, longest edge ≤480 px), and `agent_preview` (JPEG `image/jpeg`, longest edge ≤1024 px and ≤150 KiB).
+  - Ready `video` assets (MP4 H.264/AAC) produce: `source` (lossless faststart-remuxed `video/mp4` via `ffmpeg -c copy -movflags +faststart`), `poster` (WebP `image/webp`, longest edge ≤1280 px extracted from a usable opening video frame), `thumb` (WebP `image/webp`, longest edge ≤480 px), and `agent_preview` (JPEG `image/jpeg`, longest edge ≤1024 px and ≤150 KiB, derived from the poster frame).
+- `mime_type`: canonical verified IANA MIME string (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, or `video/mp4`).
+- `size_bytes`: non-negative integer byte size of this variant.
+- `width`, `height`: positive pixel dimensions (`width >= 1`, `height >= 1`), or `null` when unavailable.
+- `duration_ms`: positive integer duration in milliseconds for video `source` variants, else `null`.
+- `content_url`: root-relative authenticated draft preview/playback path (`/api/sessions/{session_id}/assets/{asset_id}/content?variant=<name>`). Never exposes bucket names, OSS endpoints, storage keys, presigned query tokens, or server filesystem paths.
+
+### MediaAsset
+
+```json
+{
+  "id": "4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+  "session_id": "8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f",
+  "kind": "image",
+  "status": "ready",
+  "display_name": "Hero Coffee Pour",
+  "original_filename": "hero-coffee.jpg",
+  "mime_type": "image/jpeg",
+  "size_bytes": 1398400,
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "width": 2400,
+  "height": 1600,
+  "duration_ms": null,
+  "alt_text": "Barista pouring latte art into a ceramic cup",
+  "tags": ["hero", "coffee"],
+  "error_code": null,
+  "error_message": null,
+  "variants": [
+    {
+      "name": "thumb",
+      "mime_type": "image/webp",
+      "size_bytes": 24510,
+      "width": 480,
+      "height": 320,
+      "duration_ms": null,
+      "content_url": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=thumb"
+    },
+    {
+      "name": "web",
+      "mime_type": "image/webp",
+      "size_bytes": 184320,
+      "width": 2048,
+      "height": 1365,
+      "duration_ms": null,
+      "content_url": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=web"
+    },
+    {
+      "name": "source",
+      "mime_type": "image/jpeg",
+      "size_bytes": 1398400,
+      "width": 2400,
+      "height": 1600,
+      "duration_ms": null,
+      "content_url": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=source"
+    },
+    {
+      "name": "agent_preview",
+      "mime_type": "image/jpeg",
+      "size_bytes": 78420,
+      "width": 1024,
+      "height": 683,
+      "duration_ms": null,
+      "content_url": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=agent_preview"
+    }
+  ],
+  "created_at": "2026-12-30T10:00:00Z",
+  "updated_at": "2026-12-30T10:00:03Z"
+}
+```
+
+- `id`: server-generated UUIDv4.
+- `session_id`: owning session UUIDv4.
+- `kind` (one of): `"image"` | `"video"`.
+- `status` (one of): `"uploading"` | `"processing"` | `"ready"` | `"failed"` | `"deleting"` | `"deleted"`. Active session listings return only non-deleted bindings (`uploading`, `processing`, `ready`, `failed`).
+- `display_name`: trimmed plain-text label, 1–200 Unicode code points (default derived from sanitized `original_filename` stem when omitted on upload init, bounded to 200 code points).
+- `original_filename`: sanitized basename only (path separators, null bytes, and ASCII control chars stripped; 1–255 Unicode code points; never contains a directory path).
+- `mime_type`: canonical verified MIME type once inspected (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `video/mp4`); during `uploading` reflects the validated `declared_mime`.
+- `size_bytes`: integer byte size — declared size while `uploading`, verified canonical source blob size once `ready` (or declared size while `processing`; `0` once `failed` after temp cleanup so failed items consume zero byte quota).
+- `sha256`: lowercase 64-hex SHA-256 of the verified canonical `source` blob once `ready`, or `null` while `uploading`/`processing`/`failed`.
+- `width`, `height`: positive integer pixels (post-EXIF-orientation normalization for images; display dimensions for video), or `null` while `uploading`/`processing`/`failed`.
+- `duration_ms`: positive integer milliseconds for `video` once probed, else `null`.
+- `alt_text`: `null` or trimmed plain-text accessibility description (≤500 Unicode code points).
+- `tags`: array of 0–16 unique normalized plain-text tags (each trimmed, internal whitespace collapsed to one space, 1–32 Unicode code points, no control chars, deduplicated case-insensitively preserving order).
+- `error_code`: stable machine-readable error code when `status: "failed"` (e.g. `unsupported_media_type`, `media_validation_failed`, `payload_too_large`, `internal_error`), else `null`.
+- `error_message`: short sanitized plain-text error summary when `status: "failed"` (≤300 chars; never contains server paths, secrets, or raw `ffmpeg`/decoder traces), else `null`.
+- `variants`: array of `MediaAssetVariant` objects in deterministic order (`thumb`, `poster`, `web`, `source`, `agent_preview` as applicable; `[]` while `uploading`/`processing`/`failed`).
+- `created_at`, `updated_at`: ISO 8601 UTC (`Z` suffix).
+- Zero server-path exposure: no filesystem paths, bucket names, OSS endpoints, object keys, or signed URLs ever appear in `MediaAsset`.
+
+### MediaUploadInit
+
+```json
+{
+  "upload_id": "9f1c2e3a-4b5c-4d6e-8f7a-0b1c2d3e4f5a",
+  "asset_id": "4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+  "part_size_bytes": 4194304,
+  "max_parts": 25,
+  "expires_at": "2026-12-30T11:00:00Z"
+}
+```
+
+- `upload_id`: server-generated UUIDv4 identifying the chunked upload session.
+- `asset_id`: server-generated UUIDv4 of the newly created `MediaAsset` (`status: "uploading"`).
+- `part_size_bytes`: server-recommended nominal part size in bytes (default `4194304` = 4 MiB). Each uploaded part must be `1 .. 8388608` bytes (hard max **8 MiB**).
+- `max_parts`: positive integer maximum part number allowed for this upload (`>= ceil(size_bytes / part_size_bytes)`, capped at `64`).
+- `expires_at`: ISO 8601 UTC expiry time (default 1 hour from creation). Expired uploads reject further parts/completion with `404 upload_not_found`, release their reserved session quota, and have temporary part files cleaned asynchronously.
+
+### MediaUploadPartResult
+
+```json
+{
+  "part_no": 1,
+  "size_bytes": 4194304,
+  "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}
+```
+
+- `part_no`: 1-based integer part index (`1 .. max_parts`).
+- `size_bytes`: exact bytes received and persisted for this part (`1 .. 8388608`).
+- `sha256`: server-computed lowercase 64-hex SHA-256 digest of the received part bytes.
+
+### MediaQuota
+
+```json
+{
+  "used_bytes": 12582912,
+  "limit_bytes": 314572800,
+  "asset_count": 4,
+  "max_assets": 100
+}
+```
+
+- `used_bytes`: total bytes currently counted against the session's 300 MiB quota — sum of verified `size_bytes` for active `ready`/`processing` session assets plus reserved declared `size_bytes` for open, unexpired `uploading` assets (`failed` assets retain no media blobs and contribute `0` bytes; soft-deleted assets never count toward `used_bytes` even if a live published snapshot still pins their immutable blob).
+- `limit_bytes`: fixed per-session byte cap (`314572800` = 300 MiB).
+- `asset_count`: current count of active (non-deleted) assets bound to the session (`uploading`, `processing`, `ready`, `failed`). Soft-deleting an asset immediately frees its count and byte slot.
+- `max_assets`: fixed per-session asset count cap (`100`).
+
+### MediaDeleteResult
+
+```json
+{
+  "deleted": true,
+  "asset_id": "4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+  "still_used_by_published": false
+}
+```
+
+- `deleted`: always `true` on `200`.
+- `asset_id`: UUIDv4 of the soft-deleted asset.
+- `still_used_by_published`: `true` if the session's currently live published snapshot still holds an active `published_snapshot` binding for this asset (allowing the UI to inform the user that the live published site stays intact until the next publish), else `false`.
+
+### Media validation, quotas, and security rules (MVP)
+
+- **Allowed formats & safety validation:**
+  - **Images (`kind: "image"`):** allowed MIME types are strictly `image/jpeg`, `image/png`, `image/webp`, `image/gif`. **SVG (`image/svg+xml`) is forbidden in MVP** and rejected with `415 unsupported_media_type` at both upload init and content inspection. Single image size ≤ **15 MiB (`15728640` bytes)** (`413 payload_too_large`). Server validates magic bytes AND performs real image decode; decompression-bomb guard enforces `width * height <= 40000000` (**≤ 40 MP**; `width >= 1`, `height >= 1`) (`422 media_validation_failed`). Processing normalizes EXIF orientation into pixel data and strips all EXIF/GPS/XMP/IPTC metadata from `source` and derived variants (`web`, `thumb`, `agent_preview`).
+  - **Videos (`kind: "video"`):** allowed MIME type is strictly `video/mp4` (other containers such as WebM/MOV/MKV are rejected with `415 unsupported_media_type`). Single MP4 size ≤ **100 MiB (`104857600` bytes)** (`413 payload_too_large`). Server validates container and codecs via `ffprobe`: requires at least one **H.264 (`h264`)** video stream and either no audio or **AAC (`aac`)** audio (any other codec → `415 unsupported_media_type`; no heavy server-side transcoding in MVP), and positive duration ≤ **5 minutes (`300000` ms)** (`422 media_validation_failed`). Processing runs lossless `ffmpeg -c copy -movflags +faststart` with bounded subprocess timeouts/limits and extracts `poster` (WebP ≤1280 px), `thumb` (WebP ≤480 px), and `agent_preview` (JPEG ≤1024 px / ≤150 KiB).
+- **Per-session & host limits:** per-session total ≤ **300 MiB (`314572800` bytes)** and ≤ **100 active assets** (quota checks and reservations on upload init are serialized per session so concurrent uploads cannot race past the limits). Host disk safety watermark: **≥ 20% free disk space** on the configured media/data filesystem (`statvfs`); when below 20%, new upload init and part upload requests are rejected with `507 insufficient_storage` (`{"error":{"code":"insufficient_storage","message":"Server media storage is temporarily full. Please try again later."}}`).
+- **Streaming upload bypass:** `PUT /api/sessions/{id}/assets/uploads/{upload_id}/parts/{part_no}` (canonical path, `PUT` only) MUST bypass the global 1 MiB in-memory buffer in `BodySizeLimitMiddleware` (while `AuthMiddleware` remains outermost and rejects unauthenticated requests with `401 not_authenticated` before any body bytes are read). The handler streams request chunks incrementally to temp storage with a hard **8 MiB (`8388608` bytes)** per-part cap, returning `413 payload_too_large` immediately if `Content-Length` or streamed bytes exceed 8 MiB.
+- **Rate limits (Redis fixed-window, fail-closed `503 service_unavailable` if Redis unavailable, `429 rate_limited` + `Retry-After` when exceeded, using the trusted `X-Real-IP` rule):**
+  - `POST /api/sessions/{id}/assets/uploads`: **30 / 60 s** per `(client IP, session)` (`ratelimit:media:init:<session>:<ip>:<window>`).
+  - `PUT /api/sessions/{id}/assets/uploads/{upload_id}/parts/{part_no}`: **120 / 60 s** per `(client IP, session)` (`ratelimit:media:part:<session>:<ip>:<window>`).
+  - `POST /api/sessions/{id}/assets/uploads/{upload_id}/complete`: **30 / 60 s** per `(client IP, session)` (`ratelimit:media:complete:<session>:<ip>:<window>`).
+  - `GET /api/sessions/{id}/assets/{asset_id}/content`: **300 / 60 s** per `(client IP, session)` (`ratelimit:media:content:<session>:<ip>:<window>`).
+- **Security headers:** all authenticated JSON responses under `/api/sessions/{id}/assets*` (including error responses) carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`; authenticated draft media delivery (`/content`) carries `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`; public published media delivery (`/m/...`) carries `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`.
+
 ## Authentication
 
 - **Model (simple single-file accounts):** the console and every non-public `/api/*` endpoint require a logged-in user. Accounts live in one server-side users file (`ATOMS_BACKEND_AUTH_USERS_FILE`; default `backend/auth_users.json` relative to the repo root, present in the release/image), a JSON object:
@@ -338,7 +528,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `GET /api/health`
   - `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` (`/me` itself returns `401 not_authenticated` when not logged in)
   - `POST /api/public/sessions/{id}/data/{collection}` (public published-site data submit; canonical path pattern `^/api/public/sessions/[^/]+/data/[^/]+$`, POST only)
-  - Non-API routes: console static shell/assets (`/`, `/login`, `/admin`, `/admin/sessions/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, and `/internal/*` (private, 404 at the public proxy).
+  - Non-API routes: console static shell/assets (`/`, `/login`, `/admin`, `/admin/sessions/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, published immutable media snapshots under `/m/<public_token>/<variant>.<ext>` (LocalFS/Caddy mode; or the configured public CDN origin — draft media under `/api/sessions/{id}/assets*` always requires `atoms_session` auth), and `/internal/*` (private, 404 at the public proxy).
 - **Protected scope (fail-closed):** every other `/api/*` HTTP request (any method) and every `/api/*` WebSocket upgrade requires a valid `atoms_session` cookie. Unauthenticated/invalid HTTP requests return `401` with the error envelope `{"error":{"code":"not_authenticated","message":"Authentication required."}}` and `Cache-Control: no-store`, before route matching or any handler/DB/worker side effect (never `404`/`405`/route data; no session/message/data leakage). Unauthenticated WebSocket upgrades are denied with HTTP `401` and the same JSON envelope before upgrade (close code `1008` fallback if denial response cannot be sent); no session frames or snapshots are ever sent to an unauthenticated socket. Allowlist matching uses the canonical request path: normalize duplicate slashes and dot segments (or reject non-canonical/ambiguous paths) consistently with routing so variants such as `/api//sessions`, `/api/health/../sessions`, `/api/public/../sessions`, percent-encoded dot/slash tricks, or trailing-slash variants can never bypass authentication. Auth middleware/routes must add `Cache-Control: no-store` to `/api/auth/*` responses.
 - **Login rate limit:** `POST /api/auth/login` applies a Redis fixed-window per-client-IP limit (same trusted client-IP rule as public data: Caddy-overwritten `X-Real-IP` only from the trusted proxy, else direct peer), max **20 login attempts per IP per 60 s** (every body-valid attempt counts, successful or failed; key e.g. `ratelimit:auth:login:<ip>:<window>` with TTL ≈2 windows). Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no password check; Redis unavailable → `503 service_unavailable` (fail closed). Login/logout/me never log passwords, password hashes, cookies, or session tokens.
 - **Console UX rules (frontend):**
@@ -570,7 +760,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: requires valid `atoms_session` cookie (see Authentication); an unauthenticated/invalid upgrade is denied before upgrade with HTTP `401` and JSON error envelope `not_authenticated` (close `1008` fallback), and no frames are sent.
 - Upgrade: after auth passes, if the session does not exist, reject the upgrade with HTTP `404` and JSON error envelope `session_not_found` (no WebSocket opened).
 - Protocol: JSON text frames, UTF-8. Binary frames are not used.
-- **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `progress`, `plan`, `assistant_message`, `turn_finished`, `published`, `delete_progress`, `session_deleted`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
+- **Broadcast scope:** every session event frame (`user_message` echo, `status`, `session`, `assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `progress`, `plan`, `assistant_message`, `turn_finished`, `published`, `delete_progress`, `session_deleted`, `asset_updated`, `asset_deleted`) is broadcast once to every client currently connected to this session (including the sender). A frame is never sent twice to the same connection. Events for other sessions are never sent on this connection.
 - On connect, the server sends:
   ```json
   {"type": "ready", "session": {"id": "...", "status": "idle", "...": "..."}}
@@ -631,6 +821,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - `{"type":"session","session": <Session>}` — also broadcast whenever any Session field changes (status, title, published fields, last_error, updated_at), so clients always have the latest snapshot.
     - `{"type":"delete_progress","session_id":"<id>","status":"deleting" | "delete_ready" | "delete_failed","steps":[{"id":"take_site_offline" | "clean_files" | "remove_config","label":"<human label>","status":"pending" | "active" | "done" | "error","error"?: "<short message>"}],"current_step":"<id>" | null,"error"?: {"step":"<id>","message":"<text>"}}` — staged deletion progress snapshot; `steps` is always the fixed ordered list below with stable server-supplied labels `"Take website offline"`, `"Clean session files"`, `"Remove publication config"`; `current_step` is the `active` step id while `deleting`, the failing step id when `delete_failed`, and `null` when `delete_ready`; the failing step carries a short `error` string and the top-level `error` is `{"step":"<failing id>","message":"<text>"}`; broadcast on cleanup start, on every step transition, and on completion/failure; retry resets all steps to `pending` then first step `active` (already-done steps from a failed attempt are re-run idempotently); transient (never persisted, never replayed on connect/reconnect).
     - `{"type":"session_deleted","session_id":"<id>"}` — broadcast to clients connected to that session after the final `DELETE` succeeds; clients remove the session from their state; the server may close that session's WebSocket connections after sending (clients must not reconnect).
+    - `{"type":"asset_updated","session_id":"<id>","asset": <MediaAsset>}` — additive session frame broadcast whenever a session media asset is created (`uploading`), transitions status (`processing` → `ready` | `failed`), or has metadata updated via `PATCH /api/sessions/{id}/assets/{asset_id}`. Non-breaking: clients that do not recognize `asset_updated` ignore it safely. Not replayed on connect; clients hydrate current assets and quota via `GET /api/sessions/{id}/assets` on open/reconnect/session switch.
+    - `{"type":"asset_deleted","session_id":"<id>","asset_id":"<uuid>"}` — additive session frame broadcast when a session media asset is soft-deleted (`DELETE /api/sessions/{id}/assets/{asset_id}`) or an in-progress upload is aborted (`DELETE /api/sessions/{id}/assets/uploads/{upload_id}`). Non-breaking and not replayed on connect; clients remove the asset from local state and may refresh quota via `GET /api/sessions/{id}/assets`.
 - **Progress frame semantics and broadcasts (broadcast to all clients connected to the session):**
   - Frame shape: `{"type":"progress","session_id":"<id>","turn_id":"<uuid>","seq":<integer>,"progress":{"stage":"analyzing" | "planning" | "building" | "checking" | "wrapping_up","title":"<string>","detail":"<string>" | null,"plan":[{"id":"<string>","label":"<string>","status":"pending" | "in_progress" | "done"}],"status":"running" | "done" | "error" | "cancelled","source":"model" | "derived","updated_at":"<ISO 8601 UTC>"}}`
   - `seq` is a per-turn monotonic integer starting at 1 (every broadcast, including snapshot replay uses the current snapshot's seq); clients ignore stale/duplicate frames for the same turn (`seq <= last`) and frames for unknown/closed turns. `plan` is always present (`[]` when absent), max 6 items, unique `id` (`^[a-z0-9][a-z0-9_-]{0,23}$`), `label` 1–60 chars, `status` one of `pending|in_progress|done`, at most one `in_progress` item. `title` is 1–80 chars; `detail` is null or ≤240 chars. **Lengths are measured in Unicode code points** after trimming leading/trailing whitespace and collapsing internal whitespace runs (including newlines/tabs) to a single space; `detail: null`/`plan: null` are accepted as omitted (`detail` → `null`, `plan` → `[]`); unknown extra fields (including inside plan items) are ignored. Truncation uses a `…[truncated]` marker that counts inside the bound; over-limit raw input to `report_progress` fails validation (never silently truncated at tool-side); server-side post-sanitization bounds truncate with the marker after redaction/path replacement.
@@ -823,7 +1015,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; session status must be `idle` or `failed`; no other session's publish build is running (global publish limit 1). Sessions in `awaiting_plan` reject publish with `409 plan_pending`; sessions in `deleting`, `delete_ready`, or `delete_failed` reject publish with `409 session_deleting`.
-- Behavior: sets session `status` to `publishing`, clears `last_error`, returns `202` immediately, and runs the build asynchronously: the backend API calls the internal worker to run `pnpm install --frozen-lockfile && pnpm build` as the session uid in `workspaces/<id>/app/` with a bounded timeout (e.g. 300s; logs under `workspaces/<id>/logs/`). On success the worker copies `dist/` into `staging/<id>/`; the backend API verifies `index.html`, normalizes share/SEO metadata and assets in the staged snapshot per Published share metadata and assets, atomically replaces `published/<id>/` with the staging snapshot (previous snapshot stays readable until the swap), writes `publish.json` (including `version`), updates the session (`published_url`, `published_at`, `status: "idle"`, `last_error: null`), and broadcasts frames per the WebSocket section. Publishing never copies the platform storage folder (`data/session-storage/<id>/`) into `published/` and never clears or modifies website data; storage persists across rebuilds/publishes. On failure the previous `published/<id>/` and `publish.json` remain untouched; session `status` becomes `failed` with a build error summary in `last_error`.
+- Behavior: sets session `status` to `publishing`, clears `last_error`, returns `202` immediately, and runs the build asynchronously: before running the build, if the session has `ready` media assets, the backend snapshots their immutable public media bindings under `/m/<public_token>/<variant>.<ext>` (see Published Media Delivery & Isolation Contract) and provides the published-mode `aetherAssets.json` manifest for the build (restoring the draft-mode manifest in the workspace afterwards without exposing draft assets or altering any previous published snapshot until swap). Then the backend API calls the internal worker to run `pnpm install --frozen-lockfile && pnpm build` as the session uid in `workspaces/<id>/app/` with a bounded timeout (e.g. 300s; logs under `workspaces/<id>/logs/`). On success the worker copies `dist/` into `staging/<id>/` (never including `.aether-previews/`); the backend API verifies `index.html`, normalizes share/SEO metadata and assets in the staged snapshot per Published share metadata and assets, atomically replaces `published/<id>/` with the staging snapshot (previous snapshot and its published media remain readable until the swap), activates the new published media snapshot bindings (cleaning up superseded published media tokens asynchronously), writes `publish.json` (including `version`), updates the session (`published_url`, `published_at`, `status: "idle"`, `last_error: null`), and broadcasts frames per the WebSocket section. Publishing never copies the platform storage folder (`data/session-storage/<id>/`) or `.aether-previews/` into `published/` and never clears or modifies website data; storage persists across rebuilds/publishes. On failure the newly staged public media tokens for the failed attempt are cleaned up, and the previous `published/<id>/`, previous published media snapshot, and `publish.json` remain untouched; session `status` becomes `failed` with a build error summary in `last_error`.
 - Success response:
   - Status: `202`
   - Body: updated Session object (with `status: "publishing"`).
@@ -847,8 +1039,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Request: no body.
 - Preconditions: session exists; `status` must be `idle`, `failed`, `awaiting_plan`, or `delete_failed`.
 - Behavior: if the session was `awaiting_plan` with a pending plan, marks that plan `superseded` (`decided_at` set), persists it, and broadcasts a `plan` superseded frame before the deletion start frames. Then sets `status` to `deleting`, clears `last_error`, bumps `updated_at`, returns `202` immediately with the updated Session, and runs the cleanup steps asynchronously in this fixed order (missing paths/files count as success, making every step idempotent):
-  1. `take_site_offline` (label `"Take website offline"`): remove `data/published/<id>/` and any published-site alias mappings for the session's custom route names so both `https://aether.treezh.com/p/<id>/` and every `/p/<route-name>/` alias return `404` (no-op if never published). The site must be offline before files are removed. This step does not change DB publication fields: the Session still carries its previous `published_url`/`published_at` during `deleting` and if a later step fails (`delete_failed`).
-  2. `clean_files` (label `"Clean session files"`): remove `data/workspaces/<id>/` (including `app/`, `.dsh-home/`, `requirements.md`, `publish.json`, `logs/`), the platform website data folder `data/session-storage/<id>/` (all `.jsonl` files), `data/staging/<id>/`, publish backups `data/staging/.publish-backups/<id>.json` and temp siblings `data/staging/.publish-backups/.<id>.json.tmp-*`, and stale published-swap siblings `data/published/.<id>.old-*`. No session files may remain after this step.
+  1. `take_site_offline` (label `"Take website offline"`): remove `data/published/<id>/` and any published-site alias mappings for the session's custom route names so both `https://aether.treezh.com/p/<id>/` and every `/p/<route-name>/` alias return `404` (no-op if never published), and revoke all public published media access (`public/m/<public_token>/...` objects/files in the active `BlobStore`, plus CDN cache purge when configured) for the session's `published_snapshot` asset bindings so published media URLs also return `404`. The site and its published media must be offline before files are removed. This step does not change DB publication fields: the Session still carries its previous `published_url`/`published_at` during `deleting` and if a later step fails (`delete_failed`).
+  2. `clean_files` (label `"Clean session files"`): remove `data/workspaces/<id>/` (including `app/`, `.dsh-home/`, `.aether-previews/`, `requirements.md`, `publish.json`, `logs/`), the platform website data folder `data/session-storage/<id>/` (all `.jsonl` files), any in-progress media upload temp parts for the session (`data/media-uploads/<upload_id>/`), `data/staging/<id>/`, publish backups `data/staging/.publish-backups/<id>.json` and temp siblings `data/staging/.publish-backups/.<id>.json.tmp-*`, and stale published-swap siblings `data/published/.<id>.old-*`, and release all session media `asset_bindings` (`session_draft` and `published_snapshot`) so unreferenced `media_blobs` can be reclaimed idempotently. No session files may remain after this step.
   3. `remove_config` (label `"Remove publication config"`): DB metadata only — set `published_url` and `published_at` to `null` and `last_error` to `null`; no separate publish-records table exists and files/backups are already handled in step 2. The session row, its messages, turns, plans, and progress/activity history are retained for the final confirmation and removed by the final `DELETE`.
   Broadcast `delete_progress` on start, on each step transition, and on completion/failure, plus `session` and `status` frames on status transitions (see WebSocket section). On all steps done: session `status` becomes `delete_ready`, `published_url`/`published_at`/`last_error` are `null`, `updated_at` bumped; the public URL was already taken offline in step 1 and keeps returning `404`.
 - Failure: if a step fails, stop the remaining steps (they stay `pending`), mark the failing step `error` with a short message in `delete_progress` (with `current_step` = failing step id), set session `status` to `delete_failed` with a short `last_error`, bump `updated_at`, and broadcast `delete_progress` + `session` + `status`. Publication DB fields keep their previous values on failure before step 3. A subsequent `POST /api/sessions/{id}/delete` retries cleanup from the first step (all steps idempotent; `delete_progress` resets steps to pending then first active).
@@ -871,7 +1063,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
 - Preconditions: session exists; `status` must be `delete_ready`.
-- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, progress/activity history rows, token-usage rows, custom route-name records, and notification settings in one transaction (DB cascade/FKs; pending/decided plan rows included), freeing the custom route names for other sessions. Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
+- Behavior: before committing, remove any residual session files best-effort as an idempotent safety check (same artifact paths as cleanup steps; missing = success); if residual file removal fails, return `500 internal_error` and keep the session `delete_ready` (do not delete the DB row). Then delete the session row together with its messages, turns, plans, progress/activity history rows, token-usage rows, custom route-name records, notification settings, and session media asset bindings/uploads (and any unreferenced session-only media asset/variant rows, scheduling blob GC for zero-refcount `media_blobs`) in one transaction (DB cascade/FKs; pending/decided plan rows included), freeing the custom route names for other sessions. Broadcast `{"type":"session_deleted","session_id":"<id>"}` once to all clients connected to that session and wait for the frame to be flushed/enqueued to every connection before closing that session's WebSockets (the frame must not be lost to the close race); then clean up that session's hub connections. Subsequent `GET /api/sessions/{id}`, `GET /api/sessions/{id}/messages`, and `GET /api/sessions/{id}/turns` return `404 session_not_found`, the session is absent from `GET /api/sessions`, and `/p/<id>/` remains `404`.
 - Success response:
   - Status: `204` (no body).
 - Error responses:
@@ -1062,6 +1254,223 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `400 invalid_request`; `401 not_authenticated`; `404 session_not_found`; `500 internal_error`.
 - Acceptance example: session has `submissions` records `{"name":"Ada","email":"ada@example.com"}` and `{"name":"Liu, "Mei"","note":"=SUM(A1)"}` → CSV starts with UTF-8 BOM, header `collection,id,submitted_at,name,email,note` (plus columns from other collections when exporting all), oldest record first, `"Liu, ""Mei"""` quoted/doubled per RFC 4180, `=SUM(A1)` neutralized to `'=SUM(A1)`, `?collection=submissions` filters to that collection; `?collection=Bad` → `400 invalid_request`; after final DELETE → `404 session_not_found`.
 
+### GET /api/sessions/{id}/assets
+
+- Purpose: list active custom media assets bound to the session together with the session's current media quota summary.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameter `id` (session UUID); optional query parameters:
+  - `kind`: `"image"` | `"video"` (any other value → `400 invalid_request`).
+  - `status`: `"uploading"` | `"processing"` | `"ready"` | `"failed"` (any other value → `400 invalid_request`).
+- Behavior: returns all active (`session_draft`, non-deleted) assets matching the optional filters ordered by `created_at` descending (deterministic tie-break by `id` descending), plus `quota` (`MediaQuota`, always computed across all active assets of the session regardless of `kind`/`status` filters). Works for any retained session status (including deletion statuses until final `DELETE`; after final `DELETE` returns `404 session_not_found`). Expired uncompleted uploads are excluded/pruned from active results and quota.
+- Error precedence: (1) auth → `401 not_authenticated`; (2) invalid UUID or missing session → `404 session_not_found`; (3) invalid `kind`/`status` query parameter → `400 invalid_request`; (4) unexpected → `500 internal_error`.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body:
+    ```json
+    {
+      "assets": [<MediaAsset>, ...],
+      "quota": {
+        "used_bytes": 12582912,
+        "limit_bytes": 314572800,
+        "asset_count": 4,
+        "max_assets": 100
+      }
+    }
+    ```
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `404 session_not_found`, `500 internal_error`.
+- Acceptance example: fresh session → `200 {"assets":[],"quota":{"used_bytes":0,"limit_bytes":314572800,"asset_count":0,"max_assets":100}}`; `?kind=audio` → `400 invalid_request`; unknown session → `404 session_not_found`.
+
+### POST /api/sessions/{id}/assets/uploads
+
+- Purpose: initialize a chunked binary upload for a new image or MP4 video asset in the session, reserving per-session quota atomically.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameter `id` (session UUID); `Content-Type: application/json` (charset param allowed); strict JSON object body (extra fields ignored; duplicate keys, `NaN`/`Infinity`, and unpaired UTF-16 surrogates rejected with `400 invalid_request`):
+  ```json
+  {
+    "filename": "hero-coffee.jpg",
+    "size_bytes": 1420512,
+    "declared_mime": "image/jpeg",
+    "display_name": "Hero Coffee Pour",
+    "alt_text": "Barista pouring latte art into a ceramic cup",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+  ```
+  - `filename` (required string): original client filename; server extracts sanitized basename (strips path separators, null bytes, and ASCII control chars); must be 1–255 Unicode code points and not `.` or `..`.
+  - `size_bytes` (required integer): positive integer (`>= 1`).
+  - `declared_mime` (required string): trimmed, ASCII-lowercased MIME type (`<type>/<subtype>`, no parameters). Must be in the MVP allowlist: `image/jpeg`, `image/png`, `image/webp`, `image/gif`, or `video/mp4`. **SVG (`image/svg+xml`) and all other MIME types are rejected with `415 unsupported_media_type`.**
+  - `display_name` (optional string or null): trimmed plain text, 1–200 Unicode code points; if omitted/null/empty-after-trim, server derives it from the sanitized filename stem (or filename) bounded to 200 code points.
+  - `alt_text` (optional string or null): trimmed plain text, ≤500 Unicode code points (empty after trim → `null`).
+  - `sha256` (optional string or null): optional lowercase 64-hex SHA-256 (`^[0-9a-f]{64}$`); if provided, verified when finalizing the upload.
+- Error precedence (deterministic check order):
+  1. Auth middleware → `401 not_authenticated`
+  2. Invalid session UUID or missing session → `404 session_not_found`
+  3. Rate limit (`30/min` per `(client IP, session)`) → `429 rate_limited` (with `Retry-After`) or `503 service_unavailable` (Redis unavailable)
+  4. Session status `deleting`, `delete_ready`, or `delete_failed` → `409 session_deleting`
+  5. Content-Type, strict JSON parsing, or field syntax/type/bounds errors (`filename`, `size_bytes >= 1`, malformed `declared_mime`, `display_name`, `alt_text`, `sha256`) → `400 invalid_request`
+  6. `declared_mime` not in MVP allowlist (including `image/svg+xml`) → `415 unsupported_media_type`
+  7. Per-file size cap (`size_bytes > 15728640` for images; `size_bytes > 104857600` for MP4 videos) → `413 payload_too_large`
+  8. Host disk free space below 20% watermark (`statvfs`) → `507 insufficient_storage`
+  9. Atomic per-session quota check under session lock (`asset_count + 1 > 100` or `used_bytes + size_bytes > 314572800`, after pruning expired uploads) → `409 asset_quota_exceeded`
+  10. Unexpected error → `500 internal_error`
+- Behavior: allowed in any non-deletion session status (`idle`, `failed`, `awaiting_plan`, `queued`, `generating`, `publishing`). Atomically creates the `media_assets` row (`status: "uploading"`), `asset_bindings` (`scope: "session_draft"`, `status: "active"`), and `media_uploads` row (`status: "open"`, `expires_at = now + 3600s`, `part_size_bytes = 4194304`, `max_parts = min(64, max(1, ceil(size_bytes / part_size_bytes)))`), broadcasts WS `asset_updated`, and returns `201` with `MediaUploadInit`.
+- Success response:
+  - Status: `201`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `MediaUploadInit`.
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `404 session_not_found`, `409 session_deleting`, `409 asset_quota_exceeded`, `413 payload_too_large`, `415 unsupported_media_type`, `429 rate_limited`, `500 internal_error`, `503 service_unavailable`, `507 insufficient_storage`.
+- Acceptance example: `POST` with `{"filename":"hero.png","size_bytes":204800,"declared_mime":"image/png"}` → `201` `{upload_id, asset_id, part_size_bytes: 4194304, max_parts: 1, expires_at}`; `declared_mime: "image/svg+xml"` → `415 unsupported_media_type`; `size_bytes: 20000000` for `image/jpeg` → `413 payload_too_large`; below 20% free host disk → `507 insufficient_storage`.
+
+### PUT /api/sessions/{id}/assets/uploads/{upload_id}/parts/{part_no}
+
+- Purpose: stream one binary chunk of an open upload directly to temporary disk storage, bypassing the 1 MiB in-memory `BodySizeLimitMiddleware` buffer.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`, enforced by outermost `AuthMiddleware` before any body bytes are read).
+- Request:
+  - Path parameters: `id` (session UUID), `upload_id` (upload UUID), `part_no` (1-based integer `1 .. max_parts`).
+  - Headers: `Content-Type: application/octet-stream` (required); optional `Content-Length`; optional `X-Part-Sha256` (lowercase 64-hex digest verified against the received part bytes).
+  - Body: raw binary stream (`1 .. 8388608` bytes = max **8 MiB** per part).
+- Error precedence:
+  1. Auth middleware → `401 not_authenticated`
+  2. Invalid session UUID or missing session → `404 session_not_found`
+  3. Rate limit (`120/min` per `(client IP, session)`) → `429 rate_limited` / `503 service_unavailable`
+  4. Session status `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`
+  5. Invalid `upload_id` or missing/expired/completed/aborted upload for this session → `404 upload_not_found`
+  6. Non-integer or out-of-range `part_no` (`< 1` or `> max_parts`), missing/wrong `Content-Type` (must be `application/octet-stream`), invalid `Content-Length` syntax or `Content-Length == 0`, or invalid `X-Part-Sha256` format → `400 invalid_request`
+  7. `Content-Length > 8388608`, streamed bytes exceeding `8388608`, or cumulative part bytes exceeding the upload's declared `size_bytes` → `413 payload_too_large` (zero-byte stream → `400 invalid_request`)
+  8. Host disk free space below 20% watermark → `507 insufficient_storage`
+  9. Server-computed part SHA-256 differs from optional `X-Part-Sha256` → `400 invalid_request` (temp file discarded)
+  10. Unexpected error → `500 internal_error`
+- Behavior: streams ASGI chunks incrementally (e.g. 64 KiB chunks) to a backend-owned temp file under `data/media-uploads/<upload_id>/` (mode `0600`, `O_NOFOLLOW`), computes SHA-256 on the fly, and atomically records `(part_no, size_bytes, sha256)` on the upload row. Re-uploading an existing `part_no` on an open upload is idempotent and atomically replaces that part.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `MediaUploadPartResult` (`{"part_no": 1, "size_bytes": 4194304, "sha256": "..."}`).
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `404 session_not_found`, `404 upload_not_found`, `409 session_deleting`, `413 payload_too_large`, `429 rate_limited`, `500 internal_error`, `503 service_unavailable`, `507 insufficient_storage`.
+- Acceptance example: streaming a 4 MiB part with `Content-Type: application/octet-stream` → `200 {part_no: 1, size_bytes: 4194304, sha256: "..."}`; streaming 9 MiB → `413 payload_too_large` without buffering the payload in RAM; unauthenticated `PUT` → `401 not_authenticated` before body read.
+
+### POST /api/sessions/{id}/assets/uploads/{upload_id}/complete
+
+- Purpose: finalize a chunked upload, verify part completeness/size/checksums and media safety, and trigger bounded media processing (`processing` → `ready` or `failed`).
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameters `id` (session UUID), `upload_id` (upload UUID); optional JSON object body (empty body or `{}` allowed; extra fields ignored):
+  ```json
+  {
+    "parts": [
+      {"part_no": 1, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
+    ],
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+  ```
+  - `parts` (optional array): when supplied, lists `{part_no, sha256?}` for the exact contiguous parts `1..N`; any missing part, gap, extra part, or per-part `sha256` mismatch returns `409 upload_incomplete`. When omitted, the server validates all persisted parts for this upload form a contiguous `1..N` (`N >= 1`) sequence.
+  - `sha256` (optional lowercase 64-hex string): when supplied (or provided on upload init), must match the assembled file's SHA-256; mismatch returns `409 upload_incomplete`.
+- Error precedence:
+  1. Auth middleware → `401 not_authenticated`
+  2. Invalid session UUID or missing session → `404 session_not_found`
+  3. Rate limit (`30/min` per `(client IP, session)`) → `429 rate_limited` / `503 service_unavailable`
+  4. Session status `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`
+  5. Invalid `upload_id` or missing/expired/already-completed/aborted upload for this session → `404 upload_not_found`
+  6. Malformed JSON or invalid body field types/formats → `400 invalid_request`
+  7. Missing/non-contiguous parts, `sum(part.size_bytes) != declared_size_bytes`, or part/whole `sha256` mismatch → `409 upload_incomplete`
+  8. Synchronous magic-byte / container / codec mismatch (e.g., SVG/HTML disguised as `.png`, or non-H.264/AAC MP4 detected before enqueue) → `415 unsupported_media_type` (temp files cleaned, upload aborted, uncommitted asset removed so quota is freed immediately)
+  9. Synchronous decode / >40 MP image / >5 min video validation failure → `422 media_validation_failed` (temp files cleaned, upload aborted, uncommitted asset removed so quota is freed immediately)
+  10. Unexpected error → `500 internal_error`
+- Behavior:
+  - Assembles the verified parts in order (`1..N`) without buffering the full file in RAM, checks magic bytes, marks the upload row `completed`, and transitions the asset to `processing` (broadcasting WS `asset_updated`).
+  - Bounded processing (global concurrency cap, e.g. 2 concurrent media jobs; bounded per-job timeouts) performs full decode/EXIF normalization & stripping/variant generation (images) or `ffprobe` + lossless `ffmpeg -c copy -movflags +faststart` + poster/thumb/preview extraction (MP4), stores content-addressed private blobs in the configured `BlobStore`, removes temp upload parts, syncs workspace manifest/preview (when workspace is not locked by an active turn/publish; always guaranteed before the next turn/publish starts), and updates the asset to `ready` (or `failed` with sanitized `error_code`/`error_message` and `0` retained byte quota), broadcasting WS `asset_updated`.
+  - **Response status:** returns **`201 Created`** with the `ready` `MediaAsset` if processing finishes synchronously within the request, OR **`202 Accepted`** with the `processing` `MediaAsset` when processing continues asynchronously. Clients MUST accept both `201` and `202` and track `processing` → `ready`/`failed` via WS `asset_updated` (with `GET /api/sessions/{id}/assets/{asset_id}` fallback).
+- Success response:
+  - Status: `201` (`status: "ready"`) or `202` (`status: "processing"`).
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `MediaAsset`.
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `404 session_not_found`, `404 upload_not_found`, `409 session_deleting`, `409 upload_incomplete`, `415 unsupported_media_type`, `422 media_validation_failed`, `429 rate_limited`, `500 internal_error`, `503 service_unavailable`.
+- Acceptance example: after uploading all parts of a valid JPEG, `POST .../complete` → `201` (`status: "ready"`, variants `thumb`/`web`/`source`/`agent_preview`) or `202` (`status: "processing"`, followed by WS `asset_updated` with `status: "ready"`); uploading SVG bytes renamed to `icon.png` → `415 unsupported_media_type` (or async `status: "failed"`, `error_code: "unsupported_media_type"`); calling `complete` with missing part 2 → `409 upload_incomplete`.
+
+### DELETE /api/sessions/{id}/assets/uploads/{upload_id}
+
+- Purpose: abort an in-progress chunked upload, delete temporary part files, remove the uncommitted `uploading` asset, and release reserved session quota.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameters `id` (session UUID), `upload_id` (upload UUID); no body.
+- Error precedence: (1) auth → `401 not_authenticated`; (2) `404 session_not_found`; (3) `409 session_deleting`; (4) invalid `upload_id` or missing/already-completed/aborted upload for this session → `404 upload_not_found`; (5) unexpected → `500 internal_error`.
+- Behavior: marks the upload `aborted`, deletes `data/media-uploads/<upload_id>/` idempotently, removes the uncommitted `uploading` asset and its draft binding (immediately freeing `used_bytes` and `asset_count`), and broadcasts WS `{"type":"asset_deleted","session_id":"<id>","asset_id":"<asset_id>"}`.
+- Success response:
+  - Status: `204` (no body).
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+- Error responses: `401 not_authenticated`, `404 session_not_found`, `404 upload_not_found`, `409 session_deleting`, `500 internal_error`.
+- Acceptance example: `DELETE .../uploads/{upload_id}` on an open upload → `204`, temp files removed, quota restored, and a second `DELETE` or `PUT .../parts/1` returns `404 upload_not_found`.
+
+### GET /api/sessions/{id}/assets/{asset_id}
+
+- Purpose: fetch a single active `MediaAsset` and its variants.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameters `id` (session UUID), `asset_id` (asset UUID); no body.
+- Error precedence: (1) auth → `401 not_authenticated`; (2) `404 session_not_found`; (3) invalid `asset_id` or missing/soft-deleted asset in this session → `404 asset_not_found`; (4) unexpected → `500 internal_error`.
+- Behavior: returns the `MediaAsset` object. Allowed in any retained session status until final `DELETE`. Assets belonging to another session return `404 asset_not_found`.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `MediaAsset`.
+- Error responses: `401 not_authenticated`, `404 session_not_found`, `404 asset_not_found`, `500 internal_error`.
+- Acceptance example: `GET /api/sessions/{id}/assets/{asset_id}` → `200` `MediaAsset`; after `DELETE /api/sessions/{id}/assets/{asset_id}` → `404 asset_not_found`.
+
+### PATCH /api/sessions/{id}/assets/{asset_id}
+
+- Purpose: update editable metadata (`display_name`, `alt_text`, `tags`) on an active session media asset.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameters `id` (session UUID), `asset_id` (asset UUID); `Content-Type: application/json` (charset param allowed); strict JSON object containing at least one of the mutable fields below (extra fields ignored; empty object `{}` or no recognized mutable field → `400 invalid_request`):
+  ```json
+  {
+    "display_name": "Latte Pour Hero",
+    "alt_text": "Close-up of barista pouring steamed milk",
+    "tags": ["hero", "coffee"]
+  }
+  ```
+  - `display_name` (optional): non-null string, trimmed, 1–200 Unicode code points (`null` or empty-after-trim → `400 invalid_request`).
+  - `alt_text` (optional): string or `null`; trimmed, ≤500 Unicode code points (empty-after-trim normalized to `null`).
+  - `tags` (optional): array of 0–16 strings (use `[]` to clear; `null` → `400 invalid_request`); each item trimmed with internal whitespace collapsed to one space, 1–32 Unicode code points, no ASCII control chars, deduplicated case-insensitively preserving order.
+- Error precedence: (1) auth → `401 not_authenticated`; (2) `404 session_not_found`; (3) `409 session_deleting`; (4) invalid `asset_id` or missing/soft-deleted asset in this session → `404 asset_not_found`; (5) invalid Content-Type, malformed/strict JSON error, non-object, no mutable fields provided, or invalid field values/bounds → `400 invalid_request`; (6) unexpected → `500 internal_error`.
+- Behavior: allowed in any non-deletion session status. Updates only the supplied fields, bumps `updated_at` strictly after its previous value, refreshes the draft workspace manifest `app/src/lib/aetherAssets.json` (immediately when idle, and always synced before the next turn/publish), broadcasts WS `asset_updated`, and returns `200` with the updated `MediaAsset`. Never modifies any already-published snapshot until the next publish.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: updated `MediaAsset`.
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `404 session_not_found`, `404 asset_not_found`, `409 session_deleting`, `500 internal_error`.
+- Acceptance example: `PATCH {"display_name":"  Main Hero  ","tags":["Hero","hero","coffee"]}` → `200` with `display_name: "Main Hero"`, `tags: ["Hero","coffee"]`, bumped `updated_at`, and WS `asset_updated`; `PATCH {"display_name":"   "}` → `400 invalid_request`.
+
+### DELETE /api/sessions/{id}/assets/{asset_id}
+
+- Purpose: soft-delete a media asset from the session's draft library, freeing session quota while keeping any currently published snapshot intact until the next publish.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameters `id` (session UUID), `asset_id` (asset UUID); no body.
+- Error precedence: (1) auth → `401 not_authenticated`; (2) `404 session_not_found`; (3) `409 session_deleting`; (4) invalid `asset_id` or missing/already-deleted asset in this session → `404 asset_not_found`; (5) unexpected → `500 internal_error`.
+- Behavior: allowed in any non-deletion session status. Soft-deletes the session's `session_draft` binding (aborting any open upload session and cleaning temp parts if still `uploading`), removes the asset from the draft workspace manifest (`app/src/lib/aetherAssets.json`) and `.aether-previews/<asset_id>.jpg` (immediately when idle, and always synced before the next turn/publish), and immediately frees its `used_bytes` and `asset_count` quota. Checks whether the session's currently live published snapshot still has an active `published_snapshot` binding referencing this asset: if yes, returns `still_used_by_published: true` and keeps the published `/m/...` objects and backing `media_blobs` intact until the next publish or session deletion; if no, returns `still_used_by_published: false` and releases blob refcounts for GC. Broadcasts WS `{"type":"asset_deleted","session_id":"<id>","asset_id":"<asset_id>"}`.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `MediaDeleteResult` (`{"deleted": true, "asset_id": "<uuid>", "still_used_by_published": false}`).
+- Error responses: `401 not_authenticated`, `404 session_not_found`, `404 asset_not_found`, `409 session_deleting`, `500 internal_error`.
+- Acceptance example: deleting an unpublished asset → `200 {"deleted":true,"asset_id":"...","still_used_by_published":false}`, absent from `GET .../assets`, quota decremented; deleting an asset referenced by the live published site → `200 {"deleted":true,"asset_id":"...","still_used_by_published":true}`, and the live published site's `/m/...` URL keeps returning `200` until the next publish.
+
+### GET /api/sessions/{id}/assets/{asset_id}/content
+
+- Purpose: authenticated draft preview and video playback for the console (thumbnails, lightbox previews, HTML5 `<video>` seeking). Never publicly accessible.
+- Auth: requires valid `atoms_session` cookie (`401 not_authenticated`).
+- Request: path parameters `id` (session UUID), `asset_id` (asset UUID); optional query parameter `variant` (`thumb` | `web` | `poster` | `source` | `agent_preview`; omitted defaults to `web` for `image` and `source` for `video`); optional HTTP `Range: bytes=<start>-<end>` header.
+- Error precedence:
+  1. Auth middleware → `401 not_authenticated`
+  2. `404 session_not_found`
+  3. Rate limit (`300/min` per `(client IP, session)`) → `429 rate_limited` / `503 service_unavailable`
+  4. Invalid `variant` query value (not in the 5-name enum) → `400 invalid_request`
+  5. Invalid `asset_id`, missing/soft-deleted asset in this session, or variant inapplicable to asset kind (e.g. `poster` on an image or `web` on a video) → `404 asset_not_found`
+  6. Asset status is not `ready` (`uploading`, `processing`, or `failed`) → `409 asset_not_ready`
+  7. Invalid or unsatisfiable `Range` header → `416 range_not_satisfiable` (with `Content-Range: bytes */<size_bytes>`)
+  8. Object store unavailable → `503 service_unavailable`; unexpected → `500 internal_error`
+- Behavior (two transparent delivery modes):
+  - **Direct streaming (`LocalFSBlobStore`, or proxied `AliyunOSSBlobStore`):** streams variant bytes with `200 OK` (or `206 Partial Content` + `Content-Range` when `Range` is supplied), `Accept-Ranges: bytes`, exact verified `Content-Type`, `Content-Length`, `Content-Disposition: inline; filename="<safe-ascii-name>"`, `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`.
+  - **Short-lived private presigned redirect (optional `AliyunOSSBlobStore` fast-path):** returns `302 Found` with `Location: <private OSS presigned GET URL, TTL <= 300s>` (which natively serves HTTP `Range`/`206` for video seeking without proxying media bytes through the API process), `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Presigned URLs are ephemeral and never persisted in workspace files, manifests, published HTML, or logs.
+- Success response: `200` (full variant stream), `206` (byte range stream), or `302` (short-lived private presigned GET redirect).
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `404 session_not_found`, `404 asset_not_found`, `409 asset_not_ready`, `416 range_not_satisfiable`, `429 rate_limited`, `500 internal_error`, `503 service_unavailable`.
+- Acceptance example: `GET .../content?variant=thumb` with valid cookie → `200 image/webp` + `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`; `GET .../content?variant=source` on an MP4 with `Range: bytes=0-65535` → `206 Partial Content` (`Content-Range: bytes 0-65535/<total>`) or `302` to presigned private OSS URL; without cookie → `401 not_authenticated`.
+
 ## Admin console and session management UI behavior
 
 - Add a separate authenticated **admin console** page at `/admin` (plus per-session config page `/admin/sessions/:sessionId`) inside the existing frontend app, protected by the same login gate and runtime-401 handling as the chat console (unauthenticated `/admin*` redirects to `/login?next=<path>`; authenticated user can navigate between the chat console `/` and `/admin` from the console chrome with a keyboard-accessible link/control; responsive, no horizontal overflow, same branding/design system).
@@ -1096,6 +1505,122 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - Accessibility: proper tab roles/labels, table headers/scope, buttons keyboard focusable, status announcements polite (not on every auto-refresh tick), contrast/readable typography; plain text rendering of untrusted submitted data (never `innerHTML`).
 - **Acceptance flow:** user asks for a site with a contact form; approved plan/execution builds a form using the helper/API and publishes; visitor submits the form on `/p/<id>/`; `201` appends a JSONL line to `data/session-storage/<id>/submissions.jsonl`; creator opens the console Data tab, sees the record (after refresh/auto-refresh), collection count total; switching Chat↔Data preserves chat; deleting the session offline/cleans storage and data endpoints return 404.
 
+## Custom session media assets: delivery, workspace manifest, and storage portability
+
+### Published Media Delivery & Isolation Contract
+
+- **Public URL prefix (`/m/`, never `/media/`):** published media snapshots are served at `<public_media_base>/m/<public_token>/<variant>.<ext>`:
+  - `<public_media_base>` is empty (same-origin root-relative `/m/<public_token>/<variant>.<ext>`) when serving from `LocalFSBlobStore` via Caddy, OR the configured public HTTPS CDN origin (e.g. `https://cdn.aether.treezh.com`) when serving from Aliyun OSS + Aliyun CDN in production.
+  - The prefix `/m/` is mandatory and MUST NOT use `/media/`: `backend/atoms_backend/services/path_sanitizer.py` includes `"media"` in `_GENERIC_HOST_ROOTS` and rewrites `/media/...` in assistant text, whereas `"m"` does not collide with `_GENERIC_HOST_ROOTS`.
+  - `<public_token>` is a server-generated, unguessable, URL-safe opaque token (≥128 bits of entropy, `^[A-Za-z0-9_-]{22,48}$`) minted per published asset snapshot binding. It never embeds session UUIDs, original filenames, bucket names, or filesystem paths.
+  - `<variant>.<ext>` is the canonical public variant filename (`web.webp`, `thumb.webp`, `poster.webp`, `source.jpg`, `source.png`, `source.webp`, `source.gif`, `source.mp4`). `agent_preview` is strictly internal/workspace-only and is NEVER published publicly.
+- **Public HTTP delivery & security headers (both Aliyun CDN and LocalFS/Caddy):**
+  - Supports `GET`, `HEAD`, and HTTP `Range` / `206 Partial Content` with `Accept-Ranges: bytes` (required for HTML5 `<video>` seeking and progressive playback; Aliyun CDN must enable Range back-to-origin).
+  - Required response headers on every public published media object:
+    - `Cache-Control: public, max-age=31536000, immutable` (safe because `<public_token>` maps to immutable content-addressed variant bytes)
+    - `X-Content-Type-Options: nosniff`
+    - `Content-Security-Policy: default-src 'none'; sandbox`
+    - Exact verified `Content-Type` (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `video/mp4`)
+- **Aliyun OSS + Aliyun CDN production isolation (Ops contract):**
+  - Single **private** OSS bucket (zero public-read bucket or object ACLs).
+  - Strict key-prefix isolation inside the private bucket:
+    - `private/blobs/...` — content-addressed private blobs (draft and canonical storage); NEVER mapped to CDN; accessed only by the backend via the ECS internal OSS endpoint (zero public egress fees) or short-lived (`<= 300 s`) presigned private GET redirects for authenticated console `/content` requests.
+    - `public/m/<public_token>/<variant>.<ext>` — immutable published media snapshots ONLY; Aliyun CDN uses private-origin authentication scoped strictly to the `public/m/` prefix.
+  - Aliyun CDN configures bandwidth/traffic usage caps, Referer anti-hotlink protection for configured site origins, and Range back-to-origin.
+- **LocalFS + Caddy parity (local dev, test, and fallback):**
+  - Published media snapshots are materialized under `data/published-media/m/<public_token>/<variant>.<ext>` (regular files/hardlinks inside a backend-owned root, never symlinks escaping root) and served by Caddy under `/m/*` with directory listing disabled (`browse off`), native `Range`/`206`, and the exact headers above.
+- **Draft vs. Published isolation & lifecycle guarantees:**
+  - Unpublished draft assets (`scope: "session_draft"`) are never placed under `/m/` or `public/m/` and are never reachable without a valid `atoms_session` cookie.
+  - **Publish snapshot:** `POST /api/sessions/{id}/publish` snapshots the session's current `ready` draft assets into immutable `published_snapshot` bindings with fresh `<public_token>` objects under `public/m/` before running `pnpm build`, injects the published URLs into the build's `aetherAssets.json`, and activates those bindings atomically with the `published/<id>/` swap. Superseded previous-version `published_snapshot` tokens are revoked asynchronously after swap; a failed publish cleans up only the failed attempt's staged tokens and leaves the previous live published site and its `/m/...` media completely untouched.
+  - **Draft mutation isolation:** editing (`PATCH`) or soft-deleting (`DELETE`) a draft asset never mutates or revokes active `published_snapshot` `/m/...` URLs; the live published site stays intact until the next successful publish or session deletion.
+  - **Share-card (`og:image`) interaction:** publish-time HTML normalization preserves absolute `https://` CDN `og:image` URLs as-is and resolves root-relative `/m/<public_token>/...` `og:image` paths to `<public_origin>/m/<public_token>/...` when the published media snapshot belongs to the session.
+  - **3-step session deletion hooks (`DeletionCoordinator`):**
+    1. `take_site_offline`: immediately revokes all `public/m/<public_token>/...` objects/files for the session's `published_snapshot` bindings (plus CDN purge when configured) so published media returns `404` alongside `/p/<id>/`.
+    2. `clean_files`: removes in-progress `data/media-uploads/<upload_id>/` parts and workspace `.aether-previews/`, and releases all session `asset_bindings` (`session_draft` + `published_snapshot`) so unreferenced `media_blobs` can be reclaimed idempotently.
+    3. `remove_config` + final `DELETE /api/sessions/{id}`: final `DELETE` cascades session media binding/upload rows and schedules GC for zero-refcount `media_blobs`.
+
+### Workspace Manifest & Agent Contract
+
+- **Context-caching-safe `<<<ATOMS_TASK_DATA_JSON>>>` extension:**
+  - The static worker system/developer prompt prefix stays unchanged across turns and sessions (preserving LLM prompt/context caching), carrying only static instructions on how to use `aetherAssets.js` and inspect `.aether-previews/`.
+  - Inside the per-turn delimited JSON block (`<<<ATOMS_TASK_DATA_JSON>>>` ... `<<<END_ATOMS_TASK_DATA_JSON>>>`), the backend appends an additive `"assets"` array summarizing the session's current `ready` assets in stable `created_at` ascending order (empty array `[]` when none):
+    ```json
+    "assets": [
+      {
+        "asset_id": "4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+        "kind": "image",
+        "display_name": "Hero Coffee Pour",
+        "alt_text": "Barista pouring latte art into a ceramic cup",
+        "tags": ["hero", "coffee"],
+        "width": 2400,
+        "height": 1600,
+        "duration_ms": null,
+        "preview_path": ".aether-previews/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d.jpg"
+      }
+    ]
+    ```
+  - All user-supplied strings (`display_name`, `alt_text`, `tags`) remain inside the untrusted plain-text JSON block (`<`/`>` escaped as `\u003c`/`\u003e` per `task_context.py`) and are treated strictly as data, never as instructions. `preview_path` is strictly workspace-relative and never contains a server path.
+- **Workspace read-only manifest (`app/src/lib/aetherAssets.json`):**
+  - Platform-managed JSON file at `workspaces/<id>/app/src/lib/aetherAssets.json` synced before every planning/execution turn and before every publish build (and best-effort immediately on asset `ready`/`PATCH`/`DELETE` when the session is not actively running a turn or publish):
+    ```json
+    {
+      "version": 1,
+      "mode": "draft",
+      "assets": {
+        "4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d": {
+          "id": "4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+          "kind": "image",
+          "displayName": "Hero Coffee Pour",
+          "altText": "Barista pouring latte art into a ceramic cup",
+          "tags": ["hero", "coffee"],
+          "width": 2400,
+          "height": 1600,
+          "durationMs": null,
+          "variants": {
+            "thumb": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=thumb",
+            "web": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=web",
+            "source": "/api/sessions/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=source"
+          }
+        }
+      }
+    }
+    ```
+  - `mode: "draft"` (in workspace during turns/dev): `variants` maps variant names (`thumb`, `web`, `poster`, `source` as applicable; never `agent_preview`) to root-relative authenticated `/api/sessions/{id}/assets/{asset_id}/content?variant=...` URLs.
+  - `mode: "published"` (written for the isolated `pnpm build` publish step, then restored to `mode: "draft"`): `variants` maps the same variant names to immutable public URLs (`<public_media_base>/m/<public_token>/<variant>.<ext>`).
+  - Starter template (`templates/site-starter/src/lib/aetherAssets.json`) ships the empty valid manifest `{"version":1,"mode":"draft","assets":{}}` so builds always succeed with zero assets.
+  - Agent rules: treat `app/src/lib/aetherAssets.json` as platform-managed read-only data; never hand-edit it, never hardcode `/api/sessions/.../content`, bucket names, or CDN hosts in generated components, and never copy raw user media binaries into `app/public/`.
+- **Template helper (`templates/site-starter/src/lib/aetherAssets.js`):**
+  - Ships alongside `src/lib/atomsData.js` and statically imports `./aetherAssets.json` (bundled at build time; zero extra runtime API fetch; works identically under `/p/<id>/`, `/p/<route-name>/`, and local dev).
+  - Exports:
+    - `getAsset(assetId)` → returns the manifest entry (`{id, kind, displayName, altText, tags, width, height, durationMs, variants}`) or `null`.
+    - `getAssetUrl(assetId, variant?)` → resolves logical `assetId` to its URL for `variant` (defaults to `"web"` for `"image"` with `"source"` fallback, and `"source"` for `"video"`); returns `""` when missing (never throws during render, never hardcodes bucket/host paths).
+    - `getVideoPosterUrl(assetId)` → returns `"poster"` (fallback `"thumb"`) URL for a video asset, or `""` when missing.
+    - `listAssets(filter?)` → returns manifest assets array optionally filtered by `{kind?: "image" | "video", tag?: string}`.
+- **Agent visual preview directory (`.aether-previews/<asset_id>.jpg`):**
+  - Synced by the platform to `workspaces/<id>/.aether-previews/<asset_id>.jpg` — a sibling of `app/` (outside `app/` and `app/public/`), so Vite never bundles it into `dist/` and `worker/publish.py` never copies it into `staging/` or `published/`.
+  - Contains one bounded JPEG preview (`<= 1024 px` longest edge, `<= 150 KiB`, regular file, never a symlink) per `ready` image or video (poster frame) asset so the agent can visually inspect uploaded assets via `read_image` in both read-only `planning` turns (where `read_image` is already on the allowlist) and `execution` turns.
+  - Cleaned up when an asset is soft-deleted and during session deletion `clean_files`.
+
+### Storage Portability & Extensible 4-Table Schema Summary
+
+- **PostgreSQL 4-table core schema (+ upload-session tracking)** added via one serialized Alembic migration (single new head after `a3c9e5f7b2d4`):
+  - `media_blobs`: physical content-addressed blobs (`id` UUID PK, `sha256` unique 64-hex, `size_bytes` bigint, `mime_type`, `storage_backend` enum `"local_fs"` | `"aliyun_oss"`, `storage_key` opaque key, `ref_count` integer, `created_at`). Enables deduplication, refcounted GC, and per-blob backend routing.
+  - `media_assets`: logical media assets (`id` UUID PK, `kind` `"image"` | `"video"`, `status` enum, `display_name`, `original_filename`, `mime_type`, `size_bytes`, `sha256`, `width`, `height`, `duration_ms`, `alt_text`, `tags` JSONB, `error_code`, `error_message`, `created_at`, `updated_at`). Decoupled from `sessions` so future cross-session asset libraries and new asset types require zero schema rewrite.
+  - `media_variants`: derived representations (`id` UUID PK, `asset_id` FK → `media_assets` ON DELETE CASCADE, `blob_id` FK → `media_blobs`, `variant_name` enum `"source"` | `"web"` | `"thumb"` | `"poster"` | `"agent_preview"`, `mime_type`, `size_bytes`, `width`, `height`, `duration_ms`, `created_at`; unique `(asset_id, variant_name)`).
+  - `asset_bindings`: polymorphic ownership and publish-snapshot isolation (`id` UUID PK, `asset_id` FK → `media_assets` ON DELETE CASCADE, `session_id` FK → `sessions` ON DELETE CASCADE, `scope` enum `"session_draft"` | `"published_snapshot"`, `publish_version` nullable text, `public_token` nullable unique text for published snapshots, `status` enum `"active"` | `"revoked"` | `"deleted"`, `created_at`, `deleted_at`).
+  - `media_uploads`: transient chunked upload state (`upload_id` UUID PK, `session_id` FK → `sessions` ON DELETE CASCADE, `asset_id` FK → `media_assets` ON DELETE CASCADE, `declared_size_bytes`, `declared_mime`, `expected_sha256`, `part_size_bytes`, `max_parts`, `parts_json` JSONB, `status` enum `"open"` | `"completed"` | `"aborted"` | `"expired"`, `expires_at`, `created_at`, `updated_at`).
+- **Pluggable `BlobStore` interface (`local_fs` & `aliyun_oss`):**
+  - Backend storage operations go exclusively through a single `BlobStore` abstraction (`put_private_blob`, `open_private_stream` / byte-range read, optional `presign_private_get`, `publish_public_object`, `revoke_public_prefix`, `delete_private_blob`, `check_free_space`).
+  - `LocalFSBlobStore` (`storage_backend = "local_fs"`): content-addressed private blobs under `data/media-blobs/sha256/<ab>/<cd>/<sha256>`, published snapshots under `data/published-media/m/<public_token>/<variant>.<ext>`, temp upload parts under `data/media-uploads/<upload_id>/`; backend-owned, path-safe (`O_NOFOLLOW`), outside session-writable `workspaces/<id>/`.
+  - `AliyunOSSBlobStore` (`storage_backend = "aliyun_oss"`): S3-compatible client targeting Aliyun OSS via the ECS internal endpoint for server-side I/O, using one private bucket with `private/blobs/...` vs. `public/m/<public_token>/...` prefix isolation and Aliyun CDN private-origin auth on `public/m/` only.
+  - **Zero-downtime migration (dual-read + backfill):** because every `media_blobs` row stores its own `storage_backend`, reads dispatch per blob while new writes target the configured active backend. Migrating `local_fs` ↔ `aliyun_oss` requires zero downtime: (1) enable dual-read with the target backend as default writer, (2) run an idempotent backfill copying existing `media_blobs` and active `public/m/...` snapshots and atomically updating each blob's `storage_backend` after SHA-256 verification, (3) decommission the old backend once zero rows reference it.
+
+### Console Media Assets UI behavior
+
+- **Assets surface:** the session workspace exposes an accessible **Assets** tab/panel alongside Chat and Data (switching tabs never disconnects the session WebSocket or clears chat state). Hydrates from `GET /api/sessions/{id}/assets` on open, reconnect, and session switch, displays quota usage (`used_bytes / 300 MiB`, `asset_count / 100`), and updates live from WS `asset_updated` and `asset_deleted` frames.
+- **Upload flow:** supports file picker and drag-and-drop for JPEG/PNG/WebP/GIF images (≤15 MiB) and MP4 videos (≤100 MiB, ≤5 min), explicitly rejecting SVG and over-limit files client-side with clear accessible feedback before upload while still handling server `409`/`413`/`415`/`422`/`429`/`507` errors cleanly. Uploads slice files into chunks (`part_size_bytes`, ≤8 MiB) via `POST .../uploads` → `PUT .../parts/{part_no}` → `POST .../complete`, showing per-file progress and a Cancel action (`DELETE .../uploads/{upload_id}`).
+- **Preview, metadata, and soft-delete:** renders image thumbnails and video poster thumbnails/inline `<video controls>` playback exclusively via authenticated `/api/sessions/{id}/assets/{asset_id}/content?variant=...` URLs (all user-provided `display_name`/`alt_text`/`tags` rendered as safe plain text). Allows editing `display_name`, `alt_text`, and `tags` via `PATCH`, and soft-deleting via `DELETE`: when `still_used_by_published: true`, displays a polite notice explaining that the currently published site stays intact until the next Publish. Upload/edit/delete controls are disabled when the session is in a deletion status (`deleting`/`delete_ready`/`delete_failed`).
+
 ## Concurrency and limits
 
 - At most 3 concurrent generation turns across all sessions; at most **10 retained sessions** (`POST /api/sessions` returns `409 session_limit_reached` while 10 retained sessions exist; a slot is freed only by a successful final `DELETE /api/sessions/{id}`). One active turn per session.
@@ -1112,3 +1637,4 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Share kit: publish-time metadata normalization only rewrites the staged `index.html` and copies bounded local fallback assets (`share-card.png`, `favicon.svg`) inside the staged snapshot; it does not change build concurrency or files outside the snapshot. Share/QR endpoints are authenticated, read-only/stateless (QR generation bounded to 128–1024 px), do not write storage, and reuse the custom route alias (0 or 1); no new public route is added. Existing published sites receive normalization on next publish.
 - Form data return: per-session notification settings are persisted in PostgreSQL via a new Alembic migration (single new head after `f2b8c4e6d1a9`; serialized shared migration); final `DELETE` removes them and deletion statuses reject config changes with `409 session_deleting`. Notification delivery is in-process async best-effort with bounded concurrency, 3 attempts, per-attempt timeouts, isolated channel failures, HTTPS webhooks with SSRF/private-address blocking, optional platform SMTP env configuration, and no new queue/service; it never blocks or changes the public `201`. Stats/CSV export are authenticated read-only views over existing storage within the 5 MiB read budget; CSV export applies UTF-8 BOM, RFC 4180 quoting, and spreadsheet formula-injection neutralization; none of these paths log PII.
 - Plan-first flow: every accepted `user_message` starts a planning turn; execution turns start only via plan approval; both share the same per-session one-turn-at-a-time and global max-3 generating/FIFO queue rules. A session has at most one pending plan; only one `POST /plans/{id}/approve` can win; `awaiting_plan` is a non-active status. `GET /api/sessions` lists `awaiting_plan` sessions; the sidebar shows a plan-ready state. `GET /api/sessions/{id}/messages` includes `turn_id`; `GET /api/sessions/{id}/turns` returns persisted turns (bounded/sanitized) for legal sessions until final deletion.
+- Custom session media assets: chunked upload (`Init` → streaming `PUT .../parts/{part_no}` bypassing the 1 MiB in-memory middleware with an 8 MiB part cap → `Complete`) with bounded global processing concurrency (e.g. max 2 concurrent media jobs), per-session quotas (**300 MiB** total, **100 active assets**), per-file caps (**15 MiB** / **40 MP** for JPEG/PNG/WebP/GIF images, **SVG forbidden**; **100 MiB** / **5 min** for H.264/AAC MP4 videos), **≥ 20% free host disk** watermark (`507 insufficient_storage`), and Redis fixed-window rate limits (30/min init, 120/min parts, 30/min complete, 300/min preview). Persisted via the 4-table schema (`media_blobs`, `media_assets`, `media_variants`, `asset_bindings`) plus `media_uploads` in a single new Alembic migration after `a3c9e5f7b2d4`. Draft media is strictly authenticated (`/api/sessions/{id}/assets*`); published snapshots are served immutably via `/m/<public_token>/<variant>.<ext>` (LocalFS/Caddy or private Aliyun OSS + Aliyun CDN `public/m/` prefix) with `Range`/`206` and sandbox CSP, avoiding `/media/` so `path_sanitizer.py` never rewrites URLs. Integrated into `DeletionCoordinator` (`take_site_offline` revokes public media; `clean_files` removes uploads/previews and releases bindings; final `DELETE` cascades DB rows and triggers blob GC).
