@@ -85,10 +85,60 @@ Never use the root account AccessKey or a broad `AliyunOSSFullAccess` policy for
 
 ### Defense-in-Depth Bucket Policy (CDN Service Role Prefix Isolation)
 
-After authorizing Aliyun CDN's service-linked role (`AliyunServiceRoleForCDN`) for Private Bucket Origin Auth in Section 4, add an OSS Bucket Policy denying CDN reads on `private/*` as a second isolation layer behind CDN edge rules:
+After authorizing Aliyun CDN's Private Bucket Origin Auth (`私有 Bucket 回源`) in Section 4, Aliyun's one-click authorization creates the RAM role `AliyunCDNAccessingPrivateOSSRole` (and `AliyunCDNTransCNAccessingPrivateOSSRole` if cross-border / trans-CN acceleration routes are used) with broad account-wide OSS read/list grants. **Confirm the exact role ARN/principal ID created in the RAM Console** after one-click authorization, then attach an OSS Bucket Policy to `<BUCKET_NAME>` that enforces prefix isolation as a second defense layer behind CDN edge rules:
 
-- **Explicit Deny** for the CDN origin principal (`AliyunServiceRoleForCDN`) on `acs:oss:*:*:<BUCKET_NAME>/private/*` (`oss:GetObject`, `oss:ListObjects`).
-- **Allow** CDN origin reads strictly on `acs:oss:*:*:<BUCKET_NAME>/public/m/*` (`oss:GetObject` only — no `ListObjects`, no `PutObject`, no `DeleteObject`).
+1. **Object-level Explicit Deny** of `oss:GetObject` on `acs:oss:*:<ACCOUNT_UID>:<BUCKET_NAME>/private/*` (prevents CDN from ever reading private blobs even if an edge rule is misconfigured).
+2. **Bucket-level Explicit Deny** of `oss:ListObjects` on `acs:oss:*:<ACCOUNT_UID>:<BUCKET_NAME>` (bucket-level resource; CDN only fetches known object keys and never needs bucket listing).
+3. **Object-level Allow** of `oss:GetObject` strictly on `acs:oss:*:<ACCOUNT_UID>:<BUCKET_NAME>/public/m/*`.
+
+Example OSS Bucket Policy JSON (replace `<ACCOUNT_UID>` with your Aliyun UID, `<BUCKET_NAME>` with the bucket name, and confirm/include `AliyunCDNTransCNAccessingPrivateOSSRole` in `Principal` if trans-CN acceleration is enabled):
+
+```json
+{
+  "Version": "1",
+  "Statement": [
+    {
+      "Sid": "DenyCDNReadPrivatePrefix",
+      "Effect": "Deny",
+      "Principal": [
+        "arn:sts::<ACCOUNT_UID>:assumed-role/AliyunCDNAccessingPrivateOSSRole/*"
+      ],
+      "Action": [
+        "oss:GetObject"
+      ],
+      "Resource": [
+        "acs:oss:*:<ACCOUNT_UID>:<BUCKET_NAME>/private/*"
+      ]
+    },
+    {
+      "Sid": "DenyCDNListMediaBucket",
+      "Effect": "Deny",
+      "Principal": [
+        "arn:sts::<ACCOUNT_UID>:assumed-role/AliyunCDNAccessingPrivateOSSRole/*"
+      ],
+      "Action": [
+        "oss:ListObjects"
+      ],
+      "Resource": [
+        "acs:oss:*:<ACCOUNT_UID>:<BUCKET_NAME>"
+      ]
+    },
+    {
+      "Sid": "AllowCDNReadPublicMediaPrefix",
+      "Effect": "Allow",
+      "Principal": [
+        "arn:sts::<ACCOUNT_UID>:assumed-role/AliyunCDNAccessingPrivateOSSRole/*"
+      ],
+      "Action": [
+        "oss:GetObject"
+      ],
+      "Resource": [
+        "acs:oss:*:<ACCOUNT_UID>:<BUCKET_NAME>/public/m/*"
+      ]
+    }
+  ]
+}
+```
 
 ## 4. Aliyun CDN Acceleration Domain (`assets.aether.treezh.com`)
 
@@ -109,13 +159,13 @@ Verify every setting below before pointing DNS CNAME or enabling `ATOMS_MEDIA_PU
    - Origin Type: **`OSS 域名`** → `<BUCKET_NAME>.oss-cn-hangzhou.aliyuncs.com`, Protocol: `HTTPS`, Port: `443`.
    - Origin Host (`回源 HOST`): `<BUCKET_NAME>.oss-cn-hangzhou.aliyuncs.com`.
 2. **Private Bucket Origin Auth (`私有 Bucket 回源`):**
-   - Enable **`私有 Bucket 回源` = ON** (confirm the `AliyunServiceRoleForCDN` authorization on the OSS bucket).
+   - Enable **`私有 Bucket 回源` = ON** (confirm the `AliyunCDNAccessingPrivateOSSRole` — and `AliyunCDNTransCNAccessingPrivateOSSRole` if trans-CN routes apply — authorization in the RAM Console, and pair it with the Defense-in-Depth Bucket Policy in Section 3).
 3. **Public Prefix Isolation (`public/m/*` ONLY; deny `private/*`):**
    - **Origin URL Rewrite (`回源配置` → `回源 URL 改写`):**
-     - Match rule (regex): `^/m/([A-Za-z0-9_-]{22,48}/[A-Za-z0-9._-]+)$` → Rewrite target: `/public/m/$1` (Flag: `break`).
+     - Match rule (regex, scoped strictly to the contract's finite public variant filenames): `^/m/([A-Za-z0-9_-]{22,48}/(?:web\.(?:webp|gif)|thumb\.webp|poster\.webp|source\.(?:jpg|png|webp|gif|mp4)))$` → Rewrite target: `/public/m/$1` (Flag: `break`).
    - **Edge Path Guard (CDN `访问控制` / `EdgeScript` / Rule Engine):**
-     - Reject any request whose path does **not** match `^/m/[A-Za-z0-9_-]{22,48}/[A-Za-z0-9._-]+$` with HTTP `404` or `403` at the CDN edge — explicitly blocking `/`, `/m`, `/m/`, `/private/*`, `/public/*`, and dot-segment tricks before back-to-origin ever runs.
-   - Combined with the OSS Bucket Policy denying `private/*` for the CDN role, `private/blobs/*` can never be served by CDN even if a rule is misconfigured.
+     - Reject any request whose path does **not** match `^/m/[A-Za-z0-9_-]{22,48}/(?:web\.(?:webp|gif)|thumb\.webp|poster\.webp|source\.(?:jpg|png|webp|gif|mp4))$` with HTTP `404` or `403` at the CDN edge — explicitly blocking `/`, `/m`, `/m/`, bare `/m/<token>`, `/private/*`, `/public/*`, `.`/`..` dot-segment tricks, and internal variants like `agent_preview` before back-to-origin ever runs.
+   - Combined with the OSS Bucket Policy denying `private/*` `oss:GetObject` and bucket-level `oss:ListObjects` for `AliyunCDNAccessingPrivateOSSRole`, `private/blobs/*` can never be served by CDN even if a rule is misconfigured.
 4. **Range Back-to-Origin (`Range 回源`) & Compression:**
    - **Range Back-to-Origin (`性能优化` → `Range 回源`):** **ON** (mandatory for HTML5 `<video>` seeking and `206 Partial Content` without downloading full 100 MiB MP4s on origin fetch).
    - **Smart Compression (`智能压缩` Gzip / Brotli):** **OFF** for this media-only domain (prevents CPU waste and avoids breaking `Content-Length` / `Accept-Ranges` / `206` responses).
@@ -123,8 +173,10 @@ Verify every setting below before pointing DNS CNAME or enabling `ATOMS_MEDIA_PU
    - **Cache TTL (`缓存配置`):**
      - Directory `/m`: TTL `31536000` seconds (365 days), weight high (`ignore` query string if desired since variants are path-addressed).
      - **Status Code Caching (`状态码过期时间`):** Keep `404`/`403`/`5xx` negative caching **disabled** (or `<= 10` seconds) so newly published tokens or immediately revoked tokens never get stuck stale at the edge.
-   - **Custom HTTP Response Headers (`自定义 HTTP 响应头`):**
-     - `Cache-Control`: `public, max-age=31536000, immutable`
+   - **`Cache-Control: public, max-age=31536000, immutable` (200/206 ONLY — never blanket on error statuses):**
+     - **DO NOT** set `Cache-Control: public, max-age=31536000, immutable` as an unconditional blanket domain-level CDN Custom HTTP Response Header (`自定义 HTTP 响应头`) — Aliyun CDN appends domain-level custom response headers to `404`/`403` responses too, which would cause browsers to cache missing/revoked errors for 1 year.
+     - Instead, supply `Cache-Control: public, max-age=31536000, immutable` via **OSS object metadata** on `public/m/...` objects (written by the backend on publish; returned by OSS only on `200`/`206` object hits and never on `404`/`403`), OR scope it explicitly to `200`/`206` responses via CDN Rules Engine.
+   - **Custom HTTP Response Headers (`自定义 HTTP 响应头`, safe on all statuses):**
      - `X-Content-Type-Options`: `nosniff`
      - `Content-Security-Policy`: `default-src 'none'; sandbox`
      - `Referrer-Policy`: `no-referrer-when-downgrade`
@@ -276,12 +328,16 @@ Run these checks after enabling OSS + CDN (never print credentials or secret hea
      "https://assets.aether.treezh.com/m/<public_token>/source.mp4"
    # Expect: HTTP/2 206, Content-Range: bytes 0-65535/<total>, Content-Length: 65536.
    ```
-2. **Prefix isolation (`private/*` denied):**
+2. **Prefix isolation (`private/*` denied) & no immutable caching on `404`:**
    ```bash
-   for p in '/' '/m' '/m/' '/private/' '/private/blobs/test' '/public/m/'; do
+   for p in '/' '/m' '/m/' '/m/does-not-exist-0123456789/..' '/private/' '/private/blobs/test' '/public/m/'; do
      curl -sS -o /dev/null -w "$p -> %{http_code}\n" "https://assets.aether.treezh.com$p"
    done
    # Expect: 403 or 404 for every path (NEVER 200 or XML bucket listing).
+
+   # Verify missing object 404 does NOT carry immutable Cache-Control:
+   curl -sSI "https://assets.aether.treezh.com/m/does-not-exist-0123456789/web.webp"
+   # Expect: HTTP/2 404 and NO `Cache-Control: ... immutable` header.
    ```
 3. **Referer anti-hotlink (empty allowed, foreign blocked):**
    ```bash

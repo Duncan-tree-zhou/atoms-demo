@@ -137,6 +137,8 @@ services:
     build:
       context: ..
       dockerfile: ops/backend/Dockerfile
+      args:
+        FFMPEG_STATIC_URL: ${FFMPEG_STATIC_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz}
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
     logging: *default-logging
     restart: unless-stopped
@@ -241,6 +243,8 @@ services:
     build:
       context: ..
       dockerfile: ops/backend/Dockerfile
+      args:
+        FFMPEG_STATIC_URL: ${FFMPEG_STATIC_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz}
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
     logging: *default-logging
     restart: unless-stopped
@@ -308,6 +312,8 @@ services:
     build:
       context: ..
       dockerfile: ops/backend/Dockerfile
+      args:
+        FFMPEG_STATIC_URL: ${FFMPEG_STATIC_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz}
     image: atoms-demo-backend:${ATOMS_DEMO_VERSION:-local}
     logging: *default-logging
     restart: "no"

@@ -94,18 +94,17 @@
 	}
 
 	# Published immutable media snapshots (#183): LocalFS/Caddy parity & fallback.
-	# Bare /m and /m/ return 404 directly (never redirect or list directory).
-	@media_root path /m /m/
-	handle @media_root {
-		respond 404
-	}
-
 	# Host data/published-media is mounted read-only at /srv/media, so published
 	# objects live at /srv/media/m/<public_token>/<variant>.<ext>.
+	# Match strictly the frozen contract's two-segment public object paths so
+	# bare /m, /m/, /m/<token> (avoiding 301 redirect), /m/<token>/, dot-segments,
+	# and non-public variants (e.g. agent_preview) all return 404 directly.
 	# Deliberately NO `encode` directive here so HTTP Range / 206 Partial Content
 	# and Content-Length work natively for HTML5 <video> seeking without wasting
 	# CPU compressing already-compressed images/MP4s.
-	handle_path /m/* {
+	@media_object path_regexp ^/m/[A-Za-z0-9_-]{22,48}/(?:web\.(?:webp|gif)|thumb\.webp|poster\.webp|source\.(?:jpg|png|webp|gif|mp4))$
+	handle @media_object {
+		uri strip_prefix /m
 		root * /srv/media/m
 		header {
 			X-Content-Type-Options "nosniff"
@@ -119,6 +118,11 @@
 		# Directory browsing is disabled by default when `browse` is omitted
 		# (in Caddy 2, `browse off` is parsed as template_file="off" -> 500).
 		file_server
+	}
+
+	@media_other path /m /m/*
+	handle @media_other {
+		respond 404
 	}
 
 	# Console SPA served by the internal frontend service.

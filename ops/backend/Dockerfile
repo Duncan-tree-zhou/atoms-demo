@@ -50,6 +50,7 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 # mirror is used; sha256 verification is always enforced unconditionally.
 ARG FFMPEG_STATIC_URL=https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz
 RUN set -eu \
+ && test "$(uname -m)" = "x86_64" \
  && mkdir -p /tmp/ffmpeg-pkg \
  && python3 -c "$(printf '%s\n' \
       'import os, pathlib, shutil, sys, time, urllib.error, urllib.request' \

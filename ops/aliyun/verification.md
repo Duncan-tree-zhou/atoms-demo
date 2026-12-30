@@ -176,8 +176,8 @@ Required when deploying the media assets batch (see [Media assets (Aliyun OSS + 
   - `proxy` mounts ONLY `published` (`/srv/published:ro`) and `published-media` (`/srv/media:ro`) read-only (no `media-blobs` or `media-uploads`), and contains ZERO `ATOMS_OSS_*` env vars.
   - Host modes: `media-blobs` `700 root:root`, `media-uploads` `700 root:root`, `published-media` `755 root:root`.
 - **Caddy `/m/*` route (LocalFS parity/fallback)**:
-  - `GET https://aether.treezh.com/m` and `/m/` return `404` (no redirect or directory listing).
+  - `GET https://aether.treezh.com/m`, `/m/`, `/m/<public_token>`, `/m/<public_token>/`, and `/m/<public_token>/agent_preview.jpg` all return `404` directly (no 301 redirect, no directory listing, no immutable `Cache-Control`).
   - `GET` / `Range: bytes=0-65535` on a published `/m/<public_token>/<variant>.<ext>` returns `200`/`206`, `Accept-Ranges: bytes`, exact `Content-Length`, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Referrer-Policy: no-referrer-when-downgrade`, and NO `Content-Encoding`.
-  - `GET https://aether.treezh.com/m/does-not-exist/file.webp` returns `404` without `Cache-Control: ... immutable`.
+  - `GET https://aether.treezh.com/m/does-not-exist-0123456789/web.webp` returns `404` without `Cache-Control: ... immutable`.
 
 If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md). For a rollback of the #88 legacy-host redirect, restore the previous release/Caddyfile as described in [Deployment](deployment.md#public-host-and-legacy-redirect-88); keep the `atoms.treezh.com` DNS record, and after the revert expect `https://atoms.treezh.com/api/health` to serve `200` directly again (dual-serve) while `https://aether.treezh.com` keeps working.
