@@ -21,13 +21,36 @@ import {
   sessionLimitReachedMessage,
 } from '@/features/console/errors';
 import {
+  codePointLength,
+  hasAsciiControlChars,
+  MEDIA_ALLOWED_MIMES,
+  MEDIA_ALT_TEXT_MAX,
+  MEDIA_DEFAULT_PART_BYTES,
+  MEDIA_DISPLAY_NAME_MAX,
+  MEDIA_MAX_IMAGE_BYTES,
+  MEDIA_MAX_PART_BYTES,
+  MEDIA_MAX_TAGS,
+  MEDIA_MAX_VIDEO_BYTES,
+  MEDIA_SESSION_MAX_ASSETS,
+  MEDIA_SESSION_QUOTA_BYTES,
+  MEDIA_TAG_MAX_LENGTH,
+  sortMediaAssets,
+} from '@/features/console/media-assets';
+import {
   buildNotificationsPutBody,
   type NotificationForm,
   validateNotificationForm,
 } from '@/features/console/notifications';
 import { MAX_CUSTOM_ROUTE_NAMES } from '@/features/console/route-config';
 import {
+  isMediaAssetActiveStatus,
+  isMediaAssetKind,
+  isMediaAssetVariantName,
   type JsonValue,
+  type MediaAsset,
+  type MediaAssetKind,
+  type MediaAssetVariant,
+  type MediaQuota,
   type Message,
   type NotificationAvailability,
   type NotificationEmailSettings,
@@ -113,6 +136,51 @@ export interface MockShareSeed {
   published?: boolean;
 }
 
+export interface MockSessionAssetsSeed {
+  assets?: MediaAsset[];
+  /** Asset IDs that should return `still_used_by_published: true` on DELETE. */
+  publishedAssetIds?: string[];
+  /** Override nominal part size returned by upload init (for multi-part tests). */
+  partSizeBytes?: number;
+  /** Override quota limit bytes for testing 409 asset_quota_exceeded. */
+  limitBytes?: number;
+  /** Override quota max assets for testing 409 asset_quota_exceeded. */
+  maxAssets?: number;
+  /** Return 202 processing instead of 201 ready on complete. */
+  completeMode?: 'ready' | 'processing';
+  /** Force a specific upload init failure. */
+  initFailure?: 'insufficient_storage' | 'rate_limited';
+  /** Force a specific upload complete failure. */
+  completeFailure?: 'media_validation_failed' | 'unsupported_media_type';
+}
+
+interface MockMediaUpload {
+  upload_id: string;
+  session_id: string;
+  asset_id: string;
+  declared_size_bytes: number;
+  declared_mime: string;
+  expected_sha256: string | null;
+  part_size_bytes: number;
+  max_parts: number;
+  expires_at: string;
+  status: 'open' | 'completed' | 'aborted';
+  parts: Map<number, { size_bytes: number; sha256: string; bytes: Uint8Array }>;
+}
+
+interface MockSessionAssetsState {
+  assets: MediaAsset[];
+  publishedAssetIds: Set<string>;
+  uploads: Map<string, MockMediaUpload>;
+  blobs: Map<string, Uint8Array>;
+  partSizeBytes: number;
+  limitBytes: number;
+  maxAssets: number;
+  completeMode: 'ready' | 'processing';
+  initFailure?: 'insufficient_storage' | 'rate_limited';
+  completeFailure?: 'media_validation_failed' | 'unsupported_media_type';
+}
+
 export interface MockSessionSeed {
   session: Session;
   messages?: Message[];
@@ -126,6 +194,7 @@ export interface MockSessionSeed {
   usage?: MockSessionUsageSeed;
   share?: MockShareSeed;
   notifications?: MockSessionNotificationsSeed;
+  assets?: MockSessionAssetsSeed;
 }
 
 interface MockSessionRecord {
@@ -137,6 +206,7 @@ interface MockSessionRecord {
   usage: SessionUsage;
   share?: MockShareSeed;
   notifications: MockSessionNotifications;
+  media: MockSessionAssetsState;
 }
 
 export interface MockAdminConfig {
@@ -157,6 +227,10 @@ const ROUTE_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ROUTE_CONFLICT_MESSAGE = 'Route name is already in use.';
 const noStoreHeaders = { 'Cache-Control': 'no-store' };
+const mediaJsonHeaders = {
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
 
 let mockProviders = [...DEFAULT_PROVIDERS];
 let mockPublicOrigin = DEFAULT_PUBLIC_ORIGIN;
@@ -332,6 +406,35 @@ function normalizeMockUsage(
   };
 }
 
+function cloneMediaAsset(asset: MediaAsset): MediaAsset {
+  return {
+    ...asset,
+    tags: [...asset.tags],
+    variants: asset.variants.map((variant) => ({ ...variant })),
+  };
+}
+
+function normalizeMockMedia(
+  seed?: MockSessionAssetsSeed,
+): MockSessionAssetsState {
+  return {
+    assets: (seed?.assets ?? []).map(cloneMediaAsset),
+    publishedAssetIds: new Set(seed?.publishedAssetIds ?? []),
+    uploads: new Map(),
+    blobs: new Map(),
+    partSizeBytes: seed?.partSizeBytes ?? MEDIA_DEFAULT_PART_BYTES,
+    limitBytes: seed?.limitBytes ?? MEDIA_SESSION_QUOTA_BYTES,
+    maxAssets: seed?.maxAssets ?? MEDIA_SESSION_MAX_ASSETS,
+    completeMode: seed?.completeMode ?? 'ready',
+    ...(seed?.initFailure !== undefined
+      ? { initFailure: seed.initFailure }
+      : {}),
+    ...(seed?.completeFailure !== undefined
+      ? { completeFailure: seed.completeFailure }
+      : {}),
+  };
+}
+
 /** Seeds a session record so the default MSW handlers can serve its history. */
 export function seedMockSession(seed: MockSessionSeed) {
   store.set(seed.session.id, {
@@ -343,6 +446,7 @@ export function seedMockSession(seed: MockSessionSeed) {
     usage: normalizeMockUsage(seed.session.id, seed.usage),
     ...(seed.share !== undefined ? { share: { ...seed.share } } : {}),
     notifications: normalizeMockNotifications(seed.notifications),
+    media: normalizeMockMedia(seed.assets),
   });
 }
 
@@ -880,6 +984,216 @@ function parseNotificationsPutBody(
   return { ok: true, normalized: buildNotificationsPutBody(form) };
 }
 
+function mediaErrorResponse(
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders: Record<string, string> = {},
+) {
+  return HttpResponse.json(
+    { error: { code, message } },
+    { status, headers: { ...mediaJsonHeaders, ...extraHeaders } },
+  );
+}
+
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+const MIME_FORMAT_REGEX = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/;
+
+async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return '0'.repeat(64);
+}
+
+function computeMockMediaQuota(media: MockSessionAssetsState): MediaQuota {
+  let usedBytes = 0;
+  let assetCount = 0;
+  for (const asset of media.assets) {
+    if (asset.status === 'deleted' || asset.status === 'deleting') continue;
+    assetCount += 1;
+    if (asset.status !== 'failed') {
+      usedBytes += asset.size_bytes;
+    }
+  }
+  return {
+    used_bytes: usedBytes,
+    limit_bytes: media.limitBytes,
+    asset_count: assetCount,
+    max_assets: media.maxAssets,
+  };
+}
+
+function sanitizeUploadFilename(raw: string): string | null {
+  const withoutNulls = raw.replace(/\0/g, '');
+  const parts = withoutNulls.split(/[\\/]+/);
+  const base = parts[parts.length - 1] ?? '';
+  let cleaned = '';
+  for (let index = 0; index < base.length; index += 1) {
+    const code = base.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) continue;
+    cleaned += base[index];
+  }
+  const trimmed = cleaned.trim();
+  if (
+    trimmed === '' ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    codePointLength(trimmed) > 255
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function deriveDisplayNameFromFilename(filename: string): string {
+  const lastDot = filename.lastIndexOf('.');
+  const stem = lastDot > 0 ? filename.slice(0, lastDot) : filename;
+  const trimmed = stem.trim() || filename;
+  return Array.from(trimmed).slice(0, MEDIA_DISPLAY_NAME_MAX).join('');
+}
+
+function buildMockVariants(
+  sessionId: string,
+  assetId: string,
+  kind: MediaAssetKind,
+  mimeType: string,
+  sizeBytes: number,
+): MediaAssetVariant[] {
+  const base = `/api/sessions/${sessionId}/assets/${assetId}/content`;
+  if (kind === 'video') {
+    return [
+      {
+        name: 'thumb',
+        mime_type: 'image/webp',
+        size_bytes: Math.min(sizeBytes, 18_400),
+        width: 480,
+        height: 270,
+        duration_ms: null,
+        content_url: `${base}?variant=thumb`,
+      },
+      {
+        name: 'poster',
+        mime_type: 'image/webp',
+        size_bytes: Math.min(sizeBytes, 42_000),
+        width: 1280,
+        height: 720,
+        duration_ms: null,
+        content_url: `${base}?variant=poster`,
+      },
+      {
+        name: 'source',
+        mime_type: 'video/mp4',
+        size_bytes: sizeBytes,
+        width: 1280,
+        height: 720,
+        duration_ms: 45_000,
+        content_url: `${base}?variant=source`,
+      },
+      {
+        name: 'agent_preview',
+        mime_type: 'image/jpeg',
+        size_bytes: Math.min(sizeBytes, 32_000),
+        width: 1024,
+        height: 576,
+        duration_ms: null,
+        content_url: `${base}?variant=agent_preview`,
+      },
+    ];
+  }
+  return [
+    {
+      name: 'thumb',
+      mime_type: 'image/webp',
+      size_bytes: Math.min(sizeBytes, 16_000),
+      width: 480,
+      height: 320,
+      duration_ms: null,
+      content_url: `${base}?variant=thumb`,
+    },
+    {
+      name: 'web',
+      mime_type: 'image/webp',
+      size_bytes: Math.min(sizeBytes, 96_000),
+      width: 1200,
+      height: 800,
+      duration_ms: null,
+      content_url: `${base}?variant=web`,
+    },
+    {
+      name: 'source',
+      mime_type: mimeType,
+      size_bytes: sizeBytes,
+      width: 1200,
+      height: 800,
+      duration_ms: null,
+      content_url: `${base}?variant=source`,
+    },
+    {
+      name: 'agent_preview',
+      mime_type: 'image/jpeg',
+      size_bytes: Math.min(sizeBytes, 48_000),
+      width: 1024,
+      height: 683,
+      duration_ms: null,
+      content_url: `${base}?variant=agent_preview`,
+    },
+  ];
+}
+
+function parseSingleByteRange(
+  rangeHeader: string,
+  totalSize: number,
+): { start: number; end: number } | null {
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.startsWith('bytes=')) return null;
+  const spec = trimmed.slice('bytes='.length).trim();
+  if (spec === '' || spec.includes(',')) return null;
+  const dashIndex = spec.indexOf('-');
+  if (dashIndex === -1) return null;
+  const startRaw = spec.slice(0, dashIndex).trim();
+  const endRaw = spec.slice(dashIndex + 1).trim();
+  if (startRaw === '' && endRaw === '') return null;
+  if (startRaw === '') {
+    if (!/^\d+$/.test(endRaw)) return null;
+    const suffix = Number(endRaw);
+    if (!Number.isInteger(suffix) || suffix <= 0) return null;
+    const start = Math.max(0, totalSize - suffix);
+    return { start, end: totalSize - 1 };
+  }
+  if (!/^\d+$/.test(startRaw)) return null;
+  const start = Number(startRaw);
+  if (!Number.isInteger(start) || start < 0 || start >= totalSize) return null;
+  if (endRaw === '') {
+    return { start, end: totalSize - 1 };
+  }
+  if (!/^\d+$/.test(endRaw)) return null;
+  const end = Math.min(totalSize - 1, Number(endRaw));
+  if (!Number.isInteger(end) || end < start) return null;
+  return { start, end };
+}
+
+function looksLikeSvgPayload(bytes: Uint8Array): boolean {
+  const sample = new TextDecoder('utf-8', { fatal: false })
+    .decode(bytes.subarray(0, 256))
+    .trimStart()
+    .toLowerCase();
+  return (
+    sample.startsWith('<svg') ||
+    (sample.startsWith('<?xml') && sample.includes('<svg'))
+  );
+}
+
+const MOCK_MP4_BYTES = new Uint8Array([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x00,
+  0x00, 0x00, 0x00, 0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
+]);
+
 export const sessionsUrl = `${env.API_URL}/sessions`;
 
 export const sessionsHandlers = [
@@ -980,6 +1294,7 @@ export const sessionsHandlers = [
       routeNames: [],
       usage: normalizeMockUsage(session.id),
       notifications: normalizeMockNotifications(),
+      media: normalizeMockMedia(),
     });
     return HttpResponse.json(session, { status: 201 });
   }),
@@ -1624,5 +1939,978 @@ export const sessionsHandlers = [
     }
     store.delete(id);
     return new HttpResponse(null, { status: 204 });
+  }),
+
+  http.get(`${sessionsUrl}/:id/assets`, ({ params, request }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record)
+      return mediaErrorResponse(404, 'session_not_found', 'Session not found.');
+    const url = new URL(request.url);
+    const kindParam = url.searchParams.get('kind');
+    if (kindParam !== null && !isMediaAssetKind(kindParam)) {
+      return mediaErrorResponse(400, 'invalid_request', 'Invalid kind filter.');
+    }
+    const statusParam = url.searchParams.get('status');
+    if (statusParam !== null && !isMediaAssetActiveStatus(statusParam)) {
+      return mediaErrorResponse(
+        400,
+        'invalid_request',
+        'Invalid status filter.',
+      );
+    }
+    const active = record.media.assets.filter(
+      (asset) => asset.status !== 'deleted' && asset.status !== 'deleting',
+    );
+    const filtered = active.filter(
+      (asset) =>
+        (kindParam === null || asset.kind === kindParam) &&
+        (statusParam === null || asset.status === statusParam),
+    );
+    return HttpResponse.json(
+      {
+        assets: sortMediaAssets(filtered).map(cloneMediaAsset),
+        quota: computeMockMediaQuota(record.media),
+      },
+      { headers: mediaJsonHeaders },
+    );
+  }),
+
+  http.post(
+    `${sessionsUrl}/:id/assets/uploads`,
+    async ({ params, request }) => {
+      const denied = requireMockAuth();
+      if (denied) return denied;
+      const record = findRecord(String(params.id));
+      if (!record)
+        return mediaErrorResponse(
+          404,
+          'session_not_found',
+          'Session not found.',
+        );
+      if (record.media.initFailure === 'rate_limited') {
+        return mediaErrorResponse(
+          429,
+          'rate_limited',
+          'Upload rate limit exceeded. Please wait a moment and try again.',
+          { 'Retry-After': '30' },
+        );
+      }
+      if (isDeletionStatus(record.session.status)) {
+        return mediaErrorResponse(
+          409,
+          'session_deleting',
+          'Session is in deletion; media uploads are disabled.',
+        );
+      }
+      const contentType = (
+        request.headers.get('content-type') ?? ''
+      ).toLowerCase();
+      if (contentType.split(';')[0]?.trim() !== 'application/json') {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Content-Type must be application/json.',
+        );
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await request.text());
+      } catch {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Malformed JSON body.',
+        );
+      }
+      if (!isPlainRecord(body)) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Body must be a JSON object.',
+        );
+      }
+      if (typeof body.filename !== 'string') {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'filename must be a string.',
+        );
+      }
+      const sanitizedFilename = sanitizeUploadFilename(body.filename);
+      if (!sanitizedFilename) {
+        return mediaErrorResponse(400, 'invalid_request', 'Invalid filename.');
+      }
+      if (
+        typeof body.size_bytes !== 'number' ||
+        !Number.isInteger(body.size_bytes) ||
+        body.size_bytes < 1
+      ) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'size_bytes must be a positive integer.',
+        );
+      }
+      if (typeof body.declared_mime !== 'string') {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'declared_mime must be a string.',
+        );
+      }
+      const declaredMime = body.declared_mime.trim().toLowerCase();
+      if (!MIME_FORMAT_REGEX.test(declaredMime)) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Invalid declared_mime format.',
+        );
+      }
+      let displayName = deriveDisplayNameFromFilename(sanitizedFilename);
+      if (body.display_name !== undefined && body.display_name !== null) {
+        if (typeof body.display_name !== 'string') {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'display_name must be a string.',
+          );
+        }
+        if (hasAsciiControlChars(body.display_name)) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'display_name cannot contain control characters.',
+          );
+        }
+        const trimmed = body.display_name.trim();
+        if (trimmed !== '') {
+          if (codePointLength(trimmed) > MEDIA_DISPLAY_NAME_MAX) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              `display_name must be at most ${MEDIA_DISPLAY_NAME_MAX} characters.`,
+            );
+          }
+          displayName = trimmed;
+        }
+      }
+      let altText: string | null = null;
+      if (body.alt_text !== undefined && body.alt_text !== null) {
+        if (typeof body.alt_text !== 'string') {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'alt_text must be a string.',
+          );
+        }
+        if (hasAsciiControlChars(body.alt_text)) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'alt_text cannot contain control characters.',
+          );
+        }
+        const trimmed = body.alt_text.trim();
+        if (codePointLength(trimmed) > MEDIA_ALT_TEXT_MAX) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            `alt_text must be at most ${MEDIA_ALT_TEXT_MAX} characters.`,
+          );
+        }
+        altText = trimmed === '' ? null : trimmed;
+      }
+      let expectedSha: string | null = null;
+      if (body.sha256 !== undefined && body.sha256 !== null) {
+        if (
+          typeof body.sha256 !== 'string' ||
+          !SHA256_HEX_REGEX.test(body.sha256)
+        ) {
+          return mediaErrorResponse(400, 'invalid_request', 'Invalid sha256.');
+        }
+        expectedSha = body.sha256;
+      }
+
+      if (!(MEDIA_ALLOWED_MIMES as readonly string[]).includes(declaredMime)) {
+        return mediaErrorResponse(
+          415,
+          'unsupported_media_type',
+          declaredMime === 'image/svg+xml'
+            ? 'SVG files are not supported in MVP. Upload JPEG, PNG, WebP, GIF, or MP4.'
+            : 'Unsupported media type. Allowed: JPEG, PNG, WebP, GIF, MP4.',
+        );
+      }
+
+      const kind: MediaAssetKind =
+        declaredMime === 'video/mp4' ? 'video' : 'image';
+      const maxBytes =
+        kind === 'video' ? MEDIA_MAX_VIDEO_BYTES : MEDIA_MAX_IMAGE_BYTES;
+      if (body.size_bytes > maxBytes) {
+        return mediaErrorResponse(
+          413,
+          'payload_too_large',
+          kind === 'video'
+            ? 'MP4 video exceeds the 100 MiB size limit.'
+            : 'Image exceeds the 15 MiB size limit.',
+        );
+      }
+
+      if (record.media.initFailure === 'insufficient_storage') {
+        return mediaErrorResponse(
+          507,
+          'insufficient_storage',
+          'Server media storage is temporarily full. Please try again later.',
+        );
+      }
+
+      const currentQuota = computeMockMediaQuota(record.media);
+      if (
+        currentQuota.asset_count + 1 > currentQuota.max_assets ||
+        currentQuota.used_bytes + body.size_bytes > currentQuota.limit_bytes
+      ) {
+        return mediaErrorResponse(
+          409,
+          'asset_quota_exceeded',
+          'Session media quota exceeded (300 MiB or 100 assets). Delete unused assets first.',
+        );
+      }
+
+      const uploadId = nextUuid('upload');
+      const assetId = nextUuid('asset');
+      const now = nextTimestamp();
+      const partSizeBytes = Math.min(
+        Math.max(1, record.media.partSizeBytes),
+        MEDIA_MAX_PART_BYTES,
+      );
+      const maxParts = Math.min(
+        64,
+        Math.max(1, Math.ceil(body.size_bytes / partSizeBytes)),
+      );
+      const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+
+      const asset: MediaAsset = {
+        id: assetId,
+        session_id: record.session.id,
+        kind,
+        status: 'uploading',
+        display_name: displayName,
+        original_filename: sanitizedFilename,
+        mime_type: declaredMime,
+        size_bytes: body.size_bytes,
+        sha256: null,
+        width: null,
+        height: null,
+        duration_ms: null,
+        alt_text: altText,
+        tags: [],
+        error_code: null,
+        error_message: null,
+        variants: [],
+        created_at: now,
+        updated_at: now,
+      };
+      record.media.assets.unshift(asset);
+      record.media.uploads.set(uploadId, {
+        upload_id: uploadId,
+        session_id: record.session.id,
+        asset_id: assetId,
+        declared_size_bytes: body.size_bytes,
+        declared_mime: declaredMime,
+        expected_sha256: expectedSha,
+        part_size_bytes: partSizeBytes,
+        max_parts: maxParts,
+        expires_at: expiresAt,
+        status: 'open',
+        parts: new Map(),
+      });
+
+      return HttpResponse.json(
+        {
+          upload_id: uploadId,
+          asset_id: assetId,
+          part_size_bytes: partSizeBytes,
+          max_parts: maxParts,
+          expires_at: expiresAt,
+        },
+        { status: 201, headers: mediaJsonHeaders },
+      );
+    },
+  ),
+
+  http.put(
+    `${sessionsUrl}/:id/assets/uploads/:uploadId/parts/:partNo`,
+    async ({ params, request }) => {
+      const denied = requireMockAuth();
+      if (denied) return denied;
+      const record = findRecord(String(params.id));
+      if (!record)
+        return mediaErrorResponse(
+          404,
+          'session_not_found',
+          'Session not found.',
+        );
+      if (isDeletionStatus(record.session.status)) {
+        return mediaErrorResponse(
+          409,
+          'session_deleting',
+          'Session is in deletion; media uploads are disabled.',
+        );
+      }
+      const upload = record.media.uploads.get(String(params.uploadId));
+      if (upload?.status !== 'open') {
+        return mediaErrorResponse(
+          404,
+          'upload_not_found',
+          'Upload session not found.',
+        );
+      }
+      const partNoRaw = String(params.partNo);
+      const partNo = /^\d+$/.test(partNoRaw) ? Number(partNoRaw) : Number.NaN;
+      if (
+        !Number.isInteger(partNo) ||
+        partNo < 1 ||
+        partNo > upload.max_parts
+      ) {
+        return mediaErrorResponse(400, 'invalid_request', 'Invalid part_no.');
+      }
+      const contentType = (
+        request.headers.get('content-type') ?? ''
+      ).toLowerCase();
+      if (contentType.split(';')[0]?.trim() !== 'application/octet-stream') {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Content-Type must be application/octet-stream.',
+        );
+      }
+      const expectedPartSha = request.headers.get('x-part-sha256');
+      if (expectedPartSha !== null && !SHA256_HEX_REGEX.test(expectedPartSha)) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Invalid X-Part-Sha256 header.',
+        );
+      }
+
+      const buffer = await request.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      if (bytes.byteLength === 0) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Upload part cannot be empty.',
+        );
+      }
+      let otherPartsTotal = 0;
+      for (const [existingNo, part] of upload.parts.entries()) {
+        if (existingNo !== partNo) otherPartsTotal += part.size_bytes;
+      }
+      if (
+        bytes.byteLength > MEDIA_MAX_PART_BYTES ||
+        otherPartsTotal + bytes.byteLength > upload.declared_size_bytes
+      ) {
+        return mediaErrorResponse(
+          413,
+          'payload_too_large',
+          'Upload part exceeds size limit.',
+        );
+      }
+
+      const sha256 = await computeSha256Hex(bytes);
+      if (expectedPartSha !== null && expectedPartSha !== sha256) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Part SHA-256 mismatch.',
+        );
+      }
+      upload.parts.set(partNo, {
+        size_bytes: bytes.byteLength,
+        sha256,
+        bytes,
+      });
+      return HttpResponse.json(
+        { part_no: partNo, size_bytes: bytes.byteLength, sha256 },
+        { status: 200, headers: mediaJsonHeaders },
+      );
+    },
+  ),
+
+  http.post(
+    `${sessionsUrl}/:id/assets/uploads/:uploadId/complete`,
+    async ({ params, request }) => {
+      const denied = requireMockAuth();
+      if (denied) return denied;
+      const record = findRecord(String(params.id));
+      if (!record)
+        return mediaErrorResponse(
+          404,
+          'session_not_found',
+          'Session not found.',
+        );
+      if (isDeletionStatus(record.session.status)) {
+        return mediaErrorResponse(
+          409,
+          'session_deleting',
+          'Session is in deletion; media uploads are disabled.',
+        );
+      }
+      const upload = record.media.uploads.get(String(params.uploadId));
+      if (upload?.status !== 'open') {
+        return mediaErrorResponse(
+          404,
+          'upload_not_found',
+          'Upload session not found.',
+        );
+      }
+
+      const rawBody = await request.text();
+      let body: Record<string, unknown> = {};
+      if (rawBody.trim() !== '') {
+        const contentType = (
+          request.headers.get('content-type') ?? ''
+        ).toLowerCase();
+        if (contentType.split(';')[0]?.trim() !== 'application/json') {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'Content-Type must be application/json.',
+          );
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'Malformed JSON body.',
+          );
+        }
+        if (!isPlainRecord(parsed)) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'Body must be a JSON object.',
+          );
+        }
+        body = parsed;
+      }
+
+      const partCount = upload.parts.size;
+      if (partCount < 1) {
+        return mediaErrorResponse(
+          409,
+          'upload_incomplete',
+          'No upload parts received.',
+        );
+      }
+      let totalSize = 0;
+      const orderedParts: {
+        part_no: number;
+        size_bytes: number;
+        sha256: string;
+        bytes: Uint8Array;
+      }[] = [];
+      for (let index = 1; index <= partCount; index += 1) {
+        const part = upload.parts.get(index);
+        if (!part) {
+          return mediaErrorResponse(
+            409,
+            'upload_incomplete',
+            `Missing upload part ${index}.`,
+          );
+        }
+        totalSize += part.size_bytes;
+        orderedParts.push({ part_no: index, ...part });
+      }
+      if (totalSize !== upload.declared_size_bytes) {
+        return mediaErrorResponse(
+          409,
+          'upload_incomplete',
+          'Uploaded size does not match declared size.',
+        );
+      }
+      if (Array.isArray(body.parts)) {
+        if (body.parts.length !== orderedParts.length) {
+          return mediaErrorResponse(
+            409,
+            'upload_incomplete',
+            'Part list length mismatch.',
+          );
+        }
+        for (let index = 0; index < orderedParts.length; index += 1) {
+          const supplied = body.parts[index];
+          const stored = orderedParts[index];
+          if (
+            !isPlainRecord(supplied) ||
+            supplied.part_no !== stored?.part_no ||
+            (supplied.sha256 !== undefined &&
+              supplied.sha256 !== stored?.sha256)
+          ) {
+            return mediaErrorResponse(
+              409,
+              'upload_incomplete',
+              'Part verification failed.',
+            );
+          }
+        }
+      }
+
+      const assembled = new Uint8Array(totalSize);
+      let offset = 0;
+      for (const part of orderedParts) {
+        assembled.set(part.bytes, offset);
+        offset += part.size_bytes;
+      }
+      const wholeSha = await computeSha256Hex(assembled);
+      const bodySha = typeof body.sha256 === 'string' ? body.sha256 : null;
+      if (
+        (upload.expected_sha256 !== null &&
+          upload.expected_sha256 !== wholeSha) ||
+        (bodySha !== null && bodySha !== wholeSha)
+      ) {
+        return mediaErrorResponse(
+          409,
+          'upload_incomplete',
+          'File SHA-256 mismatch.',
+        );
+      }
+
+      const abortSyncFailure = (
+        status: number,
+        code: string,
+        message: string,
+      ) => {
+        upload.status = 'aborted';
+        record.media.assets = record.media.assets.filter(
+          (item) => item.id !== upload.asset_id,
+        );
+        return mediaErrorResponse(status, code, message);
+      };
+
+      if (
+        record.media.completeFailure === 'unsupported_media_type' ||
+        looksLikeSvgPayload(assembled)
+      ) {
+        return abortSyncFailure(
+          415,
+          'unsupported_media_type',
+          'SVG or disallowed media content is not supported.',
+        );
+      }
+      if (record.media.completeFailure === 'media_validation_failed') {
+        return abortSyncFailure(
+          422,
+          'media_validation_failed',
+          'Media file failed validation (corrupt file, >40 MP image, or >5 min MP4).',
+        );
+      }
+
+      upload.status = 'completed';
+      record.media.blobs.set(upload.asset_id, assembled);
+      const assetIndex = record.media.assets.findIndex(
+        (item) => item.id === upload.asset_id,
+      );
+      const existing =
+        assetIndex >= 0 ? record.media.assets[assetIndex] : undefined;
+      if (!existing) {
+        return mediaErrorResponse(404, 'asset_not_found', 'Asset not found.');
+      }
+      const now = nextTimestamp(existing.updated_at);
+      if (record.media.completeMode === 'processing') {
+        const processingAsset: MediaAsset = {
+          ...existing,
+          status: 'processing',
+          updated_at: now,
+        };
+        record.media.assets[assetIndex] = processingAsset;
+        return HttpResponse.json(cloneMediaAsset(processingAsset), {
+          status: 202,
+          headers: mediaJsonHeaders,
+        });
+      }
+
+      const readyAsset: MediaAsset = {
+        ...existing,
+        status: 'ready',
+        sha256: wholeSha,
+        width: existing.kind === 'video' ? 1280 : 1200,
+        height: existing.kind === 'video' ? 720 : 800,
+        duration_ms: existing.kind === 'video' ? 45_000 : null,
+        variants: buildMockVariants(
+          record.session.id,
+          existing.id,
+          existing.kind,
+          existing.mime_type,
+          existing.size_bytes,
+        ),
+        updated_at: now,
+      };
+      record.media.assets[assetIndex] = readyAsset;
+      return HttpResponse.json(cloneMediaAsset(readyAsset), {
+        status: 201,
+        headers: mediaJsonHeaders,
+      });
+    },
+  ),
+
+  http.delete(`${sessionsUrl}/:id/assets/uploads/:uploadId`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record)
+      return mediaErrorResponse(404, 'session_not_found', 'Session not found.');
+    if (isDeletionStatus(record.session.status)) {
+      return mediaErrorResponse(
+        409,
+        'session_deleting',
+        'Session is in deletion; upload cannot be modified.',
+      );
+    }
+    const upload = record.media.uploads.get(String(params.uploadId));
+    if (upload?.status !== 'open') {
+      return mediaErrorResponse(
+        404,
+        'upload_not_found',
+        'Upload session not found.',
+      );
+    }
+    upload.status = 'aborted';
+    upload.parts.clear();
+    record.media.assets = record.media.assets.filter(
+      (item) => item.id !== upload.asset_id,
+    );
+    return new HttpResponse(null, { status: 204, headers: mediaJsonHeaders });
+  }),
+
+  http.get(
+    `${sessionsUrl}/:id/assets/:assetId/content`,
+    ({ params, request }) => {
+      const denied = requireMockAuth();
+      if (denied) return denied;
+      const record = findRecord(String(params.id));
+      if (!record)
+        return mediaErrorResponse(
+          404,
+          'session_not_found',
+          'Session not found.',
+        );
+      const url = new URL(request.url);
+      const variantParam = url.searchParams.get('variant');
+      if (variantParam !== null && !isMediaAssetVariantName(variantParam)) {
+        return mediaErrorResponse(400, 'invalid_request', 'Invalid variant.');
+      }
+      const asset = record.media.assets.find(
+        (item) =>
+          item.id === String(params.assetId) && item.status !== 'deleted',
+      );
+      if (!asset) {
+        return mediaErrorResponse(404, 'asset_not_found', 'Asset not found.');
+      }
+      const resolvedVariant =
+        variantParam ?? (asset.kind === 'video' ? 'source' : 'web');
+      const inapplicable =
+        (asset.kind === 'image' && resolvedVariant === 'poster') ||
+        (asset.kind === 'video' && resolvedVariant === 'web');
+      if (inapplicable) {
+        return mediaErrorResponse(
+          404,
+          'asset_not_found',
+          'Variant not applicable to asset kind.',
+        );
+      }
+      if (asset.status !== 'ready') {
+        return mediaErrorResponse(
+          409,
+          'asset_not_ready',
+          'Asset is not ready yet.',
+        );
+      }
+      const variant = asset.variants.find(
+        (item) => item.name === resolvedVariant,
+      );
+      const mimeType =
+        variant?.mime_type ??
+        (asset.kind === 'video' && resolvedVariant === 'source'
+          ? 'video/mp4'
+          : 'image/png');
+      const fullBytes =
+        asset.kind === 'video' && resolvedVariant === 'source'
+          ? (record.media.blobs.get(asset.id) ?? MOCK_MP4_BYTES)
+          : mockQrPngBytes();
+      const baseHeaders = {
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'Content-Disposition': `inline; filename="${safeMockFilename(asset.original_filename)}"`,
+        'Content-Type': mimeType,
+      };
+
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader !== null) {
+        const range = parseSingleByteRange(rangeHeader, fullBytes.byteLength);
+        if (!range) {
+          return mediaErrorResponse(
+            416,
+            'range_not_satisfiable',
+            'Requested byte range cannot be satisfied.',
+            { 'Content-Range': `bytes */${fullBytes.byteLength}` },
+          );
+        }
+        const slice = fullBytes.slice(range.start, range.end + 1);
+        return new HttpResponse(slice, {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            'Content-Length': String(slice.byteLength),
+            'Content-Range': `bytes ${range.start}-${range.end}/${fullBytes.byteLength}`,
+          },
+        });
+      }
+
+      return new HttpResponse(fullBytes.slice(), {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          'Content-Length': String(fullBytes.byteLength),
+        },
+      });
+    },
+  ),
+
+  http.get(`${sessionsUrl}/:id/assets/:assetId`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record)
+      return mediaErrorResponse(404, 'session_not_found', 'Session not found.');
+    const asset = record.media.assets.find(
+      (item) => item.id === String(params.assetId) && item.status !== 'deleted',
+    );
+    if (!asset) {
+      return mediaErrorResponse(404, 'asset_not_found', 'Asset not found.');
+    }
+    return HttpResponse.json(cloneMediaAsset(asset), {
+      headers: mediaJsonHeaders,
+    });
+  }),
+
+  http.patch(
+    `${sessionsUrl}/:id/assets/:assetId`,
+    async ({ params, request }) => {
+      const denied = requireMockAuth();
+      if (denied) return denied;
+      const record = findRecord(String(params.id));
+      if (!record)
+        return mediaErrorResponse(
+          404,
+          'session_not_found',
+          'Session not found.',
+        );
+      if (isDeletionStatus(record.session.status)) {
+        return mediaErrorResponse(
+          409,
+          'session_deleting',
+          'Session is in deletion; asset metadata cannot be edited.',
+        );
+      }
+      const assetIndex = record.media.assets.findIndex(
+        (item) =>
+          item.id === String(params.assetId) && item.status !== 'deleted',
+      );
+      const existing =
+        assetIndex >= 0 ? record.media.assets[assetIndex] : undefined;
+      if (!existing) {
+        return mediaErrorResponse(404, 'asset_not_found', 'Asset not found.');
+      }
+      const contentType = (
+        request.headers.get('content-type') ?? ''
+      ).toLowerCase();
+      if (contentType.split(';')[0]?.trim() !== 'application/json') {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Content-Type must be application/json.',
+        );
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await request.text());
+      } catch {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Malformed JSON body.',
+        );
+      }
+      if (!isPlainRecord(body)) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'Body must be a JSON object.',
+        );
+      }
+      const hasDisplayName = Object.hasOwn(body, 'display_name');
+      const hasAltText = Object.hasOwn(body, 'alt_text');
+      const hasTags = Object.hasOwn(body, 'tags');
+      if (!hasDisplayName && !hasAltText && !hasTags) {
+        return mediaErrorResponse(
+          400,
+          'invalid_request',
+          'At least one mutable field (display_name, alt_text, tags) is required.',
+        );
+      }
+
+      let nextDisplayName = existing.display_name;
+      if (hasDisplayName) {
+        if (
+          typeof body.display_name !== 'string' ||
+          hasAsciiControlChars(body.display_name)
+        ) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'Invalid display_name.',
+          );
+        }
+        const trimmed = body.display_name.trim();
+        if (
+          trimmed === '' ||
+          codePointLength(trimmed) > MEDIA_DISPLAY_NAME_MAX
+        ) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            `display_name must be 1-${MEDIA_DISPLAY_NAME_MAX} characters.`,
+          );
+        }
+        nextDisplayName = trimmed;
+      }
+
+      let nextAltText = existing.alt_text;
+      if (hasAltText) {
+        if (body.alt_text === null) {
+          nextAltText = null;
+        } else if (typeof body.alt_text === 'string') {
+          if (hasAsciiControlChars(body.alt_text)) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              'Invalid alt_text.',
+            );
+          }
+          const trimmed = body.alt_text.trim();
+          if (codePointLength(trimmed) > MEDIA_ALT_TEXT_MAX) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              `alt_text must be at most ${MEDIA_ALT_TEXT_MAX} characters.`,
+            );
+          }
+          nextAltText = trimmed === '' ? null : trimmed;
+        } else {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'alt_text must be string or null.',
+          );
+        }
+      }
+
+      let nextTags = existing.tags;
+      if (hasTags) {
+        if (!Array.isArray(body.tags) || body.tags.length > MEDIA_MAX_TAGS) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            `tags must be an array of at most ${MEDIA_MAX_TAGS} strings.`,
+          );
+        }
+        const deduped: string[] = [];
+        const seen = new Set<string>();
+        for (const rawTag of body.tags) {
+          if (typeof rawTag !== 'string' || hasAsciiControlChars(rawTag)) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              'Invalid tag entry.',
+            );
+          }
+          const normalized = rawTag.trim().replace(/\s+/g, ' ');
+          if (
+            normalized === '' ||
+            codePointLength(normalized) > MEDIA_TAG_MAX_LENGTH
+          ) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              `Each tag must be 1-${MEDIA_TAG_MAX_LENGTH} characters.`,
+            );
+          }
+          const lower = normalized.toLowerCase();
+          if (!seen.has(lower)) {
+            seen.add(lower);
+            deduped.push(normalized);
+          }
+        }
+        nextTags = deduped;
+      }
+
+      const updated: MediaAsset = {
+        ...existing,
+        display_name: nextDisplayName,
+        alt_text: nextAltText,
+        tags: nextTags,
+        updated_at: nextTimestamp(existing.updated_at),
+      };
+      record.media.assets[assetIndex] = updated;
+      return HttpResponse.json(cloneMediaAsset(updated), {
+        headers: mediaJsonHeaders,
+      });
+    },
+  ),
+
+  http.delete(`${sessionsUrl}/:id/assets/:assetId`, ({ params }) => {
+    const denied = requireMockAuth();
+    if (denied) return denied;
+    const record = findRecord(String(params.id));
+    if (!record)
+      return mediaErrorResponse(404, 'session_not_found', 'Session not found.');
+    if (isDeletionStatus(record.session.status)) {
+      return mediaErrorResponse(
+        409,
+        'session_deleting',
+        'Session is in deletion; assets cannot be deleted.',
+      );
+    }
+    const assetId = String(params.assetId);
+    const exists = record.media.assets.some(
+      (item) => item.id === assetId && item.status !== 'deleted',
+    );
+    if (!exists) {
+      return mediaErrorResponse(404, 'asset_not_found', 'Asset not found.');
+    }
+    record.media.assets = record.media.assets.filter(
+      (item) => item.id !== assetId,
+    );
+    for (const upload of record.media.uploads.values()) {
+      if (upload.asset_id === assetId && upload.status === 'open') {
+        upload.status = 'aborted';
+        upload.parts.clear();
+      }
+    }
+    const stillUsedByPublished = record.media.publishedAssetIds.has(assetId);
+    return HttpResponse.json(
+      {
+        deleted: true,
+        asset_id: assetId,
+        still_used_by_published: stillUsedByPublished,
+      },
+      { status: 200, headers: mediaJsonHeaders },
+    );
   }),
 ];

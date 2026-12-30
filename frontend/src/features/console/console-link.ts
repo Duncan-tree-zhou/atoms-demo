@@ -24,7 +24,9 @@ export function parseConsoleDeepLink(search: string): ConsoleDeepLink {
       ? 'site-config'
       : rawTab === 'data'
         ? 'data'
-        : 'chat';
+        : rawTab === 'assets'
+          ? 'assets'
+          : 'chat';
   return { sessionId, tab };
 }
 

@@ -82,7 +82,105 @@ export interface SessionListResponse {
   limit: number;
 }
 
-export type ConsoleTab = 'chat' | 'data' | 'site-config';
+export type ConsoleTab = 'chat' | 'assets' | 'data' | 'site-config';
+
+export const MediaAssetKinds = ['image', 'video'] as const;
+
+export type MediaAssetKind = (typeof MediaAssetKinds)[number];
+
+export const MediaAssetActiveStatuses = [
+  'uploading',
+  'processing',
+  'ready',
+  'failed',
+] as const;
+
+export type MediaAssetActiveStatus = (typeof MediaAssetActiveStatuses)[number];
+
+export const MediaAssetStatuses = [
+  'uploading',
+  'processing',
+  'ready',
+  'failed',
+  'deleting',
+  'deleted',
+] as const;
+
+export type MediaAssetStatus = (typeof MediaAssetStatuses)[number];
+
+export const MediaAssetVariantNames = [
+  'source',
+  'web',
+  'thumb',
+  'poster',
+  'agent_preview',
+] as const;
+
+export type MediaAssetVariantName = (typeof MediaAssetVariantNames)[number];
+
+export interface MediaAssetVariant {
+  name: MediaAssetVariantName;
+  mime_type: string;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  content_url: string;
+}
+
+export interface MediaAsset {
+  id: string;
+  session_id: string;
+  kind: MediaAssetKind;
+  status: MediaAssetStatus;
+  display_name: string;
+  original_filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string | null;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  alt_text: string | null;
+  tags: string[];
+  error_code: string | null;
+  error_message: string | null;
+  variants: MediaAssetVariant[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaUploadInit {
+  upload_id: string;
+  asset_id: string;
+  part_size_bytes: number;
+  max_parts: number;
+  expires_at: string;
+}
+
+export interface MediaUploadPartResult {
+  part_no: number;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface MediaQuota {
+  used_bytes: number;
+  limit_bytes: number;
+  asset_count: number;
+  max_assets: number;
+}
+
+export interface MediaAssetListResponse {
+  assets: MediaAsset[];
+  quota: MediaQuota;
+}
+
+export interface MediaDeleteResult {
+  deleted: true;
+  asset_id: string;
+  still_used_by_published: boolean;
+}
 
 export type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -346,6 +444,8 @@ export type ServerFrame =
     }
   | ({ type: 'delete_progress'; session_id: string } & DeleteProgress)
   | { type: 'session_deleted'; session_id: string }
+  | { type: 'asset_updated'; session_id: string; asset: MediaAsset }
+  | { type: 'asset_deleted'; session_id: string; asset_id: string }
   | { type: 'error'; code: string; message: string };
 
 export type ClientFrame =
@@ -469,4 +569,36 @@ export function isActiveStatus(status: SessionStatus | undefined): boolean {
 
 export function isTurnStatus(status: SessionStatus | undefined): boolean {
   return status === 'queued' || status === 'generating';
+}
+
+export function isMediaAssetKind(value: unknown): value is MediaAssetKind {
+  return (
+    typeof value === 'string' &&
+    (MediaAssetKinds as readonly string[]).includes(value)
+  );
+}
+
+export function isMediaAssetActiveStatus(
+  value: unknown,
+): value is MediaAssetActiveStatus {
+  return (
+    typeof value === 'string' &&
+    (MediaAssetActiveStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isMediaAssetStatus(value: unknown): value is MediaAssetStatus {
+  return (
+    typeof value === 'string' &&
+    (MediaAssetStatuses as readonly string[]).includes(value)
+  );
+}
+
+export function isMediaAssetVariantName(
+  value: unknown,
+): value is MediaAssetVariantName {
+  return (
+    typeof value === 'string' &&
+    (MediaAssetVariantNames as readonly string[]).includes(value)
+  );
 }

@@ -109,13 +109,14 @@ async function openSession(
 function getTabs() {
   return {
     chat: screen.getByRole('tab', { name: 'Chat' }),
+    assets: screen.getByRole('tab', { name: 'Assets' }),
     data: screen.getByRole('tab', { name: 'Data' }),
     siteConfig: screen.getByRole('tab', { name: 'Site config' }),
     list: screen.getByRole('tablist', { name: 'Console views' }),
   };
 }
 
-describe('Chat | Data | Site config top-level tabs', () => {
+describe('Chat | Assets | Data | Site config top-level tabs', () => {
   test('Should default to Chat and switch accessible tab/tabpanel views without refetching while on Chat', async () => {
     const user = userEvent.setup();
     let dataRequests = 0;
@@ -144,16 +145,19 @@ describe('Chat | Data | Site config top-level tabs', () => {
     );
     await openSession(user, session);
 
-    const { chat, data, siteConfig, list } = getTabs();
+    const { chat, assets, data, siteConfig, list } = getTabs();
     expect(list).toBeInTheDocument();
     expect(
       within(list)
         .getAllByRole('tab')
         .map((tab) => tab.textContent?.trim()),
-    ).toEqual(['Chat', 'Data', 'Site config']);
+    ).toEqual(['Chat', 'Assets', 'Data', 'Site config']);
     expect(chat).toHaveAttribute('aria-selected', 'true');
     expect(chat).toHaveAttribute('aria-controls', 'console-panel-chat');
     expect(chat).toHaveAttribute('tabindex', '0');
+    expect(assets).toHaveAttribute('aria-selected', 'false');
+    expect(assets).toHaveAttribute('aria-controls', 'console-panel-assets');
+    expect(assets).toHaveAttribute('tabindex', '-1');
     expect(data).toHaveAttribute('aria-selected', 'false');
     expect(data).toHaveAttribute('aria-controls', 'console-panel-data');
     expect(data).toHaveAttribute('tabindex', '-1');
@@ -214,20 +218,24 @@ describe('Chat | Data | Site config top-level tabs', () => {
     expect(dataRequests).toBe(1);
   });
 
-  test('Should support keyboard arrows, wrapping, Home/End and Enter/Space activation across Chat | Data | Site config', async () => {
+  test('Should support keyboard arrows, wrapping, Home/End and Enter/Space activation across Chat | Assets | Data | Site config', async () => {
     const user = userEvent.setup();
     const session = seedDataSession();
     await openSession(user, session);
-    const { chat, data, siteConfig } = getTabs();
+    const { chat, assets, data, siteConfig } = getTabs();
     const chatPanel = document.getElementById('console-panel-chat');
 
     chat.focus();
     expect(document.activeElement).toBe(chat);
 
     await user.keyboard('{ArrowRight}');
+    expect(assets).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(assets);
+    expect(chatPanel).toHaveAttribute('hidden');
+
+    await user.keyboard('{ArrowRight}');
     expect(data).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(data);
-    expect(chatPanel).toHaveAttribute('hidden');
 
     await user.keyboard('{ArrowRight}');
     expect(siteConfig).toHaveAttribute('aria-selected', 'true');
@@ -240,8 +248,7 @@ describe('Chat | Data | Site config top-level tabs', () => {
     expect(chat).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(chat);
 
-    await user.keyboard('{ArrowRight}');
-    await user.keyboard('{ArrowRight}');
+    await user.keyboard('{ArrowLeft}');
     expect(siteConfig).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(siteConfig);
 
@@ -263,6 +270,8 @@ describe('Chat | Data | Site config top-level tabs', () => {
 
     await user.keyboard('{ArrowLeft}');
     expect(data).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{ArrowLeft}');
+    expect(assets).toHaveAttribute('aria-selected', 'true');
     await user.keyboard('{ArrowLeft}');
     expect(chat).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(chat);

@@ -9,6 +9,9 @@ import type {
   ActivityItem,
   DeleteProgress,
   JsonValue,
+  MediaAsset,
+  MediaAssetVariant,
+  MediaQuota,
   Message,
   NotificationAvailability,
   NotificationEmailSettings,
@@ -565,5 +568,198 @@ export function makeSiteShareKit(
           },
         ])
       : (overrides.urls ?? []),
+  };
+}
+
+export const ASSET_ID = '4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d';
+export const VIDEO_ASSET_ID = '5b0e9d8c-7f6a-4b4c-9d3e-2f1a0b9c8d7e';
+export const SAMPLE_SHA256 =
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+export function makeMediaAssetVariant(
+  overrides: Partial<MediaAssetVariant> = {},
+  sessionId = SESSION_ID,
+  assetId = ASSET_ID,
+): MediaAssetVariant {
+  const name = overrides.name ?? 'web';
+  return {
+    name,
+    mime_type: name === 'source' ? 'image/jpeg' : 'image/webp',
+    size_bytes: 184_320,
+    width: 2048,
+    height: 1365,
+    duration_ms: null,
+    content_url: `/api/sessions/${sessionId}/assets/${assetId}/content?variant=${name}`,
+    ...overrides,
+  };
+}
+
+export function makeMediaAsset(
+  overrides: Partial<MediaAsset> = {},
+): MediaAsset {
+  const id = overrides.id ?? ASSET_ID;
+  const sessionId = overrides.session_id ?? SESSION_ID;
+  const kind = overrides.kind ?? 'image';
+  const status = overrides.status ?? 'ready';
+  const isReady = status === 'ready';
+  const defaultVariants: MediaAssetVariant[] = !isReady
+    ? []
+    : kind === 'video'
+      ? [
+          makeMediaAssetVariant(
+            {
+              name: 'thumb',
+              mime_type: 'image/webp',
+              size_bytes: 18_400,
+              width: 480,
+              height: 270,
+              duration_ms: null,
+            },
+            sessionId,
+            id,
+          ),
+          makeMediaAssetVariant(
+            {
+              name: 'poster',
+              mime_type: 'image/webp',
+              size_bytes: 42_000,
+              width: 1280,
+              height: 720,
+              duration_ms: null,
+            },
+            sessionId,
+            id,
+          ),
+          makeMediaAssetVariant(
+            {
+              name: 'source',
+              mime_type: 'video/mp4',
+              size_bytes: 4_194_304,
+              width: 1280,
+              height: 720,
+              duration_ms: 95_000,
+            },
+            sessionId,
+            id,
+          ),
+          makeMediaAssetVariant(
+            {
+              name: 'agent_preview',
+              mime_type: 'image/jpeg',
+              size_bytes: 32_000,
+              width: 1024,
+              height: 576,
+              duration_ms: null,
+            },
+            sessionId,
+            id,
+          ),
+        ]
+      : [
+          makeMediaAssetVariant(
+            {
+              name: 'thumb',
+              mime_type: 'image/webp',
+              size_bytes: 24_510,
+              width: 480,
+              height: 320,
+            },
+            sessionId,
+            id,
+          ),
+          makeMediaAssetVariant(
+            {
+              name: 'web',
+              mime_type: 'image/webp',
+              size_bytes: 184_320,
+              width: 2048,
+              height: 1365,
+            },
+            sessionId,
+            id,
+          ),
+          makeMediaAssetVariant(
+            {
+              name: 'source',
+              mime_type: 'image/jpeg',
+              size_bytes: 1_398_400,
+              width: 2400,
+              height: 1600,
+            },
+            sessionId,
+            id,
+          ),
+          makeMediaAssetVariant(
+            {
+              name: 'agent_preview',
+              mime_type: 'image/jpeg',
+              size_bytes: 78_420,
+              width: 1024,
+              height: 683,
+            },
+            sessionId,
+            id,
+          ),
+        ];
+
+  return {
+    id,
+    session_id: sessionId,
+    kind,
+    status,
+    display_name: kind === 'video' ? 'Storefront Promo' : 'Hero Coffee Pour',
+    original_filename:
+      kind === 'video' ? 'storefront-promo.mp4' : 'hero-coffee.jpg',
+    mime_type: kind === 'video' ? 'video/mp4' : 'image/jpeg',
+    size_bytes:
+      status === 'failed' ? 0 : kind === 'video' ? 4_194_304 : 1_398_400,
+    sha256: isReady ? SAMPLE_SHA256 : null,
+    width: isReady ? (kind === 'video' ? 1280 : 2400) : null,
+    height: isReady ? (kind === 'video' ? 720 : 1600) : null,
+    duration_ms: isReady && kind === 'video' ? 95_000 : null,
+    alt_text:
+      kind === 'video'
+        ? 'Walkthrough of the coffee storefront'
+        : 'Barista pouring latte art into a ceramic cup',
+    tags: kind === 'video' ? ['promo', 'video'] : ['hero', 'coffee'],
+    error_code: status === 'failed' ? 'media_validation_failed' : null,
+    error_message: status === 'failed' ? 'Could not decode image file.' : null,
+    variants: overrides.variants ?? defaultVariants,
+    created_at: '2026-12-30T10:00:00Z',
+    updated_at: '2026-12-30T10:00:03Z',
+    ...overrides,
+  };
+}
+
+export function makeMediaQuota(
+  overrides: Partial<MediaQuota> = {},
+): MediaQuota {
+  return {
+    used_bytes: 0,
+    limit_bytes: 314_572_800,
+    asset_count: 0,
+    max_assets: 100,
+    ...overrides,
+  };
+}
+
+export function makeAssetUpdatedFrame(
+  asset: MediaAsset,
+): Extract<ServerFrame, { type: 'asset_updated' }> {
+  return {
+    type: 'asset_updated',
+    session_id: asset.session_id,
+    asset,
+  };
+}
+
+export function makeAssetDeletedFrame(
+  assetId = ASSET_ID,
+  sessionId = SESSION_ID,
+): Extract<ServerFrame, { type: 'asset_deleted' }> {
+  return {
+    type: 'asset_deleted',
+    session_id: sessionId,
+    asset_id: assetId,
   };
 }

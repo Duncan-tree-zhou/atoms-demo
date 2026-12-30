@@ -38,6 +38,10 @@ import {
   isUnauthorizedError,
 } from '../errors';
 import {
+  appendReferenceToDraft,
+  buildAssetChatReference,
+} from '../media-assets';
+import {
   readTechnicalDetailsPreference,
   writeTechnicalDetailsPreference,
 } from '../technical-details-preference';
@@ -45,16 +49,19 @@ import {
   type ConsoleTab,
   type DeleteProgress,
   isDeletionStatus,
+  type MediaAsset,
   type Message,
   messageTurnId,
   type Plan,
   type Session,
   type SessionStatus,
 } from '../types';
+import { useSessionAssets } from '../useSessionAssets';
 import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
+import { AssetsPanel } from './AssetsPanel';
 import { ChatMessage, StreamingMessage } from './ChatMessage';
-import { Composer } from './Composer';
+import { Composer, type ComposerProcessingAttachment } from './Composer';
 import { DataPanel } from './DataPanel';
 import {
   ChatIcon,
@@ -62,6 +69,7 @@ import {
   DatabaseIcon,
   DownloadIcon,
   GlobeIcon,
+  ImageIcon,
   RetryIcon,
   SparkleIcon,
   TrashIcon,
@@ -101,6 +109,7 @@ type ChatViewProps = {
 
 const CONSOLE_TAB_ORDER: readonly ConsoleTab[] = [
   'chat',
+  'assets',
   'data',
   'site-config',
 ];
@@ -214,6 +223,12 @@ export function ChatView({
   activeTab,
   onTabChange,
 }: ChatViewProps) {
+  const assetCallbacksRef = useRef<{
+    onAssetUpdated?: (incomingSessionId: string, asset: MediaAsset) => void;
+    onAssetDeleted?: (incomingSessionId: string, assetId: string) => void;
+    onSocketReady?: (incomingSessionId: string, isReconnect: boolean) => void;
+  }>({});
+
   const {
     state,
     streamingText,
@@ -233,14 +248,47 @@ export function ChatView({
   } = useSessionChat({
     deletionResetToken,
     initialState,
+    onAssetDeleted: useCallback((incomingId: string, assetId: string) => {
+      assetCallbacksRef.current.onAssetDeleted?.(incomingId, assetId);
+    }, []),
+    onAssetUpdated: useCallback((incomingId: string, asset: MediaAsset) => {
+      assetCallbacksRef.current.onAssetUpdated?.(incomingId, asset);
+    }, []),
     onDeleteProgress,
     onPublished,
     onSessionDeleted,
     onSessionSnapshot,
+    onSocketReady: useCallback((incomingId: string, isReconnect: boolean) => {
+      assetCallbacksRef.current.onSocketReady?.(incomingId, isReconnect);
+    }, []),
     onStateChange,
     onStatus,
     sessionId,
   });
+
+  const sessionReady =
+    state.session !== null &&
+    !state.sessionDeleted &&
+    state.fatalError === null;
+  const sessionInDeletion = isDeletionStatus(state.session?.status);
+
+  const sessionAssets = useSessionAssets({
+    sessionId,
+    enabled: sessionReady,
+    disabled: sessionInDeletion,
+  });
+
+  useEffect(() => {
+    assetCallbacksRef.current = {
+      onAssetUpdated: sessionAssets.handleAssetUpdated,
+      onAssetDeleted: sessionAssets.handleAssetDeleted,
+      onSocketReady: sessionAssets.handleSocketReady,
+    };
+  }, [
+    sessionAssets.handleAssetDeleted,
+    sessionAssets.handleAssetUpdated,
+    sessionAssets.handleSocketReady,
+  ]);
 
   const [showTechnicalDetails, setShowTechnicalDetails] = useState(
     readTechnicalDetailsPreference,
@@ -254,6 +302,11 @@ export function ChatView({
   }, []);
 
   const [modifyHint, setModifyHint] = useState(false);
+  const [composerDraft, setComposerDraft] = useState('');
+  const [pendingFocusComposer, setPendingFocusComposer] = useState(false);
+  const [composerProcessingIds, setComposerProcessingIds] = useState<
+    ComposerProcessingAttachment[]
+  >([]);
   const [dataCollection, setDataCollection] = useState<string | null>(null);
   const [dataExpandedRecords, setDataExpandedRecords] = useState<Set<string>>(
     () => new Set(),
@@ -261,6 +314,7 @@ export function ChatView({
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatTabRef = useRef<HTMLButtonElement | null>(null);
+  const assetsTabRef = useRef<HTMLButtonElement | null>(null);
   const dataTabRef = useRef<HTMLButtonElement | null>(null);
   const siteConfigTabRef = useRef<HTMLButtonElement | null>(null);
 
@@ -362,9 +416,11 @@ export function ChatView({
       const target =
         next === 'chat'
           ? chatTabRef.current
-          : next === 'data'
-            ? dataTabRef.current
-            : siteConfigTabRef.current;
+          : next === 'assets'
+            ? assetsTabRef.current
+            : next === 'data'
+              ? dataTabRef.current
+              : siteConfigTabRef.current;
       target?.focus();
     },
     [onTabChange],
@@ -411,6 +467,9 @@ export function ChatView({
     setExportingTranscript(false);
     setExportError(null);
     setShouldFocusRename(false);
+    setComposerDraft('');
+    setPendingFocusComposer(false);
+    setComposerProcessingIds([]);
     revokePendingUrls();
   }, [sessionId, revokePendingUrls]);
 
@@ -505,6 +564,79 @@ export function ChatView({
   useEffect(() => {
     if (status !== 'awaiting_plan') setModifyHint(false);
   }, [status]);
+
+  useEffect(() => {
+    if (!pendingFocusComposer || activeTab !== 'chat') return;
+    setPendingFocusComposer(false);
+    const element = composerTextareaRef.current;
+    if (!element) return;
+    element.focus();
+    const end = element.value.length;
+    try {
+      element.setSelectionRange(end, end);
+      element.scrollIntoView({ block: 'center' });
+    } catch {
+      // Minimal environments may omit selection/scroll APIs.
+    }
+  }, [activeTab, pendingFocusComposer]);
+
+  useEffect(() => {
+    if (composerProcessingIds.length === 0) return;
+    setComposerProcessingIds((current) =>
+      current.filter((item) => {
+        const asset = sessionAssets.assets.find((a) => a.id === item.assetId);
+        return asset !== undefined && asset.status === 'processing';
+      }),
+    );
+  }, [composerProcessingIds.length, sessionAssets.assets]);
+
+  const handleUseAssetInChat = useCallback(
+    (asset: MediaAsset) => {
+      const reference = buildAssetChatReference(asset);
+      setComposerDraft((current) => appendReferenceToDraft(current, reference));
+      if (activeTab !== 'chat') {
+        onTabChange('chat');
+      }
+      setPendingFocusComposer(true);
+    },
+    [activeTab, onTabChange],
+  );
+
+  const handleComposerAttachFiles = useCallback(
+    (files: readonly File[] | FileList) => {
+      void sessionAssets
+        .uploadFiles(files, {
+          source: 'composer',
+          onAssetReady: (asset) => {
+            setComposerProcessingIds((current) =>
+              current.filter((item) => item.assetId !== asset.id),
+            );
+            const reference = buildAssetChatReference(asset);
+            setComposerDraft((current) =>
+              appendReferenceToDraft(current, reference),
+            );
+            setPendingFocusComposer(true);
+          },
+        })
+        .then((uploaded) => {
+          const processing = uploaded
+            .filter((asset) => asset.status === 'processing')
+            .map((asset) => ({
+              assetId: asset.id,
+              filename: asset.display_name || asset.original_filename,
+            }));
+          if (processing.length > 0) {
+            setComposerProcessingIds((current) => [
+              ...current,
+              ...processing.filter(
+                (next) => !current.some((c) => c.assetId === next.assetId),
+              ),
+            ]);
+          }
+        });
+    },
+    [sessionAssets],
+  );
 
   const handleModifyPlan = useCallback(() => {
     setModifyHint(true);
@@ -1088,14 +1220,14 @@ export function ChatView({
 
       <div
         aria-label="Console views"
-        className="flex min-w-0 items-center gap-1 border-b border-border px-4 sm:px-6"
+        className="flex min-w-0 items-center gap-0.5 border-b border-border px-3 sm:gap-1 sm:px-6"
         role="tablist"
       >
         <button
           aria-controls="console-panel-chat"
           aria-selected={activeTab === 'chat'}
           className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
             activeTab === 'chat'
               ? 'border-primary text-foreground'
               : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -1112,10 +1244,30 @@ export function ChatView({
           Chat
         </button>
         <button
+          aria-controls="console-panel-assets"
+          aria-selected={activeTab === 'assets'}
+          className={cn(
+            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
+            activeTab === 'assets'
+              ? 'border-primary text-foreground'
+              : 'border-transparent text-muted-foreground hover:text-foreground',
+          )}
+          id="console-tab-assets"
+          onClick={() => onTabChange('assets')}
+          onKeyDown={(event) => handleTabKeyDown(event, 'assets')}
+          ref={assetsTabRef}
+          role="tab"
+          tabIndex={activeTab === 'assets' ? 0 : -1}
+          type="button"
+        >
+          <ImageIcon className="size-4" />
+          Assets
+        </button>
+        <button
           aria-controls="console-panel-data"
           aria-selected={activeTab === 'data'}
           className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
             activeTab === 'data'
               ? 'border-primary text-foreground'
               : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -1135,7 +1287,7 @@ export function ChatView({
           aria-controls="console-panel-site-config"
           aria-selected={activeTab === 'site-config'}
           className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
             activeTab === 'site-config'
               ? 'border-primary text-foreground'
               : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -1281,16 +1433,68 @@ export function ChatView({
         </div>
 
         <Composer
+          activeUploads={sessionAssets.activeUploads.filter(
+            (upload) => upload.source === 'composer',
+          )}
           cancelDisabled={cancelDisabled}
           cancelRequested={state.cancelRequested}
           disabled={composerDisabled}
           hint={composerHint}
           isTurnActive={isTurnActive}
+          mediaDisabled={isDeletionStatus(currentStatus)}
+          onAttachFiles={handleComposerAttachFiles}
           onCancel={cancelTurn}
+          onCancelUpload={sessionAssets.cancelUpload}
+          onDismissUploadError={sessionAssets.dismissUploadError}
           onSend={handleSend}
+          onValueChange={setComposerDraft}
           placeholder={composerPlaceholder}
+          processingAttachments={composerProcessingIds}
           textareaRef={composerTextareaRef}
+          uploadErrors={sessionAssets.uploadErrors.filter(
+            (item) => item.source === 'composer',
+          )}
+          value={composerDraft}
         />
+      </div>
+
+      <div
+        aria-labelledby="console-tab-assets"
+        className={cn(
+          'min-h-0 min-w-0 flex-1 flex-col outline-none',
+          activeTab === 'assets' ? 'flex' : 'hidden',
+        )}
+        hidden={activeTab !== 'assets'}
+        id="console-panel-assets"
+        role="tabpanel"
+      >
+        {activeTab === 'assets' && (
+          <AssetsPanel
+            activeUploads={sessionAssets.activeUploads}
+            assets={sessionAssets.assets}
+            error={sessionAssets.error}
+            loading={sessionAssets.loading}
+            onCancelUpload={sessionAssets.cancelUpload}
+            onClearPublishedDeleteNotice={
+              sessionAssets.clearPublishedDeleteNotice
+            }
+            onDeleteAsset={sessionAssets.deleteAsset}
+            onDismissUploadError={sessionAssets.dismissUploadError}
+            onRefresh={() => {
+              void sessionAssets.refresh();
+            }}
+            onUpdateAsset={sessionAssets.updateAsset}
+            onUploadFiles={(files) => {
+              void sessionAssets.uploadFiles(files, { source: 'assets' });
+            }}
+            onUseInChat={handleUseAssetInChat}
+            publishedDeleteNotice={sessionAssets.publishedDeleteNotice}
+            quota={sessionAssets.quota}
+            refreshing={sessionAssets.refreshing}
+            sessionStatus={session.status}
+            uploadErrors={sessionAssets.uploadErrors}
+          />
+        )}
       </div>
 
       <div

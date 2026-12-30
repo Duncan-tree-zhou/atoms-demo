@@ -37,8 +37,28 @@ import {
   networkError,
 } from './errors';
 import { isMessage, isSession, isTurnRecord } from './frames';
+import {
+  buildMediaAssetContentUrl,
+  MEDIA_MAX_PART_BYTES,
+  parseMediaAsset,
+  parseMediaAssetListResponse,
+  parseMediaDeleteResult,
+  parseMediaUploadInit,
+  parseMediaUploadPartResult,
+  validateMediaFileForUpload,
+} from './media-assets';
 import { parseSessionNotifications } from './notifications';
 import {
+  isMediaAssetActiveStatus,
+  isMediaAssetKind,
+  type MediaAsset,
+  type MediaAssetActiveStatus,
+  type MediaAssetKind,
+  type MediaAssetListResponse,
+  type MediaAssetVariantName,
+  type MediaDeleteResult,
+  type MediaUploadInit,
+  type MediaUploadPartResult,
   type Message,
   type NotificationsPutBody,
   SESSION_LIMIT_DEFAULT,
@@ -77,6 +97,59 @@ export interface ExportSessionDataCsvOptions {
 export interface ExportedSessionTranscript {
   blob: Blob;
   filename: string;
+}
+
+export interface ListSessionAssetsOptions {
+  kind?: MediaAssetKind;
+  status?: MediaAssetActiveStatus;
+  signal?: AbortSignal;
+}
+
+export interface MediaUploadInitBody {
+  filename: string;
+  size_bytes: number;
+  declared_mime: string;
+  display_name?: string | null;
+  alt_text?: string | null;
+  sha256?: string | null;
+}
+
+export interface UploadSessionAssetPartOptions {
+  sha256?: string;
+  signal?: AbortSignal;
+}
+
+export interface MediaUploadCompletePart {
+  part_no: number;
+  sha256?: string;
+}
+
+export interface MediaUploadCompleteBody {
+  parts?: MediaUploadCompletePart[] | null;
+  sha256?: string | null;
+}
+
+export interface MediaAssetUpdateBody {
+  display_name?: string;
+  alt_text?: string | null;
+  tags?: string[];
+}
+
+export interface MediaUploadProgress {
+  uploadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  partNo: number;
+  totalParts: number;
+  phase: 'init' | 'uploading' | 'completing';
+}
+
+export interface UploadSessionAssetOptions {
+  displayName?: string | null;
+  altText?: string | null;
+  signal?: AbortSignal;
+  onInit?: (init: MediaUploadInit) => void;
+  onProgress?: (progress: MediaUploadProgress) => void;
 }
 
 export interface ConsoleApi {
@@ -141,6 +214,59 @@ export interface ConsoleApi {
   publishSession: (id: string, signal?: AbortSignal) => Promise<Session>;
   startSessionDeletion: (id: string, signal?: AbortSignal) => Promise<Session>;
   deleteSession: (id: string, signal?: AbortSignal) => Promise<void>;
+  listSessionAssets: (
+    id: string,
+    options?: ListSessionAssetsOptions,
+  ) => Promise<MediaAssetListResponse>;
+  initSessionAssetUpload: (
+    id: string,
+    body: MediaUploadInitBody,
+    signal?: AbortSignal,
+  ) => Promise<MediaUploadInit>;
+  uploadSessionAssetPart: (
+    id: string,
+    uploadId: string,
+    partNo: number,
+    chunk: Blob | Uint8Array | ArrayBuffer,
+    options?: UploadSessionAssetPartOptions,
+  ) => Promise<MediaUploadPartResult>;
+  completeSessionAssetUpload: (
+    id: string,
+    uploadId: string,
+    body?: MediaUploadCompleteBody,
+    signal?: AbortSignal,
+  ) => Promise<MediaAsset>;
+  abortSessionAssetUpload: (
+    id: string,
+    uploadId: string,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  getSessionAsset: (
+    id: string,
+    assetId: string,
+    signal?: AbortSignal,
+  ) => Promise<MediaAsset>;
+  updateSessionAsset: (
+    id: string,
+    assetId: string,
+    body: MediaAssetUpdateBody,
+    signal?: AbortSignal,
+  ) => Promise<MediaAsset>;
+  deleteSessionAsset: (
+    id: string,
+    assetId: string,
+    signal?: AbortSignal,
+  ) => Promise<MediaDeleteResult>;
+  getSessionAssetContentUrl: (
+    id: string,
+    assetId: string,
+    variant?: MediaAssetVariantName,
+  ) => string;
+  uploadSessionAsset: (
+    id: string,
+    file: File,
+    options?: UploadSessionAssetOptions,
+  ) => Promise<MediaAsset>;
 }
 
 const defaultFetch: typeof fetch = (input, init) =>
@@ -745,7 +871,359 @@ export function createConsoleApi(
         signal,
       });
     },
+
+    async listSessionAssets(id, options = {}) {
+      const { kind, status, signal } = options;
+      if (kind !== undefined && !isMediaAssetKind(kind)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      if (status !== undefined && !isMediaAssetActiveStatus(status)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      const query = new URLSearchParams();
+      if (kind !== undefined) query.set('kind', kind);
+      if (status !== undefined) query.set('status', status);
+      const queryString = query.toString();
+      const path = `/sessions/${encodeURIComponent(id)}/assets${
+        queryString === '' ? '' : `?${queryString}`
+      }`;
+      const payload = await request(path, { signal, cache: 'no-store' });
+      const parsed = parseMediaAssetListResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async initSessionAssetUpload(id, body, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/assets/uploads`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseMediaUploadInit(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async uploadSessionAssetPart(id, uploadId, partNo, chunk, options = {}) {
+      if (!Number.isInteger(partNo) || partNo < 1) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      const requestEpoch = currentAuthEpoch();
+      const partUrl = url(
+        `/sessions/${encodeURIComponent(id)}/assets/uploads/${encodeURIComponent(uploadId)}/parts/${partNo}`,
+      );
+      const body: BodyInit =
+        chunk instanceof Uint8Array
+          ? new Blob([
+              chunk.buffer.slice(
+                chunk.byteOffset,
+                chunk.byteOffset + chunk.byteLength,
+              ) as ArrayBuffer,
+            ])
+          : chunk;
+      let response: Response;
+      try {
+        response = await fetchImpl(partUrl, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/octet-stream',
+            ...(options.sha256 ? { 'X-Part-Sha256': options.sha256 } : {}),
+          },
+          body,
+          signal: options.signal,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw networkError();
+      }
+
+      const text = await response.text();
+      let payload: unknown = null;
+      if (text !== '') {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+      }
+      if (!response.ok) {
+        const error = errorFromEnvelope(payload, response.status);
+        if (response.status === 401) {
+          notifyUnauthorized(requestEpoch);
+        }
+        throw error;
+      }
+      const parsed = parseMediaUploadPartResult(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async completeSessionAssetUpload(id, uploadId, body, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/assets/uploads/${encodeURIComponent(uploadId)}/complete`,
+        {
+          method: 'POST',
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseMediaAsset(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async abortSessionAssetUpload(id, uploadId, signal) {
+      await request(
+        `/sessions/${encodeURIComponent(id)}/assets/uploads/${encodeURIComponent(uploadId)}`,
+        {
+          method: 'DELETE',
+          signal,
+          cache: 'no-store',
+        },
+      );
+    },
+
+    async getSessionAsset(id, assetId, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}`,
+        { signal, cache: 'no-store' },
+      );
+      const parsed = parseMediaAsset(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async updateSessionAsset(id, assetId, body, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseMediaAsset(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async deleteSessionAsset(id, assetId, signal) {
+      const payload = await request(
+        `/sessions/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}`,
+        {
+          method: 'DELETE',
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseMediaDeleteResult(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    getSessionAssetContentUrl(id, assetId, variant) {
+      return buildMediaAssetContentUrl(id, assetId, variant, apiBase);
+    },
+
+    async uploadSessionAsset(id, file, options = {}) {
+      return uploadSessionAssetWithApi(this, id, file, options);
+    },
   };
 }
 
+function createUploadAbortError(): DOMException {
+  return new DOMException('Upload cancelled.', 'AbortError');
+}
+
+export async function uploadSessionAssetWithApi(
+  api: Pick<
+    ConsoleApi,
+    | 'initSessionAssetUpload'
+    | 'uploadSessionAssetPart'
+    | 'completeSessionAssetUpload'
+    | 'abortSessionAssetUpload'
+  >,
+  sessionId: string,
+  file: File,
+  options: UploadSessionAssetOptions = {},
+): Promise<MediaAsset> {
+  const { displayName, altText, signal, onInit, onProgress } = options;
+  const validated = validateMediaFileForUpload(file);
+  if (!validated.ok) {
+    throw new ConsoleApiError(
+      validated.code,
+      validated.message,
+      0,
+      validated.message,
+    );
+  }
+  if (signal?.aborted) {
+    throw createUploadAbortError();
+  }
+
+  onProgress?.({
+    uploadedBytes: 0,
+    totalBytes: file.size,
+    percent: 0,
+    partNo: 0,
+    totalParts: 1,
+    phase: 'init',
+  });
+
+  const init = await api.initSessionAssetUpload(
+    sessionId,
+    {
+      filename: file.name,
+      size_bytes: file.size,
+      declared_mime: validated.mimeType,
+      ...(displayName !== undefined ? { display_name: displayName } : {}),
+      ...(altText !== undefined ? { alt_text: altText } : {}),
+    },
+    signal,
+  );
+  onInit?.(init);
+
+  const abortOnServer = async () => {
+    try {
+      await api.abortSessionAssetUpload(sessionId, init.upload_id);
+    } catch {
+      // Best-effort cleanup when an upload is cancelled.
+    }
+  };
+
+  if (signal?.aborted) {
+    await abortOnServer();
+    throw createUploadAbortError();
+  }
+
+  const partSize = Math.min(
+    Math.max(1, init.part_size_bytes),
+    MEDIA_MAX_PART_BYTES,
+  );
+  const totalParts = Math.max(1, Math.ceil(file.size / partSize));
+  if (totalParts > init.max_parts) {
+    await abortOnServer();
+    throw new ConsoleApiError(
+      'payload_too_large',
+      'File requires more upload parts than the server allows.',
+      0,
+    );
+  }
+
+  onProgress?.({
+    uploadedBytes: 0,
+    totalBytes: file.size,
+    percent: 0,
+    partNo: 0,
+    totalParts,
+    phase: 'uploading',
+  });
+
+  const completedParts: MediaUploadCompletePart[] = [];
+  let uploadedBytes = 0;
+
+  for (let partNo = 1; partNo <= totalParts; partNo += 1) {
+    if (signal?.aborted) {
+      await abortOnServer();
+      throw createUploadAbortError();
+    }
+    const start = (partNo - 1) * partSize;
+    const end = Math.min(file.size, start + partSize);
+    const chunk = file.slice(start, end);
+
+    let partResult: MediaUploadPartResult;
+    try {
+      partResult = await api.uploadSessionAssetPart(
+        sessionId,
+        init.upload_id,
+        partNo,
+        chunk,
+        { signal },
+      );
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        await abortOnServer();
+        throw isAbortError(error) ? error : createUploadAbortError();
+      }
+      throw error;
+    }
+
+    completedParts.push({
+      part_no: partResult.part_no,
+      sha256: partResult.sha256,
+    });
+    uploadedBytes = Math.min(file.size, uploadedBytes + partResult.size_bytes);
+    const percent = Math.min(
+      99,
+      Math.round((uploadedBytes / Math.max(1, file.size)) * 100),
+    );
+    onProgress?.({
+      uploadedBytes,
+      totalBytes: file.size,
+      percent,
+      partNo,
+      totalParts,
+      phase: 'uploading',
+    });
+  }
+
+  if (signal?.aborted) {
+    await abortOnServer();
+    throw createUploadAbortError();
+  }
+
+  onProgress?.({
+    uploadedBytes: file.size,
+    totalBytes: file.size,
+    percent: 100,
+    partNo: totalParts,
+    totalParts,
+    phase: 'completing',
+  });
+
+  try {
+    return await api.completeSessionAssetUpload(
+      sessionId,
+      init.upload_id,
+      { parts: completedParts },
+      signal,
+    );
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) {
+      await abortOnServer();
+      throw isAbortError(error) ? error : createUploadAbortError();
+    }
+    throw error;
+  }
+}
+
 export const consoleApi = createConsoleApi();
+
+export function uploadSessionAsset(
+  sessionId: string,
+  file: File,
+  options: UploadSessionAssetOptions = {},
+): Promise<MediaAsset> {
+  return uploadSessionAssetWithApi(consoleApi, sessionId, file, options);
+}

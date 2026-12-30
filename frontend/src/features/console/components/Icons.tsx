@@ -241,3 +241,37 @@ export function ImageIcon({ className }: IconProps) {
     </Icon>
   );
 }
+
+export function VideoIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <rect height="14" rx="2" width="15" x="2" y="5" />
+      <path d="m17 10 5-3v10l-5-3Z" />
+    </Icon>
+  );
+}
+
+export function PaperclipIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </Icon>
+  );
+}
+
+export function PencilIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </Icon>
+  );
+}
+
+export function PlayIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <polygon fill="currentColor" points="6 4 20 12 6 20 6 4" />
+    </Icon>
+  );
+}

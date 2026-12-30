@@ -10,9 +10,15 @@ import {
 } from '@/mocks/handlers';
 import { env } from '@/shared/config/env';
 import {
+  ASSET_ID,
   makeActivitySnapshotFrame,
+  makeAssetDeletedFrame,
+  makeAssetUpdatedFrame,
   makeDeleteProgress,
   makeDeleteProgressFrame,
+  makeMediaAsset,
+  makeMediaAssetVariant,
+  makeMediaQuota,
   makeMessage,
   makeNotificationAvailability,
   makeNotificationEmail,
@@ -46,18 +52,26 @@ import {
   OTHER_SESSION_ID,
   PLAN_ID,
   publishedUrl,
+  SAMPLE_SHA256,
   SESSION_ID,
+  VIDEO_ASSET_ID,
 } from './fixtures';
 import { MockWebSocket } from './mock-websocket';
 
 export {
+  ASSET_ID,
   authLoginUrl,
   authLogoutUrl,
   authMeUrl,
   configureMockAuth,
   makeActivitySnapshotFrame,
+  makeAssetDeletedFrame,
+  makeAssetUpdatedFrame,
   makeDeleteProgress,
   makeDeleteProgressFrame,
+  makeMediaAsset,
+  makeMediaAssetVariant,
+  makeMediaQuota,
   makeMessage,
   makeNotificationAvailability,
   makeNotificationEmail,
@@ -91,8 +105,10 @@ export {
   OTHER_SESSION_ID,
   PLAN_ID,
   publishedUrl,
+  SAMPLE_SHA256,
   SESSION_ID,
   setMockAuthUser,
+  VIDEO_ASSET_ID,
   worker,
 };
 
@@ -123,6 +139,23 @@ export const publishUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/publish`;
 export const deleteCleanupUrl = (id = SESSION_ID) =>
   `${env.API_URL}/sessions/${id}/delete`;
+export const assetsUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/assets`;
+export const assetUploadsUrl = (id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/assets/uploads`;
+export const assetUploadUrl = (uploadId: string, id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/assets/uploads/${uploadId}`;
+export const assetUploadPartUrl = (
+  uploadId: string,
+  partNo: number,
+  id = SESSION_ID,
+) => `${env.API_URL}/sessions/${id}/assets/uploads/${uploadId}/parts/${partNo}`;
+export const assetUploadCompleteUrl = (uploadId: string, id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/assets/uploads/${uploadId}/complete`;
+export const assetUrl = (assetId = ASSET_ID, id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/assets/${assetId}`;
+export const assetContentUrl = (assetId = ASSET_ID, id = SESSION_ID) =>
+  `${env.API_URL}/sessions/${id}/assets/${assetId}/content`;
 
 export function installMockWebSocket() {
   MockWebSocket.reset();
