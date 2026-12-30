@@ -9,14 +9,17 @@
 #   Compose networks and is never published to the host.
 # - Trust boundaries (docs/ARCHITECTURE.md "Isolation, limits, and secrets"):
 #   * backend API is trusted: owns PostgreSQL/Redis credentials, /opt/atoms-demo/.env,
-#     data/workspaces, data/staging, data/published, and the internal model
-#     gateway /internal/llm/*. It never executes agent tool code.
+#     data/workspaces, data/staging, data/published, data/session-storage,
+#     data/media-blobs, data/media-uploads, data/published-media, optional Aliyun OSS
+#     credentials, and the internal model gateway /internal/llm/*. It never executes
+#     agent tool code.
 #   * worker runs as a root supervisor inside the container with cap_drop ALL and
 #     only the capabilities needed to chown a session workspace to a per-session
 #     uid, drop privileges in the child, and signal a cancelled/timed-out child
 #     process group. It mounts ONLY data/workspaces and data/staging; it has no
-#     .env, no published/, no repo/release mount, no DB/Redis credentials and no
-#     network route to PostgreSQL/Redis or the public edge.
+#     .env, no published/, no media-blobs/, no media-uploads/, no published-media/,
+#     no repo/release mount, no DB/Redis/OSS credentials and no network route to
+#     PostgreSQL/Redis or the public edge.
 #   * backend and worker share no network: internal-gateway exposes only
 #     /internal/* (worker->backend) and /internal/worker/* (backend->worker), so
 #     agent code in the worker cannot reach the backend's public `/api/*`.
@@ -26,6 +29,10 @@
 #     data/workspaces/<session-id>/  (711 root; sessions are 0700 per-session uid)
 #     data/staging/<session-id>/     (700 root supervisor staging)
 #     data/published/<session-id>/   (755 root; served read-only at /p/<session-id>/)
+#     data/session-storage/<id>/     (700 root; backend-only website data JSONL)
+#     data/media-blobs/              (700 root; backend-only content-addressed blobs)
+#     data/media-uploads/            (700 root; backend-only chunked upload staging)
+#     data/published-media/          (755 root; backend rw, proxy /srv/media:ro for /m/*)
 # - Secrets live only in /opt/atoms-demo/.env (mode 600, never committed).
 #   Load with: docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml ...
 #
@@ -63,6 +70,9 @@ services:
       - caddy_data:/data
       - caddy_config:/config
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/published:/srv/published:ro
+      # Published immutable media snapshots only (LocalFS parity/fallback at /m/*).
+      # Proxy NEVER mounts media-blobs/, media-uploads/, or session-storage/.
+      - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/published-media:/srv/media:ro
     networks:
       edge:
       api-proxy:
@@ -182,7 +192,31 @@ services:
       ATOMS_BACKEND_DEEPSEEK_API_KEY: ${ATOMS_BACKEND_DEEPSEEK_API_KEY:?set ATOMS_BACKEND_DEEPSEEK_API_KEY in /opt/atoms-demo/.env}
       ATOMS_BACKEND_INTERNAL_TOKEN: ${ATOMS_BACKEND_INTERNAL_TOKEN:?set ATOMS_BACKEND_INTERNAL_TOKEN in /opt/atoms-demo/.env}
       ATOMS_BACKEND_WORKER_TOKEN: ${ATOMS_BACKEND_WORKER_TOKEN:?set ATOMS_BACKEND_WORKER_TOKEN in /opt/atoms-demo/.env}
+      # Custom session media assets & optional Aliyun OSS + CDN (#183).
+      # Backend-only: worker NEVER receives any media/OSS env vars or mounts.
+      # Safe defaults keep local_fs mode working without OSS credentials.
+      ATOMS_MEDIA_STORAGE_BACKEND: ${ATOMS_MEDIA_STORAGE_BACKEND:-local_fs}
+      ATOMS_MEDIA_PUBLIC_BASE_URL: ${ATOMS_MEDIA_PUBLIC_BASE_URL:-}
+      ATOMS_MEDIA_BLOBS_DIR: /opt/atoms-demo/data/media-blobs
+      ATOMS_MEDIA_UPLOADS_DIR: /opt/atoms-demo/data/media-uploads
+      ATOMS_PUBLISHED_MEDIA_DIR: /opt/atoms-demo/data/published-media
+      ATOMS_MEDIA_DISK_MIN_FREE_PCT: ${ATOMS_MEDIA_DISK_MIN_FREE_PCT:-20}
+      ATOMS_MEDIA_PRESIGN_TTL_SECONDS: ${ATOMS_MEDIA_PRESIGN_TTL_SECONDS:-300}
+      ATOMS_MEDIA_MAX_CONCURRENT_JOBS: ${ATOMS_MEDIA_MAX_CONCURRENT_JOBS:-2}
+      ATOMS_OSS_ENDPOINT: ${ATOMS_OSS_ENDPOINT:-}
+      ATOMS_OSS_INTERNAL_ENDPOINT: ${ATOMS_OSS_INTERNAL_ENDPOINT:-}
+      ATOMS_OSS_BUCKET: ${ATOMS_OSS_BUCKET:-}
+      ATOMS_OSS_REGION: ${ATOMS_OSS_REGION:-}
+      ATOMS_OSS_ACCESS_KEY_ID: ${ATOMS_OSS_ACCESS_KEY_ID:-}
+      ATOMS_OSS_ACCESS_KEY_SECRET: ${ATOMS_OSS_ACCESS_KEY_SECRET:-}
+      ATOMS_OSS_PRIVATE_PREFIX: ${ATOMS_OSS_PRIVATE_PREFIX:-private}
+      ATOMS_OSS_PUBLIC_PREFIX: ${ATOMS_OSS_PUBLIC_PREFIX:-public}
     volumes:
+      # Single parent data mount keeps media-blobs/, media-uploads/, and
+      # published-media/ on the same mount namespace so atomic renames and
+      # hardlinks never hit EXDEV. Only backend mounts this parent root;
+      # proxy mounts published/ + published-media/ read-only; worker mounts
+      # workspaces/ + staging/ only.
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}:/opt/atoms-demo/data
     networks:
       edge:
@@ -226,9 +260,9 @@ services:
       - no-new-privileges:true
     command: ["python", "-m", "atoms_backend.worker"]
     environment:
-      # Minimal worker env only: no env_file, no DB/Redis credentials, no real
-      # DeepSeek key, no published path. The worker reaches the model only via
-      # the backend API's internal gateway using the worker-scoped token.
+      # Minimal worker env only: no env_file, no DB/Redis/OSS credentials, no real
+      # DeepSeek key, no published/media paths. The worker reaches the model only
+      # via the backend API's internal gateway using the worker-scoped token.
       ATOMS_BACKEND_ENVIRONMENT: production
       ATOMS_BACKEND_LOG_LEVEL: ${ATOMS_BACKEND_LOG_LEVEL:-INFO}
       ATOMS_BACKEND_WORKER_HOST: 0.0.0.0
@@ -246,7 +280,8 @@ services:
       ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS: ${ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS:-600}
     volumes:
       # ONLY workspaces (rw) and staging (rw supervisor-only). Never .env,
-      # published/, the repository checkout, or release directories.
+      # published/, published-media/, media-blobs/, media-uploads/,
+      # session-storage/, the repository checkout, or release directories.
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/workspaces:/opt/atoms-demo/data/workspaces
       - ${ATOMS_DEMO_DATA_DIR:-/opt/atoms-demo/data}/staging:/opt/atoms-demo/data/staging
     networks:

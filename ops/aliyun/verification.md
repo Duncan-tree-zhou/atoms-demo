@@ -154,4 +154,30 @@ Required after any deploy whose worker image carries the #31 change, and when ch
   Expect `0:0 | atoms-demo-backend:<sha> | [ALL] | [SETUID SETGID CHOWN KILL] | [no-new-privileges:true]`; mounts only `/opt/atoms-demo/data/workspaces` and `/opt/atoms-demo/data/staging`; networks only `atoms-demo_worker-control` and `atoms-demo_worker-egress`. `ops/compose.yaml` is unchanged by #31; no `.env`, `published/`, or `session-storage/` path is mounted.
 - **Real-run check**: run one real execution turn asking for a harmless workspace command (e.g. `id -u` and a starter `pnpm build`) and one real planning turn. Confirm execution `bash` results succeed with no `no sandbox backend is usable` / `SANDBOX_UNAVAILABLE` error, planning still blocks write/bash, and the trust-boundary checks in steps 9-10 above remain green.
 
+## Media assets infrastructure (#183)
+
+Required when deploying the media assets batch (see [Media assets (Aliyun OSS + CDN)](media-oss-cdn.md) for OSS/CDN checks):
+
+- **Pinned static `ffmpeg` and `ffprobe` in released backend image**:
+  ```bash
+  DEPLOY_SHA=<deployed-sha>
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "docker run --rm --network none --entrypoint sh atoms-demo-backend:$DEPLOY_SHA -c \
+      'ls -l /usr/local/bin/ffmpeg /usr/local/bin/ffprobe && \
+       sha256sum /usr/local/bin/ffmpeg /usr/local/bin/ffprobe && \
+       /usr/local/bin/ffmpeg -version | head -n 1 && \
+       /usr/local/bin/ffprobe -version | head -n 1'"
+  ```
+  Expect mode `-r-xr-xr-x` (`0555`) and exact SHA-256:
+  - `/usr/local/bin/ffmpeg`: `e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99`
+  - `/usr/local/bin/ffprobe`: `4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d`
+- **Media mount & credential isolation**:
+  - `worker` mounts ONLY `/opt/atoms-demo/data/workspaces` and `/opt/atoms-demo/data/staging` (no `media-blobs`, `media-uploads`, or `published-media`), and its env names contain ZERO `ATOMS_OSS_*`, `ATOMS_MEDIA_*`, or `ATOMS_PUBLISHED_MEDIA_DIR`.
+  - `proxy` mounts ONLY `published` (`/srv/published:ro`) and `published-media` (`/srv/media:ro`) read-only (no `media-blobs` or `media-uploads`), and contains ZERO `ATOMS_OSS_*` env vars.
+  - Host modes: `media-blobs` `700 root:root`, `media-uploads` `700 root:root`, `published-media` `755 root:root`.
+- **Caddy `/m/*` route (LocalFS parity/fallback)**:
+  - `GET https://aether.treezh.com/m` and `/m/` return `404` (no redirect or directory listing).
+  - `GET` / `Range: bytes=0-65535` on a published `/m/<public_token>/<variant>.<ext>` returns `200`/`206`, `Accept-Ranges: bytes`, exact `Content-Length`, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Referrer-Policy: no-referrer-when-downgrade`, and NO `Content-Encoding`.
+  - `GET https://aether.treezh.com/m/does-not-exist/file.webp` returns `404` without `Cache-Control: ... immutable`.
+
 If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md). For a rollback of the #88 legacy-host redirect, restore the previous release/Caddyfile as described in [Deployment](deployment.md#public-host-and-legacy-redirect-88); keep the `atoms.treezh.com` DNS record, and after the revert expect `https://atoms.treezh.com/api/health` to serve `200` directly again (dual-serve) while `https://aether.treezh.com` keeps working.

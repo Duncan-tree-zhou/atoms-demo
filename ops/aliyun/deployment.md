@@ -29,6 +29,10 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Access details: [Access 
       published/              # 755 root:root; static sites served read-only at /p/<id>/
       session-storage/        # 700 root:root; backend-only website data JSONL (created lazily)
         <id>/                 # 0700 root:root; <collection>.jsonl files 0600 root:root
+      media-blobs/            # 700 root:root; backend-only content-addressed media blobs (#183)
+      media-uploads/          # 700 root:root; backend-only chunked upload staging (#183)
+      published-media/        # 755 root:root; backend rw, proxy /srv/media:ro for /m/* (#183)
+        m/<public_token>/     # immutable published media variants (<variant>.<ext>)
     backups/                  # database backups
   ```
 

@@ -4,9 +4,12 @@
 # Routes:
 #   legacy host -> 308 https://aether.treezh.com{uri} (all paths, host match)
 #   /internal/* -> 404 (internal backend-worker API/model gateway is never public)
-#   /api/*      -> backend:8000 (REST + WebSocket upgrade, long turn timeouts)
+#   /api/*      -> backend:8000 (REST + WebSocket upgrade, streaming uploads, long turn timeouts)
 #   /p/*        -> /srv/published/<session-id>/ (plain static files, no listing,
 #                  no SPA history fallback)
+#   /m/*        -> /srv/media/m/<public_token>/<variant>.<ext> (immutable published
+#                  media snapshots for LocalFS parity/fallback, native Range/206,
+#                  no compression, no listing, sandbox CSP)
 #   /*          -> frontend:8080 (built console SPA with history fallback)
 #
 # HTTPS is terminated on 443 with automatic ACME certificates; HTTP 80 redirects
@@ -29,8 +32,6 @@
 }
 
 {$ATOMS_DOMAIN} {
-	encode zstd gzip
-
 	# Legacy brand host (#88): permanently redirect every request on
 	# atoms.treezh.com to the canonical aether host, preserving path + query.
 	# 308 keeps the HTTP method (important for POST /api/* calls).
@@ -51,8 +52,18 @@
 	# Public API uses the pinned internal api-proxy network (172.30.0.0/24):
 	# proxy is 172.30.0.2, backend is 172.30.0.3. Backend trusts X-Real-IP only
 	# from 172.30.0.2/32 (ATOMS_BACKEND_TRUSTED_PROXY_CIDRS).
+	# Streaming chunked uploads (PUT /api/sessions/*/assets/uploads/*/parts/*,
+	# up to 8 MiB per part) stream directly to upstream with Caddy's default
+	# request_buffers=0 (no proxy-side body buffering) and zero read/write
+	# transport timeouts. Authenticated draft media playback
+	# (GET /api/sessions/*/assets/*/content) is excluded from response
+	# compression so HTTP Range/206 and Content-Length stay intact.
 	@api path /api/* /api
 	handle @api {
+		@api_compressible {
+			not path /api/sessions/*/assets/*/content
+		}
+		encode @api_compressible zstd gzip
 		reverse_proxy 172.30.0.3:8000 {
 			# Canonical client IP for backend trusted-proxy rate limiting (#63):
 			# overwrite client-supplied X-Real-IP/X-Forwarded-For and strip Forwarded
@@ -72,6 +83,7 @@
 
 	# Published session sites: static files only (no history fallback, no listing).
 	handle_path /p/* {
+		encode zstd gzip
 		root * /srv/published
 		@assets path */assets/*
 		header Cache-Control "no-cache"
@@ -81,8 +93,37 @@
 		}
 	}
 
+	# Published immutable media snapshots (#183): LocalFS/Caddy parity & fallback.
+	# Bare /m and /m/ return 404 directly (never redirect or list directory).
+	@media_root path /m /m/
+	handle @media_root {
+		respond 404
+	}
+
+	# Host data/published-media is mounted read-only at /srv/media, so published
+	# objects live at /srv/media/m/<public_token>/<variant>.<ext>.
+	# Deliberately NO `encode` directive here so HTTP Range / 206 Partial Content
+	# and Content-Length work natively for HTML5 <video> seeking without wasting
+	# CPU compressing already-compressed images/MP4s.
+	handle_path /m/* {
+		root * /srv/media/m
+		header {
+			X-Content-Type-Options "nosniff"
+			Content-Security-Policy "default-src 'none'; sandbox"
+			Referrer-Policy "no-referrer-when-downgrade"
+		}
+		header {
+			Cache-Control "public, max-age=31536000, immutable"
+			defer
+		}
+		# Directory browsing is disabled by default when `browse` is omitted
+		# (in Caddy 2, `browse off` is parsed as template_file="off" -> 500).
+		file_server
+	}
+
 	# Console SPA served by the internal frontend service.
 	handle {
+		encode zstd gzip
 		reverse_proxy frontend:8080
 	}
 }
