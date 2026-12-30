@@ -29,6 +29,10 @@ Part of the [Aliyun operations index](../../ALIYUN.md). Access details: [Access 
       published/              # 755 root:root; static sites served read-only at /p/<id>/
       session-storage/        # 700 root:root; backend-only website data JSONL (created lazily)
         <id>/                 # 0700 root:root; <collection>.jsonl files 0600 root:root
+      media-blobs/            # 700 root:root; backend-only content-addressed media blobs (#183)
+      media-uploads/          # 700 root:root; backend-only chunked upload staging (#183)
+      published-media/        # 755 root:root; backend rw, proxy /srv/media:ro for /m/* (#183)
+        m/<public_token>/     # immutable published media variants (<variant>.<ext>)
     backups/                  # database backups
   ```
 
@@ -62,7 +66,7 @@ Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the serv
       ATOMS_DEMO_VERSION=$DEPLOY_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml build"
    ```
 
-   The repo's compose file must exist and define the services (`proxy`, `frontend`, `internal-gateway`, `backend`, `worker`, `migrator`, `postgres`, `redis`). If it is missing or the build fails, stop, report, and do not switch `current`. Tagging images with `ATOMS_DEMO_VERSION=$DEPLOY_SHA` keeps rollback images intact.
+   The repo's compose file must exist and define the services (`proxy`, `frontend`, `internal-gateway`, `backend`, `worker`, `migrator`, `postgres`, `redis`). If it is missing or the build fails, stop, report, and do not switch `current`. Tagging images with `ATOMS_DEMO_VERSION=$DEPLOY_SHA` keeps rollback images intact. If the static `ffmpeg-7.0.2-amd64-static.tar.xz` download stalls from the Hangzhou ECS, override the mirror URL on the build command (`FFMPEG_STATIC_URL=<mirror-url> ATOMS_DEMO_VERSION=$DEPLOY_SHA docker compose ... build`, or `docker compose ... build --build-arg FFMPEG_STATIC_URL=<mirror-url>`); exact `sha256sum` verification remains enforced unconditionally.
 5. **Back up and migrate (if this release changes the schema).** Take a PostgreSQL backup first:
 
    ```bash

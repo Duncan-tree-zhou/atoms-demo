@@ -10,7 +10,7 @@ This module describes the production runtime defined in `ops/compose.yaml`: serv
 
 | Service | Image / build | Role | Published | User / caps | Limits |
 |---|---|---|---|---|---|
-| `proxy` | built from `ops/proxy/Dockerfile` (Caddy 2.10) | HTTPS edge, TLS/ACME, `/api` REST+WS, `/p/<id>/` static, `/internal/*`→404, console routing | host `80`, `443` only | non-root `caddy` (10002), `cap_net_bind_service` | 256m / 0.5 CPU |
+| `proxy` | built from `ops/proxy/Dockerfile` (Caddy 2.10) | HTTPS edge, TLS/ACME, `/api` REST+WS+streaming uploads, `/p/<id>/` static, `/m/*` immutable media (LocalFS parity/fallback, Range/206, no compression), `/internal/*`→404, console routing | host `80`, `443` only | non-root `caddy` (10002), `cap_net_bind_service` | 256m / 0.5 CPU |
 | `frontend` | built from `ops/frontend/Dockerfile` (Node 26 build → Caddy static) | built console static files on internal `:8080` with SPA history fallback | none | non-root `caddy` (10002) | 128m / 0.25 CPU |
 | `internal-gateway` | built from `ops/gateway/Dockerfile` (Caddy 2.10) | narrow internal proxy: worker `:8080/internal/*` → backend; backend `:8001/internal/worker/*` → worker; everything else 404 | none | non-root `caddy` (10002) | 128m / 0.25 CPU |
 | `backend` | built from `ops/backend/Dockerfile` | trusted FastAPI/uvicorn API, WebSocket, manual publish, internal model gateway `/internal/llm/*` | none | root `0:0`, `cap_drop: ALL`, `cap_add: DAC_OVERRIDE, FOWNER, CHOWN`, `no-new-privileges` | 1g / 1.0 CPU |
@@ -41,17 +41,17 @@ worker-egress (bridge)                     worker only (npm/outbound internet)
 
 ## Trust boundary: backend API vs worker
 
-- **Backend API (trusted)** owns PostgreSQL/Redis credentials, `/opt/atoms-demo/.env`, `data/workspaces`, `data/staging`, `data/published`, and the real DeepSeek key. It never executes agent tool code.
+- **Backend API (trusted)** owns PostgreSQL/Redis credentials, `/opt/atoms-demo/.env`, `data/workspaces`, `data/staging`, `data/published`, `data/session-storage`, `data/media-blobs`, `data/media-uploads`, `data/published-media`, optional Aliyun OSS credentials (`ATOMS_OSS_*`), and the real DeepSeek key. It never executes agent tool code.
 - **Internal model gateway**: the backend API exposes `/internal/llm/*` (OpenAI-compatible `/v1/models`, `/v1/chat/completions` and Anthropic-compatible `/v1/messages`) requiring the worker-scoped token (`ATOMS_BACKEND_WORKER_TOKEN`) and injects the real DeepSeek key upstream. The worker gets only `ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://internal-gateway:8080` and the worker token — never the real key. The public proxy returns **404 for `/internal/*`**. Because the worker cannot reach `backend:8000` directly, `/api/*` is unreachable from session/agent processes; only `/internal/*` is forwarded by the sidecar. The gateway and public proxy Caddyfiles configure the runtime logger at `ERROR` with `request>headers` deleted via a log field filter, so request credentials (`X-Api-Key`/`Authorization`) are never written on abort/error paths; see [Operations](operations.md) and [Verification](verification.md) for rotation and log-scan steps.
-- **Worker mounts only** `${ATOMS_DEMO_DATA_DIR}/workspaces` (rw) and `${ATOMS_DEMO_DATA_DIR}/staging` (rw, supervisor-only). It does **not** mount `/opt/atoms-demo/.env`, `published/`, the repository checkout, or any release directory.
-- **Worker environment** is explicit and minimal (no `env_file`): `ATOMS_BACKEND_ENVIRONMENT=production`, `LOG_LEVEL`, `WORKER_HOST=0.0.0.0`, `WORKER_PORT=8001`, `DATA_DIR=/opt/atoms-demo/data`, `INTERNAL_API_BASE_URL=http://internal-gateway:8080`, `INTERNAL_TOKEN`, `WORKER_TOKEN`, `DEEPSEEK_MODEL`, `MAX_CONCURRENT_TURNS`, `TURN_TIMEOUT_SECONDS`, `HARNESS_IDLE_TTL_SECONDS`, `PUBLISH_TIMEOUT_SECONDS` (default 600, kept consistent with the API if overridden; production sets `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=600` in `/opt/atoms-demo/.env` and compose substitutes it into the worker). No DB/Redis credentials, no `ATOMS_BACKEND_DEEPSEEK_API_KEY`, no `PUBLISHED` path. Harness children get an even smaller scrubbed env.
+- **Worker mounts only** `${ATOMS_DEMO_DATA_DIR}/workspaces` (rw) and `${ATOMS_DEMO_DATA_DIR}/staging` (rw, supervisor-only). It does **not** mount `/opt/atoms-demo/.env`, `published/`, `session-storage/`, `media-blobs/`, `media-uploads/`, `published-media/`, the repository checkout, or any release directory.
+- **Worker environment** is explicit and minimal (no `env_file`): `ATOMS_BACKEND_ENVIRONMENT=production`, `LOG_LEVEL`, `WORKER_HOST=0.0.0.0`, `WORKER_PORT=8001`, `DATA_DIR=/opt/atoms-demo/data`, `INTERNAL_API_BASE_URL=http://internal-gateway:8080`, `INTERNAL_TOKEN`, `WORKER_TOKEN`, `DEEPSEEK_MODEL`, `MAX_CONCURRENT_TURNS`, `TURN_TIMEOUT_SECONDS`, `HARNESS_IDLE_TTL_SECONDS`, `PUBLISH_TIMEOUT_SECONDS` (default 600, kept consistent with the API if overridden; production sets `ATOMS_BACKEND_PUBLISH_TIMEOUT_SECONDS=600` in `/opt/atoms-demo/.env` and compose substitutes it into the worker). No DB/Redis/OSS credentials, no `ATOMS_BACKEND_DEEPSEEK_API_KEY`, no `ATOMS_MEDIA_*`/`ATOMS_PUBLISHED_MEDIA_DIR`, no `PUBLISHED` path. Harness children get an even smaller scrubbed env.
 - **Per-session confinement**: the worker supervisor runs as root inside the container, chowns `data/workspaces` to itself (`0711`) and each session workspace tree to a unique per-session unprivileged uid (range 200000–599999, mode `0700`), creates `staging/<id>` as supervisor-owned `0700`, and spawns every Harness/agent/tool child as that session uid with `cwd = workspaces/<id>/` and `DSH_HOME = workspaces/<id>/.dsh-home`. Another session's directory is unreadable; `staging/` is not writable by the session uid; `published/` and `.env` are not mounted at all.
 - Backend API runs root inside the container with minimal filesystem capabilities so it can operate on session workspaces after the worker has chowned them (importantly `DAC_OVERRIDE` for `publish.json` updates and moving staging snapshots into `published/`).
 
 ## Runtime toolchains
 
 - **Frontend image** (`ops/frontend/Dockerfile`): `node:26-trixie-slim` + `pnpm@12.29.0` builds `frontend/` with `VITE_API_URL=/api`, `VITE_API_MOCKING=false`; `dist/` is copied into `caddy:2.10-alpine` served on internal `:8080` with SPA fallback (`ops/frontend/Caddyfile`).
-- **Backend/worker image** (`ops/backend/Dockerfile`): `python:3.12-slim-trixie` + locked `backend/uv.lock` runtime deps, Node 26.x + `pnpm@12.29.0` copied from `node:26-trixie-slim`, `deepseek-harness-sdk==0.3.0rc2` (pulls `deepseek-harness-runtime-bin` manylinux x86_64, providing `/usr/local/bin/dsh`), and the pinned static Landlock launcher at `/snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run` (issue #31; see below). The release tree (backend, templates, docs, ops) is copied to `/app`; application code is read-only, while `/app/templates` stays owner-writable so `shutil.copytree` produces writable session `app/` trees after the worker chowns the workspace to the session uid; `PYTHONPATH=/app/backend`; templates live at `/app/templates/site-starter`. One image serves `backend`, `worker`, and `migrator`.
+- **Backend/worker image** (`ops/backend/Dockerfile`): `python:3.12-slim-trixie` + locked `backend/uv.lock` runtime deps, Node 26.x + `pnpm@12.29.0` copied from `node:26-trixie-slim`, pinned static Linux x64 `ffmpeg` and `ffprobe` (`7.0.2`, sha256-verified, installed at `/usr/local/bin/ffmpeg` and `/usr/local/bin/ffprobe` mode `0555` without `apt` — issue #183), `deepseek-harness-sdk==0.3.0rc2` (pulls `deepseek-harness-runtime-bin` manylinux x86_64, providing `/usr/local/bin/dsh`), and the pinned static Landlock launcher at `/snapshot/node/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run` (issue #31; see below). The release tree (backend, templates, docs, ops) is copied to `/app`; application code is read-only, while `/app/templates` stays owner-writable so `shutil.copytree` produces writable session `app/` trees after the worker chowns the workspace to the session uid; `PYTHONPATH=/app/backend`; templates live at `/app/templates/site-starter`. One image serves `backend`, `worker`, and `migrator`.
 - **Proxy image** (`ops/proxy/Dockerfile`): `caddy:2.10-alpine` with `ops/proxy/Caddyfile`, non-root `caddy` with `cap_net_bind_service`.
 - **Internal-gateway image** (`ops/gateway/Dockerfile`): `caddy:2.10-alpine` with `ops/gateway/Caddyfile` (path allowlists on internal ports 8080/8001), non-root `caddy`.
 
@@ -86,6 +86,10 @@ On the host, all persistent runtime data is outside `releases/` and `current`, o
     session-storage/            # 700 root:root; backend-only website data (created lazily)
       <session-id>/             # 0700 root:root
         <collection>.jsonl      # 0600 root:root; append-only JSONL data records
+    media-blobs/                # 700 root:root; backend-only content-addressed media blobs (#183)
+    media-uploads/              # 700 root:root; backend-only chunked upload temp parts (#183)
+    published-media/            # 755 root:root; backend rw, proxy /srv/media:ro for /m/* (#183)
+      m/<public_token>/         # immutable published media variants (<variant>.<ext>)
 ```
 
 Why these permissions:
@@ -93,7 +97,8 @@ Why these permissions:
 - The backend API (root + `DAC_OVERRIDE,FOWNER,CHOWN`) creates `workspaces/<id>` and `published/<id>`, reads/writes `publish.json`, and moves staging snapshots.
 - The worker supervisor (root + `CHOWN`, no `DAC_OVERRIDE`) can chown/rename inside the roots it owns (`workspaces/`, `staging/`) but cannot read a session workspace after dropping it to the session uid.
 - A session uid can traverse `workspaces/` (`0711`, execute only, no listing) to its own `0700` directory, cannot read other sessions, and cannot enter `staging/` (`0700` root) or `published/` (not mounted).
-- The proxy (non-root uid 10002) only mounts `published/` read-only and needs world-readable traverse/read (`755` dirs, `644` files); published snapshots are created with normal umask-022 modes.
+- The proxy (non-root uid 10002) only mounts `published/` (`/srv/published:ro`) and `published-media/` (`/srv/media:ro`) read-only and needs world-readable traverse/read (`755` dirs, `644` files); published snapshots are created with normal umask-022 modes. It never mounts `media-blobs/`, `media-uploads/`, or `session-storage/`.
+- `data/media-blobs/` (`0700`), `data/media-uploads/` (`0700`), and `data/published-media/` (`0755`) stay inside the single `/opt/atoms-demo/data` mount on `backend` so atomic renames and hardlinks work without cross-mount `EXDEV`; see [Media assets (Aliyun OSS + CDN)](media-oss-cdn.md) for OSS/CDN wiring and dual-read migration.
 - `data/session-storage/` is backend-only website-generated data (#60/#62): the backend API (root) creates the root and per-session dirs `0700 root:root` and `.jsonl` files `0600 root:root`, validates real dirs/regular files (`O_NOFOLLOW`, owner/mode), and appends single JSONL envelopes under a per-session lock. The worker mounts only `workspaces/` + `staging/`; the proxy mounts only `published/` read-only; the frontend has no data mount. Storage is never copied into `published/` or served by `/p/`, is not cleared by publish/rebuild, and is removed by session deletion `clean_files` (with final-delete residual cleanup). Never put submitted data values in logs, errors, messages, WS frames, or URLs.
 
 Prepare once on the host (already done on the target, adjusted for the worker split):
@@ -104,6 +109,8 @@ install -d -m 755 /opt/atoms-demo/data /opt/atoms-demo/data/published
 install -d -m 711 /opt/atoms-demo/data/workspaces
 install -d -m 700 /opt/atoms-demo/data/staging
 install -d -m 700 /opt/atoms-demo/data/session-storage
+install -d -m 700 /opt/atoms-demo/data/media-blobs /opt/atoms-demo/data/media-uploads
+install -d -m 755 /opt/atoms-demo/data/published-media /opt/atoms-demo/data/published-media/m
 chown -R root:root /opt/atoms-demo/data
 ```
 
@@ -170,10 +177,11 @@ To rotate the DeepSeek key or internal tokens, update `/opt/atoms-demo/.env` (mo
 Caddy obtains and renews the TLS certificate for `ATOMS_DOMAIN` via ACME (ports 80/443), redirects HTTP 80 to HTTPS, and stores certificates in the `caddy_data` volume.
 
 - `/internal` and `/internal/*` → **404**, never routed (internal backend↔worker API and model gateway are private).
-- `/api/*` and `/api` → `backend:8000`, path preserved. WebSocket upgrades pass through Caddy natively; `flush_interval -1` keeps streams responsive, and transport read/write timeouts are disabled (`0`) so long chat turns are not cut off.
+- `/api/*` and `/api` → `backend:8000`, path preserved. WebSocket upgrades pass through Caddy natively; `flush_interval -1` keeps streams responsive, transport read/write timeouts are disabled (`0`) so long chat turns and streaming chunked media part uploads (`PUT /api/sessions/*/assets/uploads/*/parts/*`, Caddy default `request_buffers=0`) are not buffered or cut off, and response compression (`encode zstd gzip`) excludes `/api/sessions/*/assets/*/content` so draft video `Range`/`206` works cleanly.
 - `/p/<id>` → 308 redirect to `/p/<id>/` so relative asset paths resolve inside the site.
-- `/p/*` → `handle_path` strips `/p` and serves `/srv/published` (host `data/published` read-only). **Plain static files only**: no SPA history fallback, no directory browsing (`browse off`); unknown ids and missing paths return 404. HTML gets `Cache-Control: no-cache`; hashed assets under `.../assets/*` get long immutable caching.
-- Everything else → `frontend:8080` (internal static console) with SPA history fallback handled by the frontend Caddyfile, `browse off`, and the same HTML/assets cache policy.
+- `/p/*` → `handle_path` strips `/p` and serves `/srv/published` (host `data/published` read-only) with `encode zstd gzip`. **Plain static files only**: no SPA history fallback, no directory browsing (`browse off`); unknown ids and missing paths return 404. HTML gets `Cache-Control: no-cache`; hashed assets under `.../assets/*` get long immutable caching.
+- `/m/*` → strictly two-segment contract paths (`^/m/[A-Za-z0-9_-]{22,48}/(?:web\.(?:webp|gif)|thumb\.webp|poster\.webp|source\.(?:jpg|png|webp|gif|mp4))$`) strip `/m` and serve `/srv/media/m` (host `data/published-media/m` read-only) for LocalFS parity/fallback with `file_server` (directory browsing disabled), **no `encode` compression** (preserving native HTTP `Range`/`206 Partial Content` and `Content-Length` without CPU waste), security headers (`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Referrer-Policy: no-referrer-when-downgrade`), and deferred `Cache-Control: public, max-age=31536000, immutable` on served objects. All other `/m` and `/m/*` paths (`/m`, `/m/`, bare `/m/<token>`, `/m/<token>/`, dot-segments, or non-public variants) return **404** directly without 301 redirects or listings.
+- Everything else → `frontend:8080` (internal static console) with `encode zstd gzip`, SPA history fallback handled by the frontend Caddyfile, `browse off`, and the same HTML/assets cache policy.
 
 ## Docker registry and package mirrors on the ECS
 
@@ -202,7 +210,7 @@ workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 1800 -c \
    ATOMS_DEMO_VERSION=$DEPLOY_SHA docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml build"
 ```
 
-The stack builds four images (`atoms-demo-proxy`, `atoms-demo-frontend`, `atoms-demo-backend`, `atoms-demo-internal-gateway`). `migrator` runs `alembic upgrade head` as a separate one-shot container before the backend starts; back up PostgreSQL first whenever the release changes the schema. Then switch and start:
+The stack builds four images (`atoms-demo-proxy`, `atoms-demo-frontend`, `atoms-demo-backend`, `atoms-demo-internal-gateway`). If `johnvansickle.com` stalls during the `ffmpeg` 7.0.2 static tarball download on the Hangzhou ECS, pass a mirror URL via `FFMPEG_STATIC_URL=<mirror-url>` (or `--build-arg FFMPEG_STATIC_URL=<mirror-url>`); exact `sha256sum` verification is always enforced unconditionally. `migrator` runs `alembic upgrade head` as a separate one-shot container before the backend starts; back up PostgreSQL first whenever the release changes the schema. Then switch and start:
 
 ```bash
 workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 600 -c \

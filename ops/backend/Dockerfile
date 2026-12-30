@@ -1,7 +1,8 @@
 # atoms-demo backend/worker runtime image (owned by Atoms - Ops).
 # One image is used for the backend API (`python -m atoms_backend`), the
 # generation worker (`python -m atoms_backend.worker`), and the migrator.
-# Contains: Python 3.12 + locked backend deps, Node.js 26.x, pnpm 12.x, and
+# Contains: Python 3.12 + locked backend deps, Node.js 26.x, pnpm 12.x,
+# pinned static ffmpeg/ffprobe (Linux x64; media assets validation/remux), and
 # deepseek-harness-sdk (Linux x64; provides the `dsh` runtime for generation).
 # Image default user is non-root uid/gid 10001 (used by the migrator); compose
 # runs backend/worker as root with restricted capability sets for the trust
@@ -38,6 +39,88 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && npm install --global --registry=https://registry.npmmirror.com pnpm@12.29.0 \
  && node --version && pnpm --version
+
+# Pinned static Linux x64 ffmpeg & ffprobe for custom media assets (#183).
+# Follows the no-slow-Debian-apt pattern (same as landlock-run below): uses
+# Python's stdlib urllib/tarfile (with built-in lzma) so no apt packages
+# (curl/wget/xz-utils) are required, extracts ONLY the two static binaries
+# (no docs/manpages/models), verifies exact sha256sum of the tarball and both
+# binaries, and deletes /tmp/ffmpeg-pkg in the same layer to keep image size
+# minimal. Pass --build-arg FFMPEG_STATIC_URL=<mirror-url> if an internal
+# mirror is used; sha256 verification is always enforced unconditionally.
+ARG FFMPEG_STATIC_URL=https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz
+RUN set -eu \
+ && test "$(uname -m)" = "x86_64" \
+ && mkdir -p /tmp/ffmpeg-pkg \
+ && python3 -c "$(printf '%s\n' \
+      'import os, pathlib, shutil, sys, time, urllib.error, urllib.request' \
+      'primary = os.environ["FFMPEG_STATIC_URL"]' \
+      'default_primary = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz"' \
+      'urls = [primary]' \
+      'if primary == default_primary:' \
+      '    urls.append("https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz")' \
+      'for url in urls:' \
+      '    if not url.startswith(("https://", "http://")):' \
+      '        sys.exit(f"unsupported FFMPEG_STATIC_URL scheme: {url}")' \
+      'dest = pathlib.Path("/tmp/ffmpeg-pkg/ffmpeg-static.tar.xz")' \
+      'last_err = None' \
+      'for url in urls:' \
+      '    for attempt in range(1, 4):' \
+      '        try:' \
+      '            req = urllib.request.Request(url, headers={"User-Agent": "atoms-demo-docker-build/1.0"})' \
+      '            with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:' \
+      '                shutil.copyfileobj(resp, out, length=1024 * 1024)' \
+      '            sys.exit(0)' \
+      '        except urllib.error.HTTPError as exc:' \
+      '            last_err = exc' \
+      '            if exc.code == 404:' \
+      '                break' \
+      '            time.sleep(attempt * 2)' \
+      '        except Exception as exc:' \
+      '            last_err = exc' \
+      '            time.sleep(attempt * 2)' \
+      'sys.exit(f"failed to download static ffmpeg tarball: {last_err}")' \
+    )" \
+ && printf '%s  %s\n' \
+      'abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67' \
+      '/tmp/ffmpeg-pkg/ffmpeg-static.tar.xz' | sha256sum -c - \
+ && python3 -c "$(printf '%s\n' \
+      'import pathlib, shutil, sys, tarfile' \
+      'wanted = {' \
+      '    "ffmpeg-7.0.2-amd64-static/ffmpeg": pathlib.Path("/tmp/ffmpeg-pkg/ffmpeg"),' \
+      '    "ffmpeg-7.0.2-amd64-static/ffprobe": pathlib.Path("/tmp/ffmpeg-pkg/ffprobe"),' \
+      '}' \
+      'extracted = set()' \
+      'with tarfile.open("/tmp/ffmpeg-pkg/ffmpeg-static.tar.xz", mode="r:xz") as tf:' \
+      '    for member in tf.getmembers():' \
+      '        dest = wanted.get(member.name)' \
+      '        if dest is None:' \
+      '            continue' \
+      '        if not member.isfile():' \
+      '            sys.exit(f"refusing non-regular archive member: {member.name}")' \
+      '        src = tf.extractfile(member)' \
+      '        if src is None:' \
+      '            sys.exit(f"failed to read archive member: {member.name}")' \
+      '        with src, dest.open("wb") as out:' \
+      '            shutil.copyfileobj(src, out, length=1024 * 1024)' \
+      '        extracted.add(member.name)' \
+      'missing = sorted(set(wanted) - extracted)' \
+      'if missing:' \
+      '    sys.exit(f"missing expected binaries in archive: {missing}")' \
+    )" \
+ && printf '%s  %s\n%s  %s\n' \
+      'e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99' '/tmp/ffmpeg-pkg/ffmpeg' \
+      '4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d' '/tmp/ffmpeg-pkg/ffprobe' \
+      | sha256sum -c - \
+ && install -m 0555 /tmp/ffmpeg-pkg/ffmpeg /usr/local/bin/ffmpeg \
+ && install -m 0555 /tmp/ffmpeg-pkg/ffprobe /usr/local/bin/ffprobe \
+ && test -x /usr/local/bin/ffmpeg \
+ && test -x /usr/local/bin/ffprobe \
+ && /usr/local/bin/ffmpeg -version >/tmp/ffmpeg-pkg/ffmpeg.ver \
+ && head -n 1 /tmp/ffmpeg-pkg/ffmpeg.ver \
+ && /usr/local/bin/ffprobe -version >/tmp/ffmpeg-pkg/ffprobe.ver \
+ && head -n 1 /tmp/ffmpeg-pkg/ffprobe.ver \
+ && rm -rf /tmp/ffmpeg-pkg
 
 WORKDIR /app
 
