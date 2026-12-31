@@ -32,6 +32,7 @@ from atoms_backend.services.media_storage import (
     LocalFSBlobStore,
     S3CompatibleBlobStore,
 )
+from tests.auth_helpers import current_test_account
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -313,8 +314,10 @@ async def test_backfill_local_to_oss_and_reconcile(  # noqa: PLR0915
             size_bytes=len(payload),
         )
         now = datetime.now(UTC)
+        owner_id = current_test_account().id
         session = Session(
             id=uuid.uuid4(),
+            owner_id=owner_id,
             title="Backfill test",
             status=SessionStatus.IDLE,
             created_at=now,
@@ -332,6 +335,7 @@ async def test_backfill_local_to_oss_and_reconcile(  # noqa: PLR0915
         )
         asset = MediaAsset(
             id=uuid.uuid4(),
+            owner_id=owner_id,
             kind=MediaAssetKind.IMAGE,
             status=MediaAssetStatus.READY,
             display_name="Backfill",

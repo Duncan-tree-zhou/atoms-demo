@@ -31,7 +31,11 @@ from atoms_backend.services.usage import (
 )
 from atoms_backend.settings import Settings, settings
 from atoms_backend.time_utils import utc_now
-from tests.auth_helpers import authenticated_test_client
+from tests.auth_helpers import (
+    authenticated_test_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.feature_helpers import feature_client, poll_until_async
 from tests.ws_helpers import (
     create_ws_session,
@@ -272,7 +276,7 @@ async def test_usage_helper_sums_providers_at_boundary() -> None:
 @pytest.mark.anyio
 async def test_usage_sessions_always_exposes_fixed_limit() -> None:
     """GET /api/usage/sessions always carries the read-only fixed integer cap."""
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
         empty = await client.get("/api/usage/sessions")
         assert empty.status_code == 200
         assert empty.headers["cache-control"] == "no-store"
@@ -321,7 +325,8 @@ def test_ws_user_message_at_cap_rejected_without_side_effects(
     """At/above 100M WS user_message returns cap error, persists nothing."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with authenticated_test_client(app) as client:
+    admin_token = mint_session_for_user(current_admin_account())
+    with authenticated_test_client(app, token=admin_token) as client:
         session = create_ws_session(client, title="Keep title")
         sid = session["id"]
         _seed_usage(sid, rows)
@@ -369,7 +374,8 @@ def test_ws_user_message_below_cap_accepted_with_cached_subset() -> None:
     """Below 100M accepts; large cached input is not double counted."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with authenticated_test_client(app) as client:
+    admin_token = mint_session_for_user(current_admin_account())
+    with authenticated_test_client(app, token=admin_token) as client:
         session = create_ws_session(client)
         sid = session["id"]
         _seed_usage(
@@ -408,7 +414,8 @@ def test_ws_rejects_at_cap_from_failed_and_awaiting_plan_preserves_state() -> No
     """Rejected messages leave failed/awaiting_plan state and plan unchanged."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with authenticated_test_client(app) as client:
+    admin_token = mint_session_for_user(current_admin_account())
+    with authenticated_test_client(app, token=admin_token) as client:
         failed = create_ws_session(client, title="Failed title")
         failed_id = failed["id"]
         set_session_status(failed_id, SessionStatus.FAILED)
@@ -884,7 +891,8 @@ def test_new_session_has_fresh_cap_unaffected_by_capped_session() -> None:
     """Another capped session never blocks a brand-new session's own 100M cap."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with authenticated_test_client(app) as client:
+    admin_token = mint_session_for_user(current_admin_account())
+    with authenticated_test_client(app, token=admin_token) as client:
         capped = create_ws_session(client)
         _seed_usage(capped["id"], [("deepseek", 100_000_000, 0, 0, 1)])
         fresh = create_ws_session(client)
@@ -909,7 +917,8 @@ def test_create_session_ignores_extra_limit_like_fields() -> None:
     """POST /api/sessions ignores extra limit-like fields and keeps shape."""
     prepare_test_database()
     app, _fake = make_ws_app()
-    with authenticated_test_client(app) as client:
+    admin_token = mint_session_for_user(current_admin_account())
+    with authenticated_test_client(app, token=admin_token) as client:
         response = client.post(
             "/api/sessions",
             json={
@@ -938,7 +947,7 @@ def test_create_session_ignores_extra_limit_like_fields() -> None:
 @pytest.mark.anyio
 async def test_non_model_operations_allowed_at_cap() -> None:
     """Read/config/share/notifications/publish/delete stay allowed at 100M."""
-    async with feature_client() as (app, client, publish):
+    async with feature_client(as_admin=True) as (app, client, publish):
         sid = await _create_session_async(client)
         await _seed_usage_factory(
             app.state.db_session_factory,

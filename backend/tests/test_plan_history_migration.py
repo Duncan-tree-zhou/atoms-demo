@@ -239,12 +239,22 @@ def test_turn_history_fk_cascade_removes_child_rows() -> None:
     try:
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
+        owner_id = str(uuid.uuid4())
         asyncio.run(
             _execute(
                 url,
-                "INSERT INTO sessions (id, title, status, created_at, updated_at) "
-                "VALUES (:id, 'Cascade', 'idle', :now, :now)",
-                {"id": session_id, "now": now},
+                "INSERT INTO users (id, username, password_hash) "
+                "VALUES (:uid, 'turn-cascade-owner', '!uninitialized')",
+                {"uid": owner_id},
+            ),
+        )
+        asyncio.run(
+            _execute(
+                url,
+                "INSERT INTO sessions "
+                "(id, owner_id, title, status, created_at, updated_at) "
+                "VALUES (:id, :oid, 'Cascade', 'idle', :now, :now)",
+                {"id": session_id, "oid": owner_id, "now": now},
             ),
         )
         asyncio.run(

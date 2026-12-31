@@ -21,7 +21,11 @@ from atoms_backend.db.models.session_model import (
 )
 from atoms_backend.services.serialization import render_session_transcript_markdown
 from atoms_backend.settings import settings
-from tests.auth_helpers import authenticated_async_client, authenticated_test_client
+from tests.auth_helpers import (
+    authenticated_async_client,
+    authenticated_test_client,
+    current_test_account,
+)
 from tests.ws_helpers import (
     create_ws_session,
     get_session,
@@ -300,10 +304,24 @@ async def test_unknown_route_and_method_not_allowed_envelopes(
 
 
 async def test_validation_error_uses_error_envelope(
-    client: AsyncClient,
+    fastapi_app: FastAPI,
 ) -> None:
     """FastAPI/Pydantic validation errors are 400 with the envelope, not 422."""
-    response = await client.post("/api/echo/", json={})
+    from pydantic import BaseModel
+
+    class _Payload(BaseModel):
+        required_name: str
+
+    @fastapi_app.post("/api/_test_validation")
+    async def _validate(payload: _Payload) -> dict[str, str]:
+        return {"name": payload.required_name}
+
+    transport = ASGITransport(fastapi_app)
+    async with authenticated_async_client(
+        transport=transport,
+        base_url="http://test",
+    ) as ac:
+        response = await ac.post("/api/_test_validation", json={})
     assert response.status_code == 400
     data = response.json()
     assert set(data) == {"error"}
@@ -347,17 +365,24 @@ async def test_internal_error_envelope_hides_details(
     assert "RuntimeError" not in response.text
 
 
-async def test_existing_health_and_demo_routes_still_respond(
+async def test_existing_health_and_removed_scaffold_routes(
     client: AsyncClient,
 ) -> None:
-    """Existing scaffold routes keep working after session routes are added."""
+    """Health keeps responding while removed scaffold routes return 404."""
     health = await client.get("/api/health")
     assert health.status_code == 200
     assert health.json() == {"status": "ok"}
 
-    dummy = await client.put("/api/dummy/", json={"name": "kept"})
-    assert dummy.status_code == 200
-    assert (await client.get("/api/dummy/")).status_code == 200
+    for method, path in (
+        ("PUT", "/api/dummy/"),
+        ("GET", "/api/dummy/"),
+        ("POST", "/api/echo/"),
+        ("GET", "/api/redis/?key=x"),
+        ("PUT", "/api/redis/"),
+    ):
+        response = await client.request(method, path)
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "not_found"
 
 
 async def test_session_status_enum_values_round_trip(
@@ -632,6 +657,7 @@ async def test_patch_rename_maps_unexpected_db_errors_to_500(
     now = datetime.now(UTC)
     session_row = Session(
         id=uuid.uuid4(),
+        owner_id=current_test_account().id,
         title="Original",
         title_source=TitleSource.CALLER,
         status=SessionStatus.IDLE,
@@ -692,6 +718,7 @@ async def test_transcript_maps_unexpected_db_errors_to_500(
     now = datetime.now(UTC)
     session_row = Session(
         id=session_id,
+        owner_id=current_test_account().id,
         title="Original",
         title_source=TitleSource.CALLER,
         status=SessionStatus.IDLE,
@@ -889,6 +916,7 @@ def test_render_session_transcript_markdown_preserves_ordinary_spaces() -> None:
     ]:
         session = Session(
             id=uuid.UUID("8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f"),
+            owner_id=uuid.uuid4(),
             title=raw_title,
             title_source=TitleSource.DEFAULT,
             status=SessionStatus.IDLE,
@@ -911,6 +939,7 @@ def test_render_session_transcript_markdown_strips_control_characters() -> None:
     now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
     session = Session(
         id=uuid.UUID("8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f"),
+        owner_id=uuid.uuid4(),
         title="Line1\r\nLine2\x07\u2028Line3",
         title_source=TitleSource.DEFAULT,
         status=SessionStatus.IDLE,

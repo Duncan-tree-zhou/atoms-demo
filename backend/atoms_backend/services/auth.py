@@ -1,8 +1,7 @@
-"""Simple login-gate users file, password hashing, sessions, and rate limit.
+"""Multi-account RBAC auth, PBKDF2 hashing, Redis sessions, and rate limiting.
 
-All helpers are stdlib/Redis only. Password hashes and plaintext passwords are
-never logged or returned in error messages; configuration errors expose only a
-fixed, non-secret reason code.
+Password hashes, plaintext passwords, cookies, and session tokens are never
+logged or returned in error messages.
 """
 
 import asyncio
@@ -14,18 +13,22 @@ import json
 import math
 import secrets
 import time
-from collections.abc import Awaitable, Mapping
+import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, cast
 
 from redis.asyncio import ConnectionPool, Redis
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from atoms_backend.settings import REPO_ROOT
+from atoms_backend.db.models.user_model import User, UserRole
 
 SESSION_COOKIE_NAME = "atoms_session"
 AUTH_SESSION_KEY_PREFIX = "auth:session:"
 AUTH_SESSION_TTL_SECONDS = 604800
+AUTH_USER_STATE_KEY_PREFIX = "auth:user_state:"
+AUTH_USER_STATE_TTL_SECONDS = 60
 AUTH_REDIS_TIMEOUT_SECONDS = 2.0
 
 AUTH_RATE_LIMIT_KEY_PREFIX = "ratelimit:auth:login:"
@@ -36,17 +39,14 @@ AUTH_RATE_LIMIT_KEY_TTL_SECONDS = 2 * AUTH_RATE_LIMIT_WINDOW_SECONDS
 PBKDF2_SCHEME = "pbkdf2_sha256"
 DEFAULT_PBKDF2_ITERATIONS = 600_000
 MIN_PBKDF2_ITERATIONS = 600_000
-# Hard upper bound on PBKDF2 iteration counts. The current contract hash uses
-# 600k iterations; 5M leaves hardening headroom (~0.5 s single-threaded) while
-# ensuring a malformed/typo'd users file cannot pin the event loop.
 MAX_PBKDF2_ITERATIONS = 5_000_000
 MAX_PBKDF2_ITERATION_DIGITS = len(str(MAX_PBKDF2_ITERATIONS))
 MIN_SALT_BYTES = 16
 MIN_DERIVED_KEY_BYTES = 32
 MAX_USERNAME_LENGTH = 128
 MAX_PASSWORD_LENGTH = 256
-# Fixed, non-secret dummy parameters used only to equalize unknown-user login
-# timing. They are never accepted as credentials.
+# Fixed, non-secret dummy parameters used only to equalize unknown-user /
+# locked-sentinel login timing. Never accepted as credentials.
 DUMMY_PBKDF2_SALT = b"atoms-demo-dummy"
 
 _AUTH_RATE_LIMIT_LUA = """
@@ -59,7 +59,7 @@ return count
 
 
 class AuthConfigError(Exception):
-    """Users-file configuration error with a safe non-secret reason code."""
+    """Password-hash format error with a safe non-secret reason code."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -67,7 +67,7 @@ class AuthConfigError(Exception):
 
 
 class AuthStoreUnavailableError(RuntimeError):
-    """Raised when the Redis auth/session/rate-limit store cannot be used."""
+    """Raised when the Redis or PostgreSQL auth store cannot be used."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +85,53 @@ class LoginRateLimitDecision:
 
     allowed: bool
     retry_after: int
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedUser:
+    """Immutable authenticated user identity attached to request/WS scope."""
+
+    id: uuid.UUID
+    username: str
+    role: UserRole
+    auth_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class RedisAuthSession:
+    """Validated JSON session payload stored under ``auth:session:<hash>``."""
+
+    user_id: uuid.UUID
+    username: str
+    role: UserRole
+    auth_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class CachedUserState:
+    """Authoritative live user state cached at ``auth:user_state:<user_id>``."""
+
+    user_id: uuid.UUID
+    username: str
+    role: UserRole
+    is_active: bool
+    auth_version: int
+
+
+_DEFAULT_DUMMY_HASH = ParsedPasswordHash(
+    iterations=DEFAULT_PBKDF2_ITERATIONS,
+    salt=DUMMY_PBKDF2_SALT,
+    derived_key=bytes(MIN_DERIVED_KEY_BYTES),
+)
+
+
+def serialize_auth_user(user: User | AuthenticatedUser) -> dict[str, str]:
+    """Serialize an AuthUser dict matching docs/API_CONTRACT.md."""
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "role": user.role.value,
+    }
 
 
 def _decode_standard_base64(value: str) -> bytes | None:
@@ -106,11 +153,7 @@ def hash_password(
     iterations: int = DEFAULT_PBKDF2_ITERATIONS,
     salt: bytes | None = None,
 ) -> str:
-    """Compute a contract-format PBKDF2-HMAC-SHA256 hash string.
-
-    Pure helper suitable for out-of-band users-file generation. Uses a random
-    salt of at least 16 bytes by default and a 32-byte derived key.
-    """
+    """Compute a contract-format PBKDF2-HMAC-SHA256 hash string."""
     if not isinstance(password, str):
         raise TypeError("password must be a string")
     if iterations < MIN_PBKDF2_ITERATIONS:
@@ -189,118 +232,23 @@ def verify_password(password: str, parsed_hash: ParsedPasswordHash) -> bool:
     return hmac.compare_digest(derived_key, parsed_hash.derived_key)
 
 
-def _dummy_password_hash(
-    users: Mapping[str, ParsedPasswordHash],
-) -> ParsedPasswordHash:
-    """Return non-secret dummy parameters matching the dominant credential.
+def verify_user_password(user: User | None, password: str) -> bool:
+    """Verify credentials with constant-time PBKDF2 regardless of user state.
 
-    A single dummy verification cannot exactly match every entry when a users
-    file mixes PBKDF2 parameters (iterations, salt length, derived-key length).
-    Select the most common (dominant) parameter tuple across configured
-    entries; deterministic ties pick the highest iteration count and lengths,
-    independent of mapping order. The seeded/current single-config users file
-    is uniform (600000/16/32), so behavior is unchanged there; heterogeneous
-    files normalize unknown-user timing to the dominant account class instead
-    of whichever account happens to be listed first.
+    Unknown users, unbootstrapped sentinel hashes, wrong passwords, and
+    disabled accounts (``is_active == False``) all run a full PBKDF2 derivation
+    and ``hmac.compare_digest`` before returning ``False``.
     """
-    counts: dict[tuple[int, int, int], int] = {}
-    for parsed_hash in users.values():
-        key = (
-            parsed_hash.iterations,
-            len(parsed_hash.salt),
-            len(parsed_hash.derived_key),
-        )
-        counts[key] = counts.get(key, 0) + 1
-    if not counts:
-        return ParsedPasswordHash(
-            iterations=DEFAULT_PBKDF2_ITERATIONS,
-            salt=DUMMY_PBKDF2_SALT,
-            derived_key=bytes(MIN_DERIVED_KEY_BYTES),
-        )
-    iterations, salt_length, key_length = max(
-        counts,
-        key=lambda item: (counts[item], item[0], item[1], item[2]),
-    )
-    return ParsedPasswordHash(
-        iterations=iterations,
-        salt=DUMMY_PBKDF2_SALT[:salt_length].ljust(salt_length, b"\x00"),
-        derived_key=bytes(key_length),
-    )
-
-
-def authenticate_user(
-    users: Mapping[str, ParsedPasswordHash],
-    username: str,
-    password: str,
-) -> bool:
-    """Return whether username/password matches one loaded users entry.
-
-    Unknown usernames still run a dummy PBKDF2 verification with configured
-    parameters and ``hmac.compare_digest`` so login timing does not reveal
-    whether a username exists; the result is always rejected.
-    """
-    parsed_hash = users.get(username)
-    if parsed_hash is None:
-        verify_password(password, _dummy_password_hash(users))
+    if user is None:
+        verify_password(password, _DEFAULT_DUMMY_HASH)
         return False
-    return verify_password(password, parsed_hash)
-
-
-def resolve_auth_users_file(configured: Path) -> Path:
-    """Resolve the configured users file; relative paths use the repo root."""
-    return configured if configured.is_absolute() else REPO_ROOT / configured
-
-
-def _parse_user_entry(entry: Any) -> tuple[str, ParsedPasswordHash]:
-    """Validate one users-file entry without exposing its contents."""
-    if not isinstance(entry, dict) or set(entry) != {
-        "username",
-        "password_hash",
-    }:
-        raise AuthConfigError("users_file_invalid_entry")
-    username = entry.get("username")
-    password_hash = entry.get("password_hash")
-    if (
-        not isinstance(username, str)
-        or not username.strip()
-        or len(username) > MAX_USERNAME_LENGTH
-    ):
-        raise AuthConfigError("users_file_invalid_username")
     try:
-        username.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise AuthConfigError("users_file_invalid_username") from exc
-    if not isinstance(password_hash, str):
-        raise AuthConfigError("users_file_invalid_password_hash")
-    return username, parse_password_hash(password_hash)
-
-
-def load_users_file(path: Path) -> dict[str, ParsedPasswordHash]:
-    """Read and validate the users file on every call.
-
-    Raises :class:`AuthConfigError` with only a safe reason code; file
-    contents, usernames, and hashes are never included.
-    """
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise AuthConfigError("users_file_unreadable") from exc
-    try:
-        payload: Any = json.loads(raw)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise AuthConfigError("users_file_invalid_json") from exc
-    if not isinstance(payload, dict) or set(payload) != {"users"}:
-        raise AuthConfigError("users_file_invalid_shape")
-    entries = payload.get("users")
-    if not isinstance(entries, list):
-        raise AuthConfigError("users_file_invalid_shape")
-    users: dict[str, ParsedPasswordHash] = {}
-    for entry in entries:
-        username, parsed_hash = _parse_user_entry(entry)
-        if username in users:
-            raise AuthConfigError("users_file_duplicate_username")
-        users[username] = parsed_hash
-    return users
+        parsed = parse_password_hash(user.password_hash)
+    except AuthConfigError:
+        verify_password(password, _DEFAULT_DUMMY_HASH)
+        return False
+    matched = verify_password(password, parsed)
+    return bool(matched and user.is_active)
 
 
 def extract_session_tokens(cookie_header_values: list[str]) -> list[str]:
@@ -331,6 +279,11 @@ def session_redis_key(token: str) -> str:
     return f"{AUTH_SESSION_KEY_PREFIX}{hash_session_token(token)}"
 
 
+def user_state_redis_key(user_id: uuid.UUID | str) -> str:
+    """Return the Redis key for one user's live auth state cache."""
+    return f"{AUTH_USER_STATE_KEY_PREFIX}{user_id}"
+
+
 def session_cookie_header(token: str, *, secure: bool) -> str:
     """Build the contract Set-Cookie value for a new session."""
     cookie = (
@@ -346,16 +299,132 @@ def clear_session_cookie_header(*, secure: bool) -> str:
     return f"{cookie}; Secure" if secure else cookie
 
 
-async def create_auth_session(pool: ConnectionPool, username: str) -> str:
-    """Create a random >=256-bit session token and store it in Redis."""
+def encode_redis_auth_session(user: User | AuthenticatedUser) -> str:
+    """Encode the compact JSON Redis value for an active login session."""
+    return json.dumps(
+        {
+            "user_id": str(user.id),
+            "username": user.username,
+            "role": user.role.value,
+            "auth_version": int(user.auth_version),
+        },
+        separators=(",", ":"),
+    )
+
+
+def encode_user_state_cache(user: User) -> str:
+    """Encode the compact JSON Redis value for ``auth:user_state:<user_id>``."""
+    return json.dumps(
+        {
+            "is_active": bool(user.is_active),
+            "role": user.role.value,
+            "auth_version": int(user.auth_version),
+            "username": user.username,
+        },
+        separators=(",", ":"),
+    )
+
+
+def _parse_positive_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _decode_json_dict(raw: object) -> dict[str, Any] | None:
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return None
+    if not text or not text.startswith("{"):
+        return None
+    try:
+        payload: Any = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def parse_redis_auth_session(raw: object) -> RedisAuthSession | None:
+    """Parse a Redis session value; legacy plain strings fail closed (None)."""
+    payload = _decode_json_dict(raw)
+    if payload is None:
+        return None
+    raw_user_id = payload.get("user_id")
+    username = payload.get("username")
+    raw_role = payload.get("role")
+    auth_version = _parse_positive_int(payload.get("auth_version"))
+    if (
+        not isinstance(raw_user_id, str)
+        or not isinstance(username, str)
+        or not username
+        or len(username) > MAX_USERNAME_LENGTH
+        or not isinstance(raw_role, str)
+        or auth_version is None
+    ):
+        return None
+    try:
+        user_id = uuid.UUID(raw_user_id)
+        role = UserRole(raw_role)
+    except ValueError:
+        return None
+    return RedisAuthSession(
+        user_id=user_id,
+        username=username,
+        role=role,
+        auth_version=auth_version,
+    )
+
+
+def parse_user_state_cache(
+    user_id: uuid.UUID,
+    raw: object,
+) -> CachedUserState | None:
+    """Parse a cached ``auth:user_state:<user_id>`` JSON value."""
+    payload = _decode_json_dict(raw)
+    if payload is None:
+        return None
+    is_active = payload.get("is_active")
+    raw_role = payload.get("role")
+    auth_version = _parse_positive_int(payload.get("auth_version"))
+    username = payload.get("username")
+    if (
+        not isinstance(is_active, bool)
+        or not isinstance(raw_role, str)
+        or auth_version is None
+        or not isinstance(username, str)
+        or not username
+    ):
+        return None
+    try:
+        role = UserRole(raw_role)
+    except ValueError:
+        return None
+    return CachedUserState(
+        user_id=user_id,
+        username=username,
+        role=role,
+        is_active=is_active,
+        auth_version=auth_version,
+    )
+
+
+async def create_auth_session(pool: ConnectionPool, user: User) -> str:
+    """Create a random >=256-bit session token and store its JSON payload in Redis."""
     token = secrets.token_urlsafe(32)
     key = session_redis_key(token)
+    payload = encode_redis_auth_session(user)
     try:
         async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
             async with Redis(connection_pool=pool) as redis:
                 stored: Any = await cast(
                     "Awaitable[Any]",
-                    redis.set(key, username, ex=AUTH_SESSION_TTL_SECONDS),
+                    redis.set(key, payload, ex=AUTH_SESSION_TTL_SECONDS),
                 )
     except asyncio.CancelledError:
         raise
@@ -366,11 +435,11 @@ async def create_auth_session(pool: ConnectionPool, username: str) -> str:
     return token
 
 
-async def get_auth_session_username(
+async def get_auth_session(
     pool: ConnectionPool,
     token: str,
-) -> str | None:
-    """Return the session username, None when absent/invalid, or raise."""
+) -> RedisAuthSession | None:
+    """Return the parsed JSON session, None when absent/invalid/legacy, or raise."""
     key = session_redis_key(token)
     try:
         async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
@@ -380,14 +449,7 @@ async def get_auth_session_username(
         raise
     except Exception as exc:
         raise AuthStoreUnavailableError("Session store unavailable.") from exc
-    if isinstance(value, bytes):
-        try:
-            value = value.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-    if not isinstance(value, str) or not value:
-        return None
-    return value
+    return parse_redis_auth_session(value)
 
 
 async def delete_auth_session(pool: ConnectionPool, token: str) -> None:
@@ -401,6 +463,221 @@ async def delete_auth_session(pool: ConnectionPool, token: str) -> None:
         raise
     except Exception as exc:
         raise AuthStoreUnavailableError("Session store unavailable.") from exc
+
+
+_CONDITIONAL_SET_USER_STATE_LUA = """
+local existing = redis.call('GET', KEYS[1])
+local new_payload = ARGV[1]
+local new_av = tonumber(ARGV[2])
+local new_active = (ARGV[3] == '1')
+local ttl = tonumber(ARGV[4])
+if existing then
+    local ok, parsed = pcall(cjson.decode, existing)
+    if ok and type(parsed) == 'table' then
+        local cur_av = tonumber(parsed['auth_version'])
+        local cur_active = parsed['is_active']
+        if cur_av ~= nil and type(cur_active) == 'boolean' then
+            if cur_av > new_av then
+                return {0, existing}
+            end
+            if cur_av == new_av and (not cur_active) and new_active then
+                return {0, existing}
+            end
+        end
+    end
+end
+redis.call('SET', KEYS[1], new_payload, 'EX', ttl)
+return {1, new_payload}
+"""
+
+
+async def write_user_state_cache(pool: ConnectionPool, user: User) -> None:
+    """Authoritatively write ``auth:user_state:<user_id>`` with short bounded TTL."""
+    key = user_state_redis_key(user.id)
+    payload = encode_user_state_cache(user)
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                stored: Any = await cast(
+                    "Awaitable[Any]",
+                    redis.set(key, payload, ex=AUTH_USER_STATE_TTL_SECONDS),
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError("User state store unavailable.") from exc
+    if not stored:
+        raise AuthStoreUnavailableError("User state store unavailable.")
+
+
+async def write_user_state_cache_if_fresh(
+    pool: ConnectionPool,
+    user: User,
+) -> tuple[bool, CachedUserState]:
+    """Atomically write ``auth:user_state:<user_id>`` unless Redis has newer state.
+
+    Used by non-authoritative writers (``POST /api/auth/login`` priming and
+    ``get_live_user_state`` cache-miss fills) so a stale DB snapshot can never
+    overwrite a higher ``auth_version`` or flip ``is_active: false`` back to
+    ``true`` at an equal version.
+
+    Returns ``(written, effective_state)``. When ``written`` is ``False``,
+    ``effective_state`` is the newer/revoked state already stored in Redis.
+    """
+    key = user_state_redis_key(user.id)
+    payload = encode_user_state_cache(user)
+    new_av = str(int(user.auth_version))
+    new_active = "1" if user.is_active else "0"
+    ttl = str(AUTH_USER_STATE_TTL_SECONDS)
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                result: Any = await cast(
+                    "Awaitable[Any]",
+                    redis.eval(
+                        _CONDITIONAL_SET_USER_STATE_LUA,
+                        1,
+                        key,
+                        payload,
+                        new_av,
+                        new_active,
+                        ttl,
+                    ),
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError("User state store unavailable.") from exc
+
+    if not isinstance(result, (list, tuple)) or len(result) != 2:
+        raise AuthStoreUnavailableError("User state store unavailable.")
+    written = int(result[0]) == 1
+    if written:
+        return (
+            True,
+            CachedUserState(
+                user_id=user.id,
+                username=user.username,
+                role=user.role,
+                is_active=bool(user.is_active),
+                auth_version=int(user.auth_version),
+            ),
+        )
+    existing_state = parse_user_state_cache(user.id, result[1])
+    if existing_state is None:
+        raise AuthStoreUnavailableError("User state store unavailable.")
+    return False, existing_state
+
+
+async def delete_user_state_cache(
+    pool: ConnectionPool,
+    user_id: uuid.UUID | str,
+) -> None:
+    """Delete ``auth:user_state:<user_id>`` from Redis."""
+    key = user_state_redis_key(user_id)
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                await cast("Awaitable[Any]", redis.delete(key))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError("User state store unavailable.") from exc
+
+
+async def get_live_user_state(
+    pool: ConnectionPool,
+    db_session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]] | None,
+    user_id: uuid.UUID,
+    *,
+    db_session: AsyncSession | None = None,
+) -> CachedUserState | None:
+    """Load live user state from Redis, falling back to PostgreSQL on miss."""
+    key = user_state_redis_key(user_id)
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                raw: Any = await cast("Awaitable[Any]", redis.get(key))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError("User state store unavailable.") from exc
+
+    cached = parse_user_state_cache(user_id, raw)
+    if cached is not None:
+        return cached
+
+    user: User | None
+    try:
+        if db_session is not None:
+            user = await db_session.get(User, user_id)
+        elif db_session_factory is not None:
+            async with db_session_factory() as db:
+                user = await db.get(User, user_id)
+        else:
+            raise AuthStoreUnavailableError("Database store unavailable.")
+    except AuthStoreUnavailableError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError("Database store unavailable.") from exc
+
+    if user is None:
+        return None
+    _written, effective_state = await write_user_state_cache_if_fresh(pool, user)
+    return effective_state
+
+
+async def resolve_authenticated_session(
+    pool: ConnectionPool,
+    db_session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]] | None,
+    token: str,
+    *,
+    db_session: AsyncSession | None = None,
+) -> tuple[AuthenticatedUser, str] | None:
+    """Validate cookie token against Redis session AND live user state cache."""
+    session = await get_auth_session(pool, token)
+    if session is None:
+        return None
+    state = await get_live_user_state(
+        pool,
+        db_session_factory,
+        session.user_id,
+        db_session=db_session,
+    )
+    if (
+        state is None
+        or not state.is_active
+        or state.auth_version != session.auth_version
+        or state.role != session.role
+    ):
+        return None
+    auth_user = AuthenticatedUser(
+        id=state.user_id,
+        username=state.username,
+        role=state.role,
+        auth_version=state.auth_version,
+    )
+    return auth_user, hash_session_token(token)
+
+
+async def validate_active_user_state(
+    pool: ConnectionPool,
+    db_session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]] | None,
+    *,
+    user_id: uuid.UUID,
+    role: UserRole,
+    auth_version: int,
+) -> bool:
+    """Re-verify live user state for active WebSocket inbound frames."""
+    state = await get_live_user_state(pool, db_session_factory, user_id)
+    return bool(
+        state is not None
+        and state.is_active
+        and state.auth_version == auth_version
+        and state.role == role,
+    )
 
 
 def _now() -> float:

@@ -1,6 +1,7 @@
 """Session REST endpoints."""
 
 import contextlib
+import hashlib
 import json
 import logging
 import shutil
@@ -14,8 +15,9 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.constants import (
+    DEFAULT_MAX_RETAINED_SESSIONS,
     DEFAULT_SESSION_TITLE,
-    MAX_RETAINED_SESSIONS,
+    GLOBAL_MAX_RETAINED_SESSIONS,
     MAX_TITLE_LENGTH,
     SESSION_CREATION_ADVISORY_LOCK_KEY,
 )
@@ -30,8 +32,10 @@ from atoms_backend.db.models.session_model import (
     TurnActivity,
     TurnProgress,
 )
+from atoms_backend.db.models.user_model import User
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.activity_sanitize import has_unpaired_surrogate
+from atoms_backend.services.auth import AuthenticatedUser
 from atoms_backend.services.path_sanitizer import AssistantPathSanitizer
 from atoms_backend.services.serialization import (
     render_session_transcript_markdown,
@@ -47,6 +51,7 @@ from atoms_backend.services.workspace import (
     parse_session_id,
 )
 from atoms_backend.time_utils import next_after, utc_now
+from atoms_backend.web.auth_deps import get_current_user, get_owned_session_or_404
 
 logger = logging.getLogger(__name__)
 
@@ -206,33 +211,74 @@ async def _parse_rename_body(request: Request) -> str:
     return title
 
 
-def _session_limit_message() -> str:
-    """Return the exact contract message for the retained-session limit."""
+def _owner_session_lock_key(owner_id: uuid.UUID) -> int:
+    """Derive a deterministic signed 64-bit PostgreSQL advisory lock key per owner."""
+    digest = hashlib.sha256(f"atoms-owner-sessions:{owner_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _session_limit_message(limit: int) -> str:
+    """Return the exact contract message for a per-user retained-session limit."""
     return (
-        f"Session limit reached ({MAX_RETAINED_SESSIONS}). "
-        "Delete a session before creating a new one."
+        f"Session limit reached ({limit}). Delete a session before creating a new one."
+    )
+
+
+def _global_session_limit_message() -> str:
+    """Return the exact contract message for the global platform session cap."""
+    return (
+        "Platform session capacity reached. "
+        "Please contact an administrator or delete unused sessions."
     )
 
 
 @router.post("/sessions", status_code=201)
 async def create_session(
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> JSONResponse:
-    """Create a new session and initialize its workspace."""
+    """Create a new owner-scoped session and initialize its workspace."""
     title = await _parse_create_body(request)
+    # Fixed deadlock-free lock order: per-owner advisory lock -> global advisory lock.
     await db_session.execute(
         text("SELECT pg_advisory_xact_lock(:lock_key)"),
-        {"lock_key": SESSION_CREATION_ADVISORY_LOCK_KEY},
+        {"lock_key": _owner_session_lock_key(current_user.id)},
     )
-    retained_count = await db_session.scalar(select(func.count()).select_from(Session))
-    if int(retained_count or 0) >= MAX_RETAINED_SESSIONS:
+    user_row = await db_session.get(User, current_user.id)
+    if user_row is None or not user_row.is_active:
+        await db_session.rollback()
+        raise ApiError(
+            401,
+            ErrorCode.NOT_AUTHENTICATED,
+            "Authentication required.",
+            headers={"Cache-Control": "no-store"},
+        )
+    owner_limit = int(user_row.max_retained_sessions)
+    owner_count = await db_session.scalar(
+        select(func.count())
+        .select_from(Session)
+        .where(Session.owner_id == current_user.id),
+    )
+    if int(owner_count or 0) >= owner_limit:
         await db_session.rollback()
         raise ApiError(
             409,
             ErrorCode.SESSION_LIMIT_REACHED,
-            _session_limit_message(),
+            _session_limit_message(owner_limit),
+        )
+    await db_session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": SESSION_CREATION_ADVISORY_LOCK_KEY},
+    )
+    global_count = await db_session.scalar(select(func.count()).select_from(Session))
+    if int(global_count or 0) >= GLOBAL_MAX_RETAINED_SESSIONS:
+        await db_session.rollback()
+        raise ApiError(
+            409,
+            ErrorCode.SESSION_LIMIT_REACHED,
+            _global_session_limit_message(),
         )
     session_id = uuid.uuid4()
     try:
@@ -248,6 +294,7 @@ async def create_session(
     now = utc_now()
     session = Session(
         id=session_id,
+        owner_id=current_user.id,
         title=title if title is not None else DEFAULT_SESSION_TITLE,
         title_source=(TitleSource.CALLER if title is not None else TitleSource.DEFAULT),
         status=SessionStatus.IDLE,
@@ -274,29 +321,37 @@ async def create_session(
 
 @router.get("/sessions")
 async def list_sessions(
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
-    """List all sessions ordered by updated_at descending."""
+    """List the caller's own sessions ordered by updated_at descending."""
+    user_row = await db_session.get(User, current_user.id)
+    limit = (
+        int(user_row.max_retained_sessions)
+        if user_row is not None
+        else DEFAULT_MAX_RETAINED_SESSIONS
+    )
     rows = await db_session.execute(
-        select(Session).order_by(Session.updated_at.desc(), Session.id.desc()),
+        select(Session)
+        .where(Session.owner_id == current_user.id)
+        .order_by(Session.updated_at.desc(), Session.id.desc()),
     )
     sessions = list(rows.scalars().fetchall())
     return {
         "sessions": [serialize_session(session) for session in sessions],
-        "limit": MAX_RETAINED_SESSIONS,
+        "limit": limit,
     }
 
 
 @router.get("/sessions/{session_id}")
 async def get_session(
     session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
-    """Return one session's current state."""
+    """Return one owned session's current state."""
     parsed = _parse_session_id_or_404(session_id)
-    session = await db_session.get(Session, parsed)
-    if session is None:
-        raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+    session = await get_owned_session_or_404(db_session, parsed, current_user)
     return serialize_session(session)
 
 
@@ -304,9 +359,10 @@ async def get_session(
 async def rename_session(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Rename a session and broadcast the updated Session frame."""
+    """Rename an owned session and broadcast the updated Session frame."""
     parsed = _parse_session_id_or_404(session_id)
     coordinator: TurnCoordinator = request.app.state.turn_coordinator
     session_hub = request.app.state.session_hub
@@ -322,7 +378,7 @@ async def rename_session(
                 ErrorCode.INTERNAL_ERROR,
                 "Internal server error.",
             ) from exc
-        if session is None:
+        if session is None or session.owner_id != current_user.id:
             raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
         if session.status in _DELETION_STATUSES:
             raise ApiError(409, ErrorCode.SESSION_DELETING, _DELETING_MESSAGE)
@@ -356,14 +412,13 @@ async def rename_session(
 @router.get("/sessions/{session_id}/messages")
 async def list_session_messages(
     session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> dict[str, object]:
-    """Return a session's message history oldest first."""
+    """Return an owned session's message history oldest first."""
     parsed = _parse_session_id_or_404(session_id)
-    session = await db_session.get(Session, parsed)
-    if session is None:
-        raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+    await get_owned_session_or_404(db_session, parsed, current_user)
     rows = await db_session.execute(
         select(Message)
         .where(Message.session_id == parsed)
@@ -392,10 +447,11 @@ async def list_session_messages(
 @router.get("/sessions/{session_id}/transcript.md")
 async def export_session_transcript(
     session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> Response:
-    """Download a session's conversation as a Markdown attachment."""
+    """Download an owned session's conversation as a Markdown attachment."""
     parsed = _parse_session_id_or_404(session_id)
     try:
         session = await db_session.get(Session, parsed)
@@ -408,7 +464,7 @@ async def export_session_transcript(
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         ) from exc
-    if session is None:
+    if session is None or session.owner_id != current_user.id:
         raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
     try:
         rows = await db_session.execute(
@@ -455,13 +511,12 @@ async def export_session_transcript(
 @router.get("/sessions/{session_id}/turns")
 async def list_session_turns(
     session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
-    """Return a session's persisted turn history oldest first."""
+    """Return an owned session's persisted turn history oldest first."""
     parsed = _parse_session_id_or_404(session_id)
-    session = await db_session.get(Session, parsed)
-    if session is None:
-        raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+    await get_owned_session_or_404(db_session, parsed, current_user)
     rows = await db_session.execute(
         select(Turn)
         .where(Turn.session_id == parsed)
@@ -538,9 +593,15 @@ async def approve_plan(
     session_id: str,
     plan_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> JSONResponse:
     """Approve the current pending plan and start an execution turn."""
     parsed = _parse_session_id_or_404(session_id)
     coordinator: TurnCoordinator = request.app.state.turn_coordinator
-    session_json = await coordinator.approve_plan(str(parsed), plan_id)
+    session_json = await coordinator.approve_plan(
+        str(parsed),
+        plan_id,
+        owner_id=current_user.id,
+        user_role=current_user.role,
+    )
     return JSONResponse(status_code=202, content=session_json)

@@ -20,6 +20,7 @@ from atoms_backend.db.models.media_model import (
     AssetBindingStatus,
 )
 from atoms_backend.db.models.session_model import Session, SessionStatus
+from atoms_backend.db.models.user_model import User
 
 if TYPE_CHECKING:
     from atoms_backend.services.media_service import (
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
         PublishMediaActivationCleanup,
     )
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services import deletion_storage
 from atoms_backend.services.publish_meta import (
     PublishMetaError,
     inject_session_meta_file,
@@ -119,6 +121,7 @@ class PublishJob:
     """In-memory state for the single active API publish job."""
 
     session_id: str
+    owner_id: uuid.UUID | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -129,6 +132,7 @@ class _PreviousPublication:
     published_url: str | None
     published_at: datetime | None
     session_title: str
+    owner_id: uuid.UUID | None = None
 
 
 @dataclass(slots=True)
@@ -155,10 +159,12 @@ class _PublishFailureError(RuntimeError):
         message: str,
         *,
         previous_publication: _PreviousPublication | None = None,
+        owner_disabled: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.previous_publication = previous_publication
+        self.owner_disabled = owner_disabled
 
 
 def sanitize_publish_error(message: str | None) -> str:
@@ -531,7 +537,40 @@ class PublishCoordinator:
                 await session.rollback()
                 raise
 
-    async def request_publish(self, session_id: str) -> dict[str, Any]:
+    def runtime_snapshot(self) -> tuple[bool, str | None]:
+        """Return live ``(publish_busy, publishing_session_id)`` status."""
+        job = self._active_job
+        if job is None:
+            return False, None
+        return True, job.session_id
+
+    async def cancel_user_publish(self, user_id: uuid.UUID) -> None:
+        """Best-effort cancel any in-flight publish build owned by ``user_id``."""
+        job = self._active_job
+        if job is None or job.owner_id != user_id:
+            return
+        task = job.task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+
+    async def _is_owner_active(self, session_id: str) -> bool:
+        """Return whether the session exists and its owner has ``is_active=True``."""
+        async with self._db() as db:
+            is_active = await db.scalar(
+                select(User.is_active)
+                .join(Session, Session.owner_id == User.id)
+                .where(Session.id == uuid.UUID(session_id)),
+            )
+            return bool(is_active)
+
+    async def request_publish(
+        self,
+        session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
         """Admit a publish request, broadcast start frames, and return 202 data."""
         async with self._admit_lock:
             if self._shutting_down:
@@ -541,25 +580,33 @@ class PublishCoordinator:
                     "The server is shutting down.",
                 )
             async with self._turn_coordinator.session_order_lock(session_id):
-                session_json, job = await self._admit_publish_locked(session_id)
+                session_json, job = await self._admit_publish_locked(
+                    session_id,
+                    owner_id=owner_id,
+                )
                 await self._broadcast_start(session_id, session_json, job)
             return session_json
 
     async def _admit_publish_locked(
         self,
         session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> tuple[dict[str, Any], PublishJob]:
         """Validate session state, reserve the global slot, and persist status."""
-        job = PublishJob(session_id=session_id)
+        job = PublishJob(session_id=session_id, owner_id=owner_id)
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
-                if session is None:
+                if session is None or (
+                    owner_id is not None and session.owner_id != owner_id
+                ):
                     raise ApiError(
                         404,
                         ErrorCode.SESSION_NOT_FOUND,
                         "Session not found.",
                     )
+                job.owner_id = session.owner_id
                 self._validate_admission(session)
                 if self._active_job is not None:
                     raise ApiError(
@@ -827,6 +874,12 @@ class PublishCoordinator:
                 "Publish failed: the published site could not be updated.",
             ) from exc
         route_names = await self._load_route_names(session_id)
+        # Pre-swap disabled-owner check (under session_order_lock).
+        if not await self._is_owner_active(session_id):
+            raise _PublishFailureError(
+                "Publish failed: the owning account is disabled.",
+                owner_disabled=True,
+            )
         try:
             swap = replace_published_from_staging(
                 staging_path=staging_path,
@@ -930,7 +983,7 @@ class PublishCoordinator:
                 previous,
             )
             raise
-        except _PublishFailureError:
+        except _PublishFailureError as exc:
             await self._reconcile_for_failure(
                 metadata,
                 finalize_started,
@@ -938,6 +991,16 @@ class PublishCoordinator:
             )
             await self._rollback_alias_changes(alias_rollback)
             self._rollback_swap(swap, staging_path)
+            if exc.owner_disabled:
+                # Ensure disabled owner's site is never left online after rollback.
+                with contextlib.suppress(Exception):
+                    route_names = await self._load_route_names(session_id)
+                    await asyncio.to_thread(
+                        deletion_storage.remove_published_site,
+                        self._workspace,
+                        uuid.UUID(session_id),
+                        route_names=route_names,
+                    )
             raise
         except Exception as exc:
             await self._reconcile_for_failure(
@@ -1006,6 +1069,7 @@ class PublishCoordinator:
                     published_url=session.published_url,
                     published_at=session.published_at,
                     session_title=session.title,
+                    owner_id=session.owner_id,
                 )
         except _PublishFailureError:
             raise
@@ -1033,6 +1097,8 @@ class PublishCoordinator:
         try:
             return await self._persist_success(session_id, metadata)
         except _PublishFailureError as exc:
+            if exc.owner_disabled:
+                raise
             if exc.previous_publication is None:
                 raise _PublishFailureError(
                     exc.message,
@@ -1186,6 +1252,18 @@ class PublishCoordinator:
                 raise _PublishFailureError(
                     "Publish failed: the session is no longer available.",
                 )
+            # Final commit disabled-owner check under FOR SHARE, serializing
+            # directly against PATCH /api/admin/users/{id} Step 1's FOR UPDATE.
+            owner_active = await db.scalar(
+                select(User.is_active)
+                .where(User.id == session.owner_id)
+                .with_for_update(read=True),
+            )
+            if not bool(owner_active):
+                raise _PublishFailureError(
+                    "Publish failed: the owning account is disabled.",
+                    owner_disabled=True,
+                )
             if self._media_service is not None:
                 media_cleanup = (
                     await self._media_service.activate_publish_snapshot_in_tx(
@@ -1207,16 +1285,27 @@ class PublishCoordinator:
         session_id: str,
         previous: _PreviousPublication,
     ) -> None:
-        """Restore publication fields and keep publishing for reconcile."""
+        """Restore publication fields unless the owning account is disabled."""
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
                 if session is None:
                     return
-                session.status = SessionStatus.PUBLISHING
-                session.published_url = previous.published_url
-                session.published_at = previous.published_at
-                session.last_error = None
+                owner_active = await db.scalar(
+                    select(User.is_active).where(User.id == session.owner_id),
+                )
+                if not bool(owner_active):
+                    session.status = SessionStatus.FAILED
+                    session.published_url = None
+                    session.published_at = None
+                    session.last_error = (
+                        "Publish failed: the owning account is disabled."
+                    )
+                else:
+                    session.status = SessionStatus.PUBLISHING
+                    session.published_url = previous.published_url
+                    session.published_at = previous.published_at
+                    session.last_error = None
                 session.updated_at = next_after(session.updated_at, utc_now())
                 await db.commit()
         except BaseException:
@@ -1334,14 +1423,24 @@ class PublishCoordinator:
         message: str,
         previous_publication: _PreviousPublication | None,
     ) -> dict[str, Any] | None:
-        """Persist failed status, last_error, and restored publication fields."""
+        """Persist failed status, last_error, and restored publication fields.
+
+        Never restores previously cleared ``published_url``/``published_at``
+        when the owning account is disabled (``is_active == False``).
+        """
         async with self._db() as db:
             session = await db.get(Session, uuid.UUID(session_id))
             if session is None:
                 return None
+            owner_active = await db.scalar(
+                select(User.is_active).where(User.id == session.owner_id),
+            )
             session.status = SessionStatus.FAILED
             session.last_error = message
-            if previous_publication is not None:
+            if not bool(owner_active):
+                session.published_url = None
+                session.published_at = None
+            elif previous_publication is not None:
                 session.published_url = previous_publication.published_url
                 session.published_at = previous_publication.published_at
             session.updated_at = next_after(session.updated_at, utc_now())

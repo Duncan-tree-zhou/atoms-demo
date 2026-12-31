@@ -26,6 +26,7 @@ from atoms_backend.db.models.session_model import (
 from atoms_backend.settings import settings
 from atoms_backend.time_utils import next_after, utc_now
 from atoms_backend.web.application import get_app
+from tests.auth_helpers import ensure_default_users_in_engine
 from tests.fakes import FakeEngine
 
 
@@ -61,8 +62,12 @@ async def prepare_test_database_async() -> None:
         async with engine.begin() as conn:
             await conn.run_sync(meta.create_all)
             await conn.execute(
-                text("TRUNCATE TABLE messages, sessions RESTART IDENTITY CASCADE"),
+                text(
+                    "TRUNCATE TABLE messages, media_blobs, media_assets, "
+                    "sessions, users RESTART IDENTITY CASCADE",
+                ),
             )
+        await ensure_default_users_in_engine(engine)
     finally:
         await engine.dispose()
 

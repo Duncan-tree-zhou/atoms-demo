@@ -17,7 +17,8 @@ from tests.test_deletion import (
 
 PREVIOUS_HEAD_REVISION = "f2b8c4e6d1a9"
 NEW_HEAD_REVISION = "a3c9e5f7b2d4"
-LATEST_HEAD_REVISION = "c8e2a4f1b6d9"
+MEDIA_HEAD_REVISION = "c8e2a4f1b6d9"
+LATEST_HEAD_REVISION = "e4a7c9d2f1b8"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -77,7 +78,8 @@ def test_notification_settings_migration_single_head_after_f2b8() -> None:
     history = _run_alembic("atoms_unused_heads_140", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
-    assert f"{NEW_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
+    assert f"{NEW_HEAD_REVISION} -> {MEDIA_HEAD_REVISION}" in history.stdout
+    assert f"{MEDIA_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_fresh_upgrade_downgrade_roundtrip_and_legacy_data_preserved() -> None:
@@ -207,12 +209,22 @@ def test_notification_settings_fk_cascade_removes_row_on_session_delete() -> Non
     try:
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
+        owner_id = str(uuid.uuid4())
         asyncio.run(
             _execute(
                 url,
-                "INSERT INTO sessions (id, title, status, created_at, updated_at) "
-                "VALUES (:id, 'Cascade', 'idle', :now, :now)",
-                {"id": session_id, "now": now},
+                "INSERT INTO users (id, username, password_hash) "
+                "VALUES (:uid, 'cascade-owner', '!uninitialized')",
+                {"uid": owner_id},
+            ),
+        )
+        asyncio.run(
+            _execute(
+                url,
+                "INSERT INTO sessions "
+                "(id, owner_id, title, status, created_at, updated_at) "
+                "VALUES (:id, :oid, 'Cascade', 'idle', :now, :now)",
+                {"id": session_id, "oid": owner_id, "now": now},
             ),
         )
         asyncio.run(
@@ -337,12 +349,22 @@ def test_orm_writes_safely_omit_and_preserve_legacy_columns() -> None:
     try:
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
+        owner_id = str(uuid.uuid4())
         asyncio.run(
             _execute(
                 url,
-                "INSERT INTO sessions (id, title, status, created_at, updated_at) "
-                "VALUES (:id, 'Legacy columns', 'idle', :now, :now)",
-                {"id": session_id, "now": now},
+                "INSERT INTO users (id, username, password_hash) "
+                "VALUES (:uid, 'legacy-owner', '!uninitialized')",
+                {"uid": owner_id},
+            ),
+        )
+        asyncio.run(
+            _execute(
+                url,
+                "INSERT INTO sessions "
+                "(id, owner_id, title, status, created_at, updated_at) "
+                "VALUES (:id, :oid, 'Legacy columns', 'idle', :now, :now)",
+                {"id": session_id, "oid": owner_id, "now": now},
             ),
         )
         first = parse_notification_settings_payload(

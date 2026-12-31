@@ -33,13 +33,16 @@ def get_app() -> FastAPI:
 
     :return: application.
     """
+    docs_url = None if settings.is_production else "/api/docs"
+    redoc_url = None if settings.is_production else "/api/redoc"
+    openapi_url = None if settings.is_production else "/api/openapi.json"
     app = FastAPI(
         title="atoms-backend",
         version="0.0.0",
         lifespan=lifespan_setup,
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
-        openapi_url="/api/openapi.json",
+        docs_url=docs_url,
+        redoc_url=redoc_url,
+        openapi_url=openapi_url,
     )
 
     register_exception_handlers(app)

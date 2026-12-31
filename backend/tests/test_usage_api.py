@@ -13,10 +13,14 @@ from atoms_backend.db.models.session_model import (
     SessionUsage,
 )
 from atoms_backend.time_utils import format_iso_utc
+from tests.auth_helpers import current_admin_account
 from tests.feature_helpers import feature_client
 
 SESSION_KEYS = {
     "session_id",
+    "session_title",
+    "owner_id",
+    "owner_username",
     "input_tokens",
     "output_tokens",
     "cached_input_tokens",
@@ -39,7 +43,8 @@ PROVIDER_KEYS = {
 @pytest.mark.anyio
 async def test_usage_sessions_contract_shape_order_and_deletion_statuses() -> None:
     """Usage lists every retained session in session-list order with totals."""
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
+        admin_acct = current_admin_account()
         created = []
         for title in ("first", "second", "deleting", "ready", "failed"):
             response = await client.post("/api/sessions", json={"title": title})
@@ -111,6 +116,9 @@ async def test_usage_sessions_contract_shape_order_and_deletion_statuses() -> No
         used = next(item for item in sessions if item["session_id"] == created[0])
         assert used == {
             "session_id": created[0],
+            "session_title": "first",
+            "owner_id": str(admin_acct.id),
+            "owner_username": admin_acct.username,
             "input_tokens": 1000,
             "output_tokens": 250,
             "cached_input_tokens": 400,
@@ -129,10 +137,19 @@ async def test_usage_sessions_contract_shape_order_and_deletion_statuses() -> No
                 },
             ],
         }
+        titles = {
+            created[1]: "second",
+            created[2]: "deleting",
+            created[3]: "ready",
+            created[4]: "failed",
+        }
         for session_id in created[1:]:
             empty = next(item for item in sessions if item["session_id"] == session_id)
             assert empty == {
                 "session_id": session_id,
+                "session_title": titles[session_id],
+                "owner_id": str(admin_acct.id),
+                "owner_username": admin_acct.username,
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cached_input_tokens": 0,
@@ -190,7 +207,7 @@ async def test_usage_sessions_internal_error_is_safe_and_no_store(
         raise RuntimeError("usage-db-secret-detail")
 
     monkeypatch.setattr(usage_api, "list_session_usage_rows", _boom)
-    async with feature_client() as (_app, client, _publish):
+    async with feature_client(as_admin=True) as (_app, client, _publish):
         response = await client.get("/api/usage/sessions")
     assert response.status_code == 500
     assert response.json() == {

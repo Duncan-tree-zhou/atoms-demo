@@ -22,7 +22,11 @@ from atoms_backend.services.usage import (
     record_usage,
 )
 from atoms_backend.web.lifespan import lifespan_setup
-from tests.auth_helpers import authenticated_async_client
+from tests.auth_helpers import (
+    authenticated_async_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.feature_helpers import (
     REAL_KEY,
     WORKER_TOKEN,
@@ -31,6 +35,16 @@ from tests.feature_helpers import (
     install_upstream,
     make_feature_app,
 )
+
+
+def _admin_async_client(app: FastAPI, *, timeout: float = 5.0) -> AsyncClient:
+    """Build an authenticated admin AsyncClient for usage monitoring tests."""
+    return authenticated_async_client(
+        token=mint_session_for_user(current_admin_account()),
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        timeout=timeout,
+    )
 
 
 def _sse(events: list[tuple[str | None, Any]]) -> bytes:
@@ -75,11 +89,7 @@ async def _gateway_usage(
     session_id: str,
 ) -> dict[str, Any]:
     """Read one session's usage via GET /api/usage/sessions."""
-    async with authenticated_async_client(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-        timeout=5.0,
-    ) as client:
+    async with _admin_async_client(app, timeout=5.0) as client:
         return await _usage_entry(client, session_id)
 
 
@@ -141,11 +151,7 @@ async def test_gateway_captures_non_streaming_anthropic_and_openai_usage(
     install_upstream(app, handler)
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_id = await _create_session(client)
         messages_payload = json.dumps(
@@ -282,11 +288,7 @@ async def test_gateway_streaming_anthropic_chunk_splits_and_no_double_count(
     install_upstream(app, handler)
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_id = await _create_session(client)
         payload = b'{"model":"deepseek-flash","stream":true,"messages":[]}'
@@ -375,11 +377,7 @@ async def test_gateway_streaming_openai_injects_include_usage_transparently(  # 
     install_upstream(app, handler)
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_id = await _create_session(client)
         payload = json.dumps(
@@ -619,11 +617,7 @@ async def test_gateway_failed_aborted_and_no_usage_calls_not_counted(  # noqa: C
     install_upstream(app, handler)
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_id = await _create_session(client)
 
@@ -721,11 +715,7 @@ async def test_gateway_usage_persistence_failure_never_affects_response(
     install_upstream(app, handler)
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_id = await _create_session(client)
         entered = asyncio.Event()
@@ -809,11 +799,7 @@ async def test_gateway_session_attribution_and_spoof_protection(
     install_upstream(app, handler)
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_a = await _create_session(client)
         session_b = await _create_session(client)
@@ -909,11 +895,7 @@ async def test_usage_atomic_increments_under_concurrency_and_provider_dimension(
     app, _publish = await make_feature_app()
     async with (
         lifespan_setup(app),
-        authenticated_async_client(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            timeout=5.0,
-        ) as client,
+        _admin_async_client(app, timeout=5.0) as client,
     ):
         session_id = await _create_session(client)
         factory = app.state.db_session_factory

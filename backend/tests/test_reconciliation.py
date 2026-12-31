@@ -7,7 +7,11 @@ from typing import Any
 from pytest import MonkeyPatch
 
 from atoms_backend.db.models.session_model import SessionStatus
-from tests.auth_helpers import authenticated_test_client
+from tests.auth_helpers import (
+    authenticated_test_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.ws_helpers import (
     create_ws_session,
     get_messages,
@@ -190,7 +194,11 @@ def test_queued_start_db_failure_fails_session_instead_of_sticking(
     """A queued-start DB error attempts safe failure persistence and unblocks."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         sockets = [
             stack.enter_context(
@@ -278,7 +286,11 @@ def test_queued_cancel_db_failure_falls_back_to_failed_status(
     """A queued-cancel DB error attempts safe failed persistence and broadcasts."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         sockets = [
             stack.enter_context(

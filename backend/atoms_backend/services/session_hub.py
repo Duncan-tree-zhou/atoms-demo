@@ -87,6 +87,9 @@ class HubConnection:
     session_id: str
     websocket: WebSocket
     queue: asyncio.Queue[str | _FlushBarrier]
+    user_id: str | None = None
+    token_hash: str | None = None
+    auth_version: int | None = None
     sender_task: asyncio.Task[None] | None = None
     closed: bool = False
     finalizing: bool = False
@@ -224,6 +227,9 @@ class SessionHub:
         snapshot_provider: (
             Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]]]] | None
         ) = None,
+        user_id: str | None = None,
+        token_hash: str | None = None,
+        auth_version: int | None = None,
     ) -> None:
         """Register a connection and enqueue its ``ready`` frame first.
 
@@ -269,6 +275,9 @@ class SessionHub:
                     session_id=session_id,
                     websocket=websocket,
                     queue=asyncio.Queue(maxsize=self._queue_maxsize),
+                    user_id=user_id,
+                    token_hash=token_hash,
+                    auth_version=auth_version,
                 )
                 async with self._registry_lock:
                     if self._shutting_down:
@@ -362,12 +371,65 @@ class SessionHub:
             "truncated": False,
         }
 
-    async def disconnect(self, session_id: str, websocket: WebSocket) -> None:
+    async def disconnect(
+        self,
+        session_id: str,
+        websocket: WebSocket,
+        *,
+        code: int | None = None,
+    ) -> None:
         """Remove a disconnected connection, stop its sender, and close it."""
         connection = self._by_websocket.get(websocket)
         if connection is None or connection.session_id != session_id:
+            if code is not None:
+                await self._close_quietly(websocket, code=code)
             return
-        await self._remove_connection(connection)
+        await self._remove_connection(connection, close_code=code)
+
+    async def disconnect_by_token(
+        self,
+        token_hash: str,
+        *,
+        code: int = 1008,
+    ) -> int:
+        """Immediately disconnect all active connections matching ``token_hash``."""
+        async with self._registry_lock:
+            targets = [
+                conn
+                for conns in self._connections.values()
+                for conn in conns
+                if conn.token_hash == token_hash
+            ]
+        for connection in targets:
+            await self._remove_connection(connection, close_code=code)
+        return len(targets)
+
+    async def disconnect_by_user(
+        self,
+        user_id: str,
+        *,
+        code: int = 1008,
+    ) -> int:
+        """Immediately disconnect all active connections matching ``user_id``."""
+        async with self._registry_lock:
+            targets = [
+                conn
+                for conns in self._connections.values()
+                for conn in conns
+                if conn.user_id == user_id
+            ]
+        for connection in targets:
+            await self._remove_connection(connection, close_code=code)
+        return len(targets)
+
+    async def disconnect_user(
+        self,
+        user_id: str,
+        *,
+        code: int = 1008,
+    ) -> int:
+        """Alias for :meth:`disconnect_by_user`."""
+        return await self.disconnect_by_user(user_id, code=code)
 
     async def send_to(
         self,
@@ -526,7 +588,12 @@ class SessionHub:
         except asyncio.CancelledError:
             raise
 
-    async def _remove_connection(self, connection: HubConnection) -> None:
+    async def _remove_connection(
+        self,
+        connection: HubConnection,
+        *,
+        close_code: int | None = None,
+    ) -> None:
         """Unregister, stop sender, drain queue, and bounded-close the socket."""
         async with connection.remove_lock:
             if connection.removed:
@@ -559,7 +626,7 @@ class SessionHub:
                         if isinstance(item, _FlushBarrier) and not item.future.done():
                             item.future.set_result(False)
                 self._evict_session_lock_if_idle(connection.session_id)
-                await self._close_quietly(connection.websocket)
+                await self._close_quietly(connection.websocket, code=close_code)
             finally:
                 self._closing_websockets.discard(connection.websocket)
                 connection.removed = True
@@ -600,7 +667,14 @@ class SessionHub:
                     self._session_lock_users.pop(session_id, None)
 
     @staticmethod
-    async def _close_quietly(websocket: WebSocket) -> None:
+    async def _close_quietly(
+        websocket: WebSocket,
+        *,
+        code: int | None = None,
+    ) -> None:
         """Idempotent best-effort bounded close for a closing connection."""
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(websocket.close(), timeout=1.0)
+            if code is not None:
+                await asyncio.wait_for(websocket.close(code=code), timeout=1.0)
+            else:
+                await asyncio.wait_for(websocket.close(), timeout=1.0)

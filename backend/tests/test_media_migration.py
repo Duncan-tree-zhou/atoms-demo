@@ -20,6 +20,7 @@ from tests.test_deletion import (
 
 PREVIOUS_HEAD_REVISION = "a3c9e5f7b2d4"
 NEW_HEAD_REVISION = "c8e2a4f1b6d9"
+LATEST_HEAD_REVISION = "e4a7c9d2f1b8"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -72,10 +73,11 @@ def test_media_migration_single_head_directly_after_a3c9() -> None:
     assert heads.returncode == 0, heads.stderr
     lines = [line for line in heads.stdout.splitlines() if line.strip()]
     assert len(lines) == 1
-    assert NEW_HEAD_REVISION in lines[0]
+    assert LATEST_HEAD_REVISION in lines[0]
     history = _run_alembic("atoms_unused_heads_181", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
+    assert f"{NEW_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_media_migration_upgrade_downgrade_and_constraints() -> None:
@@ -112,9 +114,9 @@ def test_media_migration_upgrade_downgrade_and_constraints() -> None:
             ),
         )
 
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert upgrade.returncode == 0, upgrade.stderr
-        assert f"{NEW_HEAD_REVISION} (head)" in _run_alembic(db_name, "current").stdout
+        assert NEW_HEAD_REVISION in _run_alembic(db_name, "current").stdout
         for table in media_tables:
             assert asyncio.run(_table_exists(url, table))
 
@@ -267,7 +269,7 @@ def test_media_migration_upgrade_downgrade_and_constraints() -> None:
         )
 
         # Re-upgrade cleanly recreates everything.
-        reup = _run_alembic(db_name, "upgrade", "head")
+        reup = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert reup.returncode == 0, reup.stderr
         for table in media_tables:
             assert asyncio.run(_table_exists(url, table))

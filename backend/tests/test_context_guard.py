@@ -586,6 +586,7 @@ async def test_soft_reset_preserves_database_session_message_turn_history(
         TurnStatus,
     )
     from atoms_backend.db.models.session_model import Session as SessionRow
+    from tests.auth_helpers import current_test_account
 
     session_id = uuid.uuid4()
     turn_id = uuid.uuid4()
@@ -593,6 +594,7 @@ async def test_soft_reset_preserves_database_session_message_turn_history(
     dbsession.add(
         SessionRow(
             id=session_id,
+            owner_id=current_test_account().id,
             title="Keep DB history",
             status=SessionStatus.IDLE,
         ),

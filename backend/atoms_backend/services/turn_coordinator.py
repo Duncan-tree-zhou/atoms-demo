@@ -23,6 +23,7 @@ from atoms_backend.constants import (
     MAX_AUTO_TITLE_LENGTH,
     SESSION_TOKEN_LIMIT_MESSAGE,
     SESSION_TOKEN_LIMIT_UNAVAILABLE_MESSAGE,
+    USER_MAX_INFLIGHT_TURNS,
 )
 from atoms_backend.db.models.session_model import (
     Message,
@@ -38,6 +39,7 @@ from atoms_backend.db.models.session_model import (
     TurnProgress,
     TurnStatus,
 )
+from atoms_backend.db.models.user_model import User, UserRole
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
@@ -175,6 +177,7 @@ class ActiveTurn:
     prompt: str
     state: str
     kind: str = "planning"
+    owner_id: uuid.UUID | None = None
     requirement_history: list[str] = field(default_factory=list)
     cancel_requested: bool = False
     pending: bool = False
@@ -246,6 +249,7 @@ class TurnCoordinator:
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._session_lock_users: dict[str, int] = {}
         self._active: dict[str, ActiveTurn] = {}
+        self._reserved: dict[str, ActiveTurn] = {}
         self._queue: deque[ActiveTurn] = deque()
         self._generating_count = 0
         self._tasks: set[asyncio.Task[None]] = set()
@@ -393,11 +397,56 @@ class TurnCoordinator:
         """Read the current global generation concurrency limit."""
         return max(1, settings.max_concurrent_turns)
 
+    def runtime_snapshot(self) -> tuple[int, int]:
+        """Return live ``(generating_turns, queued_turns)`` counts."""
+        return self._generating_count, len(self._queue)
+
+    def _count_owner_inflight_locked(self, owner_id: uuid.UUID) -> int:
+        """Count distinct sessions with an in-flight turn for ``owner_id``."""
+        seen: set[str] = set()
+        for session_id, active_turn in self._active.items():
+            if active_turn.owner_id == owner_id:
+                seen.add(session_id)
+        for session_id, reserved_turn in self._reserved.items():
+            if reserved_turn.owner_id == owner_id:
+                seen.add(session_id)
+        for queued_turn in self._queue:
+            if queued_turn.owner_id == owner_id:
+                seen.add(queued_turn.session_id)
+        return len(seen)
+
+    async def cancel_user_turns(self, user_id: uuid.UUID) -> None:
+        """Best-effort cancel every queued or generating turn owned by ``user_id``."""
+        async with self._sched_lock:
+            target_sessions = sorted(
+                {
+                    turn.session_id
+                    for turn in (*self._active.values(), *self._queue)
+                    if turn.owner_id == user_id
+                },
+            )
+        for session_id in target_sessions:
+            with contextlib.suppress(Exception):
+                await self.cancel(session_id)
+
+    async def _is_owner_active(self, session_id: str) -> bool:
+        """Return whether the session exists and its owner has ``is_active=True``."""
+        async with self._db() as db:
+            is_active = await db.scalar(
+                select(User.is_active)
+                .join(Session, Session.owner_id == User.id)
+                .where(Session.id == uuid.UUID(session_id)),
+            )
+            return bool(is_active)
+
     async def handle_user_message(
         self,
         session_id: str,
         text: str,
         client_message_id: str | None,
+        *,
+        owner_id: uuid.UUID | None = None,
+        user_role: UserRole | None = None,
     ) -> tuple[str, str] | None:
         """Accept a user message and start or queue its turn.
 
@@ -416,6 +465,8 @@ class TurnCoordinator:
                     session_id,
                     text,
                     client_message_id,
+                    owner_id=owner_id,
+                    user_role=user_role,
                 )
         finally:
             self._evict_session_lock_if_idle(session_id)
@@ -429,6 +480,9 @@ class TurnCoordinator:
         session_id: str,
         text: str,
         client_message_id: str | None,
+        *,
+        owner_id: uuid.UUID | None = None,
+        user_role: UserRole | None = None,
     ) -> tuple[str, str] | None:
         """Reject early and track admission so shutdown can drain accepts."""
         if session_id in self._active:
@@ -449,6 +503,8 @@ class TurnCoordinator:
                 session_id,
                 text,
                 client_message_id,
+                owner_id=owner_id,
+                user_role=user_role,
             )
         finally:
             async with self._sched_lock:
@@ -456,11 +512,14 @@ class TurnCoordinator:
                 if self._accepting == 0:
                     self._accept_idle.set()
 
-    async def _accept_message_impl(  # noqa: C901, PLR0915
+    async def _accept_message_impl(  # noqa: C901, PLR0911, PLR0912, PLR0915
         self,
         session_id: str,
         text: str,
         client_message_id: str | None,
+        *,
+        owner_id: uuid.UUID | None = None,
+        user_role: UserRole | None = None,
     ) -> tuple[str, str] | None:
         """Validate, persist, reserve, and broadcast an accepted message."""
         now = utc_now()
@@ -471,6 +530,7 @@ class TurnCoordinator:
             prompt="",
             state="queued",
             kind="planning",
+            owner_id=owner_id,
             pending=True,
         )
         reserved_generating = False
@@ -481,12 +541,24 @@ class TurnCoordinator:
             async with self._accept_lock:
                 try:
                     async with self._db() as db:
+                        if owner_id is not None:
+                            owner_active = await db.scalar(
+                                select(User.is_active).where(User.id == owner_id),
+                            )
+                            if not bool(owner_active):
+                                return (
+                                    ErrorCode.NOT_AUTHENTICATED.value,
+                                    "Authentication required.",
+                                )
                         session = await db.get(Session, uuid.UUID(session_id))
-                        if session is None:
+                        if session is None or (
+                            owner_id is not None and session.owner_id != owner_id
+                        ):
                             return (
                                 ErrorCode.SESSION_NOT_FOUND.value,
                                 "Session not found.",
                             )
+                        turn.owner_id = session.owner_id
                         rejection = self._validate_session_accept(session)
                         if rejection is not None:
                             return rejection
@@ -495,6 +567,21 @@ class TurnCoordinator:
                                 ErrorCode.SESSION_TOKEN_LIMIT_REACHED.value,
                                 SESSION_TOKEN_LIMIT_MESSAGE,
                             )
+                        if owner_id is not None and user_role == UserRole.USER:
+                            async with self._sched_lock:
+                                if (
+                                    self._count_owner_inflight_locked(owner_id)
+                                    >= USER_MAX_INFLIGHT_TURNS
+                                ):
+                                    return (
+                                        ErrorCode.USER_TURN_LIMIT_REACHED.value,
+                                        (
+                                            f"You already have "
+                                            f"{USER_MAX_INFLIGHT_TURNS} "
+                                            "active turns in progress. Wait for one to "
+                                            "finish before starting another."
+                                        ),
+                                    )
                         pending_plan = await db.scalar(
                             select(Plan)
                             .where(
@@ -574,6 +661,20 @@ class TurnCoordinator:
                                     ErrorCode.INTERNAL_ERROR.value,
                                     "The server is shutting down.",
                                 )
+                            if (
+                                owner_id is not None
+                                and user_role == UserRole.USER
+                                and self._count_owner_inflight_locked(owner_id)
+                                >= USER_MAX_INFLIGHT_TURNS
+                            ):
+                                return (
+                                    ErrorCode.USER_TURN_LIMIT_REACHED.value,
+                                    (
+                                        f"You already have {USER_MAX_INFLIGHT_TURNS} "
+                                        "active turns in progress. Wait for one to "
+                                        "finish before starting another."
+                                    ),
+                                )
                             # FIFO admission: never bypass older queued turns
                             # that wait for a freed generation slot.
                             is_generating = (
@@ -590,10 +691,13 @@ class TurnCoordinator:
                                 queued_reserved = True
                                 turn.state = "queued"
                                 session.status = SessionStatus.QUEUED
+                            self._reserved[session_id] = turn
                         await db.commit()
                         user_message_json = serialize_message(user_message)
                         session_json = serialize_session(session)
                     async with self._sched_lock:
+                        if self._reserved.get(session_id) is turn:
+                            self._reserved.pop(session_id, None)
                         turn.pending = False
                         self._active[session_id] = turn
                 except BaseException:
@@ -672,6 +776,8 @@ class TurnCoordinator:
                 with contextlib.suppress(ValueError):
                     self._queue.remove(turn)
             turn.pending = False
+            if self._reserved.get(turn.session_id) is turn:
+                self._reserved.pop(turn.session_id, None)
             if self._active.get(turn.session_id) is turn:
                 self._active.pop(turn.session_id, None)
 
@@ -724,11 +830,15 @@ class TurnCoordinator:
         self,
         session_id: str,
         plan_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
+        user_role: UserRole | None = None,
     ) -> dict[str, object]:
         """Approve the current pending plan and accept an execution turn.
 
-        Deterministic error precedence: session_not_found, session_deleting,
-        publish_in_progress, turn_in_progress, plan_not_found, plan_not_pending,
+        Deterministic error precedence: not_authenticated, session_not_found,
+        session_deleting, publish_in_progress, turn_in_progress, plan_not_found,
+        plan_not_pending, session_token_limit_reached, user_turn_limit_reached,
         then internal_error. Per-session serialization makes the approval atomic.
         """
         start_task: ActiveTurn | None = None
@@ -754,6 +864,8 @@ class TurnCoordinator:
                         session_id,
                         plan_id,
                         scope,
+                        owner_id=owner_id,
+                        user_role=user_role,
                     )
                 if start_task is not None and await self._shutdown_requested():
                     raise await self._compensate_approval_shutdown(
@@ -796,6 +908,9 @@ class TurnCoordinator:
         session_id: str,
         plan_id: str,
         scope: Any,
+        *,
+        owner_id: uuid.UUID | None = None,
+        user_role: UserRole | None = None,
     ) -> tuple[dict[str, object], ActiveTurn, bool]:
         """Validate, persist, and broadcast one plan approval under locks.
 
@@ -811,19 +926,34 @@ class TurnCoordinator:
             prompt="",
             state="queued",
             kind="execution",
+            owner_id=owner_id,
             pending=True,
         )
         reserved_generating = False
         queued_reserved = False
         try:
             async with self._db() as db:
+                if owner_id is not None:
+                    owner_active = await db.scalar(
+                        select(User.is_active).where(User.id == owner_id),
+                    )
+                    if not bool(owner_active):
+                        raise ApiError(
+                            401,
+                            ErrorCode.NOT_AUTHENTICATED,
+                            "Authentication required.",
+                            headers={"Cache-Control": "no-store"},
+                        )
                 session = await db.get(Session, uuid.UUID(session_id))
-                if session is None:
+                if session is None or (
+                    owner_id is not None and session.owner_id != owner_id
+                ):
                     raise ApiError(
                         404,
                         ErrorCode.SESSION_NOT_FOUND,
                         "Session not found.",
                     )
+                turn.owner_id = session.owner_id
                 if session.status in DELETION_STATUSES:
                     raise ApiError(
                         409,
@@ -883,6 +1013,20 @@ class TurnCoordinator:
                         SESSION_TOKEN_LIMIT_MESSAGE,
                         headers={"Cache-Control": "no-store"},
                     )
+                if owner_id is not None and user_role == UserRole.USER:
+                    async with self._sched_lock:
+                        if (
+                            self._count_owner_inflight_locked(owner_id)
+                            >= USER_MAX_INFLIGHT_TURNS
+                        ):
+                            raise ApiError(
+                                409,
+                                ErrorCode.USER_TURN_LIMIT_REACHED,
+                                f"You already have {USER_MAX_INFLIGHT_TURNS} "
+                                "active turns in progress. Wait for one to "
+                                "finish before starting another.",
+                                headers={"Cache-Control": "no-store"},
+                            )
                 planning_turn = await db.get(Turn, plan.turn_id)
                 history = extract_requirement_history(
                     planning_turn.requirement_history
@@ -964,6 +1108,20 @@ class TurnCoordinator:
                             ErrorCode.INTERNAL_ERROR,
                             "The server is shutting down.",
                         )
+                    if (
+                        owner_id is not None
+                        and user_role == UserRole.USER
+                        and self._count_owner_inflight_locked(owner_id)
+                        >= USER_MAX_INFLIGHT_TURNS
+                    ):
+                        raise ApiError(
+                            409,
+                            ErrorCode.USER_TURN_LIMIT_REACHED,
+                            f"You already have {USER_MAX_INFLIGHT_TURNS} "
+                            "active turns in progress. Wait for one to "
+                            "finish before starting another.",
+                            headers={"Cache-Control": "no-store"},
+                        )
                     is_generating = (
                         self._generating_count < self._max_concurrent_turns()
                         and not self._queue
@@ -978,6 +1136,7 @@ class TurnCoordinator:
                         queued_reserved = True
                         turn.state = "queued"
                         session.status = SessionStatus.QUEUED
+                    self._reserved[session_id] = turn
                 session.updated_at = next_after(session.updated_at, now)
                 async with self._sched_lock:
                     if self._shutting_down:
@@ -1040,6 +1199,8 @@ class TurnCoordinator:
             async with self._sched_lock:
                 shutdown_during_broadcast = self._shutting_down
                 if not shutdown_during_broadcast:
+                    if self._reserved.get(session_id) is turn:
+                        self._reserved.pop(session_id, None)
                     turn.pending = False
                     self._active[session_id] = turn
             if shutdown_during_broadcast:
@@ -1206,6 +1367,7 @@ class TurnCoordinator:
         await self.reconcile_non_terminal(reason="a server shutdown")
         async with self._sched_lock:
             self._active.clear()
+            self._reserved.clear()
             self._queue.clear()
             self._generating_count = 0
         await self._hub.clear_all_progress_snapshots()
@@ -1403,6 +1565,22 @@ class TurnCoordinator:
 
     async def _run_turn(self, turn: ActiveTurn) -> None:
         """Execute one generating turn and finalize its outcome."""
+        try:
+            owner_active = await self._is_owner_active(turn.session_id)
+        except Exception:
+            logger.error("Failed to verify session owner status before turn")
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=ErrorCode.INTERNAL_ERROR.value,
+                    error_message="The agent turn could not be started.",
+                ),
+            )
+            return
+        if not owner_active:
+            await self._finish_turn(turn, TurnOutcome(kind="cancelled"))
+            return
         try:
             token_limit_reached = await self._session_token_limit_reached(
                 turn.session_id,
@@ -2855,6 +3033,21 @@ class TurnCoordinator:
                 async with self._sched_lock:
                     if self._shutting_down:
                         return
+                try:
+                    owner_active = await self._is_owner_active(turn.session_id)
+                except Exception:
+                    logger.error(
+                        "Failed to verify session owner status before queued start",
+                    )
+                    await self._fail_queued_start_locked(turn)
+                    return
+                if not owner_active:
+                    await self._finish_queued_cancel_locked(turn)
+                    async with self._sched_lock:
+                        self._generating_count = max(0, self._generating_count - 1)
+                        if self._active.get(turn.session_id) is turn:
+                            self._active.pop(turn.session_id, None)
+                    return
                 async with self._hub.locked(turn.session_id) as scope:
                     session_json: dict[str, object] | None = None
                     try:

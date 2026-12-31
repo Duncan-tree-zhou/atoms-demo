@@ -9,7 +9,11 @@ from pytest import MonkeyPatch, raises
 from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.services.activity_sanitize import TRUNCATION_MARKER
 from atoms_backend.settings import settings
-from tests.auth_helpers import authenticated_test_client
+from tests.auth_helpers import (
+    authenticated_test_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.fakes import ACTIVITY_BACKEND_SECRETS
 from tests.ws_helpers import (
     create_ws_session,
@@ -696,7 +700,11 @@ def test_queued_cancel_initial_queued_progress_and_final_order() -> None:
     """Queued cancel keeps queued initial progress then final cancelled."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -777,7 +785,11 @@ def test_queued_start_failure_final_progress_after_initial_queued(
     """Queued-start DB failure emits final error progress before turn_finished."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -879,7 +891,11 @@ def test_queued_start_failure_after_working_progress(
     """Workspace failure after queued start keeps working progress sequence."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -1025,7 +1041,11 @@ def test_queued_to_generating_working_progress_and_model_progress() -> None:
     """Queued turns replace queued wording with working progress on start."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(

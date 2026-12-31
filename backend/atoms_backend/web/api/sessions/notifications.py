@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.auth import AuthenticatedUser
 from atoms_backend.services.notification_settings import (
     NotificationSettingsValidationError,
     load_notification_settings,
@@ -21,6 +22,7 @@ from atoms_backend.services.notification_settings import (
     unavailable_channel_message,
 )
 from atoms_backend.services.workspace import InvalidSessionIdError, parse_session_id
+from atoms_backend.web.auth_deps import get_current_user
 
 logger = logging.getLogger(__name__)
 
@@ -73,12 +75,13 @@ async def _load_session(
 @router.get("/sessions/{session_id}/notifications")
 async def get_session_notifications(
     session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Return a session's notification configuration plus availability."""
+    """Return an owned session's notification configuration plus availability."""
     parsed = _parse_session_id_or_404(session_id)
     session = await _load_session(db_session, parsed)
-    if session is None:
+    if session is None or session.owner_id != current_user.id:
         raise ApiError(
             404,
             ErrorCode.SESSION_NOT_FOUND,
@@ -130,14 +133,15 @@ async def _read_request_body(request: Request) -> bytes:
 async def put_session_notifications(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Atomically replace a session's notification configuration."""
+    """Atomically replace an owned session's notification configuration."""
     parsed = _parse_session_id_or_404(session_id)
     coordinator = request.app.state.turn_coordinator
     async with coordinator.session_order_lock(str(parsed)):
         session = await _load_session(db_session, parsed)
-        if session is None:
+        if session is None or session.owner_id != current_user.id:
             raise ApiError(
                 404,
                 ErrorCode.SESSION_NOT_FOUND,

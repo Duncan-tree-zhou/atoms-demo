@@ -16,10 +16,12 @@ from atoms_backend.internal_auth import (
 )
 from atoms_backend.settings import settings
 from atoms_backend.web.request_paths import (
+    is_admin_namespace,
     is_data_endpoint_scope,
     is_media_assets_endpoint_scope,
     is_media_upload_part_scope,
     is_public_data_submit_scope,
+    is_usage_endpoint_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,13 +93,16 @@ class BodySizeLimitMiddleware:
             limit = settings.max_request_body_bytes
             request_scope = "public"
         is_media = is_media_assets_endpoint_scope(scope)
-        no_store = is_data_endpoint_scope(scope) or is_media
+        is_admin = is_admin_namespace(scope)
+        is_usage = is_usage_endpoint_scope(scope)
+        needs_nosniff = is_media or is_admin or is_usage
+        no_store = is_data_endpoint_scope(scope) or needs_nosniff
         content_length = self._content_length(scope)
         if content_length is not None and content_length > limit:
             await self._send_too_large(
                 send,
                 no_store=no_store,
-                nosniff=is_media,
+                nosniff=needs_nosniff,
                 method=method,
                 path=path,
                 limit=limit,
@@ -123,7 +128,7 @@ class BodySizeLimitMiddleware:
                 await self._send_too_large(
                     send,
                     no_store=no_store,
-                    nosniff=is_media,
+                    nosniff=needs_nosniff,
                     method=method,
                     path=path,
                     limit=limit,
@@ -329,8 +334,11 @@ class DataNoStoreMiddleware:
             await self.app(scope, receive, send)
             return
         is_media = is_media_assets_endpoint_scope(scope)
+        is_admin = is_admin_namespace(scope)
+        is_usage = is_usage_endpoint_scope(scope)
         is_data = is_data_endpoint_scope(scope)
-        if not (is_media or is_data):
+        needs_nosniff = is_media or is_admin or is_usage
+        if not (needs_nosniff or is_data):
             await self.app(scope, receive, send)
             return
 
@@ -339,7 +347,7 @@ class DataNoStoreMiddleware:
                 headers = list(message.get("headers", []))
                 if not any(name.lower() == b"cache-control" for name, _ in headers):
                     headers.append((b"cache-control", b"no-store"))
-                if is_media and not any(
+                if needs_nosniff and not any(
                     name.lower() == b"x-content-type-options" for name, _ in headers
                 ):
                     headers.append((b"x-content-type-options", b"nosniff"))

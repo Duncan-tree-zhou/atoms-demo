@@ -18,7 +18,12 @@ from atoms_backend.services.session_hub import SessionHub, encode_frame
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.settings import settings
 from atoms_backend.web.application import get_app
-from tests.auth_helpers import authenticated_async_client, authenticated_test_client
+from tests.auth_helpers import (
+    authenticated_async_client,
+    authenticated_test_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.fakes import FakeEngine
 from tests.ws_helpers import (
     create_ws_session,
@@ -246,7 +251,11 @@ def test_ws_queued_snapshot_replay_and_cancel_clear() -> None:
     """Queued turns replay their queued snapshot while active and clear on cancel."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(

@@ -84,12 +84,25 @@ class Session(Base):
     """A chat session that owns a workspace and conversation."""
 
     __tablename__ = "sessions"
-    __table_args__ = (sa.Index("ix_sessions_updated_at", "updated_at"),)
+    __table_args__ = (
+        sa.Index("ix_sessions_updated_at", "updated_at"),
+        sa.Index(
+            "ix_sessions_owner_id_updated_at",
+            "owner_id",
+            sa.text("updated_at DESC"),
+            sa.text("id DESC"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         sa.Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
     )
     title: Mapped[str] = mapped_column(
         sa.String(length=200),

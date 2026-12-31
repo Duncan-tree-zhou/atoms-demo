@@ -10,6 +10,7 @@ from redis.asyncio import ConnectionPool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.db.dependencies import get_db_session
+from atoms_backend.services.auth import AuthenticatedUser
 from atoms_backend.services.media_service import (
     MediaAssetService,
     PresignedContentRedirect,
@@ -17,6 +18,7 @@ from atoms_backend.services.media_service import (
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.services.trusted_proxy import resolve_client_ip
 from atoms_backend.settings import settings
+from atoms_backend.web.auth_deps import get_current_user
 
 router = APIRouter()
 
@@ -49,6 +51,7 @@ def get_media_service(request: Request) -> MediaAssetService:
 async def list_session_assets(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     media_service: MediaAssetService = Depends(get_media_service),
 ) -> JSONResponse:
@@ -58,6 +61,7 @@ async def list_session_assets(
     payload = await media_service.list_assets(
         db,
         session_id,
+        owner_id=current_user.id,
         kind=kind,
         status=status,
     )
@@ -68,6 +72,8 @@ async def list_session_assets(
 async def init_media_upload(
     session_id: str,
     request: Request,
+    *,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
     media_service: MediaAssetService = Depends(get_media_service),
@@ -79,6 +85,7 @@ async def init_media_upload(
         db,
         session_id,
         raw_body,
+        owner_id=current_user.id,
         content_type=request.headers.get("content-type"),
         client_ip=client_ip,
         redis_pool=redis_pool,
@@ -93,6 +100,7 @@ async def upload_media_part(
     part_no: str,
     request: Request,
     *,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
     media_service: MediaAssetService = Depends(get_media_service),
@@ -105,6 +113,7 @@ async def upload_media_part(
         upload_id,
         part_no,
         request,
+        owner_id=current_user.id,
         client_ip=client_ip,
         redis_pool=redis_pool,
     )
@@ -117,6 +126,7 @@ async def complete_media_upload(
     upload_id: str,
     request: Request,
     *,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
     media_service: MediaAssetService = Depends(get_media_service),
@@ -129,6 +139,7 @@ async def complete_media_upload(
         session_id,
         upload_id,
         raw_body,
+        owner_id=current_user.id,
         content_type=request.headers.get("content-type"),
         client_ip=client_ip,
         redis_pool=redis_pool,
@@ -144,11 +155,17 @@ async def complete_media_upload(
 async def abort_media_upload(
     session_id: str,
     upload_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     media_service: MediaAssetService = Depends(get_media_service),
 ) -> Response:
     """Abort an open upload, clean temp parts, and free reserved quota."""
-    await media_service.abort_upload(db, session_id, upload_id)
+    await media_service.abort_upload(
+        db,
+        session_id,
+        upload_id,
+        owner_id=current_user.id,
+    )
     return Response(status_code=204, headers=_JSON_MEDIA_HEADERS)
 
 
@@ -156,11 +173,17 @@ async def abort_media_upload(
 async def get_media_asset(
     session_id: str,
     asset_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     media_service: MediaAssetService = Depends(get_media_service),
 ) -> JSONResponse:
     """Fetch a single active MediaAsset and its variants."""
-    payload = await media_service.get_asset(db, session_id, asset_id)
+    payload = await media_service.get_asset(
+        db,
+        session_id,
+        asset_id,
+        owner_id=current_user.id,
+    )
     return JSONResponse(status_code=200, content=payload, headers=_JSON_MEDIA_HEADERS)
 
 
@@ -170,6 +193,7 @@ async def patch_media_asset(
     asset_id: str,
     request: Request,
     *,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     media_service: MediaAssetService = Depends(get_media_service),
 ) -> JSONResponse:
@@ -180,6 +204,7 @@ async def patch_media_asset(
         session_id,
         asset_id,
         raw_body,
+        owner_id=current_user.id,
         content_type=request.headers.get("content-type"),
     )
     return JSONResponse(status_code=200, content=payload, headers=_JSON_MEDIA_HEADERS)
@@ -189,11 +214,17 @@ async def patch_media_asset(
 async def delete_media_asset(
     session_id: str,
     asset_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     media_service: MediaAssetService = Depends(get_media_service),
 ) -> JSONResponse:
     """Soft-delete a media asset from the session draft library."""
-    payload = await media_service.delete_asset(db, session_id, asset_id)
+    payload = await media_service.delete_asset(
+        db,
+        session_id,
+        asset_id,
+        owner_id=current_user.id,
+    )
     return JSONResponse(status_code=200, content=payload, headers=_JSON_MEDIA_HEADERS)
 
 
@@ -203,6 +234,7 @@ async def get_media_asset_content(
     asset_id: str,
     request: Request,
     *,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
     media_service: MediaAssetService = Depends(get_media_service),
@@ -215,6 +247,7 @@ async def get_media_asset_content(
         db,
         session_id,
         asset_id,
+        owner_id=current_user.id,
         variant_param=variant,
         range_headers=range_headers,
         client_ip=client_ip,

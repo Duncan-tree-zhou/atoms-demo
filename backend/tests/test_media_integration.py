@@ -64,6 +64,7 @@ from atoms_backend.worker.publish import (
     _restore_draft_manifest_sync,
     _swap_in_publish_manifest_sync,
 )
+from tests.auth_helpers import current_test_account
 from tests.fakes import FakeEngine
 
 
@@ -340,6 +341,7 @@ async def test_workspace_sync_symlink_safety_publish_isolation_and_3step_deletio
         db.add(
             Session(
                 id=session_id,
+                owner_id=current_test_account().id,
                 title="Media Publish Test",
                 status=SessionStatus.IDLE,
                 created_at=now,
@@ -519,6 +521,7 @@ async def test_async_202_processing_and_deletion_race_suppression(
         db.add(
             Session(
                 id=session_id,
+                owner_id=current_test_account().id,
                 title="Async 202 Test",
                 status=SessionStatus.IDLE,
                 created_at=now,
@@ -634,6 +637,7 @@ async def test_publish_activation_failure_preserves_prior_published_media(  # no
         db.add(
             Session(
                 id=session_id,
+                owner_id=current_test_account().id,
                 title="Publish Rollback Test",
                 status=SessionStatus.IDLE,
                 created_at=now,
@@ -956,9 +960,11 @@ async def test_persist_processed_result_cleans_orphan_blobs_on_concurrent_delete
     asset_id = uuid.uuid4()
     now = utc_now()
     async with session_factory() as db:
+        owner_id = current_test_account().id
         db.add(
             Session(
                 id=session_id,
+                owner_id=owner_id,
                 title="Orphan Cleanup Race",
                 status=SessionStatus.IDLE,
                 created_at=now,
@@ -968,6 +974,7 @@ async def test_persist_processed_result_cleans_orphan_blobs_on_concurrent_delete
         db.add(
             MediaAsset(
                 id=asset_id,
+                owner_id=owner_id,
                 kind=MediaAssetKind.IMAGE,
                 status=MediaAssetStatus.PROCESSING,
                 display_name="Race",
@@ -1288,6 +1295,7 @@ async def test_option_1a_shared_blob_full_lifecycle_publish_delete_and_gc(  # no
         db.add(
             Session(
                 id=session_id,
+                owner_id=current_test_account().id,
                 title="Option 1A GC Lifecycle",
                 status=SessionStatus.IDLE,
                 created_at=now,
