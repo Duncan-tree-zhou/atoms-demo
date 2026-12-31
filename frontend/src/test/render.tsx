@@ -6,21 +6,29 @@ import {
   RouterProvider,
 } from 'react-router';
 import { AuthProvider, type AuthState } from '@/features/auth/AuthProvider';
+import { MOCK_ADMIN_USER, MOCK_FIXTURE_USER } from '@/mocks/handlers';
 
 export type RenderAuthOption =
-  'authenticated' | 'unauthenticated' | 'boot' | AuthState;
+  'authenticated' | 'admin' | 'unauthenticated' | 'boot' | AuthState;
 
 type RenderOptionsWithRouter = Omit<RenderOptions, 'queries' | 'wrapper'> & {
   // Initial URL of the in-memory router
   route?: string;
-  // Auth mode: existing console tests default to an authenticated fixture user
-  // without a /me request; auth gate tests pass 'boot' to exercise GET /me.
+  // Auth mode: existing console tests default to an authenticated user fixture
+  // without a /me request; admin tests pass 'admin'; auth gate tests pass 'boot'.
   auth?: RenderAuthOption;
 };
 
 const AUTHENTICATED_FIXTURE_USER: AuthState = {
   status: 'authenticated',
-  user: { username: 'fixture-user' },
+  user: { ...MOCK_FIXTURE_USER },
+  reason: null,
+  errorMessage: null,
+};
+
+const AUTHENTICATED_ADMIN_USER: AuthState = {
+  status: 'authenticated',
+  user: { ...MOCK_ADMIN_USER },
   reason: null,
   errorMessage: null,
 };
@@ -35,6 +43,7 @@ const UNAUTHENTICATED_INITIAL: AuthState = {
 function initialAuthFor(option: RenderAuthOption): AuthState | undefined {
   if (option === 'boot') return undefined;
   if (option === 'authenticated') return AUTHENTICATED_FIXTURE_USER;
+  if (option === 'admin') return AUTHENTICATED_ADMIN_USER;
   if (option === 'unauthenticated') return UNAUTHENTICATED_INITIAL;
   return option;
 }

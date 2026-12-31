@@ -1,8 +1,12 @@
 import {
+  DEFAULT_ADMIN_NEXT_PATH,
   DEFAULT_NEXT_PATH,
+  isAdminPath,
   loginPathFor,
+  nextParamForRoleFromSearch,
   nextParamFromSearch,
   sanitizeNext,
+  sanitizeNextForRole,
 } from './next';
 
 describe('Auth next sanitization', () => {
@@ -72,7 +76,7 @@ describe('Auth next sanitization', () => {
     }
   });
 
-  test('Should treat self-referential /login next values as the root path', () => {
+  test('Should treat self-referential /login and /admin/login next values as the root path', () => {
     for (const self of [
       '/login',
       '/login/',
@@ -85,9 +89,59 @@ describe('Auth next sanitization', () => {
       '/Login?next=%2F',
       '/login%2F',
       '/login%3Fnext%3D%2Fsessions',
+      '/admin/login',
+      '/admin/login/',
+      '/ADMIN/LOGIN?next=%2Fadmin',
     ]) {
       expect(sanitizeNext(self), self).toBe(DEFAULT_NEXT_PATH);
     }
+  });
+
+  test('Should resolve role-aware post-login redirect targets safely', () => {
+    expect(isAdminPath('/admin')).toBe(true);
+    expect(isAdminPath('/admin/')).toBe(true);
+    expect(isAdminPath('/admin/users?sort=asc')).toBe(true);
+    expect(isAdminPath('/admin-other')).toBe(false);
+    expect(isAdminPath('/')).toBe(false);
+
+    // Default destinations without a valid next param
+    expect(sanitizeNextForRole(null, 'admin')).toBe(DEFAULT_ADMIN_NEXT_PATH);
+    expect(sanitizeNextForRole('', 'admin')).toBe(DEFAULT_ADMIN_NEXT_PATH);
+    expect(sanitizeNextForRole('/login', 'admin')).toBe(
+      DEFAULT_ADMIN_NEXT_PATH,
+    );
+    expect(sanitizeNextForRole('/admin/login', 'admin')).toBe(
+      DEFAULT_ADMIN_NEXT_PATH,
+    );
+    expect(sanitizeNextForRole(null, 'user')).toBe(DEFAULT_NEXT_PATH);
+    expect(sanitizeNextForRole('/admin/login', 'user')).toBe(DEFAULT_NEXT_PATH);
+
+    // Admin honors safe next (both admin and workspace paths)
+    expect(sanitizeNextForRole('/', 'admin')).toBe('/');
+    expect(sanitizeNextForRole('/?tab=data', 'admin')).toBe('/?tab=data');
+    expect(sanitizeNextForRole('/admin/users', 'admin')).toBe('/admin/users');
+
+    // Standard user downgrades any /admin* next (including encoded variants) to /
+    for (const adminTarget of [
+      '/admin',
+      '/admin/',
+      '/admin/users',
+      '/admin/sessions/123',
+      '/ADMIN/sessions',
+      '/%61dmin',
+      '/%61dmin/users',
+    ]) {
+      expect(sanitizeNextForRole(adminTarget, 'user'), adminTarget).toBe('/');
+    }
+    expect(sanitizeNextForRole('/?tab=data', 'user')).toBe('/?tab=data');
+    expect(nextParamForRoleFromSearch('', 'admin')).toBe('/admin');
+    expect(nextParamForRoleFromSearch('', 'user')).toBe('/');
+    expect(nextParamForRoleFromSearch('?next=%2Fadmin%2Fusers', 'user')).toBe(
+      '/',
+    );
+    expect(nextParamForRoleFromSearch('?next=%2Fadmin%2Fusers', 'admin')).toBe(
+      '/admin/users',
+    );
   });
 
   test('Should build the login path with an encoded current path and search', () => {

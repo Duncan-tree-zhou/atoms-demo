@@ -1,10 +1,19 @@
 import {
   bumpAuthEpoch,
   currentAuthEpoch,
+  setForbiddenHandler,
   setUnauthorizedHandler,
 } from '@/features/auth/auth-session';
 import {
+  type AdminOverviewResponse,
+  type AdminSessionSummary,
+  type AdminUserPatchResponse,
+  type AdminUserSummary,
   type ProviderUsage,
+  parseAdminOverviewResponse,
+  parseAdminSessionsResponse,
+  parseAdminUserPatchResponse,
+  parseAdminUsersResponse,
   parseSessionRouteConfig,
   parseUsageSessionsResponse,
   type SessionRouteConfig,
@@ -435,5 +444,143 @@ describe('Admin contract response parsers', () => {
         JSON.stringify(payload),
       ).toBeNull();
     }
+  });
+
+  test('Should call all Phase 1 /api/admin/* endpoints, parse responses, and fire forbidden handler on 403', async () => {
+    const overviewPayload: AdminOverviewResponse = {
+      users: { total: 2, active: 2, admins: 1, active_admins: 1 },
+      sessions: { total: 3, published: 1, deleting: 0, global_limit: 100 },
+      runtime: {
+        generating_turns: 1,
+        queued_turns: 0,
+        max_concurrent_turns: 3,
+        publish_busy: false,
+        publishing_session_id: null,
+      },
+      usage: {
+        total_tokens: 12_500,
+        input_tokens: 10_000,
+        output_tokens: 2500,
+        cached_input_tokens: 4000,
+        request_count: 5,
+        session_token_limit: 100_000_000,
+      },
+      storage: {
+        host_disk_free_pct: 68.4,
+        host_disk_free_bytes: 29_360_128_000,
+        host_disk_total_bytes: 42_949_672_960,
+        host_disk_min_free_pct: 20.0,
+        media_backend: 'aliyun_oss',
+        media_blob_count: 4,
+        media_physical_bytes: 1_048_576,
+        media_logical_bytes: 2_097_152,
+        media_asset_count: 4,
+      },
+    };
+    const adminSession: AdminSessionSummary = {
+      id: '8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f',
+      title: 'Coffee Shop Landing',
+      status: 'idle',
+      published_url:
+        'https://aether.treezh.com/p/8d0c9f0e-4b7a-4a41-9f5e-2a1b3c4d5e6f/',
+      published_at: '2026-12-31T09:00:00Z',
+      last_error: null,
+      created_at: '2026-12-31T08:30:00Z',
+      updated_at: '2026-12-31T09:00:00Z',
+      owner_id: '2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f',
+      owner_username: 'tester',
+      owner_is_active: true,
+      route_names: ['coffee-shop'],
+      total_tokens: 12_500,
+      media_count: 2,
+      media_bytes: 512_000,
+      submission_count: 3,
+    };
+    const adminUser: AdminUserSummary = {
+      id: '2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f',
+      username: 'tester',
+      role: 'user',
+      is_active: false,
+      max_retained_sessions: 15,
+      session_count: 1,
+      total_tokens: 12_500,
+      last_login_at: '2026-12-31T10:15:00Z',
+      created_at: '2026-12-31T08:00:00Z',
+      updated_at: '2026-12-31T11:00:00Z',
+    };
+    const patchResponse: AdminUserPatchResponse = {
+      user: adminUser,
+      offline_enforcement: { sites_taken_offline: 1, failed_session_ids: [] },
+    };
+
+    expect(parseAdminOverviewResponse(overviewPayload)).toEqual(
+      overviewPayload,
+    );
+    expect(
+      parseAdminOverviewResponse({ ...overviewPayload, storage: null }),
+    ).toBeNull();
+    expect(
+      parseAdminSessionsResponse({ sessions: [adminSession], total: 1 }),
+    ).toEqual({ sessions: [adminSession], total: 1 });
+    expect(parseAdminSessionsResponse({ sessions: [{}], total: 1 })).toBeNull();
+    expect(parseAdminUsersResponse({ users: [adminUser], total: 1 })).toEqual({
+      users: [adminUser],
+      total: 1,
+    });
+    expect(parseAdminUserPatchResponse(patchResponse)).toEqual(patchResponse);
+
+    const overviewClient = setupFetch(() => jsonResponse(overviewPayload));
+    await expect(overviewClient.api.getAdminOverview()).resolves.toEqual(
+      overviewPayload,
+    );
+    expect(overviewClient.calls[0]?.url).toBe('/api/admin/overview');
+
+    const usageFiltered = setupFetch(() => jsonResponse(usagePayload));
+    await usageFiltered.api.getUsageSessions({ ownerId: adminUser.id });
+    expect(usageFiltered.calls[0]?.url).toBe(
+      `/api/usage/sessions?owner_id=${adminUser.id}`,
+    );
+
+    const sessionsClient = setupFetch(() =>
+      jsonResponse({ sessions: [adminSession], total: 1 }),
+    );
+    await expect(
+      sessionsClient.api.listAdminSessions({
+        ownerId: adminUser.id,
+        status: 'idle',
+        q: 'coffee',
+        sort: 'tokens_desc',
+      }),
+    ).resolves.toEqual({ sessions: [adminSession], total: 1 });
+    expect(sessionsClient.calls[0]?.url).toBe(
+      `/api/admin/sessions?owner_id=${adminUser.id}&status=idle&q=coffee&sort=tokens_desc`,
+    );
+
+    const patchClient = setupFetch(() => jsonResponse(patchResponse));
+    await expect(
+      patchClient.api.updateAdminUser(adminUser.id, {
+        is_active: false,
+        max_retained_sessions: 15,
+      }),
+    ).resolves.toEqual(patchResponse);
+    expect(patchClient.calls[0]?.url).toBe(`/api/admin/users/${adminUser.id}`);
+    expect(patchClient.calls[0]?.init?.method).toBe('PATCH');
+
+    const forbiddenEvents: string[] = [];
+    const unregisterForbidden = setForbiddenHandler(() =>
+      forbiddenEvents.push('forbidden'),
+    );
+    const forbiddenClient = setupFetch(() =>
+      jsonResponse(
+        { error: { code: 'forbidden', message: 'Admin access required.' } },
+        403,
+      ),
+    );
+    await expect(forbiddenClient.api.getAdminOverview()).rejects.toMatchObject({
+      status: 403,
+      code: 'forbidden',
+    });
+    expect(forbiddenEvents).toEqual(['forbidden']);
+    unregisterForbidden();
   });
 });

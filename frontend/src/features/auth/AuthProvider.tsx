@@ -15,7 +15,11 @@ import {
   authApi,
   isUnauthenticatedAuthError,
 } from './auth-api';
-import { bumpAuthEpoch, setUnauthorizedHandler } from './auth-session';
+import {
+  bumpAuthEpoch,
+  setForbiddenHandler,
+  setUnauthorizedHandler,
+} from './auth-session';
 
 export type AuthStatus =
   'checking' | 'authenticated' | 'unauthenticated' | 'error';
@@ -87,6 +91,14 @@ export function AuthProvider({
   const mountedRef = useRef(true);
   const checkGenerationRef = useRef(0);
   const checkAbortRef = useRef<AbortController | null>(null);
+  const forbiddenAbortRef = useRef<AbortController | null>(null);
+  const forbiddenRecheckInFlightRef = useRef(false);
+
+  const cancelForbiddenRecheck = useCallback(() => {
+    forbiddenAbortRef.current?.abort();
+    forbiddenAbortRef.current = null;
+    forbiddenRecheckInFlightRef.current = false;
+  }, []);
 
   const updateState = useCallback((next: AuthState) => {
     stateRef.current = next;
@@ -103,6 +115,7 @@ export function AuthProvider({
   // Boot (and retry) the auth gate with GET /api/auth/me. No console/session
   // API is rendered or called until this resolves.
   const runAuthCheck = useCallback(() => {
+    cancelForbiddenRecheck();
     checkAbortRef.current?.abort();
     const controller = new AbortController();
     checkAbortRef.current = controller;
@@ -155,7 +168,7 @@ export function AuthProvider({
         });
       },
     );
-  }, [api, updateState]);
+  }, [api, cancelForbiddenRecheck, updateState]);
 
   useEffect(() => {
     if (hasInitialAuthRef.current) return;
@@ -173,6 +186,8 @@ export function AuthProvider({
     return setUnauthorizedHandler(() => {
       const current = stateRef.current;
       if (current.status !== 'authenticated') return;
+      checkGenerationRef.current += 1;
+      cancelForbiddenRecheck();
       bumpAuthEpoch();
       updateState({
         status: 'unauthenticated',
@@ -181,7 +196,75 @@ export function AuthProvider({
         errorMessage: null,
       });
     });
-  }, [updateState]);
+  }, [cancelForbiddenRecheck, updateState]);
+
+  // Any runtime 403 forbidden from an Admin API call re-checks GET /api/auth/me
+  // so a demoted account transitions cleanly to 403 Unauthorized (or /login on 401).
+  // Deduplicate concurrent 403s while a re-check is already in flight.
+  useEffect(() => {
+    const unsubscribe = setForbiddenHandler(() => {
+      const current = stateRef.current;
+      if (
+        current.status !== 'authenticated' ||
+        forbiddenRecheckInFlightRef.current
+      ) {
+        return;
+      }
+      forbiddenRecheckInFlightRef.current = true;
+      const controller = new AbortController();
+      const generation = checkGenerationRef.current + 1;
+      checkGenerationRef.current = generation;
+      forbiddenAbortRef.current = controller;
+
+      void api.me(controller.signal).then(
+        (user) => {
+          if (forbiddenAbortRef.current === controller) {
+            forbiddenAbortRef.current = null;
+            forbiddenRecheckInFlightRef.current = false;
+          }
+          if (
+            generation !== checkGenerationRef.current ||
+            !mountedRef.current
+          ) {
+            return;
+          }
+          updateState({
+            status: 'authenticated',
+            user,
+            reason: null,
+            errorMessage: null,
+          });
+        },
+        (error: unknown) => {
+          if (forbiddenAbortRef.current === controller) {
+            forbiddenAbortRef.current = null;
+            forbiddenRecheckInFlightRef.current = false;
+          }
+          if (
+            generation !== checkGenerationRef.current ||
+            !mountedRef.current ||
+            isAbortError(error)
+          ) {
+            return;
+          }
+          if (isUnauthenticatedAuthError(error)) {
+            bumpAuthEpoch();
+            updateState({
+              status: 'unauthenticated',
+              user: null,
+              reason: 'expired',
+              errorMessage: null,
+            });
+          }
+        },
+      );
+    });
+    return () => {
+      unsubscribe();
+      checkGenerationRef.current += 1;
+      cancelForbiddenRecheck();
+    };
+  }, [api, cancelForbiddenRecheck, updateState]);
 
   const retryCheck = useCallback(() => {
     if (hasInitialAuthRef.current) return;
@@ -190,6 +273,8 @@ export function AuthProvider({
 
   const signInSucceeded = useCallback(
     (user: AuthUser) => {
+      checkGenerationRef.current += 1;
+      cancelForbiddenRecheck();
       bumpAuthEpoch();
       updateState({
         status: 'authenticated',
@@ -198,10 +283,12 @@ export function AuthProvider({
         errorMessage: null,
       });
     },
-    [updateState],
+    [cancelForbiddenRecheck, updateState],
   );
 
   const signOutSucceeded = useCallback(() => {
+    checkGenerationRef.current += 1;
+    cancelForbiddenRecheck();
     bumpAuthEpoch();
     updateState({
       status: 'unauthenticated',
@@ -209,7 +296,7 @@ export function AuthProvider({
       reason: 'signed_out',
       errorMessage: null,
     });
-  }, [updateState]);
+  }, [cancelForbiddenRecheck, updateState]);
 
   const clearSignedOutReason = useCallback(() => {
     const current = stateRef.current;

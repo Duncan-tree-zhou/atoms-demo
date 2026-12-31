@@ -1,5 +1,9 @@
 import { worker } from '@/mocks/browser';
-import { resetMockAuth, resetMockStore } from '@/mocks/handlers';
+import {
+  resetMockAdminRuntime,
+  resetMockAuth,
+  resetMockStore,
+} from '@/mocks/handlers';
 import { expectNoUnhandledRequests, failUnhandledFrame } from './msw-unhandled';
 
 beforeAll(async () => {
@@ -11,6 +15,7 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   resetMockStore();
+  resetMockAdminRuntime();
   resetMockAuth();
   vi.unstubAllGlobals();
   expectNoUnhandledRequests();

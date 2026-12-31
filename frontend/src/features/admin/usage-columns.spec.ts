@@ -51,6 +51,7 @@ describe('Token usage column configuration', () => {
   test('Should define all usage fields in one config and default to the common fields only', () => {
     expect(DEFAULT_VISIBLE_USAGE_COLUMNS).toEqual([
       'session',
+      'owner',
       'total_tokens',
       'input_tokens',
       'output_tokens',
@@ -59,6 +60,7 @@ describe('Token usage column configuration', () => {
     ]);
     expect(USAGE_COLUMN_IDS).toEqual([
       'session',
+      'owner',
       'total_tokens',
       'input_tokens',
       'output_tokens',
@@ -67,13 +69,19 @@ describe('Token usage column configuration', () => {
       'last_used_at',
       'providers',
     ]);
-    expect(USAGE_COLUMNS).toHaveLength(8);
+    expect(USAGE_COLUMNS).toHaveLength(9);
     const byId = new Map(USAGE_COLUMNS.map((column) => [column.id, column]));
     expect(byId.get('session')).toMatchObject({
       label: 'Session',
       locked: true,
       defaultVisible: true,
       format: 'session',
+    });
+    expect(byId.get('owner')).toMatchObject({
+      label: 'Owner',
+      locked: false,
+      defaultVisible: true,
+      format: 'owner',
     });
     expect(byId.get('total_tokens')).toMatchObject({
       label: 'Total tokens',
@@ -122,11 +130,11 @@ describe('Token usage column configuration', () => {
     expect(USAGE_COLUMNS_STORAGE_KEY).toMatch(
       /^atoms\.admin\.usage-columns\.v\d+$/,
     );
-    expect(USAGE_COLUMNS_STORAGE_VERSION).toBe(1);
+    expect(USAGE_COLUMNS_STORAGE_VERSION).toBe(2);
     expect(
       getToggleableUsageColumns().map((column) => column.id),
     ).not.toContain('session');
-    expect(getToggleableUsageColumns()).toHaveLength(7);
+    expect(getToggleableUsageColumns()).toHaveLength(8);
     expect(isUsageColumnLocked('session')).toBe(true);
     expect(isUsageColumnLocked('total_tokens')).toBe(false);
     expect(isUsageColumnId('providers')).toBe(true);
@@ -207,10 +215,10 @@ describe('Token usage column configuration', () => {
       1,
       [],
       {},
-      { version: 1 },
-      { version: 1, visible: 'session' },
-      { version: 2, visible: ['session'] },
-      { version: '1', visible: ['session'] },
+      { version: 2 },
+      { version: 2, visible: 'session' },
+      { version: 1, visible: ['session'] },
+      { version: '2', visible: ['session'] },
       { visible: ['session'] },
       { version: null, visible: ['session'] },
     ]) {
@@ -220,11 +228,11 @@ describe('Token usage column configuration', () => {
       ).toEqual(defaults);
     }
     expect(
-      sanitizeStoredUsageColumns({ version: 1, visible: ['session'] }),
+      sanitizeStoredUsageColumns({ version: 2, visible: ['session'] }),
     ).toEqual(['session']);
     expect(
       sanitizeStoredUsageColumns({
-        version: 1,
+        version: 2,
         visible: ['bogus', 'request_count', 'request_count'],
       }),
     ).toEqual(['session', 'request_count']);
@@ -233,12 +241,12 @@ describe('Token usage column configuration', () => {
     expect(parseStoredUsageColumns('   ')).toEqual(defaults);
     expect(parseStoredUsageColumns('not json')).toEqual(defaults);
     expect(
-      parseStoredUsageColumns('{"version":2,"visible":["session"]}'),
+      parseStoredUsageColumns('{"version":1,"visible":["session"]}'),
     ).toEqual(defaults);
     expect(
       parseStoredUsageColumns(
         JSON.stringify({
-          version: 1,
+          version: 2,
           visible: ['session', 'cached_input_tokens'],
         }),
       ),
@@ -253,6 +261,7 @@ describe('Token usage column configuration', () => {
       toggleUsageColumn(DEFAULT_VISIBLE_USAGE_COLUMNS, 'cached_input_tokens'),
     ).toEqual([
       'session',
+      'owner',
       'total_tokens',
       'input_tokens',
       'output_tokens',
@@ -305,7 +314,7 @@ describe('Token usage column configuration', () => {
     expect(
       JSON.parse(storage.data.get(USAGE_COLUMNS_STORAGE_KEY) ?? '{}'),
     ).toEqual({
-      version: 1,
+      version: 2,
       visible: ['session', 'total_tokens', 'cached_input_tokens'],
     });
     expect(readStoredUsageColumns(storage)).toEqual([

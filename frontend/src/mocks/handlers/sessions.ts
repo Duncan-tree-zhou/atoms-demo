@@ -4,7 +4,6 @@ import type {
   SessionRoute,
   SessionRouteConfig,
   SessionUsage,
-  UsageSessionsResponse,
 } from '@/features/console/admin-types';
 import {
   DATA_LIMIT_DEFAULT,
@@ -69,7 +68,12 @@ import {
 } from '@/features/console/types';
 import type { SiteShareKit } from '@/features/share/share';
 import { env } from '@/shared/config/env';
-import { requireMockAuth } from './auth';
+import {
+  getMockAccountById,
+  getMockAuthUser,
+  MOCK_USER_ID,
+  requireMockAuth,
+} from './auth';
 
 export interface MockSessionStatsSeed {
   total_records?: number;
@@ -184,6 +188,8 @@ interface MockSessionAssetsState {
 
 export interface MockSessionSeed {
   session: Session;
+  /** Owning user UUID; defaults to the currently active mock user (or fixture-user). */
+  ownerId?: string;
   messages?: Message[];
   turns?: TurnRecord[];
   data?: MockSessionDataSeed;
@@ -198,7 +204,8 @@ export interface MockSessionSeed {
   assets?: MockSessionAssetsSeed;
 }
 
-interface MockSessionRecord {
+export interface MockSessionRecord {
+  owner_id: string;
   session: Session;
   messages: Message[];
   turns: TurnRecord[];
@@ -250,14 +257,14 @@ export interface MockSessionsConfig {
 
 const store = new Map<string, MockSessionRecord>();
 let idCounter = 0;
-let sessionLimit = SESSION_LIMIT_DEFAULT;
+let sessionLimitOverride: number | undefined;
 let sessionResponseLimit: number | undefined;
 let includeSessionLimit = true;
 let forceSessionLimitReached = false;
 
 export function configureMockSessions(config: MockSessionsConfig = {}) {
   if (config.limit !== undefined) {
-    sessionLimit = config.limit;
+    sessionLimitOverride = config.limit;
   }
   if (config.responseLimit !== undefined) {
     sessionResponseLimit = config.responseLimit ?? undefined;
@@ -273,13 +280,64 @@ export function configureMockSessions(config: MockSessionsConfig = {}) {
 export function resetMockStore() {
   store.clear();
   idCounter = 0;
-  sessionLimit = SESSION_LIMIT_DEFAULT;
+  sessionLimitOverride = undefined;
   sessionResponseLimit = undefined;
   includeSessionLimit = true;
   forceSessionLimitReached = false;
   mockProviders = [...DEFAULT_PROVIDERS];
   mockPublicOrigin = DEFAULT_PUBLIC_ORIGIN;
   mockSessionTokenLimit = MOCK_SESSION_TOKEN_LIMIT;
+}
+
+export function getMockAdminRuntimeConfig() {
+  return {
+    providers: [...mockProviders],
+    publicOrigin: mockPublicOrigin,
+    sessionTokenLimit: mockSessionTokenLimit,
+  };
+}
+
+export function getAllMockSessionRecords(): MockSessionRecord[] {
+  return [...store.values()];
+}
+
+export function findAnyMockSessionRecord(
+  id: string,
+): MockSessionRecord | undefined {
+  return store.get(id);
+}
+
+export function deleteMockSessionRecord(id: string): void {
+  store.delete(id);
+}
+
+export function takeUserSessionsOfflineInStore(
+  userId: string,
+  failedSessionIds: ReadonlySet<string> = new Set(),
+): { sitesTakenOffline: number; failedSessionIds: string[] } {
+  let sitesTakenOffline = 0;
+  const failed: string[] = [];
+  for (const record of store.values()) {
+    if (record.owner_id !== userId) continue;
+    const isPublished =
+      record.session.published_url !== null ||
+      record.session.status === 'publishing';
+    if (!isPublished) continue;
+    if (failedSessionIds.has(record.session.id)) {
+      failed.push(record.session.id);
+      continue;
+    }
+    record.session.published_url = null;
+    record.session.published_at = null;
+    if (record.session.status === 'publishing') {
+      record.session.status = 'failed';
+      record.session.last_error = 'Owner account was disabled.';
+    }
+    record.session.updated_at = nextTimestamp(record.session.updated_at);
+    record.media.publishedAssetIds.clear();
+    sitesTakenOffline += 1;
+  }
+  return { sitesTakenOffline, failedSessionIds: failed };
 }
 
 export function configureMockAdmin(config: MockAdminConfig = {}) {
@@ -438,7 +496,9 @@ function normalizeMockMedia(
 
 /** Seeds a session record so the default MSW handlers can serve its history. */
 export function seedMockSession(seed: MockSessionSeed) {
+  const ownerId = seed.ownerId ?? getMockAuthUser()?.id ?? MOCK_USER_ID;
   store.set(seed.session.id, {
+    owner_id: ownerId,
     session: { ...seed.session },
     messages: (seed.messages ?? []).map((message) => ({ ...message })),
     turns: (seed.turns ?? []).map(cloneTurn),
@@ -569,7 +629,195 @@ function sessionTokenLimitReached(record: MockSessionRecord): boolean {
 }
 
 function findRecord(id: string): MockSessionRecord | undefined {
-  return store.get(id);
+  const record = store.get(id);
+  if (!record) return undefined;
+  const currentUser = getMockAuthUser();
+  if (!currentUser || record.owner_id !== currentUser.id) return undefined;
+  return record;
+}
+
+export function buildMockSessionMessagesResponse(record: MockSessionRecord) {
+  return HttpResponse.json(
+    { messages: record.messages.map(cloneMessage) },
+    { headers: mediaJsonHeaders },
+  );
+}
+
+export function buildMockSessionTranscriptResponse(record: MockSessionRecord) {
+  const bytes = new TextEncoder().encode(
+    buildMockTranscript(record, new Date().toISOString()),
+  );
+  const filename = `aether-${exportCsvShortSessionId(
+    record.session.id,
+  )}-transcript.md`;
+  return new HttpResponse(bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+export function buildMockSessionStatsResponse(record: MockSessionRecord) {
+  const seed = record.data.stats;
+  if (seed?.failure === 'session_not_found') return sessionNotFound();
+  if (seed?.failure === 'internal_error') {
+    return errorResponse(500, 'internal_error', 'Internal server error.');
+  }
+  if (seed !== undefined && Object.hasOwn(seed, 'raw')) {
+    return HttpResponse.json(seed.raw as never, { headers: mediaJsonHeaders });
+  }
+  return HttpResponse.json(buildDerivedStats(record), {
+    headers: mediaJsonHeaders,
+  });
+}
+
+export function buildMockSessionCsvResponse(
+  record: MockSessionRecord,
+  request: Request,
+) {
+  if (record.data.exportFailure === 'internal_error') {
+    return errorResponse(500, 'internal_error', 'Internal server error.');
+  }
+  const url = new URL(request.url);
+  const collectionParam = url.searchParams.get('collection');
+  if (collectionParam !== null && !isDataCollectionSlug(collectionParam)) {
+    return errorResponse(400, 'invalid_request', 'Invalid collection filter.');
+  }
+  const matching = record.data.records.filter(
+    (item) => collectionParam === null || item.collection === collectionParam,
+  );
+  const bytes = new TextEncoder().encode(buildMockCsv(matching));
+  const filename = exportCsvFallbackFilename(
+    record.session.id,
+    collectionParam,
+  );
+  return new HttpResponse(bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+export function buildMockSessionDataResponse(
+  record: MockSessionRecord,
+  request: Request,
+) {
+  const url = new URL(request.url);
+  const collectionParam = url.searchParams.get('collection');
+  if (collectionParam !== null && !isDataCollectionSlug(collectionParam)) {
+    return errorResponse(400, 'invalid_request', 'Invalid collection filter.');
+  }
+  const limitParam = url.searchParams.get('limit');
+  let limit = DATA_LIMIT_DEFAULT;
+  if (limitParam !== null) {
+    const parsedLimit = /^\d+$/.test(limitParam)
+      ? Number(limitParam)
+      : Number.NaN;
+    if (!isValidDataLimit(parsedLimit)) {
+      return errorResponse(400, 'invalid_request', 'Invalid limit.');
+    }
+    limit = parsedLimit;
+  }
+  const matching = record.data.records.filter(
+    (item) => collectionParam === null || item.collection === collectionParam,
+  );
+  const sorted = matching.slice().sort((a, b) => {
+    const timeA = Date.parse(a.submitted_at);
+    const timeB = Date.parse(b.submitted_at);
+    if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+      return timeB - timeA;
+    }
+    if (a.submitted_at !== b.submitted_at) {
+      return b.submitted_at.localeCompare(a.submitted_at);
+    }
+    const collectionOrder = b.collection.localeCompare(a.collection);
+    if (collectionOrder !== 0) return collectionOrder;
+    return b.line - a.line;
+  });
+  const records = sorted.slice(0, limit).map(cloneSiteDataRecord);
+  return HttpResponse.json(
+    {
+      collections: record.data.collections.map(cloneSiteDataCollection),
+      records,
+      total_records: matching.length,
+      truncated: matching.length > records.length,
+    },
+    { headers: mediaJsonHeaders },
+  );
+}
+
+export function startMockSessionDeletionByRecord(record: MockSessionRecord) {
+  const { session } = record;
+  if (session.status === 'queued' || session.status === 'generating') {
+    return errorResponse(
+      409,
+      'turn_in_progress',
+      'A turn is already in progress for this session.',
+    );
+  }
+  if (session.status === 'publishing') {
+    return errorResponse(
+      409,
+      'publish_in_progress',
+      'This session is already publishing.',
+    );
+  }
+  if (session.status === 'deleting') {
+    return errorResponse(
+      409,
+      'delete_in_progress',
+      'Staged deletion cleanup is already running for this session.',
+    );
+  }
+  if (session.status === 'delete_ready') {
+    return errorResponse(
+      409,
+      'cleanup_already_complete',
+      'Staged cleanup already completed; use DELETE to finalize.',
+    );
+  }
+  const now = nextTimestamp(session.updated_at);
+  for (const turn of record.turns) {
+    if (turn.plan?.status === 'pending') {
+      turn.plan = { ...turn.plan, status: 'superseded', decided_at: now };
+      turn.updated_at = now;
+    }
+  }
+  session.status = 'deleting';
+  session.last_error = null;
+  session.updated_at = now;
+  return HttpResponse.json(
+    { ...session },
+    { status: 202, headers: mediaJsonHeaders },
+  );
+}
+
+export function finalizeMockSessionDeletionByRecord(record: MockSessionRecord) {
+  const { session } = record;
+  if (session.status === 'deleting') {
+    return errorResponse(
+      409,
+      'delete_in_progress',
+      'Staged deletion cleanup is still running for this session.',
+    );
+  }
+  if (session.status !== 'delete_ready') {
+    return errorResponse(
+      409,
+      'cleanup_required',
+      'Staged cleanup has not completed for this session.',
+    );
+  }
+  store.delete(session.id);
+  return new HttpResponse(null, { status: 204, headers: mediaJsonHeaders });
 }
 
 function sessionNotFound() {
@@ -1206,7 +1454,16 @@ export const sessionsHandlers = [
   http.get(sessionsUrl, () => {
     const denied = requireMockAuth();
     if (denied) return denied;
+    const currentUser = getMockAuthUser();
+    const account = currentUser
+      ? getMockAccountById(currentUser.id)
+      : undefined;
+    const effectiveLimit =
+      sessionLimitOverride ??
+      account?.max_retained_sessions ??
+      SESSION_LIMIT_DEFAULT;
     const sessions = [...store.values()]
+      .filter((record) => record.owner_id === currentUser?.id)
       .map((record) => ({ ...record.session }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     if (!includeSessionLimit) {
@@ -1215,35 +1472,23 @@ export const sessionsHandlers = [
     return HttpResponse.json(
       {
         sessions,
-        limit: sessionResponseLimit ?? sessionLimit,
+        limit: sessionResponseLimit ?? effectiveLimit,
       },
       { headers: noStoreHeaders },
     );
   }),
 
-  http.get(`${env.API_URL}/usage/sessions`, () => {
-    const denied = requireMockAuth();
-    if (denied) return denied;
-    const sessions = [...store.values()]
-      .slice()
-      .sort((a, b) => b.session.updated_at.localeCompare(a.session.updated_at))
-      .map((record) => ({
-        ...record.usage,
-        by_provider: record.usage.by_provider.map(cloneProviderUsage),
-      }));
-    const response: UsageSessionsResponse = {
-      providers: [...mockProviders],
-      sessions,
-      ...(mockSessionTokenLimit !== null
-        ? { session_token_limit: mockSessionTokenLimit }
-        : {}),
-    };
-    return HttpResponse.json(response, { headers: noStoreHeaders });
-  }),
-
   http.post(sessionsUrl, async ({ request }) => {
     const denied = requireMockAuth();
     if (denied) return denied;
+    const currentUser = getMockAuthUser();
+    const account = currentUser
+      ? getMockAccountById(currentUser.id)
+      : undefined;
+    const effectiveLimit =
+      sessionLimitOverride ??
+      account?.max_retained_sessions ??
+      SESSION_LIMIT_DEFAULT;
     let body: unknown = {};
     const text = await request.text();
     if (text !== '') {
@@ -1273,11 +1518,21 @@ export const sessionsHandlers = [
       if (trimmed !== '') title = trimmed;
     }
 
-    if (forceSessionLimitReached || store.size >= sessionLimit) {
+    const ownedCount = [...store.values()].filter(
+      (record) => record.owner_id === currentUser?.id,
+    ).length;
+    if (forceSessionLimitReached || ownedCount >= effectiveLimit) {
       return errorResponse(
         409,
         'session_limit_reached',
-        sessionLimitReachedMessage(sessionLimit),
+        sessionLimitReachedMessage(effectiveLimit),
+      );
+    }
+    if (store.size >= 100) {
+      return errorResponse(
+        409,
+        'session_limit_reached',
+        'Platform session capacity reached. Please contact an administrator or delete unused sessions.',
       );
     }
 
@@ -1293,6 +1548,7 @@ export const sessionsHandlers = [
       updated_at: timestamp,
     };
     store.set(session.id, {
+      owner_id: currentUser?.id ?? MOCK_USER_ID,
       session,
       messages: [],
       turns: [],

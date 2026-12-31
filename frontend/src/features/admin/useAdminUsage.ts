@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { UsageSessionsResponse } from '@/features/console/admin-types';
+import type {
+  AdminOverviewResponse,
+  AdminUserSummary,
+  UsageSessionsResponse,
+} from '@/features/console/admin-types';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
 import {
   describeConsoleError,
   isAbortError,
+  isForbiddenError,
   isUnauthorizedError,
 } from '@/features/console/errors';
-import type { Session } from '@/features/console/types';
 
 export const ADMIN_REFRESH_INTERVAL_MS = 10_000;
 
 export type AdminUsageState = 'loading' | 'ready' | 'error';
 
 export interface UseAdminUsageResult {
-  /** Session list used only to resolve friendly titles for usage rows. */
-  sessions: Session[];
+  overview: AdminOverviewResponse | null;
+  overviewState: AdminUsageState;
+  overviewError: string | null;
+  users: AdminUserSummary[];
   usage: UsageSessionsResponse | null;
   usageState: AdminUsageState;
   usageError: string | null;
@@ -31,15 +37,21 @@ function initialDocumentVisible(): boolean {
 }
 
 /**
- * Loads token usage for `/admin` with manual Refresh and ~10s visible
- * auto-refresh. Session metadata (`GET /api/sessions`) is fetched in parallel
- * only to resolve session titles; its failure never blocks or breaks token
- * usage monitoring.
+ * Loads global overview KPIs (`GET /api/admin/overview`), token usage
+ * (`GET /api/usage/sessions` with optional `owner_id`), and owner options
+ * (`GET /api/admin/users`) for `/admin` with manual Refresh and ~10s visible
+ * auto-refresh. Overview, usage, and owner-filter failures are isolated so
+ * each section stays resilient.
  */
 export function useAdminUsage(
   api: ConsoleApi = consoleApi,
+  ownerId = '',
 ): UseAdminUsageResult {
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [overviewState, setOverviewState] =
+    useState<AdminUsageState>('loading');
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [users, setUsers] = useState<AdminUserSummary[]>([]);
   const [usage, setUsage] = useState<UsageSessionsResponse | null>(null);
   const [usageState, setUsageState] = useState<AdminUsageState>('loading');
   const [usageError, setUsageError] = useState<string | null>(null);
@@ -54,6 +66,7 @@ export function useAdminUsage(
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
   const hasUsageRef = useRef(false);
+  const hasOverviewRef = useRef(false);
 
   const runCycle = useCallback(
     async (mode: 'initial' | 'manual' | 'auto'): Promise<void> => {
@@ -67,23 +80,54 @@ export function useAdminUsage(
       inFlightRef.current = true;
       setRefreshing(true);
 
+      if (!hasOverviewRef.current) {
+        setOverviewState('loading');
+        setOverviewError(null);
+      }
       if (!hasUsageRef.current) {
         setUsageState('loading');
         setUsageError(null);
       }
 
-      const sessionsPromise = (async () => {
+      const overviewPromise = (async () => {
         try {
-          const fetched = await api.listSessions(controller.signal);
+          const fetched = await api.getAdminOverview(controller.signal);
           if (!mountedRef.current || cycle !== cycleRef.current) return;
-          setSessions(fetched.sessions);
+          hasOverviewRef.current = true;
+          setOverview(fetched);
+          setOverviewState('ready');
+          setOverviewError(null);
         } catch (caught) {
-          // Title lookup is best-effort; token usage stays independent.
+          if (!mountedRef.current || cycle !== cycleRef.current) return;
+          if (
+            isAbortError(caught) ||
+            isUnauthorizedError(caught) ||
+            isForbiddenError(caught)
+          ) {
+            return;
+          }
+          const message = describeConsoleError(caught);
+          if (hasOverviewRef.current) {
+            setOverviewError(message);
+          } else {
+            setOverviewState('error');
+            setOverviewError(message);
+          }
+        }
+      })();
+
+      const usersPromise = (async () => {
+        try {
+          const fetched = await api.listAdminUsers(controller.signal);
+          if (!mountedRef.current || cycle !== cycleRef.current) return;
+          setUsers(fetched.users);
+        } catch (caught) {
           if (
             !mountedRef.current ||
             cycle !== cycleRef.current ||
             isAbortError(caught) ||
-            isUnauthorizedError(caught)
+            isUnauthorizedError(caught) ||
+            isForbiddenError(caught)
           ) {
             return;
           }
@@ -92,7 +136,12 @@ export function useAdminUsage(
 
       const usagePromise = (async () => {
         try {
-          const fetched = await api.getUsageSessions(controller.signal);
+          const trimmedOwner = ownerId.trim();
+          const fetched = await api.getUsageSessions(
+            trimmedOwner === ''
+              ? controller.signal
+              : { ownerId: trimmedOwner, signal: controller.signal },
+          );
           if (!mountedRef.current || cycle !== cycleRef.current) return;
           hasUsageRef.current = true;
           setUsage(fetched);
@@ -100,7 +149,13 @@ export function useAdminUsage(
           setUsageError(null);
         } catch (caught) {
           if (!mountedRef.current || cycle !== cycleRef.current) return;
-          if (isAbortError(caught) || isUnauthorizedError(caught)) return;
+          if (
+            isAbortError(caught) ||
+            isUnauthorizedError(caught) ||
+            isForbiddenError(caught)
+          ) {
+            return;
+          }
           const message = describeConsoleError(caught);
           if (hasUsageRef.current) {
             setUsageError(message);
@@ -111,13 +166,13 @@ export function useAdminUsage(
         }
       })();
 
-      await Promise.all([sessionsPromise, usagePromise]);
+      await Promise.all([overviewPromise, usersPromise, usagePromise]);
       if (!mountedRef.current || cycle !== cycleRef.current) return;
       inFlightRef.current = false;
       setRefreshing(false);
       setLastUpdatedAt(Date.now());
     },
-    [api],
+    [api, ownerId],
   );
 
   useEffect(() => {
@@ -160,7 +215,10 @@ export function useAdminUsage(
   }, [runCycle]);
 
   return {
-    sessions,
+    overview,
+    overviewState,
+    overviewError,
+    users,
     usage,
     usageState,
     usageError,

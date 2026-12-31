@@ -6,9 +6,16 @@ import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
 import { AuthProvider, useAuth } from '@/features/auth/AuthProvider';
 import { consoleApi } from '@/features/console/api';
-import { MOCK_FIXTURE_PASSWORD, seedMockSession } from '@/mocks/handlers';
+import {
+  configureMockAuth,
+  MOCK_ADMIN_USER,
+  MOCK_FIXTURE_PASSWORD,
+  MOCK_FIXTURE_USER,
+  seedMockSession,
+} from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
+  adminOverviewUrl,
   authMeUrl,
   connectSocket,
   dataExportCsvUrl,
@@ -20,6 +27,7 @@ import {
   OTHER_SESSION_ID,
   sessionsUrl,
   sessionUrl,
+  usageUrl,
   worker,
 } from '@/test/console-test-utils';
 import { MockWebSocket } from '@/test/mock-websocket';
@@ -398,7 +406,7 @@ describe('WebSocket auth expiry handling', () => {
               releaseFirstMe = resolve;
             });
           }
-          return HttpResponse.json({ user: { username: 'fixture-user' } });
+          return HttpResponse.json({ user: MOCK_FIXTURE_USER });
         }
         return HttpResponse.json(
           { error: { code: 'internal_error', message: 'Temporary' } },
@@ -498,7 +506,7 @@ describe('WebSocket auth expiry handling', () => {
       http.get(authMeUrl, () => {
         meCalls += 1;
         if (meStatus === 'ok') {
-          return HttpResponse.json({ user: { username: 'fixture-user' } });
+          return HttpResponse.json({ user: MOCK_FIXTURE_USER });
         }
         return notAuthenticated();
       }),
@@ -557,7 +565,11 @@ function Stale401Harness() {
       <button
         onClick={() => {
           auth.signOutSucceeded();
-          auth.signInSucceeded({ username: 'new-user' });
+          auth.signInSucceeded({
+            id: '99999999-9999-4999-8999-999999999999',
+            username: 'new-user',
+            role: 'user',
+          });
         }}
         type="button"
       >
@@ -591,7 +603,7 @@ describe('Stale 401 after re-login', () => {
       <AuthProvider
         initialAuth={{
           status: 'authenticated',
-          user: { username: 'fixture-user' },
+          user: MOCK_FIXTURE_USER,
           reason: null,
           errorMessage: null,
         }}
@@ -666,9 +678,14 @@ describe('Auth gate 401 duplicate suppression', () => {
 describe('Login locale metadata across auth redirects', () => {
   test('Should apply the stored login locale on runtime 401 and restore console metadata after re-auth', async () => {
     localStorage.setItem('atoms.login.locale.v1', 'en');
-    worker.use(http.get(sessionsUrl, notAuthenticated));
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+    worker.use(
+      http.get(usageUrl, notAuthenticated),
+      http.get(adminOverviewUrl, notAuthenticated),
+    );
     const { router } = renderRoutes(createRoutes, {
       route: '/admin?view=usage',
+      auth: 'admin',
     });
 
     expect(
@@ -681,7 +698,10 @@ describe('Login locale metadata across auth redirects', () => {
 
     worker.resetHandlers();
     const user = userEvent.setup();
-    await user.type(screen.getByLabelText('Username'), 'fixture-user');
+    await user.type(
+      screen.getByLabelText('Username'),
+      MOCK_ADMIN_USER.username,
+    );
     await user.type(screen.getByLabelText('Password'), MOCK_FIXTURE_PASSWORD);
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(
