@@ -18,6 +18,8 @@ from atoms_backend.services.media_processor import (
 )
 from atoms_backend.services.media_validation import (
     AGENT_PREVIEW_MAX_BYTES,
+    ANIMATED_IMAGE_MAX_EDGE,
+    IMAGE_WEB_MAX_EDGE,
     RangeNotSatisfiableError,
     parse_http_range,
 )
@@ -38,15 +40,15 @@ def _create_exif_rotated_jpeg(
 def test_process_image_normalizes_exif_strips_metadata_and_builds_variants(
     tmp_path: Path,
 ) -> None:
-    """Images normalize EXIF orientation, strip EXIF/GPS, and build 4 variants."""
+    """Option 1A: EXIF-transposed, metadata-stripped WebP shared by source & web."""
     src = tmp_path / "rotated.jpg"
     _create_exif_rotated_jpeg(src, width=320, height=160)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
 
     result = process_image_file(src, declared_mime="image/jpeg", work_dir=work_dir)
-    assert result.mime_type == "image/jpeg"
-    # EXIF Orientation=6 rotates 320x160 -> 160x320.
+    assert result.mime_type == "image/webp"
+    # EXIF Orientation=6 rotates 320x160 -> 160x320 (<= 2560px, never upscaled).
     assert result.width == 160
     assert result.height == 320
     assert result.duration_ms is None
@@ -58,7 +60,17 @@ def test_process_image_normalizes_exif_strips_metadata_and_builds_variants(
         MediaVariantName.SOURCE,
         MediaVariantName.AGENT_PREVIEW,
     }
-    assert by_name[MediaVariantName.WEB].mime_type == "image/webp"
+    web_var = by_name[MediaVariantName.WEB]
+    src_var = by_name[MediaVariantName.SOURCE]
+    assert web_var.mime_type == "image/webp"
+    assert src_var.mime_type == "image/webp"
+    assert src_var.sha256 == web_var.sha256
+    assert src_var.size_bytes == web_var.size_bytes
+    assert src_var.path == web_var.path
+    assert src_var.width == 160
+    assert src_var.height == 320
+    assert result.source_sha256 == src_var.sha256
+    assert result.source_size_bytes == src_var.size_bytes
     assert by_name[MediaVariantName.THUMB].mime_type == "image/webp"
     assert by_name[MediaVariantName.AGENT_PREVIEW].mime_type == "image/jpeg"
     assert by_name[MediaVariantName.AGENT_PREVIEW].size_bytes <= AGENT_PREVIEW_MAX_BYTES
@@ -68,6 +80,162 @@ def test_process_image_normalizes_exif_strips_metadata_and_builds_variants(
         with Image.open(variant.path) as out:
             assert len(out.getexif()) == 0
             assert "exif" not in out.info
+
+
+def test_static_image_2560px_cap_no_upscale_and_single_frame_formats(
+    tmp_path: Path,
+) -> None:
+    """Static >2560px downscales to 2560px WebP; <=2560px keeps exact size."""
+    assert IMAGE_WEB_MAX_EDGE == 2560
+    assert ANIMATED_IMAGE_MAX_EDGE == 1280
+
+    # 1. Large static JPEG (3200x1800) -> 2560x1440 canonical shared WebP.
+    large_jpg = tmp_path / "large.jpg"
+    Image.new("RGB", (3200, 1800), (45, 110, 195)).save(
+        large_jpg,
+        format="JPEG",
+        quality=90,
+    )
+    work_large = tmp_path / "work_large"
+    work_large.mkdir()
+    res_large = process_image_file(
+        large_jpg,
+        declared_mime="image/jpeg",
+        work_dir=work_large,
+    )
+    assert res_large.mime_type == "image/webp"
+    assert (res_large.width, res_large.height) == (2560, 1440)
+    by_name = {v.variant_name: v for v in res_large.variants}
+    assert (
+        by_name[MediaVariantName.SOURCE].sha256 == by_name[MediaVariantName.WEB].sha256
+    )
+    assert (
+        by_name[MediaVariantName.SOURCE].width,
+        by_name[MediaVariantName.SOURCE].height,
+    ) == (
+        2560,
+        1440,
+    )
+    assert (
+        by_name[MediaVariantName.THUMB].width,
+        by_name[MediaVariantName.THUMB].height,
+    ) == (
+        480,
+        270,
+    )
+    assert by_name[MediaVariantName.AGENT_PREVIEW].width == 1024
+    assert by_name[MediaVariantName.AGENT_PREVIEW].height == 576
+    assert by_name[MediaVariantName.AGENT_PREVIEW].size_bytes <= AGENT_PREVIEW_MAX_BYTES
+
+    # 2. Small static PNG (1800x1000 <= 2560px) -> NOT upscaled.
+    small_png = tmp_path / "small.png"
+    Image.new("RGB", (1800, 1000), (120, 180, 60)).save(small_png, format="PNG")
+    work_small = tmp_path / "work_small"
+    work_small.mkdir()
+    res_small = process_image_file(
+        small_png,
+        declared_mime="image/png",
+        work_dir=work_small,
+    )
+    assert res_small.mime_type == "image/webp"
+    assert (res_small.width, res_small.height) == (1800, 1000)
+    small_map = {v.variant_name: v for v in res_small.variants}
+    assert (
+        small_map[MediaVariantName.SOURCE].sha256
+        == small_map[MediaVariantName.WEB].sha256
+    )
+
+    # 3. Single-frame GIF (n_frames == 1) -> Option 1A shared static WebP.
+    static_gif = tmp_path / "single.gif"
+    Image.new("RGB", (300, 200), (200, 50, 150)).save(static_gif, format="GIF")
+    work_gif = tmp_path / "work_single_gif"
+    work_gif.mkdir()
+    res_gif = process_image_file(
+        static_gif,
+        declared_mime="image/gif",
+        work_dir=work_gif,
+    )
+    assert res_gif.mime_type == "image/webp"
+    assert (res_gif.width, res_gif.height) == (300, 200)
+    gif_map = {v.variant_name: v for v in res_gif.variants}
+    assert gif_map[MediaVariantName.SOURCE].mime_type == "image/webp"
+    assert (
+        gif_map[MediaVariantName.SOURCE].sha256 == gif_map[MediaVariantName.WEB].sha256
+    )
+
+    # 4. Single-frame WebP > 2560px -> downscaled Option 1A shared static WebP.
+    static_webp = tmp_path / "single.webp"
+    Image.new("RGB", (3000, 1500), (70, 90, 210)).save(static_webp, format="WEBP")
+    work_webp = tmp_path / "work_single_webp"
+    work_webp.mkdir()
+    res_webp = process_image_file(
+        static_webp,
+        declared_mime="image/webp",
+        work_dir=work_webp,
+    )
+    assert res_webp.mime_type == "image/webp"
+    assert (res_webp.width, res_webp.height) == (2560, 1280)
+    webp_map = {v.variant_name: v for v in res_webp.variants}
+    assert (
+        webp_map[MediaVariantName.SOURCE].sha256
+        == webp_map[MediaVariantName.WEB].sha256
+    )
+
+
+def test_transparent_png_preserves_alpha_in_shared_webp(tmp_path: Path) -> None:
+    """RGBA and palette-transparent PNGs preserve 8-bit Alpha in shared WebP."""
+    # 1. RGBA PNG > 2560px with both semi-transparent and transparent regions.
+    rgba_path = tmp_path / "alpha_large.png"
+    rgba = Image.new("RGBA", (2800, 1400), (20, 140, 220, 128))
+    rgba.paste(Image.new("RGBA", (700, 700), (0, 0, 0, 0)), (0, 0))
+    rgba.save(rgba_path, format="PNG")
+    work_rgba = tmp_path / "work_rgba"
+    work_rgba.mkdir()
+
+    res_rgba = process_image_file(
+        rgba_path,
+        declared_mime="image/png",
+        work_dir=work_rgba,
+    )
+    assert res_rgba.mime_type == "image/webp"
+    assert (res_rgba.width, res_rgba.height) == (2560, 1280)
+    by_name = {v.variant_name: v for v in res_rgba.variants}
+    assert (
+        by_name[MediaVariantName.SOURCE].sha256 == by_name[MediaVariantName.WEB].sha256
+    )
+    with Image.open(by_name[MediaVariantName.SOURCE].path) as out:
+        out.load()
+        assert out.mode == "RGBA"
+        assert out.size == (2560, 1280)
+        # Transparent corner stays alpha=0; semi-transparent area keeps ~128 alpha.
+        corner_px = out.getpixel((10, 10))
+        mid_px = out.getpixel((2000, 1000))
+        assert isinstance(corner_px, tuple) and corner_px[3] == 0
+        assert isinstance(mid_px, tuple) and 115 <= mid_px[3] <= 140
+
+    # 2. Palette (P) PNG with tRNS transparency index -> preserves alpha too!
+    pal_path = tmp_path / "palette_trns.png"
+    pal = Image.new("P", (400, 200), 0)
+    pal.putpalette([255, 0, 0, 0, 200, 100] + [0] * 762)
+    pal.paste(1, (200, 0, 400, 200))
+    pal.save(pal_path, format="PNG", transparency=0)
+    work_pal = tmp_path / "work_pal"
+    work_pal.mkdir()
+
+    res_pal = process_image_file(
+        pal_path,
+        declared_mime="image/png",
+        work_dir=work_pal,
+    )
+    assert res_pal.mime_type == "image/webp"
+    pal_map = {v.variant_name: v for v in res_pal.variants}
+    with Image.open(pal_map[MediaVariantName.SOURCE].path) as out:
+        out.load()
+        assert out.mode == "RGBA"
+        trans_px = out.getpixel((10, 10))
+        opaque_px = out.getpixel((300, 100))
+        assert isinstance(trans_px, tuple) and trans_px[3] == 0
+        assert isinstance(opaque_px, tuple) and opaque_px[3] == 255
 
 
 def test_process_image_rejects_svg_disguised_as_png(tmp_path: Path) -> None:
@@ -303,6 +471,197 @@ def test_adversarial_json_nesting_unicode_digits_and_49mp_warning(
             process_image_file(png_49mp, declared_mime="image/png", work_dir=work_dir)
         assert exc_proc.value.status_code == 422
         assert exc_proc.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
+
+
+def test_animated_gif_bounded_1280px_and_no_upscale(tmp_path: Path) -> None:
+    """Animated GIF >1280px resizes both source & web to <=1280px; <=1280px stays."""
+    # 1. Animated GIF > 1280px (1600x900, 3 frames) -> 1280x720 on source & web.
+    large_gif = tmp_path / "large_anim.gif"
+    gif_frames = [
+        Image.new("RGB", (1600, 900), (240, 40, 40)),
+        Image.new("RGB", (1600, 900), (40, 220, 40)),
+        Image.new("RGB", (1600, 900), (40, 60, 240)),
+    ]
+    gif_frames[0].save(
+        large_gif,
+        format="GIF",
+        save_all=True,
+        append_images=gif_frames[1:],
+        duration=[80, 120, 160],
+        loop=2,
+    )
+    work_gif = tmp_path / "work_large_gif"
+    work_gif.mkdir()
+    res_gif = process_image_file(
+        large_gif,
+        declared_mime="image/gif",
+        work_dir=work_gif,
+    )
+    assert res_gif.mime_type == "image/gif"
+    assert (res_gif.width, res_gif.height) == (1280, 720)
+    gif_map = {v.variant_name: v for v in res_gif.variants}
+    assert gif_map[MediaVariantName.SOURCE].mime_type == "image/gif"
+    assert gif_map[MediaVariantName.WEB].mime_type == "image/webp"
+    assert (
+        gif_map[MediaVariantName.SOURCE].sha256 != gif_map[MediaVariantName.WEB].sha256
+    )
+    with Image.open(gif_map[MediaVariantName.SOURCE].path) as out_gif:
+        assert out_gif.size == (1280, 720)
+        assert bool(getattr(out_gif, "is_animated", False))
+        assert int(getattr(out_gif, "n_frames", 1)) == 3
+    with Image.open(gif_map[MediaVariantName.WEB].path) as out_web:
+        assert out_web.size == (1280, 720)
+        assert bool(getattr(out_web, "is_animated", False))
+        assert int(getattr(out_web, "n_frames", 1)) == 3
+    with Image.open(gif_map[MediaVariantName.THUMB].path) as out_thumb:
+        assert out_thumb.size == (480, 270)
+        assert not bool(getattr(out_thumb, "is_animated", False))
+
+    # 2. Small animated GIF (640x360 <= 1280px) -> NOT upscaled.
+    small_gif = tmp_path / "small_anim.gif"
+    small_frames = [
+        Image.new("RGB", (640, 360), (200, 100, 50)),
+        Image.new("RGB", (640, 360), (50, 100, 200)),
+    ]
+    small_frames[0].save(
+        small_gif,
+        format="GIF",
+        save_all=True,
+        append_images=small_frames[1:],
+        duration=100,
+        loop=0,
+    )
+    work_small = tmp_path / "work_small_gif"
+    work_small.mkdir()
+    res_small = process_image_file(
+        small_gif,
+        declared_mime="image/gif",
+        work_dir=work_small,
+    )
+    assert (res_small.width, res_small.height) == (640, 360)
+
+
+def test_animated_webp_bounded_1280px_shared_blob_and_limits(
+    tmp_path: Path,
+) -> None:
+    """Animated WebP >1280px resizes to <=1280px, shares source/web, enforces caps."""
+    from PIL import ImageSequence
+
+    from atoms_backend.services.media_processor import validate_image_file_sync
+
+    # 1. Animated WebP > 1280px (1600x900, 3 frames, EXIF injected) ->
+    #    1280x720 shared animated WebP on source & web, durations/loop kept.
+    large_webp = tmp_path / "large_anim.webp"
+    webp_frames = [
+        Image.new("RGBA", (1600, 900), (220, 30, 30, 255)),
+        Image.new("RGBA", (1600, 900), (30, 200, 80, 200)),
+        Image.new("RGBA", (1600, 900), (30, 90, 230, 140)),
+    ]
+    exif = Image.Exif()
+    exif[0x010F] = "AnimatedCamera"
+    webp_frames[0].save(
+        large_webp,
+        format="WEBP",
+        save_all=True,
+        append_images=webp_frames[1:],
+        duration=[90, 150, 210],
+        loop=3,
+        exif=exif.tobytes(),
+    )
+    work_webp = tmp_path / "work_large_webp"
+    work_webp.mkdir()
+    validate_image_file_sync(large_webp, declared_mime="image/webp")
+    res_webp = process_image_file(
+        large_webp,
+        declared_mime="image/webp",
+        work_dir=work_webp,
+    )
+    assert res_webp.mime_type == "image/webp"
+    assert (res_webp.width, res_webp.height) == (1280, 720)
+    webp_map = {v.variant_name: v for v in res_webp.variants}
+    assert webp_map[MediaVariantName.SOURCE].mime_type == "image/webp"
+    assert webp_map[MediaVariantName.WEB].mime_type == "image/webp"
+    assert (
+        webp_map[MediaVariantName.SOURCE].sha256
+        == webp_map[MediaVariantName.WEB].sha256
+    )
+    assert (
+        webp_map[MediaVariantName.SOURCE].size_bytes
+        == webp_map[MediaVariantName.WEB].size_bytes
+    )
+    with Image.open(webp_map[MediaVariantName.SOURCE].path) as out_anim_webp:
+        assert out_anim_webp.size == (1280, 720)
+        assert bool(getattr(out_anim_webp, "is_animated", False))
+        assert int(getattr(out_anim_webp, "n_frames", 1)) == 3
+        assert out_anim_webp.info.get("loop") == 3
+        assert len(out_anim_webp.getexif()) == 0
+        out_durations: list[int] = []
+        for frame in ImageSequence.Iterator(out_anim_webp):
+            frame.load()
+            out_durations.append(int(frame.info.get("duration", 0)))
+        assert out_durations == [90, 150, 210]
+    with Image.open(webp_map[MediaVariantName.THUMB].path) as out_wthumb:
+        assert out_wthumb.size == (480, 270)
+        assert not bool(getattr(out_wthumb, "is_animated", False))
+    assert webp_map[MediaVariantName.AGENT_PREVIEW].mime_type == "image/jpeg"
+    assert (
+        webp_map[MediaVariantName.AGENT_PREVIEW].size_bytes <= AGENT_PREVIEW_MAX_BYTES
+    )
+
+
+def test_animated_webp_rejects_excess_frames_and_pixel_bomb(
+    tmp_path: Path,
+) -> None:
+    """Animated WebPs exceeding frame count or 48M total pixels reject with 422."""
+    from atoms_backend.services.media_processor import validate_image_file_sync
+
+    # 1. Animated WebP exceeding 120 frames -> rejected with 422 in sync & process.
+    too_many_webp = tmp_path / "too_many_frames.webp"
+    tiny_frames = [
+        Image.new("RGB", (8, 8), ((i * 37) % 256, (i * 73) % 256, (i * 19) % 256))
+        for i in range(125)
+    ]
+    tiny_frames[0].save(
+        too_many_webp,
+        format="WEBP",
+        save_all=True,
+        append_images=tiny_frames[1:],
+        duration=20,
+        loop=0,
+    )
+    with pytest.raises(MediaProcessingError) as exc_webp_sync:
+        validate_image_file_sync(too_many_webp, declared_mime="image/webp")
+    assert exc_webp_sync.value.status_code == 422
+    assert exc_webp_sync.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
+    work_bad_webp = tmp_path / "work_bad_webp"
+    work_bad_webp.mkdir()
+    with pytest.raises(MediaProcessingError) as exc_webp_proc:
+        process_image_file(
+            too_many_webp,
+            declared_mime="image/webp",
+            work_dir=work_bad_webp,
+        )
+    assert exc_webp_proc.value.status_code == 422
+    assert exc_webp_proc.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
+
+    # 3. Animated WebP exceeding 48M total decoded pixels -> rejected with 422.
+    pixel_bomb_webp = tmp_path / "pixel_bomb.webp"
+    big_webp_frames = [
+        Image.new("RGB", (1500, 1500), ((i * 41) % 256, (i * 83) % 256, (i * 29) % 256))
+        for i in range(25)
+    ]
+    big_webp_frames[0].save(
+        pixel_bomb_webp,
+        format="WEBP",
+        save_all=True,
+        append_images=big_webp_frames[1:],
+        duration=20,
+        loop=0,
+    )
+    with pytest.raises(MediaProcessingError) as exc_webp_px:
+        validate_image_file_sync(pixel_bomb_webp, declared_mime="image/webp")
+    assert exc_webp_px.value.status_code == 422
+    assert exc_webp_px.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
 
 
 def test_animated_gif_rejects_excess_frames_and_cumulative_pixel_bomb(

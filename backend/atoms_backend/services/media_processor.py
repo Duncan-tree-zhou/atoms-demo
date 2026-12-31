@@ -24,6 +24,7 @@ from atoms_backend.errors import ErrorCode
 from atoms_backend.services.media_validation import (
     AGENT_PREVIEW_MAX_BYTES,
     AGENT_PREVIEW_MAX_EDGE,
+    ANIMATED_IMAGE_MAX_EDGE,
     IMAGE_WEB_MAX_EDGE,
     MAX_IMAGE_PIXELS,
     MAX_VIDEO_DURATION_MS,
@@ -161,21 +162,15 @@ def _to_rgb_for_jpeg(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def _strip_image_metadata(img: Image.Image) -> Image.Image:
-    """Return a clean pixel copy free of EXIF, GPS, XMP, and IPTC metadata."""
-    mode = img.mode
-    if mode not in {"RGB", "RGBA", "L", "LA", "P"}:
-        img = img.convert("RGBA" if "A" in mode else "RGB")
-    clean = Image.new(img.mode, img.size)
-    if img.mode == "P":
-        palette = img.getpalette()
-        if palette is not None:
-            clean.putpalette(palette)
-        clean.paste(img)
-        if "transparency" in img.info:
-            clean.info["transparency"] = img.info["transparency"]
-        return clean
-    clean.paste(img)
+def _to_clean_rgb_or_rgba(img: Image.Image) -> Image.Image:
+    """Convert to a metadata-stripped RGB (opaque) or RGBA (transparent) copy."""
+    if type(img) is Image.Image and img.mode in {"RGB", "RGBA"} and not img.info:
+        return img
+    has_alpha = "A" in img.mode or "a" in img.mode or "transparency" in img.info
+    target_mode = "RGBA" if has_alpha else "RGB"
+    converted = img if img.mode == target_mode else img.convert(target_mode)
+    clean = Image.new(target_mode, converted.size)
+    clean.paste(converted)
     return clean
 
 
@@ -231,11 +226,8 @@ def _save_static_webp(
     quality: int,
 ) -> ProcessedVariant:
     """Write a metadata-stripped static WebP variant bounded to ``max_edge``."""
-    resized = _resize_to_max_edge(img, max_edge)
-    if resized.mode not in {"RGB", "RGBA"}:
-        resized = resized.convert(
-            "RGBA" if "A" in resized.mode or "transparency" in resized.info else "RGB",
-        )
+    clean = _to_clean_rgb_or_rgba(img)
+    resized = _resize_to_max_edge(clean, max_edge)
     resized.save(dest_path, format="WEBP", quality=quality, method=4)
     digest, size_bytes = _hash_file(dest_path)
     return ProcessedVariant(
@@ -249,55 +241,24 @@ def _save_static_webp(
     )
 
 
-def _save_sanitized_source_image(
-    img: Image.Image,
-    dest_path: Path,
-    *,
-    mime_type: str,
-) -> ProcessedVariant:
-    """Re-encode canonical source image stripping all EXIF/GPS/XMP/IPTC data."""
-    clean = _strip_image_metadata(img)
-    if mime_type == "image/jpeg":
-        rgb = _to_rgb_for_jpeg(clean)
-        rgb.save(dest_path, format="JPEG", quality=92, optimize=True)
-        w, h = rgb.size
-    elif mime_type == "image/png":
-        clean.save(dest_path, format="PNG", optimize=True)
-        w, h = clean.size
-    elif mime_type == "image/webp":
-        target = clean if clean.mode in {"RGB", "RGBA"} else clean.convert("RGBA")
-        target.save(dest_path, format="WEBP", quality=90, method=4)
-        w, h = target.size
-    elif mime_type == "image/gif":
-        clean.save(dest_path, format="GIF")
-        w, h = clean.size
-    else:
-        raise MediaProcessingError(
-            status_code=415,
-            code=ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-            message="Unsupported image format.",
-        )
-    digest, size_bytes = _hash_file(dest_path)
-    return ProcessedVariant(
-        variant_name=MediaVariantName.SOURCE,
-        mime_type=mime_type,
-        path=dest_path,
-        size_bytes=size_bytes,
-        sha256=digest,
-        width=w,
-        height=h,
+def _is_multi_frame_animated(img: Image.Image, actual_mime: str) -> bool:
+    """Return True for multi-frame animated GIF or animated WebP images."""
+    return (
+        actual_mime in {"image/gif", "image/webp"}
+        and bool(getattr(img, "is_animated", False))
+        and int(getattr(img, "n_frames", 1)) > 1
     )
 
 
-def _check_gif_frame_limits(img: Image.Image) -> None:
-    """Reject animated GIFs exceeding bounded frame count or total decoded pixels."""
+def _check_animated_frame_limits(img: Image.Image) -> None:
+    """Reject animated images exceeding bounded frame count or total decoded pixels."""
     n_frames = int(getattr(img, "n_frames", 1))
     if n_frames > MAX_ANIMATED_GIF_FRAMES:
         raise MediaProcessingError(
             status_code=422,
             code=ErrorCode.MEDIA_VALIDATION_FAILED,
             message=(
-                f"Animated GIF exceeds the {MAX_ANIMATED_GIF_FRAMES}-frame "
+                f"Animated image exceeds the {MAX_ANIMATED_GIF_FRAMES}-frame "
                 "safety limit."
             ),
         )
@@ -306,18 +267,35 @@ def _check_gif_frame_limits(img: Image.Image) -> None:
         raise MediaProcessingError(
             status_code=422,
             code=ErrorCode.MEDIA_VALIDATION_FAILED,
-            message="Animated GIF total decoded pixels exceed the safety limit.",
+            message="Animated image total decoded pixels exceed the safety limit.",
         )
 
 
-def _extract_gif_frames(
+def _parse_frame_duration_ms(raw_duration: object) -> int:
+    """Return a positive integer frame duration in milliseconds (default 100 ms)."""
+    if (
+        isinstance(raw_duration, (int, float))
+        and not isinstance(raw_duration, bool)
+        and math.isfinite(raw_duration)
+        and raw_duration > 0
+    ):
+        return round(raw_duration)
+    return 100
+
+
+def _extract_animated_frames(
     img: Image.Image,
 ) -> tuple[list[Image.Image], list[int], int]:
-    """Extract bounded RGBA frames and durations from an animated GIF."""
-    _check_gif_frame_limits(img)
+    """Extract bounded metadata-stripped RGBA frames, durations, and loop count."""
+    _check_animated_frame_limits(img)
     frames: list[Image.Image] = []
     durations: list[int] = []
-    loop = int(img.info.get("loop", 0) or 0)
+    raw_loop = img.info.get("loop", 0)
+    loop = (
+        max(0, int(raw_loop))
+        if isinstance(raw_loop, (int, float)) and not isinstance(raw_loop, bool)
+        else 0
+    )
     total_pixels = 0
     for frame_index, frame in enumerate(ImageSequence.Iterator(img), start=1):
         if frame_index > MAX_ANIMATED_GIF_FRAMES:
@@ -325,7 +303,7 @@ def _extract_gif_frames(
                 status_code=422,
                 code=ErrorCode.MEDIA_VALIDATION_FAILED,
                 message=(
-                    f"Animated GIF exceeds the {MAX_ANIMATED_GIF_FRAMES}-frame "
+                    f"Animated image exceeds the {MAX_ANIMATED_GIF_FRAMES}-frame "
                     "safety limit."
                 ),
             )
@@ -341,11 +319,16 @@ def _extract_gif_frames(
             raise MediaProcessingError(
                 status_code=422,
                 code=ErrorCode.MEDIA_VALIDATION_FAILED,
-                message="Animated GIF total decoded pixels exceed the safety limit.",
+                message="Animated image total decoded pixels exceed the safety limit.",
             )
+        # Convert to RGBA first so Pillow loads the frame (populating WebP
+        # per-frame duration in frame.info), strip metadata, and downscale
+        # immediately to <= ANIMATED_IMAGE_MAX_EDGE to bound peak memory.
         rgba = frame.convert("RGBA")
-        frames.append(rgba)
-        durations.append(int(frame.info.get("duration", 100) or 100))
+        durations.append(_parse_frame_duration_ms(frame.info.get("duration")))
+        clean = Image.new("RGBA", rgba.size)
+        clean.paste(rgba)
+        frames.append(_resize_to_max_edge(clean, ANIMATED_IMAGE_MAX_EDGE))
     if not frames:
         raise MediaProcessingError(
             status_code=422,
@@ -359,14 +342,14 @@ def _process_animated_gif(
     img: Image.Image,
     work_dir: Path,
 ) -> ProcessedMediaResult:
-    """Process an animated GIF into sanitized source, web, thumb, and preview."""
-    frames, durations, loop = _extract_gif_frames(img)
-    first = frames[0]
+    """Process a multi-frame animated GIF bounded to <=1280px on source & web."""
+    resized_frames, durations, loop = _extract_animated_frames(img)
+    first = resized_frames[0]
     width, height = first.size
 
     source_path = work_dir / "source.gif"
     palette_frames = [
-        frame.convert("P", palette=Image.Palette.ADAPTIVE) for frame in frames
+        frame.convert("P", palette=Image.Palette.ADAPTIVE) for frame in resized_frames
     ]
     palette_frames[0].save(
         source_path,
@@ -388,38 +371,27 @@ def _process_animated_gif(
         height=height,
     )
 
-    if len(frames) <= MAX_ANIMATED_GIF_FRAMES:
-        web_path = work_dir / "web.webp"
-        resized_frames = [_resize_to_max_edge(f, IMAGE_WEB_MAX_EDGE) for f in frames]
-        resized_frames[0].save(
-            web_path,
-            format="WEBP",
-            save_all=True,
-            append_images=resized_frames[1:],
-            duration=durations,
-            loop=loop,
-            quality=80,
-        )
-        web_sha, web_size = _hash_file(web_path)
-        web_variant = ProcessedVariant(
-            variant_name=MediaVariantName.WEB,
-            mime_type="image/webp",
-            path=web_path,
-            size_bytes=web_size,
-            sha256=web_sha,
-            width=resized_frames[0].width,
-            height=resized_frames[0].height,
-        )
-    else:
-        web_variant = ProcessedVariant(
-            variant_name=MediaVariantName.WEB,
-            mime_type="image/gif",
-            path=source_path,
-            size_bytes=src_size,
-            sha256=src_sha,
-            width=width,
-            height=height,
-        )
+    web_path = work_dir / "web.webp"
+    resized_frames[0].save(
+        web_path,
+        format="WEBP",
+        save_all=True,
+        append_images=resized_frames[1:],
+        duration=durations,
+        loop=loop,
+        quality=80,
+        method=4,
+    )
+    web_sha, web_size = _hash_file(web_path)
+    web_variant = ProcessedVariant(
+        variant_name=MediaVariantName.WEB,
+        mime_type="image/webp",
+        path=web_path,
+        size_bytes=web_size,
+        sha256=web_sha,
+        width=width,
+        height=height,
+    )
 
     thumb_variant = _save_static_webp(
         first,
@@ -440,12 +412,71 @@ def _process_animated_gif(
     )
 
 
+def _process_animated_webp(
+    img: Image.Image,
+    work_dir: Path,
+) -> ProcessedMediaResult:
+    """Process a multi-frame animated WebP bounded to <=1280px (shared source & web)."""
+    resized_frames, durations, loop = _extract_animated_frames(img)
+    first = resized_frames[0]
+    width, height = first.size
+
+    web_path = work_dir / "web.webp"
+    resized_frames[0].save(
+        web_path,
+        format="WEBP",
+        save_all=True,
+        append_images=resized_frames[1:],
+        duration=durations,
+        loop=loop,
+        quality=80,
+        method=4,
+    )
+    web_sha, web_size = _hash_file(web_path)
+    web_variant = ProcessedVariant(
+        variant_name=MediaVariantName.WEB,
+        mime_type="image/webp",
+        path=web_path,
+        size_bytes=web_size,
+        sha256=web_sha,
+        width=width,
+        height=height,
+    )
+    source_variant = ProcessedVariant(
+        variant_name=MediaVariantName.SOURCE,
+        mime_type="image/webp",
+        path=web_path,
+        size_bytes=web_size,
+        sha256=web_sha,
+        width=width,
+        height=height,
+    )
+
+    thumb_variant = _save_static_webp(
+        first,
+        work_dir / "thumb.webp",
+        variant_name=MediaVariantName.THUMB,
+        max_edge=THUMB_MAX_EDGE,
+        quality=80,
+    )
+    preview_variant = _save_agent_preview_jpeg(first, work_dir / "agent_preview.jpg")
+    return ProcessedMediaResult(
+        mime_type="image/webp",
+        source_size_bytes=web_size,
+        source_sha256=web_sha,
+        width=width,
+        height=height,
+        duration_ms=None,
+        variants=(thumb_variant, web_variant, source_variant, preview_variant),
+    )
+
+
 def validate_image_file_sync(
     input_path: Path,
     *,
     declared_mime: str,
 ) -> None:
-    """Validate magic bytes, format match, pixel cap, and GIF frame budget."""
+    """Validate magic bytes, format match, pixel cap, and animated frame budget."""
     validate_magic_bytes_match(input_path, declared_mime)
     try:
         with Image.open(input_path) as opened:
@@ -464,13 +495,8 @@ def validate_image_file_sync(
                     code=ErrorCode.MEDIA_VALIDATION_FAILED,
                     message="Image dimensions exceed the 40 megapixel safety limit.",
                 )
-            is_animated_gif = (
-                actual_mime == "image/gif"
-                and bool(getattr(opened, "is_animated", False))
-                and int(getattr(opened, "n_frames", 1)) > 1
-            )
-            if is_animated_gif:
-                _check_gif_frame_limits(opened)
+            if _is_multi_frame_animated(opened, actual_mime):
+                _check_animated_frame_limits(opened)
             opened.load()
     except MediaProcessingError:
         raise
@@ -513,16 +539,14 @@ def process_image_file(
                     code=ErrorCode.MEDIA_VALIDATION_FAILED,
                     message="Image dimensions exceed the 40 megapixel safety limit.",
                 )
-            is_animated_gif = (
-                actual_mime == "image/gif"
-                and bool(getattr(opened, "is_animated", False))
-                and int(getattr(opened, "n_frames", 1)) > 1
-            )
-            if is_animated_gif:
-                _check_gif_frame_limits(opened)
+            is_animated = _is_multi_frame_animated(opened, actual_mime)
+            if is_animated:
+                _check_animated_frame_limits(opened)
             opened.load()
-            if is_animated_gif:
-                return _process_animated_gif(opened, work_dir)
+            if is_animated:
+                if actual_mime == "image/gif":
+                    return _process_animated_gif(opened, work_dir)
+                return _process_animated_webp(opened, work_dir)
             normalized = ImageOps.exif_transpose(opened)
             norm_w, norm_h = normalized.size
             if norm_w < 1 or norm_h < 1 or (norm_w * norm_h) > MAX_IMAGE_PIXELS:
@@ -531,31 +555,37 @@ def process_image_file(
                     code=ErrorCode.MEDIA_VALIDATION_FAILED,
                     message="Image dimensions exceed the 40 megapixel safety limit.",
                 )
-            source_variant = _save_sanitized_source_image(
-                normalized,
-                work_dir / "source.bin",
-                mime_type=actual_mime,
-            )
+            clean = _to_clean_rgb_or_rgba(normalized)
+            canonical = _resize_to_max_edge(clean, IMAGE_WEB_MAX_EDGE)
             web_variant = _save_static_webp(
-                normalized,
+                canonical,
                 work_dir / "web.webp",
                 variant_name=MediaVariantName.WEB,
                 max_edge=IMAGE_WEB_MAX_EDGE,
-                quality=82,
+                quality=85,
+            )
+            source_variant = ProcessedVariant(
+                variant_name=MediaVariantName.SOURCE,
+                mime_type=web_variant.mime_type,
+                path=web_variant.path,
+                size_bytes=web_variant.size_bytes,
+                sha256=web_variant.sha256,
+                width=web_variant.width,
+                height=web_variant.height,
             )
             thumb_variant = _save_static_webp(
-                normalized,
+                canonical,
                 work_dir / "thumb.webp",
                 variant_name=MediaVariantName.THUMB,
                 max_edge=THUMB_MAX_EDGE,
                 quality=80,
             )
             preview_variant = _save_agent_preview_jpeg(
-                normalized,
+                canonical,
                 work_dir / "agent_preview.jpg",
             )
             return ProcessedMediaResult(
-                mime_type=actual_mime,
+                mime_type=source_variant.mime_type,
                 source_size_bytes=source_variant.size_bytes,
                 source_sha256=source_variant.sha256,
                 width=source_variant.width or norm_w,
