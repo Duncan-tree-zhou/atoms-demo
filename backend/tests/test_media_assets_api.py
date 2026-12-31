@@ -649,7 +649,8 @@ async def test_content_oss_presigned_302_and_range_416_before_redirect(
             "https://aether-priv.oss-cn-hangzhou.aliyuncs.com/private/blobs/",
         )
         assert "response-cache-control=private%2C%20no-store" in location
-        assert "response-content-type=image%2Fwebp" in location
+        assert "response-content-type" not in location
+        assert "response-content-disposition" not in location
         assert redir.headers["cache-control"] == "private, no-store"
         assert redir.headers["x-content-type-options"] == "nosniff"
         assert redir.headers["referrer-policy"] == "no-referrer"

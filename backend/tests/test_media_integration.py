@@ -1046,3 +1046,187 @@ async def test_persist_processed_result_cleans_orphan_blobs_on_concurrent_delete
     finally:
         await media_service.shutdown()
         await hub.shutdown()
+
+
+@pytest.mark.anyio
+async def test_worker_publish_preserves_assets_manifest_roundtrip_and_restore(  # noqa: PLR0915
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #188: _validate_metadata & worker HTTP preserve assets_manifest."""
+    import httpx
+    from httpx import ASGITransport
+
+    from atoms_backend.worker.application import get_app as get_worker_app
+    from atoms_backend.worker.publish import (
+        PublishMetadata as WorkerPublishMetadata,
+    )
+    from atoms_backend.worker.publish import (
+        PublishSupervisor,
+        WorkerPublishError,
+        _validate_metadata,
+    )
+
+    ws_service = WorkspaceService(
+        data_dir=isolated_data_dir,
+        template_dir=DEFAULT_TEMPLATE_DIR,
+    )
+    session_id = uuid.uuid4()
+    ws_path = ws_service.create_session_workspace(session_id)
+    lib_dir = ws_path / "app" / "src" / "lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    manifest_file = lib_dir / "aetherAssets.json"
+    asset_id = str(uuid.uuid4())
+    draft_manifest = {
+        "version": 1,
+        "mode": "draft",
+        "assets": {
+            asset_id: {
+                "id": asset_id,
+                "kind": "image",
+                "display_name": "Hero",
+                "variants": {
+                    "web": {
+                        "url": (
+                            f"/api/sessions/{session_id}/assets/{asset_id}"
+                            "/content?variant=web"
+                        ),
+                        "mime_type": "image/webp",
+                    },
+                },
+            },
+        },
+    }
+    manifest_file.write_text(json.dumps(draft_manifest, indent=2), encoding="utf-8")
+
+    pub_cdn_url = (
+        "https://assets.aether.treezh.com/m/PubTokenExample1234567890/web.webp"
+    )
+    published_manifest: dict[str, Any] = {
+        "version": 1,
+        "mode": "published",
+        "assets": {
+            asset_id: {
+                "id": asset_id,
+                "kind": "image",
+                "display_name": "Hero",
+                "variants": {
+                    "web": {
+                        "url": pub_cdn_url,
+                        "mime_type": "image/webp",
+                    },
+                },
+            },
+        },
+    }
+
+    published_url = f"https://aether.treezh.com/p/{session_id}/"
+
+    # 1. Direct _validate_metadata preserves assets_manifest and rejects invalid shapes.
+    validated = _validate_metadata(
+        WorkerPublishMetadata(
+            session_id=str(session_id),
+            published_url=published_url,
+            published_at="2026-12-31T08:00:00Z",
+            version="20261231T080000Z",
+            assets_manifest=published_manifest,
+        ),
+    )
+    assert validated.assets_manifest == published_manifest
+    assert validated.assets_manifest is not published_manifest
+
+    with pytest.raises(WorkerPublishError) as bad_mode_exc:
+        _validate_metadata(
+            WorkerPublishMetadata(
+                session_id=str(session_id),
+                published_url=published_url,
+                published_at="2026-12-31T08:00:00Z",
+                version="20261231T080000Z",
+                assets_manifest={"version": 1, "mode": "bogus", "assets": {}},
+            ),
+        )
+    assert bad_mode_exc.value.status_code == 400
+
+    with pytest.raises(WorkerPublishError) as bad_assets_exc:
+        _validate_metadata(
+            WorkerPublishMetadata(
+                session_id=str(session_id),
+                published_url=published_url,
+                published_at="2026-12-31T08:00:00Z",
+                version="20261231T080000Z",
+                assets_manifest={"version": 1, "mode": "published", "assets": []},
+            ),
+        )
+    assert bad_assets_exc.value.status_code == 400
+
+    # 2. Full HTTP/JSON round-trip: WorkerPublishClient -> Worker FastAPI ->
+    # PublishSupervisor._validate_metadata() -> _swap_in_publish_manifest_sync() ->
+    # build reads published CDN URLs into dist/index.html -> restores draft manifest.
+    build_script = (
+        'set -eu\ncd -- "$1"\n'
+        "mkdir -p dist\n"
+        "cat src/lib/aetherAssets.json > dist/index.html\n"
+    )
+    internal_tok = "issue-188-worker-test-secret"
+    monkeypatch.setattr(settings, "internal_token", internal_tok)
+    worker_app = get_worker_app()
+    worker_app.state.workspace_service = ws_service
+    worker_app.state.publish_supervisor = PublishSupervisor(
+        ws_service,
+        build_script=build_script,
+    )
+    async with httpx.AsyncClient(
+        transport=ASGITransport(worker_app),
+        base_url="http://worker.test",
+    ) as worker_http:
+        client = WorkerPublishClient(
+            base_url="http://worker.test",
+            token=internal_tok,
+            http_client=worker_http,
+        )
+        outcome = await client.build(
+            PublishMetadata(
+                session_id=str(session_id),
+                published_url=published_url,
+                published_at="2026-12-31T08:00:00Z",
+                version="20261231T080000Z",
+                assets_manifest=published_manifest,
+            ),
+        )
+        assert outcome.succeeded, outcome.message
+
+        staged_html = (ws_service.staging_path(session_id) / "index.html").read_text(
+            encoding="utf-8",
+        )
+        assert pub_cdn_url in staged_html
+        assert '"mode": "published"' in staged_html
+        assert f"/api/sessions/{session_id}/assets/" not in staged_html
+
+        # Workspace draft manifest MUST be restored after build succeeds.
+        restored = json.loads(manifest_file.read_text(encoding="utf-8"))
+        assert restored == draft_manifest
+
+        # 3. On build failure after swap, draft manifest MUST STILL be restored.
+        seen_during_failed_build = isolated_data_dir / "seen-during-fail.json"
+        fail_script = (
+            'set -eu\ncd -- "$1"\n'
+            f'cp src/lib/aetherAssets.json "{seen_during_failed_build}"\n'
+            "exit 1\n"
+        )
+        worker_app.state.publish_supervisor = PublishSupervisor(
+            ws_service,
+            build_script=fail_script,
+        )
+        fail_outcome = await client.build(
+            PublishMetadata(
+                session_id=str(session_id),
+                published_url=published_url,
+                published_at="2026-12-31T08:01:00Z",
+                version="20261231T080100Z",
+                assets_manifest=published_manifest,
+            ),
+        )
+        assert not fail_outcome.succeeded
+        assert pub_cdn_url in seen_during_failed_build.read_text(encoding="utf-8")
+        restored_after_fail = json.loads(manifest_file.read_text(encoding="utf-8"))
+        assert restored_after_fail == draft_manifest
