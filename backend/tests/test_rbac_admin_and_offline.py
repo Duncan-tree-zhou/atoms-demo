@@ -47,7 +47,7 @@ from tests.auth_helpers import (
     mint_session_for_user,
     session_cookie_header_value,
 )
-from tests.feature_helpers import make_feature_app, poll_until_async
+from tests.feature_helpers import feature_client, make_feature_app, poll_until_async
 from tests.ws_helpers import (
     make_ws_app,
     prepare_test_database,
@@ -837,3 +837,411 @@ def test_disable_disconnects_ws_unconditionally_even_when_redis_fails() -> None:
             with pytest.raises(WebSocketDisconnect) as exc:
                 ws.receive_json()
             assert exc.value.code == 1008
+
+
+@pytest.mark.anyio
+async def test_p1_concurrent_login_vs_admin_disable_never_clobbers_redis(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Concurrent login vs admin disable returns 401 and never clobbers Redis."""
+    import threading
+
+    from atoms_backend.web.api.auth import views as auth_views
+
+    async with feature_client(as_admin=True) as (app, client_admin, _publish):
+        # --- Scenario A: Admin disables user while PBKDF2 runs in worker thread ---
+        user_a, pw_a = await create_committed_user(role=UserRole.USER)
+        old_tok_a = mint_session_for_user(user_a)
+
+        main_thread = threading.current_thread()
+        verify_entered = threading.Event()
+        release_verify = threading.Event()
+        ran_in_worker_thread: list[bool] = []
+        original_verify = auth_views.verify_user_password
+
+        def _paused_verify(user: User | None, password: str) -> bool:
+            ran_in_worker_thread.append(threading.current_thread() is not main_thread)
+            verify_entered.set()
+            assert release_verify.wait(timeout=5.0)
+            return original_verify(user, password)
+
+        monkeypatch.setattr(auth_views, "verify_user_password", _paused_verify)
+
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+                timeout=10.0,
+            ) as anon,
+            authenticated_async_client(
+                token=old_tok_a,
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+                timeout=10.0,
+            ) as client_old_a,
+        ):
+            login_task = asyncio.create_task(
+                anon.post(
+                    "/api/auth/login",
+                    json={"username": user_a.username, "password": pw_a},
+                ),
+            )
+            await asyncio.to_thread(verify_entered.wait, 5.0)
+            assert verify_entered.is_set()
+
+            disable_resp = await client_admin.patch(
+                f"/api/admin/users/{user_a.id}",
+                json={"is_active": False},
+            )
+            assert disable_resp.status_code == 200
+            assert disable_resp.json()["user"]["is_active"] is False
+
+            release_verify.set()
+            login_resp = await asyncio.wait_for(login_task, timeout=10.0)
+            assert login_resp.status_code == 401
+            assert login_resp.json()["error"]["code"] == "invalid_credentials"
+            assert "set-cookie" not in login_resp.headers
+            assert ran_in_worker_thread == [True]
+
+            redis_pool: ConnectionPool = app.state.redis_pool
+            async with Redis(connection_pool=redis_pool) as redis:
+                raw_state = await redis.get(user_state_redis_key(user_a.id))
+            assert raw_state is not None
+            parsed_state = json.loads(raw_state)
+            assert parsed_state["is_active"] is False
+            assert parsed_state["auth_version"] == 2
+
+            assert (await client_old_a.get("/api/auth/me")).status_code == 401
+            assert (await client_old_a.get("/api/sessions")).status_code == 401
+
+        monkeypatch.setattr(auth_views, "verify_user_password", original_verify)
+
+        # Scenario B: Admin disables user after login DB commit, before Redis prime.
+        user_b, pw_b = await create_committed_user(role=UserRole.USER)
+        old_tok_b = mint_session_for_user(user_b)
+
+        prime_entered = asyncio.Event()
+        release_prime = asyncio.Event()
+        original_prime = auth_views.write_user_state_cache_if_fresh
+
+        async def _paused_prime(pool: ConnectionPool, user: User) -> Any:
+            if user.id == user_b.id:
+                prime_entered.set()
+                await asyncio.wait_for(release_prime.wait(), timeout=5.0)
+            return await original_prime(pool, user)
+
+        monkeypatch.setattr(
+            auth_views,
+            "write_user_state_cache_if_fresh",
+            _paused_prime,
+        )
+
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+                timeout=10.0,
+            ) as anon,
+            authenticated_async_client(
+                token=old_tok_b,
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+                timeout=10.0,
+            ) as client_old_b,
+        ):
+            login_task_b = asyncio.create_task(
+                anon.post(
+                    "/api/auth/login",
+                    json={"username": user_b.username, "password": pw_b},
+                ),
+            )
+            await asyncio.wait_for(prime_entered.wait(), timeout=5.0)
+
+            disable_b = await client_admin.patch(
+                f"/api/admin/users/{user_b.id}",
+                json={"is_active": False},
+            )
+            assert disable_b.status_code == 200
+            assert disable_b.json()["user"]["is_active"] is False
+
+            release_prime.set()
+            login_resp_b = await asyncio.wait_for(login_task_b, timeout=10.0)
+            assert login_resp_b.status_code == 401
+            assert login_resp_b.json()["error"]["code"] == "invalid_credentials"
+            assert "set-cookie" not in login_resp_b.headers
+
+            redis_pool = app.state.redis_pool
+            async with Redis(connection_pool=redis_pool) as redis:
+                raw_state_b = await redis.get(user_state_redis_key(user_b.id))
+            assert raw_state_b is not None
+            parsed_state_b = json.loads(raw_state_b)
+            assert parsed_state_b["is_active"] is False
+            assert parsed_state_b["auth_version"] == 2
+
+            assert (await client_old_b.get("/api/auth/me")).status_code == 401
+            assert (await client_old_b.get("/api/sessions")).status_code == 401
+
+
+@pytest.mark.anyio
+async def test_p1_cache_miss_user_state_vs_admin_disable_never_resurrects(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Stale cache-miss snapshot never clobbers Redis auth_version or active flag."""
+    from atoms_backend.services import auth as auth_service
+
+    async with feature_client(as_admin=True) as (app, client_admin, _publish):
+        user_a, _ = await create_committed_user(role=UserRole.USER)
+        tok_a = mint_session_for_user(user_a, seed_user_state=False)
+
+        fill_entered = asyncio.Event()
+        release_fill = asyncio.Event()
+        original_fill = auth_service.write_user_state_cache_if_fresh
+
+        async def _paused_fill(pool: ConnectionPool, user: User) -> Any:
+            if user.id == user_a.id and not fill_entered.is_set():
+                fill_entered.set()
+                await asyncio.wait_for(release_fill.wait(), timeout=5.0)
+            return await original_fill(pool, user)
+
+        monkeypatch.setattr(
+            auth_service,
+            "write_user_state_cache_if_fresh",
+            _paused_fill,
+        )
+
+        async with authenticated_async_client(
+            token=tok_a,
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            timeout=10.0,
+        ) as client_a:
+            me_task = asyncio.create_task(client_a.get("/api/auth/me"))
+            await asyncio.wait_for(fill_entered.wait(), timeout=5.0)
+
+            disable_resp = await client_admin.patch(
+                f"/api/admin/users/{user_a.id}",
+                json={"is_active": False},
+            )
+            assert disable_resp.status_code == 200
+            assert disable_resp.json()["user"]["is_active"] is False
+
+            release_fill.set()
+            me_resp = await asyncio.wait_for(me_task, timeout=10.0)
+            assert me_resp.status_code == 401
+            assert me_resp.json()["error"]["code"] == "not_authenticated"
+
+            redis_pool: ConnectionPool = app.state.redis_pool
+            async with Redis(connection_pool=redis_pool) as redis:
+                raw_state = await redis.get(user_state_redis_key(user_a.id))
+            assert raw_state is not None
+            parsed_state = json.loads(raw_state)
+            assert parsed_state["is_active"] is False
+            assert parsed_state["auth_version"] == 2
+
+            # Previously revoked cookie remains immediately rejected on all endpoints.
+            assert (await client_a.get("/api/auth/me")).status_code == 401
+            assert (await client_a.get("/api/sessions")).status_code == 401
+
+            # Direct check: equal auth_version cannot flip is_active=false back to true.
+            monkeypatch.setattr(
+                auth_service,
+                "write_user_state_cache_if_fresh",
+                original_fill,
+            )
+            stale_same_version = User(
+                id=user_a.id,
+                username=user_a.username,
+                password_hash=user_a.password_hash,
+                role=user_a.role,
+                is_active=True,
+                max_retained_sessions=user_a.max_retained_sessions,
+                auth_version=2,
+            )
+            written, effective = await original_fill(redis_pool, stale_same_version)
+            assert written is False
+            assert effective.is_active is False
+            assert effective.auth_version == 2
+
+
+@pytest.mark.anyio
+async def test_p2_polish_auth_file_publish_mode_expired_uploads_fail_closed(  # noqa: PLR0915
+    monkeypatch: MonkeyPatch,
+    isolated_data_dir: Path,
+) -> None:
+    """Verify P2-2 (retired file), P2-3 (0644), P2-4 (fail-closed), P2-5 (expired)."""
+    import os
+    import stat
+    from datetime import timedelta
+
+    from atoms_backend.db.models.media_model import (
+        MediaAssetKind,
+        MediaAssetStatus,
+        MediaUpload,
+        MediaUploadStatus,
+    )
+    from atoms_backend.services.turn_coordinator import ActiveTurn
+    from atoms_backend.services.user_admin import _reset_publish_json_sync
+    from atoms_backend.services.workspace import WorkspaceService
+    from atoms_backend.settings import BACKEND_DIR, Settings
+
+    # --- P2-2: retired backend/auth_users.json removed & extra env ignored ---
+    assert not (BACKEND_DIR / "auth_users.json").exists()
+    assert not hasattr(Settings, "auth_users_file")
+    monkeypatch.setenv("ATOMS_BACKEND_AUTH_USERS_FILE", "/legacy/auth_users.json")
+    fresh_settings = Settings()
+    assert fresh_settings.environment == settings.environment
+
+    # --- P2-3: _reset_publish_json_sync forces 0o644 regardless of umask ---
+    ws_service = WorkspaceService(isolated_data_dir)
+    test_sid = uuid.uuid4()
+    ws_dir = ws_service.workspaces_root() / str(test_sid)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    old_umask = os.umask(0o077)
+    try:
+        _reset_publish_json_sync(ws_service, test_sid)
+    finally:
+        os.umask(old_umask)
+    publish_json = ws_dir / PUBLISH_METADATA_FILENAME
+    assert publish_json.exists()
+    assert stat.S_IMODE(publish_json.stat().st_mode) == 0o644
+
+    # P2-5 & P2-4: expired unpruned uploads excluded + fail-closed _is_owner_active.
+    async with feature_client(as_admin=True) as (app, client_admin, _publish):
+        user_a, _ = await create_committed_user(role=UserRole.USER)
+        tok_a = mint_session_for_user(user_a)
+        async with authenticated_async_client(
+            token=tok_a,
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            timeout=10.0,
+        ) as client_a:
+            created = await client_a.post(
+                "/api/sessions",
+                json={"title": "Expired Upload Filter"},
+            )
+            assert created.status_code == 201
+            sid = created.json()["id"]
+            sid_uuid = uuid.UUID(sid)
+
+        now = datetime.now(UTC)
+        expired_asset_id = uuid.uuid4()
+        active_asset_id = uuid.uuid4()
+        async with app.state.db_session_factory() as db:
+            db.add_all(
+                [
+                    MediaAsset(
+                        id=expired_asset_id,
+                        owner_id=user_a.id,
+                        kind=MediaAssetKind.IMAGE,
+                        status=MediaAssetStatus.UPLOADING,
+                        display_name="expired.png",
+                        original_filename="expired.png",
+                        mime_type="image/png",
+                        size_bytes=4096,
+                        tags=[],
+                        created_at=now - timedelta(hours=2),
+                        updated_at=now - timedelta(hours=2),
+                    ),
+                    MediaAsset(
+                        id=active_asset_id,
+                        owner_id=user_a.id,
+                        kind=MediaAssetKind.IMAGE,
+                        status=MediaAssetStatus.UPLOADING,
+                        display_name="active.png",
+                        original_filename="active.png",
+                        mime_type="image/png",
+                        size_bytes=1024,
+                        tags=[],
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                ],
+            )
+            await db.flush()
+            db.add_all(
+                [
+                    AssetBinding(
+                        id=uuid.uuid4(),
+                        session_id=sid_uuid,
+                        asset_id=expired_asset_id,
+                        scope=AssetBindingScope.SESSION_DRAFT,
+                        status=AssetBindingStatus.ACTIVE,
+                        created_at=now - timedelta(hours=2),
+                    ),
+                    AssetBinding(
+                        id=uuid.uuid4(),
+                        session_id=sid_uuid,
+                        asset_id=active_asset_id,
+                        scope=AssetBindingScope.SESSION_DRAFT,
+                        status=AssetBindingStatus.ACTIVE,
+                        created_at=now,
+                    ),
+                    MediaUpload(
+                        upload_id=uuid.uuid4(),
+                        session_id=sid_uuid,
+                        asset_id=expired_asset_id,
+                        status=MediaUploadStatus.OPEN,
+                        declared_size_bytes=4096,
+                        declared_mime="image/png",
+                        part_size_bytes=1024,
+                        max_parts=4,
+                        parts_json={},
+                        expires_at=now - timedelta(minutes=5),
+                        created_at=now - timedelta(hours=2),
+                        updated_at=now - timedelta(hours=2),
+                    ),
+                    MediaUpload(
+                        upload_id=uuid.uuid4(),
+                        session_id=sid_uuid,
+                        asset_id=active_asset_id,
+                        status=MediaUploadStatus.OPEN,
+                        declared_size_bytes=1024,
+                        declared_mime="image/png",
+                        part_size_bytes=1024,
+                        max_parts=1,
+                        parts_json={},
+                        expires_at=now + timedelta(hours=1),
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                ],
+            )
+            await db.commit()
+
+        admin_sessions = await client_admin.get(
+            f"/api/admin/sessions?owner_id={user_a.id}",
+        )
+        assert admin_sessions.status_code == 200
+        rows = admin_sessions.json()["sessions"]
+        assert len(rows) == 1
+        assert rows[0]["media_count"] == 1
+        assert rows[0]["media_bytes"] == 1024
+
+        overview = await client_admin.get("/api/admin/overview")
+        assert overview.status_code == 200
+        assert overview.json()["storage"]["media_asset_count"] == 1
+
+        # P2-4: _run_turn fails closed on _is_owner_active DB error without engine.
+        coordinator = app.state.turn_coordinator
+        finished_outcomes: list[Any] = []
+
+        async def _boom(_session_id: str) -> bool:
+            raise RuntimeError("db unavailable")
+
+        async def _capture_finish(_turn: ActiveTurn, outcome: Any) -> None:
+            finished_outcomes.append(outcome)
+
+        monkeypatch.setattr(coordinator, "_is_owner_active", _boom)
+        monkeypatch.setattr(coordinator, "_finish_turn", _capture_finish)
+        await coordinator._run_turn(  # noqa: SLF001
+            ActiveTurn(
+                session_id=sid,
+                turn_id=str(uuid.uuid4()),
+                prompt="hello",
+                state="generating",
+                owner_id=user_a.id,
+            ),
+        )
+        assert len(finished_outcomes) == 1
+        assert finished_outcomes[0].kind == "error"
+        assert finished_outcomes[0].error_code == "internal_error"

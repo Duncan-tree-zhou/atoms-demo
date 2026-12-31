@@ -37,6 +37,8 @@ from atoms_backend.db.models.media_model import (
     MediaAsset,
     MediaAssetStatus,
     MediaBlob,
+    MediaUpload,
+    MediaUploadStatus,
     MediaVariant,
 )
 from atoms_backend.db.models.session_model import (
@@ -78,6 +80,7 @@ from atoms_backend.services.workspace import (
     parse_session_id,
 )
 from atoms_backend.settings import settings
+from atoms_backend.time_utils import utc_now
 from atoms_backend.web.api.sessions.data import (
     _parse_export_collection,
     _parse_read_query,
@@ -330,6 +333,14 @@ async def _load_admin_session_summaries(
     ).all()
     tokens_by_session = {row[0]: int(row[1]) for row in token_rows}
 
+    now = utc_now()
+    expired_upload_exists = sa.exists(
+        select(1).where(
+            MediaUpload.asset_id == MediaAsset.id,
+            MediaUpload.status == MediaUploadStatus.OPEN,
+            MediaUpload.expires_at <= now,
+        ),
+    )
     media_rows = (
         await db.execute(
             select(
@@ -354,6 +365,12 @@ async def _load_admin_session_summaries(
                 AssetBinding.scope == AssetBindingScope.SESSION_DRAFT,
                 AssetBinding.status == AssetBindingStatus.ACTIVE,
                 MediaAsset.status.in_(_ACTIVE_MEDIA_STATUSES),
+                sa.not_(
+                    sa.and_(
+                        MediaAsset.status == MediaAssetStatus.UPLOADING,
+                        expired_upload_exists,
+                    ),
+                ),
             )
             .group_by(AssetBinding.session_id),
         )
@@ -488,6 +505,14 @@ async def get_admin_overview(
             .where(MediaBlob.ref_count > 0),
         )
 
+        now = utc_now()
+        expired_upload_exists = sa.exists(
+            select(1).where(
+                MediaUpload.asset_id == MediaAsset.id,
+                MediaUpload.status == MediaUploadStatus.OPEN,
+                MediaUpload.expires_at <= now,
+            ),
+        )
         media_asset_count = await db_session.scalar(
             select(func.count(MediaAsset.id))
             .join(AssetBinding, AssetBinding.asset_id == MediaAsset.id)
@@ -495,6 +520,12 @@ async def get_admin_overview(
                 AssetBinding.scope == AssetBindingScope.SESSION_DRAFT,
                 AssetBinding.status == AssetBindingStatus.ACTIVE,
                 MediaAsset.status.in_(_ACTIVE_MEDIA_STATUSES),
+                sa.not_(
+                    sa.and_(
+                        MediaAsset.status == MediaAssetStatus.UPLOADING,
+                        expired_upload_exists,
+                    ),
+                ),
             ),
         )
     except Exception as exc:

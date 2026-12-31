@@ -1,5 +1,6 @@
 """Auth endpoints: POST /api/auth/login, POST /api/auth/logout, GET /api/auth/me."""
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -8,7 +9,7 @@ from typing import Any, NoReturn
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from redis.asyncio import ConnectionPool
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.db.dependencies import get_db_session
@@ -28,7 +29,7 @@ from atoms_backend.services.auth import (
     serialize_auth_user,
     session_cookie_header,
     verify_user_password,
-    write_user_state_cache,
+    write_user_state_cache_if_fresh,
 )
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.services.session_hub import SessionHub
@@ -115,6 +116,51 @@ def _client_ip(request: Request) -> str:
     )
 
 
+async def _record_verified_login(
+    request: Request,
+    db_session: AsyncSession,
+    *,
+    user_id: Any,
+    expected_auth_version: int,
+) -> User:
+    """Serialize last_login_at update against concurrent disable/auth_version bumps."""
+    try:
+        updated_user = await db_session.scalar(
+            update(User)
+            .where(
+                User.id == user_id,
+                User.is_active.is_(True),
+                User.auth_version == expected_auth_version,
+            )
+            .values(last_login_at=utc_now())
+            .returning(User),
+            execution_options={"populate_existing": True},
+        )
+        if updated_user is None:
+            if getattr(request.app.state, "db_session_factory", None) is not None:
+                with contextlib.suppress(Exception):
+                    await db_session.rollback()
+            _raise_auth_error(
+                401,
+                ErrorCode.INVALID_CREDENTIALS,
+                _INVALID_CREDENTIALS_MESSAGE,
+            )
+        await db_session.commit()
+    except ApiError:
+        raise
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Authentication database unavailable updating last_login_at")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+    return updated_user
+
+
 @router.post("/login")
 async def login(
     request: Request,
@@ -165,30 +211,43 @@ async def login(
             headers=dict(_AUTH_HEADERS),
         ) from exc
 
-    if not verify_user_password(user, password) or user is None:
+    # Materialize scalar columns on the event-loop thread before offloading
+    # 600k-round PBKDF2 to a worker thread so SQLAlchemy state is never touched
+    # across threads and the single-worker asyncio loop never stalls.
+    expected_user_id = user.id if user is not None else None
+    expected_auth_version = int(user.auth_version) if user is not None else None
+    if user is not None:
+        _ = (user.password_hash, user.is_active)
+
+    verified = await asyncio.to_thread(verify_user_password, user, password)
+    if not verified or expected_user_id is None or expected_auth_version is None:
         _raise_auth_error(
             401,
             ErrorCode.INVALID_CREDENTIALS,
             _INVALID_CREDENTIALS_MESSAGE,
         )
 
-    try:
-        user.last_login_at = utc_now()
-        await db_session.commit()
-    except Exception as exc:
-        with contextlib.suppress(Exception):
-            await db_session.rollback()
-        logger.error("Authentication database unavailable updating last_login_at")
-        raise ApiError(
-            503,
-            ErrorCode.SERVICE_UNAVAILABLE,
-            _UNAVAILABLE_MESSAGE,
-            headers=dict(_AUTH_HEADERS),
-        ) from exc
+    updated_user = await _record_verified_login(
+        request,
+        db_session,
+        user_id=expected_user_id,
+        expected_auth_version=expected_auth_version,
+    )
 
     try:
-        await write_user_state_cache(redis_pool, user)
-        token = await create_auth_session(redis_pool, user)
+        written, _effective_state = await write_user_state_cache_if_fresh(
+            redis_pool,
+            updated_user,
+        )
+        if not written:
+            _raise_auth_error(
+                401,
+                ErrorCode.INVALID_CREDENTIALS,
+                _INVALID_CREDENTIALS_MESSAGE,
+            )
+        token = await create_auth_session(redis_pool, updated_user)
+    except ApiError:
+        raise
     except AuthStoreUnavailableError as exc:
         logger.error("Authentication session store unavailable on login")
         raise ApiError(
@@ -200,7 +259,7 @@ async def login(
 
     return JSONResponse(
         status_code=200,
-        content={"user": serialize_auth_user(user)},
+        content={"user": serialize_auth_user(updated_user)},
         headers={
             "Set-Cookie": session_cookie_header(
                 token,

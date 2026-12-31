@@ -1568,7 +1568,16 @@ class TurnCoordinator:
         try:
             owner_active = await self._is_owner_active(turn.session_id)
         except Exception:
-            owner_active = True
+            logger.error("Failed to verify session owner status before turn")
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=ErrorCode.INTERNAL_ERROR.value,
+                    error_message="The agent turn could not be started.",
+                ),
+            )
+            return
         if not owner_active:
             await self._finish_turn(turn, TurnOutcome(kind="cancelled"))
             return
@@ -3027,7 +3036,11 @@ class TurnCoordinator:
                 try:
                     owner_active = await self._is_owner_active(turn.session_id)
                 except Exception:
-                    owner_active = True
+                    logger.error(
+                        "Failed to verify session owner status before queued start",
+                    )
+                    await self._fail_queued_start_locked(turn)
+                    return
                 if not owner_active:
                     await self._finish_queued_cancel_locked(turn)
                     async with self._sched_lock:

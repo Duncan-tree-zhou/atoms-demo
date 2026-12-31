@@ -218,6 +218,10 @@ def _reset_publish_json_sync(  # noqa: C901
         )
         file_fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
         try:
+            os.fchmod(file_fd, 0o644)
+            if os.geteuid() == 0:
+                with contextlib.suppress(OSError):
+                    os.fchown(file_fd, dir_info.st_uid, dir_info.st_gid)
             view = memoryview(payload)
             written = 0
             while written < len(view):

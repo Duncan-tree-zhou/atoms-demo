@@ -465,8 +465,34 @@ async def delete_auth_session(pool: ConnectionPool, token: str) -> None:
         raise AuthStoreUnavailableError("Session store unavailable.") from exc
 
 
+_CONDITIONAL_SET_USER_STATE_LUA = """
+local existing = redis.call('GET', KEYS[1])
+local new_payload = ARGV[1]
+local new_av = tonumber(ARGV[2])
+local new_active = (ARGV[3] == '1')
+local ttl = tonumber(ARGV[4])
+if existing then
+    local ok, parsed = pcall(cjson.decode, existing)
+    if ok and type(parsed) == 'table' then
+        local cur_av = tonumber(parsed['auth_version'])
+        local cur_active = parsed['is_active']
+        if cur_av ~= nil and type(cur_active) == 'boolean' then
+            if cur_av > new_av then
+                return {0, existing}
+            end
+            if cur_av == new_av and (not cur_active) and new_active then
+                return {0, existing}
+            end
+        end
+    end
+end
+redis.call('SET', KEYS[1], new_payload, 'EX', ttl)
+return {1, new_payload}
+"""
+
+
 async def write_user_state_cache(pool: ConnectionPool, user: User) -> None:
-    """Write ``auth:user_state:<user_id>`` with short bounded TTL."""
+    """Authoritatively write ``auth:user_state:<user_id>`` with short bounded TTL."""
     key = user_state_redis_key(user.id)
     payload = encode_user_state_cache(user)
     try:
@@ -482,6 +508,65 @@ async def write_user_state_cache(pool: ConnectionPool, user: User) -> None:
         raise AuthStoreUnavailableError("User state store unavailable.") from exc
     if not stored:
         raise AuthStoreUnavailableError("User state store unavailable.")
+
+
+async def write_user_state_cache_if_fresh(
+    pool: ConnectionPool,
+    user: User,
+) -> tuple[bool, CachedUserState]:
+    """Atomically write ``auth:user_state:<user_id>`` unless Redis has newer state.
+
+    Used by non-authoritative writers (``POST /api/auth/login`` priming and
+    ``get_live_user_state`` cache-miss fills) so a stale DB snapshot can never
+    overwrite a higher ``auth_version`` or flip ``is_active: false`` back to
+    ``true`` at an equal version.
+
+    Returns ``(written, effective_state)``. When ``written`` is ``False``,
+    ``effective_state`` is the newer/revoked state already stored in Redis.
+    """
+    key = user_state_redis_key(user.id)
+    payload = encode_user_state_cache(user)
+    new_av = str(int(user.auth_version))
+    new_active = "1" if user.is_active else "0"
+    ttl = str(AUTH_USER_STATE_TTL_SECONDS)
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                result: Any = await cast(
+                    "Awaitable[Any]",
+                    redis.eval(
+                        _CONDITIONAL_SET_USER_STATE_LUA,
+                        1,
+                        key,
+                        payload,
+                        new_av,
+                        new_active,
+                        ttl,
+                    ),
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError("User state store unavailable.") from exc
+
+    if not isinstance(result, (list, tuple)) or len(result) != 2:
+        raise AuthStoreUnavailableError("User state store unavailable.")
+    written = int(result[0]) == 1
+    if written:
+        return (
+            True,
+            CachedUserState(
+                user_id=user.id,
+                username=user.username,
+                role=user.role,
+                is_active=bool(user.is_active),
+                auth_version=int(user.auth_version),
+            ),
+        )
+    existing_state = parse_user_state_cache(user.id, result[1])
+    if existing_state is None:
+        raise AuthStoreUnavailableError("User state store unavailable.")
+    return False, existing_state
 
 
 async def delete_user_state_cache(
@@ -540,14 +625,8 @@ async def get_live_user_state(
 
     if user is None:
         return None
-    await write_user_state_cache(pool, user)
-    return CachedUserState(
-        user_id=user.id,
-        username=user.username,
-        role=user.role,
-        is_active=bool(user.is_active),
-        auth_version=int(user.auth_version),
-    )
+    _written, effective_state = await write_user_state_cache_if_fresh(pool, user)
+    return effective_state
 
 
 async def resolve_authenticated_session(
