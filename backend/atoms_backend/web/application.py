@@ -4,6 +4,8 @@ from redis.asyncio import ConnectionPool
 from atoms_backend.errors import register_exception_handlers
 from atoms_backend.services.deletion import DeletionCoordinator
 from atoms_backend.services.engine import WorkerTurnEngine
+from atoms_backend.services.media_service import MediaAssetService
+from atoms_backend.services.media_storage import BlobStoreRouter
 from atoms_backend.services.notification_delivery import (
     NotificationDeliveryEngine,
 )
@@ -51,6 +53,13 @@ def get_app() -> FastAPI:
     # Default Redis pool for middleware (lifespan reuses it or tests override).
     app.state.redis_pool = ConnectionPool.from_url(str(settings.redis_url))
     app.state.workspace_service = WorkspaceService()
+    app.state.blob_router = BlobStoreRouter()
+    app.state.media_service = MediaAssetService(
+        hub=app.state.session_hub,
+        workspace_service=app.state.workspace_service,
+        blob_router=app.state.blob_router,
+        get_session_factory=lambda: app.state.db_session_factory,
+    )
     app.state.session_data_store = SessionDataStore(
         workspace_service=app.state.workspace_service,
     )
@@ -63,6 +72,7 @@ def get_app() -> FastAPI:
         workspace_service=app.state.workspace_service,
         get_engine=lambda: app.state.turn_engine,
         get_session_factory=lambda: app.state.db_session_factory,
+        media_service=app.state.media_service,
     )
     app.state.publish_client = WorkerPublishClient()
     app.state.publish_coordinator = PublishCoordinator(
@@ -71,6 +81,7 @@ def get_app() -> FastAPI:
         turn_coordinator=app.state.turn_coordinator,
         get_publish_client=lambda: app.state.publish_client,
         get_session_factory=lambda: app.state.db_session_factory,
+        media_service=app.state.media_service,
     )
     app.state.deletion_coordinator = DeletionCoordinator(
         hub=app.state.session_hub,
@@ -78,6 +89,7 @@ def get_app() -> FastAPI:
         turn_coordinator=app.state.turn_coordinator,
         get_session_factory=lambda: app.state.db_session_factory,
         data_store=app.state.session_data_store,
+        media_service=app.state.media_service,
     )
 
     # Public API prefix.

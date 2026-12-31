@@ -217,6 +217,136 @@ class Settings(BaseSettings):
     data_rate_limit_per_minute: int = Field(default=60, ge=1)
     data_global_rate_limit_per_minute: int = Field(default=300, ge=1)
 
+    # Custom session image & MP4 media assets (issue #181 / Ops #183).
+    # Canonical env var names use ATOMS_* (no ATOMS_BACKEND_ prefix), aligned
+    # with Ops #183 and docs/API_CONTRACT.md. Default backend is local_fs so
+    # local dev/tests run with zero external credentials.
+    media_storage_backend: str = Field(
+        default="local_fs",
+        validation_alias=AliasChoices("ATOMS_MEDIA_STORAGE_BACKEND"),
+    )
+    media_public_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_MEDIA_PUBLIC_BASE_URL"),
+    )
+    media_blobs_dir: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ATOMS_MEDIA_BLOBS_DIR"),
+    )
+    media_uploads_dir: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ATOMS_MEDIA_UPLOADS_DIR"),
+    )
+    published_media_dir: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ATOMS_PUBLISHED_MEDIA_DIR"),
+    )
+    media_disk_min_free_pct: float = Field(
+        default=20.0,
+        ge=0.0,
+        le=100.0,
+        validation_alias=AliasChoices("ATOMS_MEDIA_DISK_MIN_FREE_PCT"),
+    )
+    media_presign_ttl_seconds: int = Field(
+        default=300,
+        ge=1,
+        le=300,
+        validation_alias=AliasChoices("ATOMS_MEDIA_PRESIGN_TTL_SECONDS"),
+    )
+    media_max_concurrent_jobs: int = Field(
+        default=2,
+        ge=1,
+        validation_alias=AliasChoices("ATOMS_MEDIA_MAX_CONCURRENT_JOBS"),
+    )
+    oss_endpoint: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_OSS_ENDPOINT"),
+    )
+    oss_internal_endpoint: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_OSS_INTERNAL_ENDPOINT"),
+    )
+    oss_bucket: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_OSS_BUCKET"),
+    )
+    oss_region: str = Field(
+        default="",
+        validation_alias=AliasChoices("ATOMS_OSS_REGION"),
+    )
+    oss_access_key_id: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("ATOMS_OSS_ACCESS_KEY_ID"),
+    )
+    oss_access_key_secret: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("ATOMS_OSS_ACCESS_KEY_SECRET"),
+    )
+    oss_private_prefix: str = Field(
+        default="private",
+        validation_alias=AliasChoices("ATOMS_OSS_PRIVATE_PREFIX"),
+    )
+    oss_public_prefix: str = Field(
+        default="public",
+        validation_alias=AliasChoices("ATOMS_OSS_PUBLIC_PREFIX"),
+    )
+
+    @field_validator("media_storage_backend")
+    @classmethod
+    def _validate_media_storage_backend(cls, value: str) -> str:
+        """Validate the configured primary media storage backend."""
+        normalized = value.strip().lower()
+        if normalized not in {"local_fs", "aliyun_oss"}:
+            raise ValueError(
+                "media_storage_backend must be 'local_fs' or 'aliyun_oss'.",
+            )
+        return normalized
+
+    @property
+    def media_blobs_path(self) -> Path:
+        """Return the directory holding content-addressed private media blobs."""
+        return (
+            self.media_blobs_dir
+            if self.media_blobs_dir is not None
+            else self.data_dir / "media-blobs"
+        )
+
+    @property
+    def media_uploads_path(self) -> Path:
+        """Return the directory holding transient chunked upload parts."""
+        return (
+            self.media_uploads_dir
+            if self.media_uploads_dir is not None
+            else self.data_dir / "media-uploads"
+        )
+
+    @property
+    def published_media_path(self) -> Path:
+        """Return the directory holding LocalFS published media snapshots."""
+        return (
+            self.published_media_dir
+            if self.published_media_dir is not None
+            else self.data_dir / "published-media"
+        )
+
+    @property
+    def media_public_base_url_normalized(self) -> str:
+        """Return the public media origin without trailing slashes (or empty)."""
+        return (self.media_public_base_url or "").strip().rstrip("/")
+
+    @property
+    def is_oss_configured(self) -> bool:
+        """Return whether Aliyun OSS S3-compatible credentials are present."""
+        endpoint = (self.oss_internal_endpoint or self.oss_endpoint).strip()
+        return bool(
+            self.oss_bucket.strip()
+            and endpoint
+            and self.oss_access_key_id.strip()
+            and self.oss_access_key_secret.strip()
+        )
+
     @property
     def db_url(self) -> URL:
         """

@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from atoms_backend.web.api.sessions.assets import router as assets_router
 from atoms_backend.web.api.sessions.config import router as config_router
 from atoms_backend.web.api.sessions.data import router as data_router
 from atoms_backend.web.api.sessions.deletion import router as deletion_router
@@ -15,6 +16,7 @@ from atoms_backend.web.api.sessions.ws import router as ws_router
 
 router = APIRouter()
 router.include_router(rest_router)
+router.include_router(assets_router)
 router.include_router(publish_router)
 router.include_router(deletion_router)
 router.include_router(data_router)

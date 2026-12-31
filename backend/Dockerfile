@@ -13,6 +13,7 @@ RUN npm install --global pnpm@12.29.0
 FROM python:3.12-slim-trixie AS prod
 RUN apt-get update && apt-get install -y \
   gcc \
+  ffmpeg \
   && rm -rf /var/lib/apt/lists/*
 
 ENV UV_COMPILE_BYTECODE=1

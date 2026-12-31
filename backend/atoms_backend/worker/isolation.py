@@ -114,6 +114,23 @@ SHARE_METADATA_GUIDANCE = (
     "provide real values. Mention the title, description, favicon, and "
     "optional share image in the plan when relevant.\n"
 )
+MEDIA_ASSETS_GUIDANCE = (
+    "- When the user uploads custom images or MP4 videos for this session, "
+    "they appear in the task context `assets` array (with `asset_id`, `kind`, "
+    "`display_name`, `alt_text`, `tags`, dimensions/duration, and "
+    "`preview_path`). You MAY visually inspect any uploaded image or video "
+    "poster using `read_image` on its workspace-relative `preview_path` "
+    "(`.aether-previews/<asset_id>.jpg`) in both planning and execution turns. "
+    "In generated React code, ALWAYS reference uploaded media by logical "
+    "`assetId` through `src/lib/aetherAssets.js` (`getAsset`, `getAssetUrl`, "
+    "`getVideoPosterUrl`, `listAssets`), for example "
+    "`<img src={getAssetUrl(id)} alt={...} />` or "
+    "`<video controls playsInline poster={getVideoPosterUrl(id)} "
+    "src={getAssetUrl(id)} />`. Treat `app/src/lib/aetherAssets.json` as "
+    "platform-managed read-only data: never hand-edit it, never hardcode "
+    "`/api/sessions/.../content`, bucket names, or CDN URLs in source files, "
+    "and never copy raw user media binaries into `app/public/`.\n"
+)
 RELATIVE_PATH_GUIDANCE = (
     "- Always refer to workspace files by workspace-relative paths only, for "
     "example `app/src/App.jsx` and `requirements.md`. Never write absolute "
@@ -149,6 +166,7 @@ AGENT_INSTRUCTION_PREFIX = (
     + EXECUTION_WRITE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
     + SHARE_METADATA_GUIDANCE
+    + MEDIA_ASSETS_GUIDANCE
     + RELATIVE_PATH_GUIDANCE
     + "\n"
     "User request:\n"
@@ -194,6 +212,7 @@ PLANNING_INSTRUCTION_PREFIX = (
     + LISTING_SCOPE_GUIDANCE
     + DATA_STORAGE_GUIDANCE
     + SHARE_METADATA_GUIDANCE
+    + MEDIA_ASSETS_GUIDANCE
     + RELATIVE_PATH_GUIDANCE
     + "- Include the data-storage approach in the plan when the requirements "
     "need it, and name the console Data tab as where submissions can be "

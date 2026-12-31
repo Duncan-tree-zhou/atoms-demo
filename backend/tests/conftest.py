@@ -217,7 +217,10 @@ async def _truncate_committed_rows() -> None:
     try:
         async with engine.begin() as conn:
             await conn.execute(
-                text("TRUNCATE TABLE messages, sessions RESTART IDENTITY CASCADE"),
+                text(
+                    "TRUNCATE TABLE messages, media_blobs, media_assets, sessions "
+                    "RESTART IDENTITY CASCADE",
+                ),
             )
     finally:
         await engine.dispose()

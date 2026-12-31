@@ -8,12 +8,24 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from atoms_backend.db.models.media_model import (
+    AssetBinding,
+    AssetBindingScope,
+    AssetBindingStatus,
+)
 from atoms_backend.db.models.session_model import Session, SessionStatus
+
+if TYPE_CHECKING:
+    from atoms_backend.services.media_service import (
+        MediaAssetService,
+        PublishMediaActivationCleanup,
+    )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.publish_meta import (
     PublishMetaError,
@@ -68,15 +80,19 @@ class PublishMetadata:
     published_url: str
     published_at: str
     version: str
+    assets_manifest: dict[str, Any] | None = None
 
-    def build_payload(self) -> dict[str, str]:
+    def build_payload(self) -> dict[str, Any]:
         """Return the JSON payload for the worker build endpoint."""
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "published_url": self.published_url,
             "published_at": self.published_at,
             "version": self.version,
         }
+        if self.assets_manifest is not None:
+            payload["assets_manifest"] = self.assets_manifest
+        return payload
 
     def finalize_payload(self) -> dict[str, str]:
         """Return the JSON payload for the worker finalize endpoint."""
@@ -121,6 +137,7 @@ class _PublishAttempt:
 
     metadata: PublishMetadata
     build: PublishBuildOutcome
+    media_tokens: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -490,12 +507,14 @@ class PublishCoordinator:
         turn_coordinator: TurnCoordinator,
         get_publish_client: Callable[[], WorkerPublishClient],
         get_session_factory: Callable[[], async_sessionmaker[AsyncSession]],
+        media_service: "MediaAssetService | None" = None,
     ) -> None:
         self._hub = hub
         self._workspace = workspace_service
         self._turn_coordinator = turn_coordinator
         self._get_publish_client = get_publish_client
         self._get_session_factory = get_session_factory
+        self._media_service = media_service
         self._admit_lock = asyncio.Lock()
         self._active_job: PublishJob | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -667,8 +686,22 @@ class PublishCoordinator:
             self._release_job(job)
 
     async def _build_for_job(self, session_id: str) -> _PublishAttempt:
-        """Call the worker build endpoint with metadata and a bounded timeout."""
+        """Stage published media snapshot and call the worker build endpoint."""
         metadata = self._make_metadata(session_id)
+        media_tokens: tuple[str, ...] = ()
+        if self._media_service is not None:
+            stage = await self._media_service.prepare_publish_snapshot(
+                uuid.UUID(session_id),
+                metadata.version,
+            )
+            metadata = PublishMetadata(
+                session_id=metadata.session_id,
+                published_url=metadata.published_url,
+                published_at=metadata.published_at,
+                version=metadata.version,
+                assets_manifest=stage.manifest,
+            )
+            media_tokens = stage.public_tokens
         client = self._get_publish_client()
         timeout = settings.publish_timeout_seconds + API_TIMEOUT_GRACE_SECONDS
         try:
@@ -685,7 +718,11 @@ class PublishCoordinator:
                 code="timeout",
                 message="Publish failed: the build timed out (see logs).",
             )
-        return _PublishAttempt(metadata=metadata, build=outcome)
+        return _PublishAttempt(
+            metadata=metadata,
+            build=outcome,
+            media_tokens=media_tokens,
+        )
 
     def _failed_attempt(self, session_id: str, message: str) -> _PublishAttempt:
         """Build a failure attempt with generated metadata."""
@@ -718,14 +755,17 @@ class PublishCoordinator:
         async with self._turn_coordinator.session_order_lock(session_id):
             if not attempt.build.succeeded:
                 message = sanitize_publish_error(attempt.build.message)
+                await self._rollback_publish_media(session_id, attempt.metadata.version)
                 await self._apply_failure_locked(session_id, message)
                 return
             try:
                 session_json = await self._apply_success_locked(
                     session_id,
                     attempt.metadata,
+                    allowed_media_tokens=set(attempt.media_tokens),
                 )
             except _PublishFailureError as exc:
+                await self._rollback_publish_media(session_id, attempt.metadata.version)
                 try:
                     await self._apply_failure_locked(
                         session_id,
@@ -745,11 +785,15 @@ class PublishCoordinator:
                 attempt.metadata,
                 session_json,
             )
+            if self._media_service is not None and attempt.media_tokens:
+                await self._media_service.restore_draft_manifest(uuid.UUID(session_id))
 
     async def _apply_success_locked(
         self,
         session_id: str,
         metadata: PublishMetadata,
+        *,
+        allowed_media_tokens: set[str] | None = None,
     ) -> dict[str, Any]:
         """Swap, finalize publish.json, then commit DB success/idle fields.
 
@@ -776,6 +820,7 @@ class PublishCoordinator:
                 session_id,
                 session_title=previous.session_title,
                 public_origin=settings.public_origin_normalized,
+                allowed_media_tokens=allowed_media_tokens,
             )
         except PublishMetaError as exc:
             raise _PublishFailureError(
@@ -858,13 +903,19 @@ class PublishCoordinator:
                     ),
                     previous_publication=previous,
                 )
-            session_json = await self._persist_success_for_swap(
+            session_json, media_cleanup = await self._persist_success_for_swap(
                 session_id,
                 metadata,
                 previous,
             )
             commit_published_swap(swap)
             cleanup_staging_path(staging_path)
+            if (
+                self._media_service is not None
+                and media_cleanup is not None
+                and media_cleanup.has_work
+            ):
+                await self._media_service.finalize_publish_media_cleanup(media_cleanup)
             return session_json
         except asyncio.CancelledError:
             if finalize_started and not reconcile_state.completed:
@@ -969,7 +1020,7 @@ class PublishCoordinator:
         session_id: str,
         metadata: PublishMetadata,
         previous: _PreviousPublication,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], "PublishMediaActivationCleanup | None"]:
         """Persist success fields with the previous snapshot on ambiguity.
 
         If the success COMMIT actually landed but the API sees an exception
@@ -1125,13 +1176,23 @@ class PublishCoordinator:
         self,
         session_id: str,
         metadata: PublishMetadata,
-    ) -> dict[str, Any]:
-        """Update the session with successful publication fields."""
+    ) -> tuple[dict[str, Any], "PublishMediaActivationCleanup | None"]:
+        """Update session success fields and activate media snapshot atomically."""
+        parsed = uuid.UUID(session_id)
+        media_cleanup: PublishMediaActivationCleanup | None = None
         async with self._db() as db:
-            session = await db.get(Session, uuid.UUID(session_id))
+            session = await db.get(Session, parsed)
             if session is None:
                 raise _PublishFailureError(
                     "Publish failed: the session is no longer available.",
+                )
+            if self._media_service is not None:
+                media_cleanup = (
+                    await self._media_service.activate_publish_snapshot_in_tx(
+                        db,
+                        parsed,
+                        metadata.version,
+                    )
                 )
             session.status = SessionStatus.IDLE
             session.published_url = metadata.published_url
@@ -1139,7 +1200,7 @@ class PublishCoordinator:
             session.last_error = None
             session.updated_at = next_after(session.updated_at, utc_now())
             await db.commit()
-            return serialize_session(session)
+            return serialize_session(session), media_cleanup
 
     async def _restore_publication_after_cancel(
         self,
@@ -1317,6 +1378,7 @@ class PublishCoordinator:
     async def _handle_cancelled(self, session_id: str) -> None:
         """Cancel the worker build and reconcile state after task cancellation."""
         await self._cleanup_staging_async(session_id)
+        await self._rollback_publish_media(session_id, None)
         client = self._get_publish_client()
         try:
             await asyncio.wait_for(
@@ -1351,8 +1413,54 @@ class PublishCoordinator:
             await self._cleanup_staging_async(job.session_id)
         self._active_job = None
 
+    async def _rollback_publish_media(
+        self,
+        session_id: str,
+        publish_version: str | None,
+    ) -> None:
+        """Revoke staged published media bindings and restore draft manifest."""
+        if self._media_service is None:
+            return
+        with contextlib.suppress(ValueError, Exception):
+            parsed = uuid.UUID(session_id)
+            await self._media_service.rollback_publish_staging(
+                parsed,
+                publish_version=publish_version,
+            )
+            await self._media_service.restore_draft_manifest(parsed)
+
     def reconcile_on_startup(self, reconciled_session_ids: list[str]) -> None:
         """Clean stale staging snapshots for sessions reconciled on startup."""
         for session_id in reconciled_session_ids:
             with contextlib.suppress(ValueError):
                 self._cleanup_staging_sync(session_id)
+
+    async def reconcile_media_on_startup(
+        self,
+        reconciled_session_ids: list[str],
+    ) -> None:
+        """Clean stale staging media bindings and restore draft manifests on boot."""
+        if self._media_service is None:
+            return
+        target_ids: set[uuid.UUID] = set()
+        for raw_id in reconciled_session_ids:
+            with contextlib.suppress(ValueError):
+                target_ids.add(uuid.UUID(raw_id))
+        try:
+            async with self._db() as db:
+                stale_sessions = (
+                    await db.scalars(
+                        select(AssetBinding.session_id)
+                        .where(
+                            AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
+                            AssetBinding.status == AssetBindingStatus.STAGING,
+                        )
+                        .distinct(),
+                    )
+                ).all()
+                target_ids.update(stale_sessions)
+        except Exception:
+            logger.warning("Could not query stale staging media bindings on startup")
+        for parsed in target_ids:
+            await self._media_service.rollback_publish_staging(parsed)
+            await self._media_service.restore_draft_manifest(parsed)

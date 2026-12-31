@@ -6,7 +6,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
@@ -27,7 +27,12 @@ from atoms_backend.db.models.session_model import (
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services import deletion_storage
+from atoms_backend.services.media_service import remove_session_uploads_dir_sync
 from atoms_backend.services.route_config import load_route_names
+
+if TYPE_CHECKING:
+    from atoms_backend.services.media_gc import BlobGcTarget
+    from atoms_backend.services.media_service import MediaAssetService
 from atoms_backend.services.serialization import serialize_plan, serialize_session
 from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
@@ -207,12 +212,14 @@ class DeletionCoordinator:
         turn_coordinator: TurnCoordinator,
         get_session_factory: Callable[[], async_sessionmaker[AsyncSession]],
         data_store: SessionDataStore | None = None,
+        media_service: "MediaAssetService | None" = None,
     ) -> None:
         self._hub = hub
         self._workspace = workspace_service
         self._turn_coordinator = turn_coordinator
         self._get_session_factory = get_session_factory
         self._data_store = data_store
+        self._media_service = media_service
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._admitting = 0
         self._admit_idle = asyncio.Event()
@@ -508,9 +515,15 @@ class DeletionCoordinator:
                 parsed,
                 route_names=route_names,
             )
+            if self._media_service is not None:
+                await self._media_service.revoke_session_published_media(parsed)
             await self._safe_broadcast(session_id, _deleting_progress(session_id, 1))
             return
         if step_id == STEP_CLEAN_FILES:
+            if self._media_service is not None:
+                await self._media_service.clean_session_media_files(parsed)
+            else:
+                await asyncio.to_thread(remove_session_uploads_dir_sync, parsed)
             await self._remove_session_cleanup_files(parsed)
             await self._safe_broadcast(session_id, _deleting_progress(session_id, 2))
             return
@@ -676,12 +689,16 @@ class DeletionCoordinator:
         await self._check_final_delete_ready(session_id)
         await self._remove_residual_files(parsed)
         async with self._turn_coordinator.session_order_lock(session_id):
-            await self._delete_session_rows_locked(session_id)
+            gc_targets = await self._delete_session_rows_locked(session_id)
+        if self._media_service is not None and gc_targets:
+            self._media_service.schedule_gc_blobs(gc_targets)
         await self._hub.broadcast_and_close_session(
             session_id,
             {"type": "session_deleted", "session_id": session_id},
         )
         self._forget_session(session_id)
+        if self._media_service is not None:
+            self._media_service.forget_session(session_id)
 
     async def _check_final_delete_ready(self, session_id: str) -> None:
         """Validate session existence and delete_ready before residual cleanup."""
@@ -752,6 +769,7 @@ class DeletionCoordinator:
         """Run the residual artifact safety check before deleting DB rows."""
         try:
             route_names = await self._load_route_names(parsed)
+            await asyncio.to_thread(remove_session_uploads_dir_sync, parsed)
             if self._data_store is None:
                 await asyncio.to_thread(
                     deletion_storage.remove_residual_files,
@@ -777,8 +795,12 @@ class DeletionCoordinator:
                 "The session files could not be cleaned up.",
             ) from exc
 
-    async def _delete_session_rows_locked(self, session_id: str) -> None:
+    async def _delete_session_rows_locked(
+        self,
+        session_id: str,
+    ) -> "list[BlobGcTarget]":
         """Delete the session row and its messages in one transaction."""
+        gc_targets: list[BlobGcTarget] = []
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
@@ -826,8 +848,16 @@ class DeletionCoordinator:
                 await db.execute(
                     sa_delete(Message).where(Message.session_id == session.id),
                 )
+                if self._media_service is not None:
+                    gc_targets = (
+                        await self._media_service.finalize_session_media_delete(
+                            db,
+                            session.id,
+                        )
+                    )
                 await db.delete(session)
                 await db.commit()
+                return gc_targets
         except ApiError:
             raise
         except Exception as exc:

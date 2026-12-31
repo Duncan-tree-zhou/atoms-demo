@@ -17,6 +17,8 @@ from atoms_backend.internal_auth import (
 from atoms_backend.settings import settings
 from atoms_backend.web.request_paths import (
     is_data_endpoint_scope,
+    is_media_assets_endpoint_scope,
+    is_media_upload_part_scope,
     is_public_data_submit_scope,
 )
 
@@ -57,7 +59,7 @@ class BodySizeLimitMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(
+    async def __call__(  # noqa: C901
         self,
         scope: dict[str, Any],
         receive: Callable[[], Awaitable[dict[str, Any]]],
@@ -70,6 +72,13 @@ class BodySizeLimitMiddleware:
 
         path = str(scope.get("path", ""))
         method = _safe_log_text(str(scope.get("method", "")), max_length=16)
+        # Canonical chunked media part uploads (PUT .../assets/uploads/.../parts/...)
+        # bypass the 1 MiB in-memory buffer and stream directly to temp disk with
+        # an 8 MiB per-part cap enforced in the route handler. AuthMiddleware runs
+        # outermost, so unauthenticated requests are rejected before reaching here.
+        if is_media_upload_part_scope(scope):
+            await self.app(scope, receive, send)
+            return
         is_llm = is_internal_llm_path(path)
         if is_llm:
             provided = self._extract_worker_token(scope)
@@ -81,12 +90,14 @@ class BodySizeLimitMiddleware:
         else:
             limit = settings.max_request_body_bytes
             request_scope = "public"
-        no_store = is_data_endpoint_scope(scope)
+        is_media = is_media_assets_endpoint_scope(scope)
+        no_store = is_data_endpoint_scope(scope) or is_media
         content_length = self._content_length(scope)
         if content_length is not None and content_length > limit:
             await self._send_too_large(
                 send,
                 no_store=no_store,
+                nosniff=is_media,
                 method=method,
                 path=path,
                 limit=limit,
@@ -112,6 +123,7 @@ class BodySizeLimitMiddleware:
                 await self._send_too_large(
                     send,
                     no_store=no_store,
+                    nosniff=is_media,
                     method=method,
                     path=path,
                     limit=limit,
@@ -239,6 +251,7 @@ class BodySizeLimitMiddleware:
         send: Callable[[dict[str, Any]], Awaitable[None]],
         *,
         no_store: bool,
+        nosniff: bool = False,
         method: str,
         path: str,
         limit: int,
@@ -287,6 +300,8 @@ class BodySizeLimitMiddleware:
         ]
         if no_store:
             headers.append((b"cache-control", b"no-store"))
+        if nosniff:
+            headers.append((b"x-content-type-options", b"nosniff"))
         await send(
             {
                 "type": "http.response.start",
@@ -298,7 +313,7 @@ class BodySizeLimitMiddleware:
 
 
 class DataNoStoreMiddleware:
-    """Attach ``Cache-Control: no-store`` to every website-data response."""
+    """Attach ``Cache-Control: no-store`` (and ``nosniff`` for media assets)."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -309,8 +324,13 @@ class DataNoStoreMiddleware:
         receive: Callable[[], Awaitable[dict[str, Any]]],
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
-        """Wrap response-start messages for data paths/redirects/errors."""
-        if scope.get("type") != "http" or not is_data_endpoint_scope(scope):
+        """Wrap response-start messages for data and media-asset paths."""
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        is_media = is_media_assets_endpoint_scope(scope)
+        is_data = is_data_endpoint_scope(scope)
+        if not (is_media or is_data):
             await self.app(scope, receive, send)
             return
 
@@ -319,6 +339,10 @@ class DataNoStoreMiddleware:
                 headers = list(message.get("headers", []))
                 if not any(name.lower() == b"cache-control" for name, _ in headers):
                     headers.append((b"cache-control", b"no-store"))
+                if is_media and not any(
+                    name.lower() == b"x-content-type-options" for name, _ in headers
+                ):
+                    headers.append((b"x-content-type-options", b"nosniff"))
                 message = {**message, "headers": headers}
             await send(message)
 

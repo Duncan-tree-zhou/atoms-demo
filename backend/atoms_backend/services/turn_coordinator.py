@@ -9,7 +9,10 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from atoms_backend.services.media_service import MediaAssetService
 
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
@@ -230,11 +233,13 @@ class TurnCoordinator:
         workspace_service: WorkspaceService,
         get_engine: Callable[[], TurnEngine],
         get_session_factory: Callable[[], async_sessionmaker[AsyncSession]],
+        media_service: "MediaAssetService | None" = None,
     ) -> None:
         self._hub = hub
         self._workspace = workspace_service
         self._get_engine = get_engine
         self._get_session_factory = get_session_factory
+        self._media_service = media_service
         self._sched_lock = asyncio.Lock()
         self._scheduler_lock = asyncio.Lock()
         self._accept_lock = asyncio.Lock()
@@ -527,9 +532,18 @@ class TurnCoordinator:
                         )
                         turn_created_at = next_after(last_turn_at, now)
                         requirement_history = [*pending_history, text]
+                        turn_assets = (
+                            await self._media_service.sync_and_build_turn_assets(
+                                session.id,
+                                db=db,
+                            )
+                            if self._media_service is not None
+                            else []
+                        )
                         prompt = build_planning_task_context(
                             requirement_history,
                             pending_plan_context,
+                            assets=turn_assets,
                         )
                         turn.prompt = prompt
                         turn.requirement_history = requirement_history
@@ -882,7 +896,19 @@ class TurnCoordinator:
                     "summary": plan.summary,
                     "steps": steps,
                 }
-                prompt = build_execution_task_context(history, approved_plan)
+                turn_assets = (
+                    await self._media_service.sync_and_build_turn_assets(
+                        session.id,
+                        db=db,
+                    )
+                    if self._media_service is not None
+                    else []
+                )
+                prompt = build_execution_task_context(
+                    history,
+                    approved_plan,
+                    assets=turn_assets,
+                )
                 plan.status = PlanStatus.APPROVED
                 plan.decided_at = now
                 plan_json = serialize_plan(plan)

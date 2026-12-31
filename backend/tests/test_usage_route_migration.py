@@ -18,7 +18,8 @@ from tests.test_deletion import (
 
 NEW_HEAD_REVISION = "f2b8c4e6d1a9"
 PREVIOUS_HEAD_REVISION = "d7f1a3c5e9b2"
-LATEST_HEAD_REVISION = "a3c9e5f7b2d4"
+NEXT_HEAD_REVISION = "a3c9e5f7b2d4"
+LATEST_HEAD_REVISION = "c8e2a4f1b6d9"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -90,7 +91,8 @@ def test_migration_heads_single_new_revision_after_d7() -> None:
     history = _run_alembic("atoms_unused_heads_121", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
-    assert f"{NEW_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
+    assert f"{NEW_HEAD_REVISION} -> {NEXT_HEAD_REVISION}" in history.stdout
+    assert f"{NEXT_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_fresh_migration_upgrade_downgrade_constraints_and_cascade() -> None:
