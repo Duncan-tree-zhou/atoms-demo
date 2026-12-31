@@ -69,7 +69,7 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
      -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
      https://aether.treezh.com/api/sessions/00000000-0000-4000-8000-000000000000/ws | head -15
    ```
-   With the session lifecycle merged, expect the backend's WS upgrade denial (`404` / JSON `session_not_found`) produced by the backend, not a proxy 502/400/connection failure; on older base stacks, expect a backend-produced HTTP response for the missing route.
+   With multi-account RBAC (`AuthMiddleware` outermost), an unauthenticated WebSocket upgrade returns the backend's HTTP `401 not_authenticated` JSON denial before upgrade (not a proxy 502/400/connection failure); an authenticated upgrade targeting an unknown or non-owned session returns HTTP `404 session_not_found`.
 7. Run a short API smoke test for the changed area with real HTTP requests. Record status codes and representative responses (redact secrets).
 8. Confirm internal ports are private from outside the ECS (from the local machine, all must fail/time out):
    ```bash
@@ -82,7 +82,7 @@ A deployment is not verified by `docker compose ps` alone. Run host commands thr
      docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml run --rm --no-deps --entrypoint sh worker -c \
        'test ! -e /opt/atoms-demo/.env && test ! -e /opt/atoms-demo/data/published && ls -la /opt/atoms-demo/data'
      ```
-   - **Env names only** (never print values): `docker compose ... exec worker sh -c 'env | cut -d= -f1 | sort'` must NOT contain `ATOMS_BACKEND_DEEPSEEK_API_KEY`, any `ATOMS_BACKEND_DB_*` / `ATOMS_BACKEND_REDIS_*` credential, or published paths; it contains `ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://internal-gateway:8080` (value check via compose config) and the internal/worker tokens.
+   - **Env names only** (never print values): `docker compose ... exec worker sh -c 'env | cut -d= -f1 | sort'` must NOT contain `ATOMS_BACKEND_DEEPSEEK_API_KEY`, any `ATOMS_BACKEND_DB_*` / `ATOMS_BACKEND_REDIS_*` / `ATOMS_BACKEND_AUTH_*` / `ATOMS_OSS_*` / `ATOMS_MEDIA_*` credential or user/auth secret, or published paths; it contains `ATOMS_BACKEND_INTERNAL_API_BASE_URL=http://internal-gateway:8080` (value check via compose config) and the internal/worker tokens.
    - **Capabilities/user**: `docker compose ... config` / `docker inspect` shows worker `User=0:0`, `CapDrop=ALL`, `CapAdd=[SETUID SETGID CHOWN KILL]`, `no-new-privileges`; backend has `DAC_OVERRIDE,FOWNER,CHOWN`; no service publishes 5432/6379/8000/8001.
    - **Networks**: worker is attached only to `worker-control` (internal-gateway only) and `worker-egress` (no `backend-data`, no `edge`, no `gateway-backend`); backend is on `edge`, `backend-data`, `gateway-backend`; internal-gateway is on `worker-control` + `gateway-backend`; PostgreSQL/Redis are reachable only from backend.
    - **Worker cannot reach backend public `/api/*`**: from the worker service (`docker compose ... run --rm --no-deps --entrypoint python worker -c ...`), direct `http://backend:8000/api/sessions` must fail (DNS/route, not connected), `http://internal-gateway:8080/api/sessions` must return 404, and `http://internal-gateway:8080/internal/llm/v1/models` without the worker token must return 401 (proving only `/internal/*` is forwarded and the gateway still requires the token). From the backend container, `http://worker:8001/...` must fail directly and `http://internal-gateway:8001/internal/worker/health` with the internal token must return 200.
@@ -179,5 +179,92 @@ Required when deploying the media assets batch (see [Media assets (Aliyun OSS + 
   - `GET https://aether.treezh.com/m`, `/m/`, `/m/<public_token>`, `/m/<public_token>/`, and `/m/<public_token>/agent_preview.jpg` all return `404` directly (no 301 redirect, no directory listing, no immutable `Cache-Control`).
   - `GET` / `Range: bytes=0-65535` on a published `/m/<public_token>/<variant>.<ext>` returns `200`/`206`, `Accept-Ranges: bytes`, exact `Content-Length`, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Referrer-Policy: no-referrer-when-downgrade`, and NO `Content-Encoding`.
   - `GET https://aether.treezh.com/m/does-not-exist-0123456789/web.webp` returns `404` without `Cache-Control: ... immutable`.
+
+## Multi-account RBAC & production hardening (#201)
+
+Required after deploying Phase 1 Multi-Account RBAC (Backend #199 + Frontend #200 + Ops #201) and bootstrapping `duncan` (`admin`) and `tester` (`user`). Never print passwords, PBKDF2 hashes, or `atoms_session` cookies in terminal output, logs, or issue comments; keep temporary cookie jars mode `0600` and remove them immediately after verification.
+
+### 1. Runtime hardening & worker zero-secrets isolation
+
+- Confirm `backend` runs with exact `ATOMS_BACKEND_ENVIRONMENT=production` (not `prod`), and `worker` has ZERO user/auth, DB, Redis, OSS, or DeepSeek secrets:
+  ```bash
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "docker inspect atoms-demo-backend-1 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^ATOMS_BACKEND_ENVIRONMENT='"
+  # Expect: ATOMS_BACKEND_ENVIRONMENT=production
+
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c \
+    "docker compose --env-file /opt/atoms-demo/.env -f /opt/atoms-demo/current/ops/compose.yaml exec -T worker sh -c 'env | cut -d= -f1 | sort'"
+  # Expect ZERO ATOMS_BACKEND_DB_*, ATOMS_BACKEND_REDIS_*, ATOMS_BACKEND_DEEPSEEK_API_KEY,
+  # ATOMS_BACKEND_AUTH_*, ATOMS_OSS_*, ATOMS_MEDIA_*, or user password vars.
+  ```
+- Confirm `GET https://aether.treezh.com/api/health` returns `200 {"status":"ok"}` unauthenticated, and `/internal`, `/internal/llm/v1/models`, `/internal/worker/health` all return `404` at the proxy.
+
+### 2. Removed scaffold routes & disabled production OpenAPI/docs (`404`)
+
+Because `AuthMiddleware` runs outermost on `/api/*`, verify BOTH unauthenticated fail-closed behavior (`401 not_authenticated`) AND authenticated route absence (**`404 not_found`**) for every removed scaffold and disabled docs/OpenAPI endpoint:
+
+```bash
+# Unauthenticated: expect 401 not_authenticated for every path below
+for p in /api/redis/ /api/dummy/ /api/echo/ /api/docs /api/redoc /api/openapi.json; do
+  curl -sS -o /dev/null -w "unauth $p -> %{http_code}\n" "https://aether.treezh.com$p"
+done
+
+# Authenticated (using a mode-0600 cookie jar from tester or duncan): expect 404 not_found for every path below
+for p in /api/redis/ /api/dummy/ /api/echo/ /api/docs /api/redoc /api/openapi.json; do
+  curl -sS -b "$COOKIE_JAR" -w "\nauth $p -> %{http_code}\n" "https://aether.treezh.com$p"
+done
+# Also confirm POST /api/echo/ and PUT /api/redis/ /api/dummy/ return 404 when authenticated.
+```
+
+### 3. Standard user (`tester`, `role: "user"`) checks
+
+- **Browser login & UI separation:**
+  - Sign in as `tester` at `https://aether.treezh.com/login` → lands on **`/`** (Builder workspace). Signing in via `/admin/login` or `/login?next=/admin` also downgrades safely to `/`.
+  - Confirm **zero** Admin Console link, button, or menu entry appears anywhere in the UI.
+  - Navigate directly to `https://aether.treezh.com/admin` → renders the accessible **403 Unauthorized** screen ("Admin access required") with a **"Back to workspace"** (`/`) link, firing **zero** `/api/admin/*` or `/api/usage/*` network requests and flashing no admin data.
+  - Confirm `GET /api/sessions` shows only `tester`'s own retained sessions (including the backfilled pre-RBAC sessions) and `tester`'s session quota (`limit`), never `duncan`'s sessions.
+- **API RBAC (`403 forbidden`) & cross-tenant anti-enumeration (`404 session_not_found`):**
+  - Confirm `Set-Cookie` on `POST /api/auth/login` includes `HttpOnly; SameSite=Lax; Secure` and `GET /api/auth/me` returns `200 {"user":{"id":"...","username":"tester","role":"user"}}` with `Cache-Control: no-store`.
+  - Using `tester`'s cookie jar, every admin endpoint returns **`403`** (`{"error":{"code":"forbidden","message":"Admin access required."}}` + `Cache-Control: no-store`):
+    ```bash
+    for p in /api/admin/overview /api/admin/users /api/admin/sessions /api/admin/usage/sessions /api/usage/sessions; do
+      curl -sS -b "$TESTER_JAR" -w "\n$p -> %{http_code}\n" "https://aether.treezh.com$p"
+    done
+    ```
+  - Create one session owned by `duncan` (`<DUNCAN_SESSION_ID>`). With `tester`'s cookie jar, verify strict anti-enumeration (**`404 session_not_found`**, NEVER `403`):
+    ```bash
+    for p in "/api/sessions/$DUNCAN_SESSION_ID" \
+             "/api/sessions/$DUNCAN_SESSION_ID/messages" \
+             "/api/sessions/$DUNCAN_SESSION_ID/data"; do
+      curl -sS -b "$TESTER_JAR" -w "\n$p -> %{http_code}\n" "https://aether.treezh.com$p"
+    done
+    # Expect HTTP 404 with {"error":{"code":"session_not_found",...}} for each.
+    # Also verify WS upgrade to /api/sessions/$DUNCAN_SESSION_ID/ws with tester's cookie returns 404 session_not_found.
+    ```
+
+### 4. Admin (`duncan`, `role: "admin"`) checks & disposable-user disable-offline test
+
+- **Browser login & Admin Console tabs:**
+  - Sign in as `duncan` at `https://aether.treezh.com/login` (or `/admin/login`) → lands on **`/admin`**.
+  - **Overview & Usage tab:** confirms `GET /api/admin/overview` (users, sessions, runtime turns/publish, aggregate usage, ECS host free disk % + media stats) and `GET /api/admin/usage/sessions` (or `/api/usage/sessions`) render with the **Owner** (`owner_username`) column, provider breakdown (`deepseek`), and read-only `100,000,000` per-session token cap (no edit controls).
+  - **All Sessions tab & read-only inspector:** confirms `GET /api/admin/sessions` lists both `tester` and `duncan` sessions with owner/status/search/sort filters; open **Inspect** on a `tester` session and verify read-only **Chat** (`GET /api/admin/sessions/{id}/messages` + `.md` download via `/transcript.md`) and read-only **Data** (`GET /api/admin/sessions/{id}/data`, `/stats`, CSV export via `/data/export.csv`) with zero chat composer or edit/publish controls.
+  - **Users tab & self-disable guardrail:** confirms `GET /api/admin/users` lists `duncan` (`admin`) and `tester` (`user`) with role, status, `session_count / max_retained_sessions`, tokens, and `last_login_at`. Confirm the Disable action on `duncan`'s own row is disabled (and direct `PATCH /api/admin/users/<duncan-id>` with `{"is_active":false}` returns `409 cannot_disable_self`).
+  - **Disable-offline test on a disposable test user** (do NOT disable `duncan` or disrupt `tester`'s live demo sites):
+    1. Provision a disposable user (e.g. `rbac-smoke-user`, `--role user --max-retained-sessions 2 --active`) using the zero-secret `bootstrap_ecs_user` procedure in [Deployment](deployment.md#2-zero-secret-workbench-bootstrap-for-duncan-admin-and-tester-user).
+    2. Sign in as `rbac-smoke-user` in a separate browser context/cookie jar, create a minimal session, open its WebSocket, and publish it (verify `/p/<smoke-id>/` returns `200` and `POST /api/public/sessions/<smoke-id>/data/submissions` returns `201`).
+    3. As `duncan` in `/admin` → **Users**, disable `rbac-smoke-user` (`PATCH /api/admin/users/<smoke-user-id>` `{"is_active":false}`): expect `200` with `user.is_active: false`, `offline_enforcement.sites_taken_offline >= 1`, and `offline_enforcement.failed_session_ids: []`.
+    4. Verify immediate revocation & offline enforcement:
+       - `rbac-smoke-user`'s active WebSocket disconnects immediately (`Close 1008`);
+       - `GET /api/auth/me` with `rbac-smoke-user`'s cookie returns `401 not_authenticated`;
+       - `POST /api/auth/login` as `rbac-smoke-user` returns `401 invalid_credentials` (identical error envelope to wrong password);
+       - `GET /p/<smoke-id>/` (plus any custom `/p/<alias>/` and published `/m/<token>/...`) and `POST /api/public/sessions/<smoke-id>/data/submissions` immediately return **`404`**;
+       - `rbac-smoke-user`'s draft workspace and DB rows remain intact until deleted.
+    5. Clean up the disposable session using Admin Console **Force Delete** (`POST /api/admin/sessions/<smoke-id>/delete` → confirm `DELETE /api/admin/sessions/<smoke-id>` once `delete_ready`), and leave `rbac-smoke-user` disabled (`is_active: false`).
+  - **Switch to Builder (`/`):** click **"Switch to Builder"** in the `/admin` header → navigates to `/`, displays only `duncan`'s own personal sessions (not `tester`'s), and shows the **"Admin console"** link/toggle to return to `/admin`.
+
+### 5. Pre-RBAC session fail-closed & zero-secret hygiene check
+
+- Confirm zero leftover bootstrap temp files exist on host (`ls -ld /run/atoms-bootstrap.*` → not found).
+- Re-run the container log hygiene scan (step 1 above) and confirm zero passwords, zero PBKDF2 hashes (`pbkdf2_sha256$`), zero `atoms_session=` cookie values, and zero `.env` secrets appear in any service log.
 
 If any required step fails, treat the deployment as failed and go to [Rollback and incidents](rollback.md). For a rollback of the #88 legacy-host redirect, restore the previous release/Caddyfile as described in [Deployment](deployment.md#public-host-and-legacy-redirect-88); keep the `atoms.treezh.com` DNS record, and after the revert expect `https://atoms.treezh.com/api/health` to serve `200` directly again (dual-serve) while `https://aether.treezh.com` keeps working.

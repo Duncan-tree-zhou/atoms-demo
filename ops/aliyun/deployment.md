@@ -99,3 +99,119 @@ Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the serv
 - Canonical public origin is `https://aether.treezh.com` (`ATOMS_BACKEND_PUBLIC_ORIGIN=https://aether.treezh.com`). The production `/opt/atoms-demo/.env` keeps the dual-address `ATOMS_DOMAIN="aether.treezh.com, atoms.treezh.com"` so Caddy terminates HTTPS for both hosts while legacy DNS/links remain valid. Keep the existing `atoms.treezh.com` DNS A record and `ATOMS_DOMAIN` value during this stage; do not retire them without owner approval.
 - In `ops/proxy/Caddyfile`, the dual-address site block matches Host `atoms.treezh.com` first and returns a `308` permanent redirect to `https://aether.treezh.com{uri}` for every path and query string (including `/`, `/login`, `/api/*`, `/p/<id>/...`, and `/internal*`), preserving the HTTP method for POSTs. Host `aether.treezh.com` serves the console, `/api/*` + WebSocket, and `/p/*` as before, and keeps `/internal*` at `404`. TLS/ACME, Caddy log redaction (`format filter` / header delete), the pinned `api-proxy` upstream `172.30.0.3:8000`, and trusted-proxy headers are unchanged. The Caddyfile also validates with a single-address env `ATOMS_DOMAIN=aether.treezh.com` (the legacy-host matcher then matches nothing).
 - **Rollback**: restore the previous merged release SHA (or point `current` back per [Rollback and incidents](rollback.md)); if only the Caddyfile change must be reverted, restore the previous release's `ops/proxy/Caddyfile` and rebuild/restart only the SHA-tagged `proxy` service. The previous Caddyfile returns to dual-serve (atoms served directly, no redirect) while the `atoms.treezh.com` DNS record is kept; document that legacy behavior and do not edit `/opt/atoms-demo/.env`, data, releases, or volumes.
+
+## Phase 1 Multi-Account RBAC Rollout (Bootstrap & Backfill, #201)
+
+When deploying the Phase 1 Multi-Account RBAC release (Backend #199 + Frontend #200 + Ops #201 merged to `main`), run the standard deployment contract steps 1–6 above **plus** this exact out-of-band user bootstrap and ownership verification sequence.
+
+> **Zero-secret rule:** Never pass passwords on the CLI (`argv`), never use `echo 'secret' | ...` inside `workbench exec -c` (which is recorded in Aliyun Cloud Assistant invocation history and shell history), never write user passwords or PBKDF2 hashes into `/opt/atoms-demo/.env`, `ops/**`, or Git, and never echo passwords to stdout or logs.
+
+### 1. Pre-deploy backup, schema migration, and stack start
+
+1. Take and verify a non-empty pre-deploy PostgreSQL dump (`backups/pre-$DEPLOY_SHA.sql`, Deployment step 5 above). Because the RBAC migration adds `users` and enforces `NOT NULL` `owner_id` columns on `sessions` and `media_assets`, rolling back to a pre-RBAC release requires this backup plus owner/PO approval (see [Rollback and incidents](rollback.md)).
+2. Build and start the release with `ATOMS_DEMO_VERSION=$DEPLOY_SHA` (Deployment steps 4 and 6).
+   - `migrator` automatically runs `alembic upgrade head` (the single RBAC migration chained after `c8e2a4f1b6d9`), creating `users`, inserting a locked `tester` sentinel row (`role='user'`, `is_active=false`, unmatchable `password_hash='!uninitialized_bootstrap_required'`), backfilling all existing `sessions.owner_id` and `media_assets.owner_id` to `tester.id`, and enforcing `NOT NULL`.
+   - `backend` starts with `ATOMS_BACKEND_ENVIRONMENT=production` (automatically disabling `/api/docs`, `/api/redoc`, and `/api/openapi.json`; removed scaffold routes `/api/redis/`, `/api/dummy/`, `/api/echo/` are absent).
+   - Any pre-RBAC plain-string `auth:session:*` Redis keys fail closed (`401 not_authenticated`) on upgrade, forcing clean re-login without needing `FLUSHDB`.
+
+### 2. Zero-secret Workbench bootstrap for `duncan` (`admin`) and `tester` (`user`)
+
+Run this helper once for `duncan` (`admin`, `--max-retained-sessions 20`) and once for `tester` (`user`, `--max-retained-sessions 10`, activating the migration's locked sentinel row). The password is read silently into a local mode-`0600` temp file, uploaded via `workbench upload` into a mode-`0700` RAM-backed `/run` directory on the ECS, piped into `bootstrap-user --password-stdin`, and immediately shredded (`shred -u -z`) via an `EXIT` trap on both success and failure:
+
+```bash
+bootstrap_ecs_user() {
+  local username="$1"
+  local role="$2"
+  local max_sessions="$3"
+
+  (
+    set -euo pipefail
+    umask 077
+
+    # Validate arguments before interpolating into remote command strings.
+    case "$username" in ''|*[!A-Za-z0-9._@-]*) echo "Invalid username" >&2; exit 1 ;; esac
+    case "$role" in user|admin) ;; *) echo "Invalid role: $role" >&2; exit 1 ;; esac
+    case "$max_sessions" in ''|*[!0-9]*) echo "Invalid max_sessions" >&2; exit 1 ;; esac
+
+    local local_pw="" remote_dir="" remote_cleaned=0 pw=""
+    cleanup() {
+      stty echo 2>/dev/null || true
+      unset pw
+      if [ -n "$local_pw" ]; then rm -f "$local_pw"; fi
+      if [ -n "$remote_dir" ] && [ "$remote_cleaned" -eq 0 ]; then
+        workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 60 -c \
+          "shred -u -z '${remote_dir}/pw' 2>/dev/null || rm -f '${remote_dir}/pw'; rmdir '${remote_dir}' 2>/dev/null || true" >/dev/null 2>&1 || true
+      fi
+    }
+    trap cleanup EXIT
+
+    local_pw=$(mktemp /tmp/atoms-bootstrap-pw.XXXXXX)
+    chmod 600 "$local_pw"
+
+    # Read owner-supplied password silently (bash + zsh portable; zero shell history).
+    printf 'Password for %s (%s): ' "$username" "$role" >&2
+    stty -echo
+    IFS= read -r pw
+    stty echo
+    printf '\n' >&2
+    test -n "$pw" || { echo "Empty password refused" >&2; exit 1; }
+    printf '%s\n' "$pw" > "$local_pw"
+    unset pw
+
+    # Allocate a private 0700 directory on RAM-backed /run (tmpfs) on the ECS.
+    remote_dir=$(workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 60 -c \
+      "umask 077; mktemp -d /run/atoms-bootstrap.XXXXXX" | tail -n 1 | tr -d '\r')
+    case "$remote_dir" in
+      /run/atoms-bootstrap.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
+      *) echo "Unexpected remote temp dir: $remote_dir" >&2; exit 1 ;;
+    esac
+
+    # Upload mode-0600 password file and immediately wipe the local copy.
+    workbench upload "$local_pw" "${remote_dir}/pw" -i "$INSTANCE_ID" -r "$REGION_ID" --force
+    rm -f "$local_pw"
+    local_pw=""
+
+    # Pipe into bootstrap-user --password-stdin inside the running backend container,
+    # then shred and remove the remote temp file unconditionally on EXIT.
+    workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 120 -c \
+      "set -eu; \
+       trap 'shred -u -z \"${remote_dir}/pw\" 2>/dev/null || rm -f \"${remote_dir}/pw\"; rmdir \"${remote_dir}\" 2>/dev/null || true' EXIT; \
+       chmod 600 \"${remote_dir}/pw\"; \
+       cd /opt/atoms-demo/current && \
+       docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml exec -T backend \
+         python -m atoms_backend.cli bootstrap-user \
+           --username \"${username}\" \
+           --role \"${role}\" \
+           --max-retained-sessions \"${max_sessions}\" \
+           --active \
+           --password-stdin < \"${remote_dir}/pw\""
+    remote_cleaned=1
+  )
+}
+
+# Provision the initial admin account and activate/set password for tester:
+bootstrap_ecs_user duncan admin 20
+bootstrap_ecs_user tester user 10
+```
+
+- Confirm zero leftover temp directories remain on the ECS:
+  ```bash
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" -c "ls -ld /run/atoms-bootstrap.* 2>&1 || true"
+  # Expect: No such file or directory
+  ```
+
+### 3. Verify pre-RBAC session & media ownership (`backfill-sessions`)
+
+Run the frozen idempotent backfill/verification CLI command (exact flag `--username`, per `docs/API_CONTRACT.md`) to confirm zero orphaned sessions and that every `media_assets.owner_id` matches its owning `sessions.owner_id`:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 120 -c \
+  "cd /opt/atoms-demo/current && \
+   docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml exec -T backend \
+     python -m atoms_backend.cli backfill-sessions --username tester"
+```
+
+### 4. Final backend check & post-deploy verification
+
+- Confirm `backend` is running with `ATOMS_BACKEND_ENVIRONMENT=production` (restart `backend` with `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml restart backend` if you need to force-close any idle pre-rotation WebSockets).
+- Run the full post-deploy RBAC & security verification checklist in [Verification](verification.md#multi-account-rbac--production-hardening-201).

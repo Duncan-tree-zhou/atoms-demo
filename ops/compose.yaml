@@ -9,6 +9,9 @@
 #   Compose networks and is never published to the host.
 # - Trust boundaries (docs/ARCHITECTURE.md "Isolation, limits, and secrets"):
 #   * backend API is trusted: owns PostgreSQL/Redis credentials, /opt/atoms-demo/.env,
+#     PostgreSQL-backed multi-account RBAC (`users` table + Redis `auth:session:*` /
+#     `auth:user_state:*`, provisioned out-of-band via `python -m atoms_backend.cli`,
+#     zero committed credentials/hashes in `backend/auth_users.json` or `.env`),
 #     data/workspaces, data/staging, data/published, data/session-storage,
 #     data/media-blobs, data/media-uploads, data/published-media, optional Aliyun OSS
 #     credentials, and the internal model gateway /internal/llm/*. It never executes
@@ -18,8 +21,8 @@
 #     uid, drop privileges in the child, and signal a cancelled/timed-out child
 #     process group. It mounts ONLY data/workspaces and data/staging; it has no
 #     .env, no published/, no media-blobs/, no media-uploads/, no published-media/,
-#     no repo/release mount, no DB/Redis/OSS credentials and no network route to
-#     PostgreSQL/Redis or the public edge.
+#     no repo/release mount, ZERO user/auth secrets, no DB/Redis/OSS credentials and
+#     no network route to PostgreSQL/Redis or the public edge.
 #   * backend and worker share no network: internal-gateway exposes only
 #     /internal/* (worker->backend) and /internal/worker/* (backend->worker), so
 #     agent code in the worker cannot reach the backend's public `/api/*`.
@@ -172,6 +175,11 @@ services:
       ATOMS_BACKEND_PORT: 8000
       # Single API process: the in-memory turn coordinator/WS hub assume one worker.
       ATOMS_BACKEND_WORKERS_COUNT: 1
+      # Exact production flag required by `settings.is_production` (must be
+      # "production", not "prod"): enforces Secure session cookies and disables
+      # public /api/docs, /api/redoc, and /api/openapi.json while keeping
+      # /api/health and all API routes active (#201). Auth accounts live in
+      # PostgreSQL `users` (never backend/auth_users.json or env passwords).
       ATOMS_BACKEND_ENVIRONMENT: production
       ATOMS_BACKEND_DB_HOST: postgres
       ATOMS_BACKEND_DB_PORT: 5432
@@ -264,9 +272,10 @@ services:
       - no-new-privileges:true
     command: ["python", "-m", "atoms_backend.worker"]
     environment:
-      # Minimal worker env only: no env_file, no DB/Redis/OSS credentials, no real
-      # DeepSeek key, no published/media paths. The worker reaches the model only
-      # via the backend API's internal gateway using the worker-scoped token.
+      # Minimal worker env only: no env_file, ZERO user/auth secrets, no
+      # DB/Redis/OSS credentials, no real DeepSeek key, no published/media paths.
+      # The worker reaches the model only via the backend API's internal gateway
+      # using the worker-scoped token.
       ATOMS_BACKEND_ENVIRONMENT: production
       ATOMS_BACKEND_LOG_LEVEL: ${ATOMS_BACKEND_LOG_LEVEL:-INFO}
       ATOMS_BACKEND_WORKER_HOST: 0.0.0.0

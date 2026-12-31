@@ -1,6 +1,9 @@
 # atoms-demo backend/worker runtime image (owned by Atoms - Ops).
 # One image is used for the backend API (`python -m atoms_backend`), the
-# generation worker (`python -m atoms_backend.worker`), and the migrator.
+# generation worker (`python -m atoms_backend.worker`), the migrator
+# (`alembic upgrade head`), and out-of-band RBAC bootstrap/backfill CLI runs
+# (`python -m atoms_backend.cli` via `docker compose exec -T backend ...`).
+# Never bake user passwords, PBKDF2 hashes, or runtime secrets into this image.
 # Contains: Python 3.12 + locked backend deps, Node.js 26.x, pnpm 12.x,
 # pinned static ffmpeg/ffprobe (Linux x64; media assets validation/remux), and
 # deepseek-harness-sdk (Linux x64; provides the `dsh` runtime for generation).
