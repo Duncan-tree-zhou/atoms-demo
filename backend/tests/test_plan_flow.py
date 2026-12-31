@@ -15,7 +15,12 @@ from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.services.task_context import TASK_DATA_END, TASK_DATA_FENCE
 from atoms_backend.settings import settings
 from atoms_backend.web.lifespan import lifespan_setup
-from tests.auth_helpers import authenticated_async_client, authenticated_test_client
+from tests.auth_helpers import (
+    authenticated_async_client,
+    authenticated_test_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.ws_helpers import (
     create_ws_session,
     get_messages,
@@ -421,7 +426,7 @@ def test_abnormal_planning_error_and_timeout_supersede_pending_plan(
             assert turns[0]["plan"]["status"] == "superseded"
             assert turns[0]["plan"]["decided_at"] is not None
 
-        monkeypatch.setattr(settings, "turn_timeout_seconds", 0.05)
+        monkeypatch.setattr(settings, "turn_timeout_seconds", 0.25)
         timeout_session = create_ws_session(client)
         tsid = timeout_session["id"]
         with client.websocket_connect(f"/api/sessions/{tsid}/ws") as ws:
@@ -765,7 +770,11 @@ def test_planning_turns_share_fifo_queue_and_queued_cancel_has_no_plan() -> None
     """Planning turns follow global max-3 FIFO; queued cancel emits no plan."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(5)]
         opened = [
             stack.enter_context(

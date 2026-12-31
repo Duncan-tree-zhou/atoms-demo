@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.auth import AuthenticatedUser
 from atoms_backend.services.published_aliases import (
     ALIAS_CANCEL_WAIT_SECONDS,
     AliasSyncRollback,
@@ -40,6 +41,7 @@ from atoms_backend.services.workspace import (
     parse_session_id,
 )
 from atoms_backend.settings import settings
+from atoms_backend.web.auth_deps import get_current_user
 
 logger = logging.getLogger(__name__)
 
@@ -163,12 +165,13 @@ async def _load_session(
 @router.get("/sessions/{session_id}/config")
 async def get_session_config(
     session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Return a session's route configuration object."""
+    """Return an owned session's route configuration object."""
     parsed = _parse_session_id_or_404(session_id)
     session = await _load_session(db_session, parsed)
-    if session is None:
+    if session is None or session.owner_id != current_user.id:
         raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
     try:
         route_names = await load_route_names(db_session, parsed)
@@ -294,14 +297,15 @@ async def _apply_config_change(
 async def put_session_config(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Atomically replace a session's custom route aliases."""
+    """Atomically replace an owned session's custom route aliases."""
     parsed = _parse_session_id_or_404(session_id)
     workspace_service = _get_workspace_service(request)
     async with _session_config_lock(request, parsed):
         session = await _load_session(db_session, parsed)
-        if session is None:
+        if session is None or session.owner_id != current_user.id:
             raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
         if session.status in _DELETION_STATUSES:
             raise ApiError(409, ErrorCode.SESSION_DELETING, _DELETING_MESSAGE)

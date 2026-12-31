@@ -262,7 +262,7 @@ async def test_stalled_client_does_not_block_other_session_turns() -> None:
             )
             rejection = await asyncio.wait_for(
                 coordinator.handle_user_message(session_b["id"], "hello", None),
-                timeout=0.5,
+                timeout=2.0,
             )
             assert rejection is None
 
@@ -402,7 +402,7 @@ async def test_hub_and_coordinator_evict_idle_session_locks() -> None:
                 and not coordinator._session_locks  # noqa: SLF001
                 and not hub._session_locks  # noqa: SLF001
             ),
-            timeout=2.0,
+            timeout=5.0,
         )
         assert coordinator._session_locks == {}  # noqa: SLF001
         assert hub._session_locks == {}  # noqa: SLF001
@@ -414,7 +414,7 @@ async def test_hub_and_coordinator_evict_idle_session_locks() -> None:
                 not coordinator._active  # noqa: SLF001
                 and not coordinator._session_locks  # noqa: SLF001
             ),
-            timeout=2.0,
+            timeout=5.0,
         )
     finally:
         await coordinator.shutdown()

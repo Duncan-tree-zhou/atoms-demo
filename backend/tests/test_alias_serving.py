@@ -363,7 +363,7 @@ async def test_staged_and_final_delete_alias_usage_and_config_lifecycle(  # noqa
     isolated_data_dir: Path,
 ) -> None:
     """Staged cleanup takes aliases offline; final DELETE frees rows/names."""
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
         session_a = await _create_session(client, "A")
         session_b = await _create_session(client, "B")
         assert (await _set_config(client, session_a, ["shop-a"])).status_code == 200
@@ -442,7 +442,7 @@ async def test_delete_failed_keeps_config_usage_reads_and_clean_files_leftovers(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """delete_failed still serves config/usage reads; retry completes cleanup."""
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
         session_id = await _create_session(client, "A")
         assert (await _set_config(client, session_id, ["my-alias"])).status_code == 200
         await _publish_wait(client, session_id)

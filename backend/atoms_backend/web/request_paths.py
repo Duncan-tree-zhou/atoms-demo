@@ -125,14 +125,40 @@ def _candidate_is_auth(candidate: str) -> bool:
     return False
 
 
+def _candidate_is_admin(candidate: str) -> bool:
+    """Return whether one path variant targets the /api/admin namespace."""
+    for variant in (candidate, candidate.replace("\\", "/")):
+        normalized_input = variant if variant.startswith("/") else f"/{variant}"
+        lower = normalized_input.lower()
+        if lower == "/api/admin" or lower.startswith("/api/admin/"):
+            return True
+        normalized = normalize_path_for_auth(normalized_input).lower()
+        if normalized == "/api/admin" or normalized.startswith("/api/admin/"):
+            return True
+    return False
+
+
 def is_api_scope(scope: _Scope) -> bool:
     """Return whether any path variant targets the /api namespace."""
     return any(_candidate_is_api(candidate) for candidate in _path_candidates(scope))
 
 
 def is_auth_namespace(scope: _Scope) -> bool:
-    """Return whether responses must carry Cache-Control: no-store."""
+    """Return whether responses must carry Cache-Control: no-store and nosniff."""
     return any(_candidate_is_auth(candidate) for candidate in _path_candidates(scope))
+
+
+def is_admin_namespace(scope: _Scope) -> bool:
+    """Return whether any path variant targets the /api/admin namespace."""
+    return any(_candidate_is_admin(candidate) for candidate in _path_candidates(scope))
+
+
+def is_usage_endpoint_scope(scope: _Scope) -> bool:
+    """Return whether any path variant targets /api/usage/sessions."""
+    return any(
+        bool(_USAGE_SESSIONS_PATTERN.match(_normalized_data_endpoint_path(candidate)))
+        for candidate in _path_candidates(scope)
+    )
 
 
 def _normalized_data_endpoint_path(path: str) -> str:

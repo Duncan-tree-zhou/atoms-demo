@@ -9,9 +9,11 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from atoms_backend.web.request_paths import (
+    is_admin_namespace,
     is_auth_namespace,
     is_data_endpoint_scope,
     is_media_assets_endpoint_scope,
+    is_usage_endpoint_scope,
 )
 
 
@@ -21,14 +23,19 @@ class ErrorCode(enum.StrEnum):
     INVALID_REQUEST = "invalid_request"
     NOT_AUTHENTICATED = "not_authenticated"
     INVALID_CREDENTIALS = "invalid_credentials"
+    FORBIDDEN = "forbidden"
     SESSION_NOT_FOUND = "session_not_found"
+    USER_NOT_FOUND = "user_not_found"
     NOT_FOUND = "not_found"
     METHOD_NOT_ALLOWED = "method_not_allowed"
     TURN_IN_PROGRESS = "turn_in_progress"
+    USER_TURN_LIMIT_REACHED = "user_turn_limit_reached"
     PUBLISH_IN_PROGRESS = "publish_in_progress"
     PUBLISH_BUSY = "publish_busy"
     SESSION_LIMIT_REACHED = "session_limit_reached"
     SESSION_TOKEN_LIMIT_REACHED = "session_token_limit_reached"  # noqa: S105
+    CANNOT_DISABLE_SELF = "cannot_disable_self"
+    CANNOT_DISABLE_LAST_ADMIN = "cannot_disable_last_admin"
     SESSION_DELETING = "session_deleting"
     ROUTE_NAME_CONFLICT = "route_name_conflict"
     NOTIFICATION_CHANNEL_UNAVAILABLE = "notification_channel_unavailable"
@@ -130,24 +137,28 @@ def data_endpoint_headers(
     request: Request,
     headers: dict[str, str] | None,
 ) -> dict[str, str] | None:
-    """Add ``Cache-Control: no-store`` (and ``nosniff`` for media assets)."""
+    """Add ``Cache-Control: no-store`` (and ``nosniff`` for media/auth/admin/usage)."""
     is_media = is_media_assets_endpoint_scope(request.scope)
-    if not (
-        is_media
-        or is_data_endpoint_scope(request.scope)
-        or is_auth_namespace(request.scope)
-    ):
+    is_auth = is_auth_namespace(request.scope)
+    is_admin = is_admin_namespace(request.scope)
+    is_usage = is_usage_endpoint_scope(request.scope)
+    needs_nosniff = is_media or is_auth or is_admin or is_usage
+    if not (needs_nosniff or is_data_endpoint_scope(request.scope)):
         return headers
     merged = dict(headers) if headers else {}
     if not any(key.lower() == "cache-control" for key in merged):
         merged["Cache-Control"] = "no-store"
-    if is_media and not any(key.lower() == "x-content-type-options" for key in merged):
+    if needs_nosniff and not any(
+        key.lower() == "x-content-type-options" for key in merged
+    ):
         merged["X-Content-Type-Options"] = "nosniff"
     return merged
 
 
 _HTTP_STATUS_CODES: dict[int, ErrorCode] = {
     400: ErrorCode.INVALID_REQUEST,
+    401: ErrorCode.NOT_AUTHENTICATED,
+    403: ErrorCode.FORBIDDEN,
     404: ErrorCode.NOT_FOUND,
     405: ErrorCode.METHOD_NOT_ALLOWED,
     413: ErrorCode.PAYLOAD_TOO_LARGE,

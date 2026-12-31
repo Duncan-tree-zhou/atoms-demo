@@ -1,33 +1,40 @@
 """Auth endpoints: POST /api/auth/login, POST /api/auth/logout, GET /api/auth/me."""
 
+import contextlib
 import json
 import logging
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from redis.asyncio import ConnectionPool
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from atoms_backend.db.dependencies import get_db_session
+from atoms_backend.db.models.user_model import User
 from atoms_backend.errors import ApiError, ErrorCode, error_payload
 from atoms_backend.services.auth import (
     MAX_PASSWORD_LENGTH,
     MAX_USERNAME_LENGTH,
-    AuthConfigError,
     AuthStoreUnavailableError,
-    authenticate_user,
     check_auth_login_rate_limit,
     clear_session_cookie_header,
     create_auth_session,
     delete_auth_session,
     extract_session_tokens,
-    get_auth_session_username,
-    load_users_file,
-    resolve_auth_users_file,
+    hash_session_token,
+    resolve_authenticated_session,
+    serialize_auth_user,
     session_cookie_header,
+    verify_user_password,
+    write_user_state_cache,
 )
 from atoms_backend.services.redis.dependency import get_redis_pool
+from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.trusted_proxy import resolve_client_ip
 from atoms_backend.settings import settings
+from atoms_backend.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,10 @@ _UNAVAILABLE_MESSAGE = "The service is temporarily unavailable."
 _INVALID_CREDENTIALS_MESSAGE = "Invalid username or password."
 _NOT_AUTHENTICATED_MESSAGE = "Authentication required."
 _RATE_LIMITED_MESSAGE = "Too many login attempts. Please try again later."
+_AUTH_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+}
 
 
 def _raise_auth_error(
@@ -45,9 +56,9 @@ def _raise_auth_error(
     code: ErrorCode,
     message: str,
     headers: dict[str, str] | None = None,
-) -> None:
-    """Raise an auth error that always carries Cache-Control: no-store."""
-    merged: dict[str, str] = {"Cache-Control": "no-store"}
+) -> NoReturn:
+    """Raise an auth error carrying Cache-Control: no-store and nosniff."""
+    merged = dict(_AUTH_HEADERS)
     if headers:
         merged.update(headers)
     raise ApiError(status_code, code, message, headers=merged)
@@ -63,7 +74,7 @@ async def _parse_login_body(request: Request) -> tuple[str, str]:
             400,
             ErrorCode.INVALID_REQUEST,
             _INVALID_REQUEST_MESSAGE,
-            headers={"Cache-Control": "no-store"},
+            headers=dict(_AUTH_HEADERS),
         ) from exc
     if not isinstance(payload, dict):
         _raise_auth_error(400, ErrorCode.INVALID_REQUEST, _INVALID_REQUEST_MESSAGE)
@@ -89,7 +100,7 @@ async def _parse_login_body(request: Request) -> tuple[str, str]:
             400,
             ErrorCode.INVALID_REQUEST,
             _INVALID_REQUEST_MESSAGE,
-            headers={"Cache-Control": "no-store"},
+            headers=dict(_AUTH_HEADERS),
         ) from exc
     return username, password
 
@@ -107,9 +118,10 @@ def _client_ip(request: Request) -> str:
 @router.post("/login")
 async def login(
     request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
 ) -> JSONResponse:
-    """Validate credentials against the users file and start a session."""
+    """Validate credentials against PostgreSQL users and start a Redis session."""
     username, password = await _parse_login_body(request)
 
     try:
@@ -123,7 +135,7 @@ async def login(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
             _UNAVAILABLE_MESSAGE,
-            headers={"Cache-Control": "no-store"},
+            headers=dict(_AUTH_HEADERS),
         ) from exc
     if not decision.allowed:
         return JSONResponse(
@@ -134,22 +146,26 @@ async def login(
             ),
             headers={
                 "Retry-After": str(decision.retry_after),
-                "Cache-Control": "no-store",
+                **_AUTH_HEADERS,
             },
         )
 
-    users_path = resolve_auth_users_file(settings.auth_users_file)
     try:
-        users = load_users_file(users_path)
-    except AuthConfigError as exc:
-        logger.error("Authentication configuration error (%s)", exc.reason)
-        _raise_auth_error(
+        user = await db_session.scalar(
+            select(User).where(User.username == username),
+        )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Authentication database unavailable on login")
+        raise ApiError(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
             _UNAVAILABLE_MESSAGE,
-        )
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
 
-    if not authenticate_user(users, username, password):
+    if not verify_user_password(user, password) or user is None:
         _raise_auth_error(
             401,
             ErrorCode.INVALID_CREDENTIALS,
@@ -157,25 +173,40 @@ async def login(
         )
 
     try:
-        token = await create_auth_session(redis_pool, username)
+        user.last_login_at = utc_now()
+        await db_session.commit()
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Authentication database unavailable updating last_login_at")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+
+    try:
+        await write_user_state_cache(redis_pool, user)
+        token = await create_auth_session(redis_pool, user)
     except AuthStoreUnavailableError as exc:
         logger.error("Authentication session store unavailable on login")
         raise ApiError(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
             _UNAVAILABLE_MESSAGE,
-            headers={"Cache-Control": "no-store"},
+            headers=dict(_AUTH_HEADERS),
         ) from exc
 
     return JSONResponse(
         status_code=200,
-        content={"user": {"username": username}},
+        content={"user": serialize_auth_user(user)},
         headers={
             "Set-Cookie": session_cookie_header(
                 token,
                 secure=settings.is_production,
             ),
-            "Cache-Control": "no-store",
+            **_AUTH_HEADERS,
         },
     )
 
@@ -185,7 +216,7 @@ async def logout(
     request: Request,
     redis_pool: ConnectionPool = Depends(get_redis_pool),
 ) -> Response:
-    """Revoke any present session token and clear the atoms_session cookie."""
+    """Revoke present session tokens, close bound WebSockets (1008), clear cookie."""
     tokens = list(
         dict.fromkeys(extract_session_tokens(request.headers.getlist("cookie"))),
     )
@@ -199,13 +230,17 @@ async def logout(
                 503,
                 ErrorCode.SERVICE_UNAVAILABLE,
                 _UNAVAILABLE_MESSAGE,
-                headers={"Cache-Control": "no-store"},
+                headers=dict(_AUTH_HEADERS),
             ) from exc
+        hub: SessionHub | None = getattr(request.app.state, "session_hub", None)
+        if hub is not None:
+            for token in tokens:
+                await hub.disconnect_by_token(hash_session_token(token), code=1008)
     return Response(
         status_code=204,
         headers={
             "Set-Cookie": clear_session_cookie_header(secure=settings.is_production),
-            "Cache-Control": "no-store",
+            **_AUTH_HEADERS,
         },
     )
 
@@ -213,9 +248,10 @@ async def logout(
 @router.get("/me")
 async def me(
     request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
 ) -> JSONResponse:
-    """Return the signed-in username for a valid session cookie."""
+    """Return the signed-in user id, username, and role for a valid active session."""
     tokens = extract_session_tokens(request.headers.getlist("cookie"))
     if len(tokens) != 1:
         _raise_auth_error(
@@ -223,24 +259,31 @@ async def me(
             ErrorCode.NOT_AUTHENTICATED,
             _NOT_AUTHENTICATED_MESSAGE,
         )
+    db_session_factory = getattr(request.app.state, "db_session_factory", None)
     try:
-        username = await get_auth_session_username(redis_pool, tokens[0])
+        resolved = await resolve_authenticated_session(
+            redis_pool,
+            db_session_factory,
+            tokens[0],
+            db_session=db_session,
+        )
     except AuthStoreUnavailableError as exc:
         logger.error("Authentication session store unavailable on /me")
         raise ApiError(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
             _UNAVAILABLE_MESSAGE,
-            headers={"Cache-Control": "no-store"},
+            headers=dict(_AUTH_HEADERS),
         ) from exc
-    if username is None:
+    if resolved is None:
         _raise_auth_error(
             401,
             ErrorCode.NOT_AUTHENTICATED,
             _NOT_AUTHENTICATED_MESSAGE,
         )
+    auth_user, _token_hash = resolved
     return JSONResponse(
         status_code=200,
-        content={"user": {"username": username}},
-        headers={"Cache-Control": "no-store"},
+        content={"user": serialize_auth_user(auth_user)},
+        headers=dict(_AUTH_HEADERS),
     )

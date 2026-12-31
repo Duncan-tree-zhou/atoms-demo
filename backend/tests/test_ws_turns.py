@@ -15,7 +15,12 @@ from starlette.testclient import WebSocketDenialResponse
 
 from atoms_backend.db.models.session_model import SessionStatus
 from atoms_backend.settings import settings
-from tests.auth_helpers import authenticated_test_client, session_cookie_header_value
+from tests.auth_helpers import (
+    authenticated_test_client,
+    current_admin_account,
+    mint_session_for_user,
+    session_cookie_header_value,
+)
 from tests.ws_helpers import (
     create_ws_session,
     get_messages,
@@ -550,7 +555,11 @@ def test_ws_queued_cancel_before_start() -> None:
     """Cancelling a queued turn removes it before start and emits cancelled."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(4)]
         opened = [
             stack.enter_context(
@@ -625,7 +634,11 @@ def test_ws_global_max_three_fifo_queue() -> None:
     """Only three turns generate concurrently; queued turns start FIFO."""
     prepare_test_database()
     app, fake = make_ws_app()
-    with authenticated_test_client(app) as client, contextlib.ExitStack() as stack:
+    admin_token = mint_session_for_user(current_admin_account())
+    with (
+        authenticated_test_client(app, token=admin_token) as client,
+        contextlib.ExitStack() as stack,
+    ):
         sessions = [create_ws_session(client) for _ in range(5)]
         websockets = [
             stack.enter_context(

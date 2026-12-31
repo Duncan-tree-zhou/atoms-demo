@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.auth import AuthenticatedUser
 from atoms_backend.services.route_config import load_route_names
 from atoms_backend.services.share_kit import (
     QR_DEFAULT_FORMAT,
@@ -30,6 +31,7 @@ from atoms_backend.services.workspace import (
     parse_session_id,
 )
 from atoms_backend.settings import settings
+from atoms_backend.web.auth_deps import get_current_user
 
 logger = logging.getLogger(__name__)
 
@@ -156,12 +158,13 @@ def _parse_qr_query(request: Request) -> tuple[str | None, str, int]:
 async def get_session_share(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Return the session's Site share kit object."""
+    """Return an owned session's Site share kit object."""
     parsed = _parse_session_id_or_404(session_id)
     session = await _load_session(db_session, parsed)
-    if session is None:
+    if session is None or session.owner_id != current_user.id:
         raise _not_found()
     route_names = await _load_routes(db_session, parsed)
     payload = build_share_kit(
@@ -181,12 +184,13 @@ async def get_session_share(
 async def get_session_share_qr(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    """Return a QR code image for one current shareable session URL."""
+    """Return a QR code image for one current shareable owned session URL."""
     parsed = _parse_session_id_or_404(session_id)
     session = await _load_session(db_session, parsed)
-    if session is None:
+    if session is None or session.owner_id != current_user.id:
         raise _not_found()
     route, image_format, size = _parse_qr_query(request)
     route_names = await _load_routes(db_session, parsed)

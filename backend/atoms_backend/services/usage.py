@@ -17,6 +17,7 @@ from atoms_backend.constants import (
     SESSION_TOKEN_LIMIT_TOKENS,
 )
 from atoms_backend.db.models.session_model import Session, SessionUsage
+from atoms_backend.db.models.user_model import User
 from atoms_backend.time_utils import format_iso_utc, utc_now
 
 logger = logging.getLogger(__name__)
@@ -173,6 +174,9 @@ def serialize_session_usage(
     session_id: uuid.UUID,
     rows: list[SessionUsage],
     *,
+    session_title: str | None = None,
+    owner_id: uuid.UUID | None = None,
+    owner_username: str | None = None,
     provider_order: tuple[str, ...] = CONFIGURED_MODEL_PROVIDERS,
 ) -> dict[str, Any]:
     """Serialize one session's usage totals plus ordered by_provider entries."""
@@ -208,18 +212,29 @@ def serialize_session_usage(
         if rows_by_provider[provider].last_used_at is not None
     ]
     last_used_at = max(last_used_values) if last_used_values else None
-    return {
+    payload: dict[str, Any] = {
         "session_id": str(session_id),
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cached_input_tokens": cached_input_tokens,
-        "total_tokens": input_tokens + output_tokens,
-        "request_count": request_count,
-        "last_used_at": (
-            format_iso_utc(last_used_at) if last_used_at is not None else None
-        ),
-        "by_provider": by_provider,
     }
+    if session_title is not None:
+        payload["session_title"] = session_title
+    if owner_id is not None:
+        payload["owner_id"] = str(owner_id)
+    if owner_username is not None:
+        payload["owner_username"] = owner_username
+    payload.update(
+        {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_input_tokens": cached_input_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "request_count": request_count,
+            "last_used_at": (
+                format_iso_utc(last_used_at) if last_used_at is not None else None
+            ),
+            "by_provider": by_provider,
+        },
+    )
+    return payload
 
 
 async def get_session_total_tokens(
@@ -406,6 +421,11 @@ async def list_session_usage_rows(
     if not sessions:
         return []
     session_ids = [session.id for session in sessions]
+    owner_ids = list({session.owner_id for session in sessions})
+    owner_rows = await db_session.execute(
+        sa.select(User.id, User.username).where(User.id.in_(owner_ids)),
+    )
+    usernames_by_owner = {row[0]: row[1] for row in owner_rows.fetchall()}
     result = await db_session.execute(
         sa.select(SessionUsage).where(SessionUsage.session_id.in_(session_ids)),
     )
@@ -414,6 +434,12 @@ async def list_session_usage_rows(
     for row in rows:
         rows_by_session.setdefault(row.session_id, []).append(row)
     return [
-        serialize_session_usage(session.id, rows_by_session.get(session.id, []))
+        serialize_session_usage(
+            session.id,
+            rows_by_session.get(session.id, []),
+            session_title=session.title,
+            owner_id=session.owner_id,
+            owner_username=usernames_by_owner.get(session.owner_id, ""),
+        )
         for session in sessions
     ]

@@ -16,7 +16,11 @@ from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import DEFAULT_TEMPLATE_DIR, settings
 from atoms_backend.web.application import get_app
 from atoms_backend.web.lifespan import lifespan_setup
-from tests.auth_helpers import authenticated_async_client
+from tests.auth_helpers import (
+    authenticated_async_client,
+    current_admin_account,
+    mint_session_for_user,
+)
 from tests.fakes import FakeEngine
 from tests.test_publish import FakePublishClient
 from tests.ws_helpers import prepare_test_database_async
@@ -86,12 +90,15 @@ async def make_feature_app() -> tuple[FastAPI, FakePublishClient]:
 async def feature_client(
     *,
     timeout: float = 5.0,
+    as_admin: bool = False,
 ) -> AsyncIterator[tuple[FastAPI, AsyncClient, FakePublishClient]]:
     """Yield a real-lifespan app, authenticated client, and fake publish client."""
     app, publish_client = await make_feature_app()
+    token = mint_session_for_user(current_admin_account()) if as_admin else None
     async with (
         lifespan_setup(app),
         authenticated_async_client(
+            token=token,
             transport=ASGITransport(app=app),
             base_url="http://test",
             timeout=timeout,

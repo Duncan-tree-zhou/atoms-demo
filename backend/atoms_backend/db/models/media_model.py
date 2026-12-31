@@ -151,12 +151,18 @@ class MediaAsset(Base):
         ),
         sa.Index("ix_media_assets_status", "status"),
         sa.Index("ix_media_assets_created_at", "created_at"),
+        sa.Index("ix_media_assets_owner_id", "owner_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         sa.Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
     )
     kind: Mapped[MediaAssetKind] = mapped_column(
         sa.Enum(

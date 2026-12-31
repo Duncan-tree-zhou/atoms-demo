@@ -237,7 +237,12 @@ class DeletionCoordinator:
                 await session.rollback()
                 raise
 
-    async def request_delete(self, session_id: str) -> dict[str, Any]:
+    async def request_delete(
+        self,
+        session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
         """Start or retry staged cleanup, broadcast start frames, return 202 data."""
         if self._shutting_down:
             raise ApiError(
@@ -252,6 +257,7 @@ class DeletionCoordinator:
                 async with self._hub.locked(session_id) as scope:
                     session_json, plan_frame = await self._admit_delete_locked(
                         session_id,
+                        owner_id=owner_id,
                     )
                     if plan_frame is not None:
                         await scope.broadcast(plan_frame)
@@ -302,6 +308,8 @@ class DeletionCoordinator:
     async def _admit_delete_locked(
         self,
         session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Validate state, persist deleting atomically, and heal orphan rows."""
         ambiguous = False
@@ -309,7 +317,9 @@ class DeletionCoordinator:
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
-                if session is None:
+                if session is None or (
+                    owner_id is not None and session.owner_id != owner_id
+                ):
                     raise ApiError(
                         404, ErrorCode.SESSION_NOT_FOUND, "Session not found."
                     )
@@ -677,7 +687,12 @@ class DeletionCoordinator:
             await db.commit()
             return _FailurePersistOutcome(session_json=serialize_session(session))
 
-    async def delete_session(self, session_id: str) -> None:
+    async def delete_session(
+        self,
+        session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
+    ) -> None:
         """Permanently delete a delete_ready session and close its sockets."""
         if self._shutting_down:
             raise ApiError(
@@ -686,10 +701,13 @@ class DeletionCoordinator:
                 "The server is shutting down.",
             )
         parsed = uuid.UUID(session_id)
-        await self._check_final_delete_ready(session_id)
+        await self._check_final_delete_ready(session_id, owner_id=owner_id)
         await self._remove_residual_files(parsed)
         async with self._turn_coordinator.session_order_lock(session_id):
-            gc_targets = await self._delete_session_rows_locked(session_id)
+            gc_targets = await self._delete_session_rows_locked(
+                session_id,
+                owner_id=owner_id,
+            )
         if self._media_service is not None and gc_targets:
             self._media_service.schedule_gc_blobs(gc_targets)
         await self._hub.broadcast_and_close_session(
@@ -700,7 +718,12 @@ class DeletionCoordinator:
         if self._media_service is not None:
             self._media_service.forget_session(session_id)
 
-    async def _check_final_delete_ready(self, session_id: str) -> None:
+    async def _check_final_delete_ready(
+        self,
+        session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
+    ) -> None:
         """Validate session existence and delete_ready before residual cleanup."""
         try:
             async with (
@@ -708,7 +731,9 @@ class DeletionCoordinator:
                 self._db() as db,
             ):
                 session = await db.get(Session, uuid.UUID(session_id))
-                if session is None:
+                if session is None or (
+                    owner_id is not None and session.owner_id != owner_id
+                ):
                     raise ApiError(
                         404,
                         ErrorCode.SESSION_NOT_FOUND,
@@ -798,13 +823,17 @@ class DeletionCoordinator:
     async def _delete_session_rows_locked(
         self,
         session_id: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> "list[BlobGcTarget]":
         """Delete the session row and its messages in one transaction."""
         gc_targets: list[BlobGcTarget] = []
         try:
             async with self._db() as db:
                 session = await db.get(Session, uuid.UUID(session_id))
-                if session is None:
+                if session is None or (
+                    owner_id is not None and session.owner_id != owner_id
+                ):
                     raise ApiError(
                         404,
                         ErrorCode.SESSION_NOT_FOUND,

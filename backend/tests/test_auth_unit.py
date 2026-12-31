@@ -1,4 +1,4 @@
-"""Unit tests for the simple login-gate auth helpers and users file."""
+"""Unit tests for PostgreSQL RBAC auth helpers, PBKDF2, Redis JSON sessions."""
 
 import base64
 import hashlib
@@ -7,12 +7,14 @@ import json
 import secrets
 import statistics
 import time
-from pathlib import Path
+import uuid
 from typing import Any
 
 import pytest
 from redis.asyncio import ConnectionPool, Redis
 
+from atoms_backend.constants import UNINITIALIZED_PASSWORD_HASH_SENTINEL
+from atoms_backend.db.models.user_model import User, UserRole
 from atoms_backend.services import auth as auth_module
 from atoms_backend.services.auth import (
     AUTH_RATE_LIMIT_WINDOW_SECONDS,
@@ -23,26 +25,28 @@ from atoms_backend.services.auth import (
     AuthConfigError,
     ParsedPasswordHash,
     auth_login_rate_limit_key,
-    authenticate_user,
     clear_session_cookie_header,
     compute_auth_rate_window,
     create_auth_session,
     delete_auth_session,
+    encode_redis_auth_session,
     extract_session_tokens,
-    get_auth_session_username,
+    get_auth_session,
     hash_password,
     hash_session_token,
-    load_users_file,
     parse_password_hash,
-    resolve_auth_users_file,
+    parse_redis_auth_session,
+    parse_user_state_cache,
     session_cookie_header,
     session_redis_key,
     verify_password,
+    verify_user_password,
 )
-from atoms_backend.settings import DEFAULT_AUTH_USERS_FILE, REPO_ROOT
+from atoms_backend.time_utils import utc_now
 from atoms_backend.web.middleware import DataNoStoreMiddleware
 from atoms_backend.web.request_paths import (
     canonical_route_path,
+    is_admin_namespace,
     is_api_scope,
     is_auth_namespace,
     is_canonical_path,
@@ -50,35 +54,33 @@ from atoms_backend.web.request_paths import (
     is_data_endpoint_scope,
     is_public_data_submit_path,
     is_public_data_submit_scope,
+    is_usage_endpoint_scope,
 )
-from tests.conftest import TemporaryAuthAccount
+from tests.auth_helpers import TestAuthAccount
 
 
-def test_seeded_auth_users_file_format_and_hash_only() -> None:
-    """The committed seeded file has exactly one username and hash only."""
-    path = REPO_ROOT / "backend" / "auth_users.json"
-    assert path.is_file()
-    assert path == DEFAULT_AUTH_USERS_FILE
-    assert resolve_auth_users_file(Path("backend/auth_users.json")) == path
-    raw = path.read_text(encoding="utf-8")
-    assert '"password"' not in raw
-    payload = json.loads(raw)
-    assert set(payload) == {"users"}
-    assert isinstance(payload["users"], list)
-    assert len(payload["users"]) == 1
-    entry = payload["users"][0]
-    assert set(entry) == {"username", "password_hash"}
-    assert entry["username"] == "tester"
-    password_hash = entry["password_hash"]
-    assert isinstance(password_hash, str)
-    assert password_hash != entry["username"]
-    parsed = parse_password_hash(password_hash)
-    assert parsed.iterations >= 600000
-    assert len(parsed.salt) >= 16
-    assert len(parsed.derived_key) == 32
-    users = load_users_file(path)
-    assert set(users) == {"tester"}
-    assert users["tester"] == parsed
+def _user_from_account(
+    account: TestAuthAccount,
+    *,
+    is_active: bool = True,
+    password_hash: str | None = None,
+) -> User:
+    now = utc_now()
+    return User(
+        id=account.id,
+        username=account.username,
+        password_hash=(
+            password_hash if password_hash is not None else account.password_hash
+        ),
+        role=account.role,
+        is_active=is_active,
+        max_retained_sessions=account.max_retained_sessions,
+        auth_version=account.auth_version,
+        password_updated_at=now,
+        last_login_at=None,
+        created_at=now,
+        updated_at=now,
+    )
 
 
 def test_hash_password_roundtrip_format_and_parameters() -> None:
@@ -123,18 +125,24 @@ def test_verify_password_uses_compare_digest(
     assert calls
 
 
-def test_unknown_user_runs_dummy_pbkdf2_with_configured_parameters(
-    auth_test_account: TemporaryAuthAccount,
+def test_verify_user_password_constant_time_across_unknown_sentinel_disabled(
+    auth_test_account: TestAuthAccount,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unknown-user login runs PBKDF2 + compare_digest like known wrong."""
+    """Unknown, sentinel-locked, disabled, and wrong-password all run PBKDF2."""
     parsed = parse_password_hash(auth_test_account.password_hash)
-    users = {auth_test_account.username: parsed}
     salt_b64, digest_b64 = auth_test_account.password_hash.split("$")[2:]
     assert base64.b64encode(parsed.salt).decode("ascii") == salt_b64
     assert base64.b64encode(parsed.derived_key).decode("ascii") == digest_b64
-    password = secrets.token_urlsafe(24)
-    unknown = "unknown-" + secrets.token_hex(4)
+
+    active_user = _user_from_account(auth_test_account, is_active=True)
+    disabled_user = _user_from_account(auth_test_account, is_active=False)
+    sentinel_user = _user_from_account(
+        auth_test_account,
+        is_active=True,
+        password_hash=UNINITIALIZED_PASSWORD_HASH_SENTINEL,
+    )
+    wrong_password = secrets.token_urlsafe(24)
 
     pbkdf2_calls: list[tuple[bytes, bytes, int, int]] = []
     original_pbkdf2 = auth_module.hashlib.pbkdf2_hmac
@@ -159,214 +167,74 @@ def test_unknown_user_runs_dummy_pbkdf2_with_configured_parameters(
     monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
     monkeypatch.setattr(auth_module.hmac, "compare_digest", compare_spy)
 
-    assert not authenticate_user(users, unknown, password)
+    # 1. Unknown user -> dummy PBKDF2
+    assert not verify_user_password(None, wrong_password)
     assert len(pbkdf2_calls) == 1
     assert len(compare_calls) == 1
     unknown_pbkdf2 = pbkdf2_calls.pop()
-    unknown_compare = compare_calls.pop()
-    assert unknown_pbkdf2[0] == password.encode("utf-8")
-    assert unknown_pbkdf2[2] == parsed.iterations
-    assert unknown_pbkdf2[3] == len(parsed.derived_key)
-    assert len(unknown_pbkdf2[1]) == len(parsed.salt)
-    assert unknown_pbkdf2[1] != parsed.salt
-    assert unknown_compare[1] == bytes(len(parsed.derived_key))
-    assert len(unknown_compare[0]) == len(parsed.derived_key)
-    assert unknown_compare[0] != parsed.derived_key
+    compare_calls.pop()
+    assert unknown_pbkdf2[2] == DEFAULT_PBKDF2_ITERATIONS
+    assert unknown_pbkdf2[3] == 32
 
-    assert not authenticate_user(users, auth_test_account.username, password)
+    # 2. Unbootstrapped sentinel hash -> dummy PBKDF2, returns False (no error)
+    assert not verify_user_password(sentinel_user, auth_test_account.password)
     assert len(pbkdf2_calls) == 1
     assert len(compare_calls) == 1
-    known_pbkdf2 = pbkdf2_calls.pop()
-    known_compare = compare_calls.pop()
-    assert known_pbkdf2[1:] == (parsed.salt, parsed.iterations, 32)
-    assert known_pbkdf2[2] == unknown_pbkdf2[2]
-    assert known_pbkdf2[3] == unknown_pbkdf2[3]
-    assert known_compare[1] == parsed.derived_key
+    pbkdf2_calls.pop()
+    compare_calls.pop()
 
-
-def test_unknown_user_with_empty_users_uses_default_pbkdf2_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An empty users file still performs default-policy dummy verification."""
-    pbkdf2_calls: list[tuple[int, int]] = []
-    original_pbkdf2 = auth_module.hashlib.pbkdf2_hmac
-
-    def pbkdf2_spy(
-        name: str,
-        password_bytes: bytes,
-        salt: bytes,
-        iterations: int,
-        dklen: int | None = None,
-    ) -> bytes:
-        pbkdf2_calls.append((iterations, int(dklen or 0)))
-        return original_pbkdf2(name, password_bytes, salt, iterations, dklen=dklen)
-
-    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
-    assert not authenticate_user(
-        {},
-        "unknown-" + secrets.token_hex(4),
-        secrets.token_urlsafe(16),
-    )
-    assert pbkdf2_calls == [(DEFAULT_PBKDF2_ITERATIONS, 32)]
-
-
-def test_unknown_user_dummy_parameters_follow_dominant_heterogeneous_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Heterogeneous users files select dominant parameters, not entry order."""
-    minority = ParsedPasswordHash(
-        iterations=700_000,
-        salt=b"m" * 20,
-        derived_key=b"k" * 40,
-    )
-    dominant = ParsedPasswordHash(
-        iterations=DEFAULT_PBKDF2_ITERATIONS,
-        salt=b"d" * 16,
-        derived_key=b"z" * 32,
-    )
-    users = {
-        "minority-first": minority,
-        "dominant-a": dominant,
-        "dominant-b": ParsedPasswordHash(
-            iterations=DEFAULT_PBKDF2_ITERATIONS,
-            salt=b"e" * 16,
-            derived_key=b"y" * 32,
-        ),
-    }
-    dummy = auth_module._dummy_password_hash(users)  # noqa: SLF001
-    assert dummy.iterations == dominant.iterations == DEFAULT_PBKDF2_ITERATIONS
-    assert len(dummy.salt) == len(dominant.salt) == 16
-    assert dummy.salt != dominant.salt
-    assert len(dummy.derived_key) == len(dominant.derived_key) == 32
-    assert dummy.derived_key == bytes(32)
-
-    # A tie is resolved deterministically toward the larger iteration config,
-    # independent of insertion order.
-    tied_a = {
-        "low": ParsedPasswordHash(
-            iterations=MIN_PBKDF2_ITERATIONS,
-            salt=b"a" * 16,
-            derived_key=bytes(32),
-        ),
-        "high": ParsedPasswordHash(
-            iterations=MAX_PBKDF2_ITERATIONS,
-            salt=b"b" * 16,
-            derived_key=bytes(32),
-        ),
-    }
-    tied_b = dict(reversed(list(tied_a.items())))
-    assert auth_module._dummy_password_hash(tied_a).iterations == (  # noqa: SLF001
-        MAX_PBKDF2_ITERATIONS
-    )
-    assert auth_module._dummy_password_hash(tied_b).iterations == (  # noqa: SLF001
-        MAX_PBKDF2_ITERATIONS
-    )
-
-    password = secrets.token_urlsafe(24)
-    pbkdf2_calls: list[tuple[bytes, int, int]] = []
-    compare_calls: list[tuple[bytes, bytes]] = []
-    original_compare = hmac.compare_digest
-
-    def pbkdf2_spy(
-        name: str,
-        candidate_bytes: bytes,
-        salt: bytes,
-        iterations: int,
-        dklen: int | None = None,
-    ) -> bytes:
-        del name, candidate_bytes
-        pbkdf2_calls.append((salt, iterations, int(dklen or 0)))
-        return b"Z" * int(dklen or 0)
-
-    def compare_spy(left: bytes, right: bytes) -> bool:
-        compare_calls.append((left, right))
-        return original_compare(left, right)
-
-    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", pbkdf2_spy)
-    monkeypatch.setattr(auth_module.hmac, "compare_digest", compare_spy)
-    assert not authenticate_user(users, "unknown-" + secrets.token_hex(4), password)
-    assert pbkdf2_calls == [
-        (dummy.salt, DEFAULT_PBKDF2_ITERATIONS, 32),
-    ]
+    # 3. Disabled user with CORRECT password -> still runs full PBKDF2, returns False
+    assert not verify_user_password(disabled_user, auth_test_account.password)
+    assert len(pbkdf2_calls) == 1
     assert len(compare_calls) == 1
-    assert compare_calls[0][0] == b"Z" * 32
-    assert compare_calls[0][1] == bytes(32)
-    assert compare_calls[0][0] != dummy.derived_key
+    disabled_pbkdf2 = pbkdf2_calls.pop()
+    compare_calls.pop()
+    assert disabled_pbkdf2[1:] == (parsed.salt, parsed.iterations, 32)
+
+    # 4. Active user with wrong password -> False
+    assert not verify_user_password(active_user, wrong_password)
+    assert len(pbkdf2_calls) == 1
+    assert len(compare_calls) == 1
+    pbkdf2_calls.pop()
+    compare_calls.pop()
+
+    # 5. Active user with correct password -> True
+    assert verify_user_password(active_user, auth_test_account.password)
+    assert len(pbkdf2_calls) == 1
+    assert len(compare_calls) == 1
 
 
-def test_unknown_user_heterogeneous_timing_matches_dominant_tolerance(
-    auth_test_account: TemporaryAuthAccount,
+def test_unknown_vs_known_wrong_and_disabled_timing_tolerance(
+    auth_test_account: TestAuthAccount,
 ) -> None:
-    """Unknown-user timing tracks the dominant entry in a mixed users file.
-
-    The known-wrong account is present in ``users`` so its branch performs a
-    real password verification. The first-listed minority uses the maximum
-    iteration cap: first-entry dummy selection would make the unknown branch
-    roughly 8x slower and exceed the 4.0x upper bound, while dominant selection
-    keeps the ratio near 1x.
-    """
-    dominant = parse_password_hash(auth_test_account.password_hash)
-    minority = ParsedPasswordHash(
-        iterations=MAX_PBKDF2_ITERATIONS,
-        salt=b"m" * 20,
-        derived_key=b"k" * 32,
-    )
-    users = {
-        "minority-first": minority,
-        auth_test_account.username: dominant,
-        "dominant-b": dominant,
-    }
+    """Unknown, disabled, and known-wrong PBKDF2 timings stay within ratio."""
+    active_user = _user_from_account(auth_test_account, is_active=True)
+    disabled_user = _user_from_account(auth_test_account, is_active=False)
     wrong_password = secrets.token_urlsafe(24)
-    unknown = "unknown-" + secrets.token_hex(4)
     unknown_times: list[int] = []
     known_times: list[int] = []
+    disabled_times: list[int] = []
     for _ in range(5):
         started = time.perf_counter_ns()
-        assert not authenticate_user(users, unknown, wrong_password)
+        assert not verify_user_password(None, wrong_password)
         unknown_times.append(time.perf_counter_ns() - started)
+
         started = time.perf_counter_ns()
-        assert not authenticate_user(
-            users,
-            auth_test_account.username,
-            wrong_password,
-        )
+        assert not verify_user_password(active_user, wrong_password)
         known_times.append(time.perf_counter_ns() - started)
-    ratio = statistics.median(unknown_times) / statistics.median(known_times)
-    assert 0.25 <= ratio <= 4.0, f"heterogeneous timing ratio {ratio:.3f}"
 
-
-def test_unknown_user_dummy_verification_timing_tolerance(
-    auth_test_account: TemporaryAuthAccount,
-) -> None:
-    """Unknown and known-wrong PBKDF2 timings stay within a tolerant ratio.
-
-    Five alternating in-process samples (no HTTP/rate-limit/Redis noise)
-    keep the median stable on slow CI; the old early-return path was >1000x
-    faster, so the 0.25..4.0 ratio window is meaningful and non-flaky.
-    """
-    parsed = parse_password_hash(auth_test_account.password_hash)
-    users = {auth_test_account.username: parsed}
-    wrong_password = secrets.token_urlsafe(24)
-    unknown = "unknown-" + secrets.token_hex(4)
-    unknown_times: list[int] = []
-    known_times: list[int] = []
-    for _ in range(5):
         started = time.perf_counter_ns()
-        assert not authenticate_user(users, unknown, wrong_password)
-        unknown_times.append(time.perf_counter_ns() - started)
-        started = time.perf_counter_ns()
-        assert not authenticate_user(
-            users,
-            auth_test_account.username,
-            wrong_password,
-        )
-        known_times.append(time.perf_counter_ns() - started)
-    ratio = statistics.median(unknown_times) / statistics.median(known_times)
-    assert 0.25 <= ratio <= 4.0, f"unknown/known timing ratio {ratio:.3f}"
+        assert not verify_user_password(disabled_user, auth_test_account.password)
+        disabled_times.append(time.perf_counter_ns() - started)
+
+    ratio_unknown = statistics.median(unknown_times) / statistics.median(known_times)
+    ratio_disabled = statistics.median(disabled_times) / statistics.median(known_times)
+    assert 0.25 <= ratio_unknown <= 4.0, f"unknown/known ratio {ratio_unknown:.3f}"
+    assert 0.25 <= ratio_disabled <= 4.0, f"disabled/known ratio {ratio_disabled:.3f}"
 
 
 def test_parse_password_hash_iteration_bounds_and_safe_rejection(
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
 ) -> None:
     """Huge/malformed/out-of-range iterations are rejected fast as config error."""
     parts = auth_test_account.password_hash.split("$")
@@ -413,7 +281,7 @@ def test_parse_password_hash_iteration_bounds_and_safe_rejection(
 @pytest.mark.parametrize("error_type", [ValueError, OverflowError])
 def test_parse_password_hash_maps_int_conversion_errors(
     error_type: type[Exception],
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Int conversion errors are mapped to safe AuthConfigError, not 500."""
@@ -434,38 +302,6 @@ def test_parse_password_hash_maps_int_conversion_errors(
     assert isinstance(caught, AuthConfigError)
 
 
-def test_users_file_with_huge_iteration_digits_is_safe_config_error(
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-) -> None:
-    """Huge iteration digits in users-file map to AuthConfigError with no leak."""
-    parts = auth_test_account.password_hash.split("$")
-    salt_b64, digest_b64 = parts[2], parts[3]
-    path = tmp_path / "huge-iterations.json"
-    marker = "9" * 5000
-    path.write_text(
-        json.dumps(
-            {
-                "users": [
-                    {
-                        "username": auth_test_account.username,
-                        "password_hash": (
-                            f"pbkdf2_sha256${marker}${salt_b64}${digest_b64}"
-                        ),
-                    },
-                ],
-            },
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(AuthConfigError) as exc_info:
-        load_users_file(path)
-    message = str(exc_info.value)
-    assert marker not in message
-    assert digest_b64 not in message
-    assert auth_test_account.password not in message
-
-
 def test_request_paths_data_endpoint_scope_is_root_path_aware() -> None:
     """Data-endpoint classifiers strip root_path for prefixed and stripped paths."""
     assert is_data_endpoint_path("/api/sessions/s1/data")
@@ -476,6 +312,12 @@ def test_request_paths_data_endpoint_scope_is_root_path_aware() -> None:
     assert not is_public_data_submit_path("/api/sessions/s1/data")
     assert not is_data_endpoint_path("/api/sessions/s1/data/extra")
     assert not is_data_endpoint_path("/api/health")
+
+    assert is_admin_namespace({"path": "/api/admin/users"})
+    assert is_admin_namespace({"path": "/api/admin/overview"})
+    assert not is_admin_namespace({"path": "/api/sessions"})
+    assert is_usage_endpoint_scope({"path": "/api/usage/sessions"})
+    assert not is_usage_endpoint_scope({"path": "/api/sessions"})
 
     for scope in (
         {
@@ -641,8 +483,7 @@ def test_cookie_headers_and_extraction() -> None:
 
 
 def test_parse_password_hash_rejects_unsupported_formats(
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
 ) -> None:
     """Unknown schemes, weak parameters, and non-base64 are rejected."""
     parts = auth_test_account.password_hash.split("$")
@@ -651,6 +492,7 @@ def test_parse_password_hash_rejects_unsupported_formats(
     short_digest = base64.b64encode(b"d" * 31).decode("ascii")
     cases = [
         "not-a-hash",
+        UNINITIALIZED_PASSWORD_HASH_SENTINEL,
         f"pbkdf2_sha256$600000${salt_b64}${digest_b64}$extra",
         f"bcrypt$600000${salt_b64}${digest_b64}",
         f"pbkdf2_sha256$abc${salt_b64}${digest_b64}",
@@ -668,187 +510,89 @@ def test_parse_password_hash_rejects_unsupported_formats(
             parse_password_hash(candidate)
 
 
-def _invalid_content(
-    case: str,
-    password_hash: str,
-) -> str | None:
-    """Build a malformed users-file payload for a named validation case."""
-    parts = password_hash.split("$")
-    salt_b64, digest_b64 = parts[2], parts[3]
-    short_salt = base64.b64encode(b"s" * 15).decode("ascii")
-    short_digest = base64.b64encode(b"d" * 31).decode("ascii")
-    marker = "CONFIG_MARKER_DO_NOT_LOG"
-    entries: dict[str, str | int | list[object]] = {
-        "missing": "",
-        "invalid_json": f'{{"users": [ "{marker}"',
-        "non_object_array": f'["{marker}"]',
-        "non_object_string": f'"{marker}"',
-        "missing_users": f'{{"extra": "{marker}"}}',
-        "extra_top_key": f'{{"users": [], "extra": "{marker}"}}',
-        "users_not_list": '{"users": {}}',
-        "entry_not_object": f'{{"users": ["{marker}"]}}',
-        "missing_password_hash": '{"users": [{"username": "u"}]}',
-        "missing_username": f'{{"users": [{{"password_hash": "{password_hash}"}}]}}',
-        "extra_entry_key": (
-            '{"users": [{"username": "u", "password_hash": "'
-            + password_hash
-            + '", "extra": "'
-            + marker
-            + '"}]}'
-        ),
-        "empty_username": (
-            f'{{"users": [{{"username": "", "password_hash": "{password_hash}"}}]}}'
-        ),
-        "long_username": (
-            '{"users": [{"username": "'
-            + "a" * 129
-            + f'", "password_hash": "{password_hash}"}}]'
-        ),
-        "whitespace_username": (
-            f'{{"users": [{{"username": "   ", "password_hash": "{password_hash}"}}]}}'
-        ),
-        "nonstring_username": (
-            f'{{"users": [{{"username": 5, "password_hash": "{password_hash}"}}]}}'
-        ),
-        "nonstring_password_hash": (
-            '{"users": [{"username": "u", "password_hash": 123}]}'
-        ),
-        "duplicate_username": (
-            f'{{"users": [{{"username": "dup", "password_hash": "{password_hash}"}}, '
-            f'{{"username": "dup", "password_hash": "{password_hash}"}}]}}'
-        ),
-        "wrong_scheme": (
-            f'{{"users": [{{"username": "u", "password_hash": '
-            f'"bcrypt$600000${salt_b64}${digest_b64}"}}]}}'
-        ),
-        "low_iterations": (
-            f'{{"users": [{{"username": "u", "password_hash": '
-            f'"pbkdf2_sha256$599999${salt_b64}${digest_b64}"}}]}}'
-        ),
-        "bad_base64": (
-            f'{{"users": [{{"username": "u", "password_hash": '
-            f'"pbkdf2_sha256$600000$***${digest_b64}"}}]}}'
-        ),
-        "short_salt": (
-            f'{{"users": [{{"username": "u", "password_hash": '
-            f'"pbkdf2_sha256$600000${short_salt}${digest_b64}"}}]}}'
-        ),
-        "short_digest": (
-            f'{{"users": [{{"username": "u", "password_hash": '
-            f'"pbkdf2_sha256$600000${salt_b64}${short_digest}"}}]}}'
-        ),
-        "surrogate_username": (
-            f'{{"users": [{{"username": "\\ud800", '
-            f'"password_hash": "{password_hash}"}}]}}'
-        ),
-    }
-    if case in {"missing", "directory"}:
-        return None
-    if case == "invalid_json":
-        return json.dumps({"users": [marker]})[:-2]
-    if case == "non_object_array":
-        return json.dumps([marker])
-    if case == "non_object_string":
-        return json.dumps(marker)
-    return str(entries[case])
+def test_parse_redis_auth_session_rejects_legacy_plain_strings_and_malformed() -> None:
+    """Legacy plain-string Redis sessions and bad JSON payloads fail closed."""
+    uid = uuid.uuid4()
+    valid = json.dumps(
+        {
+            "user_id": str(uid),
+            "username": "tester",
+            "role": "user",
+            "auth_version": 1,
+        },
+        separators=(",", ":"),
+    )
+    parsed = parse_redis_auth_session(valid.encode("utf-8"))
+    assert parsed is not None
+    assert parsed.user_id == uid
+    assert parsed.username == "tester"
+    assert parsed.role == UserRole.USER
+    assert parsed.auth_version == 1
 
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "missing",
-        "directory",
-        "invalid_json",
-        "non_object_array",
-        "non_object_string",
-        "missing_users",
-        "extra_top_key",
-        "users_not_list",
-        "entry_not_object",
-        "missing_password_hash",
-        "missing_username",
-        "extra_entry_key",
-        "empty_username",
-        "long_username",
-        "whitespace_username",
-        "nonstring_username",
-        "nonstring_password_hash",
-        "duplicate_username",
-        "wrong_scheme",
-        "low_iterations",
-        "bad_base64",
-        "short_salt",
-        "short_digest",
-        "surrogate_username",
-    ],
-)
-def test_users_file_validation_rejects_bad_config(
-    case: str,
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-) -> None:
-    """Every malformed users-file shape raises a safe config error."""
-    path = tmp_path / "auth_users.json"
-    if case == "directory":
-        path.mkdir()
-    elif case != "missing":
-        content = _invalid_content(
-            case,
-            auth_test_account.password_hash,
-        )
-        assert content is not None
-        path.write_text(content, encoding="utf-8")
-    with pytest.raises(AuthConfigError) as exc_info:
-        load_users_file(path)
-    assert auth_test_account.username not in str(exc_info.value)
-    assert auth_test_account.password_hash not in str(exc_info.value)
-    assert "CONFIG_MARKER_DO_NOT_LOG" not in str(exc_info.value)
-
-
-def test_users_file_valid_empty_and_multiple_users(
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-) -> None:
-    """Empty lists are valid; multiple unique users load for verification."""
-    empty_path = tmp_path / "empty.json"
-    empty_path.write_text('{"users": []}', encoding="utf-8")
-    assert load_users_file(empty_path) == {}
-
-    multi_path = tmp_path / "multi.json"
-    other = "second-" + secrets.token_hex(4)
-    multi_path.write_text(
+    for bad in (
+        None,
+        b"tester",
+        "tester",
+        b"",
+        b"{not-json",
+        b"[]",
         json.dumps(
             {
-                "users": [
-                    {
-                        "username": auth_test_account.username,
-                        "password_hash": auth_test_account.password_hash,
-                    },
-                    {
-                        "username": other,
-                        "password_hash": auth_test_account.password_hash,
-                    },
-                ],
+                "user_id": "not-a-uuid",
+                "username": "tester",
+                "role": "user",
+                "auth_version": 1,
             },
         ),
-        encoding="utf-8",
-    )
-    users = load_users_file(multi_path)
-    assert set(users) == {auth_test_account.username, other}
-    assert authenticate_user(
-        users,
-        other,
-        auth_test_account.password,
-    )
-    assert not authenticate_user(
-        users,
-        other,
-        secrets.token_urlsafe(24),
-    )
-    assert not authenticate_user(
-        users,
-        "missing-" + secrets.token_hex(4),
-        auth_test_account.password,
+        json.dumps(
+            {
+                "user_id": str(uid),
+                "username": "tester",
+                "role": "superadmin",
+                "auth_version": 1,
+            },
+        ),
+        json.dumps(
+            {
+                "user_id": str(uid),
+                "username": "tester",
+                "role": "user",
+                "auth_version": 0,
+            },
+        ),
+        json.dumps(
+            {
+                "user_id": str(uid),
+                "username": "tester",
+                "role": "user",
+                "auth_version": True,
+            },
+        ),
+        json.dumps(
+            {
+                "user_id": str(uid),
+                "username": "",
+                "role": "user",
+                "auth_version": 1,
+            },
+        ),
+    ):
+        assert parse_redis_auth_session(bad) is None
+
+    assert parse_user_state_cache(uid, b"tester") is None
+    assert (
+        parse_user_state_cache(
+            uid,
+            json.dumps(
+                {
+                    "is_active": "yes",
+                    "role": "user",
+                    "auth_version": 1,
+                    "username": "tester",
+                },
+            ),
+        )
+        is None
     )
 
 
@@ -865,14 +609,15 @@ def test_rate_window_and_cookie_helper_constants() -> None:
     assert auth_login_rate_limit_key("", window).endswith(f":unknown:{window}")
 
 
-async def test_session_store_hashes_token_sets_ttl_and_deletes(
+async def test_session_store_hashes_token_stores_json_ttl_and_deletes(
     test_redis_pool: ConnectionPool,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
 ) -> None:
-    """Session tokens are opaque, hashed in Redis, 7-day TTL, revocable."""
+    """Session tokens are opaque, hashed in Redis, compact JSON, 7-day TTL."""
     pool = test_redis_pool
-    token_a = await create_auth_session(pool, auth_test_account.username)
-    token_b = await create_auth_session(pool, auth_test_account.username)
+    user = _user_from_account(auth_test_account)
+    token_a = await create_auth_session(pool, user)
+    token_b = await create_auth_session(pool, user)
     assert token_a != token_b
     assert len(token_a) >= 43
     key = session_redis_key(token_a)
@@ -881,14 +626,26 @@ async def test_session_store_hashes_token_sets_ttl_and_deletes(
     async with Redis(connection_pool=pool) as redis:
         value = await redis.get(key)
         assert isinstance(value, bytes)
-        assert value.decode("utf-8") == auth_test_account.username
+        assert value.decode("utf-8") == encode_redis_auth_session(user)
+        decoded = json.loads(value.decode("utf-8"))
+        assert decoded == {
+            "user_id": str(user.id),
+            "username": user.username,
+            "role": user.role.value,
+            "auth_version": user.auth_version,
+        }
         ttl = await redis.ttl(key)
         assert AUTH_SESSION_TTL_SECONDS - 60 <= ttl <= AUTH_SESSION_TTL_SECONDS
         assert await redis.get(f"auth:session:{token_a}") is None
-    assert await get_auth_session_username(pool, token_a) == auth_test_account.username
+    loaded = await get_auth_session(pool, token_a)
+    assert loaded is not None
+    assert loaded.user_id == user.id
+    assert loaded.username == user.username
+    assert loaded.role == user.role
+    assert loaded.auth_version == user.auth_version
     await delete_auth_session(pool, token_a)
-    assert await get_auth_session_username(pool, token_a) is None
+    assert await get_auth_session(pool, token_a) is None
     await delete_auth_session(pool, "unknown-token")
-    assert await get_auth_session_username(pool, "unknown-token") is None
+    assert await get_auth_session(pool, "unknown-token") is None
     parsed: ParsedPasswordHash = parse_password_hash(auth_test_account.password_hash)
     assert parsed.iterations >= 600000

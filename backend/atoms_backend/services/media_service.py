@@ -399,6 +399,8 @@ class MediaAssetService:
         self,
         db: AsyncSession,
         session_id_raw: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> Session:
         parsed = _parse_uuid_or_404(
             session_id_raw,
@@ -406,7 +408,7 @@ class MediaAssetService:
             "Session not found.",
         )
         session = await db.get(Session, parsed)
-        if session is None:
+        if session is None or (owner_id is not None and session.owner_id != owner_id):
             raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
         return session
 
@@ -513,11 +515,16 @@ class MediaAssetService:
         db: AsyncSession,
         session_id_raw: str,
         *,
+        owner_id: uuid.UUID | None = None,
         kind: str | None = None,
         status: str | None = None,
     ) -> dict[str, Any]:
         """Handle ``GET /api/sessions/{id}/assets``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         kind_filter: MediaAssetKind | None = None
         status_filter: MediaAssetStatus | None = None
         if kind is not None:
@@ -582,18 +589,24 @@ class MediaAssetService:
         session_id_raw: str,
         raw_body: bytes,
         *,
+        owner_id: uuid.UUID | None = None,
         content_type: str | None,
         client_ip: str,
         redis_pool: ConnectionPool | None,
     ) -> dict[str, Any]:
         """Handle ``POST /api/sessions/{id}/assets/uploads``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         sid = str(session.id)
         await self._rate_limiter.enforce(
             redis_pool,
             action="init",
             session_id=sid,
             client_ip=client_ip,
+            user_id=str(owner_id) if owner_id is not None else str(session.owner_id),
         )
         _require_not_deleting(session)
 
@@ -632,7 +645,9 @@ class MediaAssetService:
         await db.rollback()
         await acquire_session_media_advisory_lock(db, session_uuid)
         fresh_session = await db.get(Session, session_uuid)
-        if fresh_session is None:
+        if fresh_session is None or (
+            owner_id is not None and fresh_session.owner_id != owner_id
+        ):
             raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
         _require_not_deleting(fresh_session)
         if sid in self._suppressed_sessions:
@@ -662,6 +677,7 @@ class MediaAssetService:
         final_display_name = display_name or derive_display_name(original_filename)
         asset = MediaAsset(
             id=uuid.uuid4(),
+            owner_id=fresh_session.owner_id,
             kind=kind,
             status=MediaAssetStatus.UPLOADING,
             display_name=final_display_name,
@@ -759,17 +775,23 @@ class MediaAssetService:
         part_no_raw: str,
         request: Request,
         *,
+        owner_id: uuid.UUID | None = None,
         client_ip: str,
         redis_pool: ConnectionPool | None,
     ) -> dict[str, Any]:
         """Handle ``PUT .../assets/uploads/{upload_id}/parts/{part_no}``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         sid = str(session.id)
         await self._rate_limiter.enforce(
             redis_pool,
             action="part",
             session_id=sid,
             client_ip=client_ip,
+            user_id=str(owner_id) if owner_id is not None else str(session.owner_id),
         )
         _require_not_deleting(session)
         upload = await self._load_open_upload(db, session.id, upload_id_raw)
@@ -921,18 +943,24 @@ class MediaAssetService:
         upload_id_raw: str,
         raw_body: bytes,
         *,
+        owner_id: uuid.UUID | None = None,
         content_type: str | None,
         client_ip: str,
         redis_pool: ConnectionPool | None,
     ) -> tuple[int, dict[str, Any]]:
         """Handle ``POST /api/sessions/{id}/assets/uploads/{upload_id}/complete``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         sid = str(session.id)
         await self._rate_limiter.enforce(
             redis_pool,
             action="complete",
             session_id=sid,
             client_ip=client_ip,
+            user_id=str(owner_id) if owner_id is not None else str(session.owner_id),
         )
         _require_not_deleting(session)
         upload = await self._load_open_upload(db, session.id, upload_id_raw)
@@ -1556,15 +1584,23 @@ class MediaAssetService:
         db: AsyncSession,
         session_id_raw: str,
         upload_id_raw: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> None:
         """Handle ``DELETE /api/sessions/{id}/assets/uploads/{upload_id}``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         _require_not_deleting(session)
         session_uuid = session.id
         await db.rollback()
         await acquire_session_media_advisory_lock(db, session_uuid)
         fresh_session = await db.get(Session, session_uuid)
-        if fresh_session is None:
+        if fresh_session is None or (
+            owner_id is not None and fresh_session.owner_id != owner_id
+        ):
             raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
         _require_not_deleting(fresh_session)
         upload = await self._load_open_upload(db, fresh_session.id, upload_id_raw)
@@ -1630,9 +1666,15 @@ class MediaAssetService:
         db: AsyncSession,
         session_id_raw: str,
         asset_id_raw: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         """Handle ``GET /api/sessions/{id}/assets/{asset_id}``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         asset, _ = await self._load_active_draft_asset(db, session.id, asset_id_raw)
         variants = (
             await db.scalars(
@@ -1648,10 +1690,15 @@ class MediaAssetService:
         asset_id_raw: str,
         raw_body: bytes,
         *,
+        owner_id: uuid.UUID | None = None,
         content_type: str | None,
     ) -> dict[str, Any]:
         """Handle ``PATCH /api/sessions/{id}/assets/{asset_id}``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         _require_not_deleting(session)
         asset, _ = await self._load_active_draft_asset(db, session.id, asset_id_raw)
 
@@ -1700,9 +1747,15 @@ class MediaAssetService:
         db: AsyncSession,
         session_id_raw: str,
         asset_id_raw: str,
+        *,
+        owner_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         """Handle ``DELETE /api/sessions/{id}/assets/{asset_id}``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         _require_not_deleting(session)
         session_uuid = session.id
         pre_asset, _ = await self._load_active_draft_asset(
@@ -1720,7 +1773,9 @@ class MediaAssetService:
 
         await acquire_session_media_advisory_lock(db, session_uuid)
         fresh_session = await db.get(Session, session_uuid)
-        if fresh_session is None:
+        if fresh_session is None or (
+            owner_id is not None and fresh_session.owner_id != owner_id
+        ):
             raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
         _require_not_deleting(fresh_session)
         asset, binding = await self._load_active_draft_asset(
@@ -1793,6 +1848,7 @@ class MediaAssetService:
         session_id_raw: str,
         asset_id_raw: str,
         *,
+        owner_id: uuid.UUID | None = None,
         variant_param: str | None,
         range_header: str | None = None,
         range_headers: Sequence[str] | None = None,
@@ -1800,13 +1856,18 @@ class MediaAssetService:
         redis_pool: ConnectionPool | None,
     ) -> PresignedContentRedirect | StreamedContent:
         """Handle ``GET /api/sessions/{id}/assets/{asset_id}/content``."""
-        session = await self._load_session_or_404(db, session_id_raw)
+        session = await self._load_session_or_404(
+            db,
+            session_id_raw,
+            owner_id=owner_id,
+        )
         sid = str(session.id)
         await self._rate_limiter.enforce(
             redis_pool,
             action="content",
             session_id=sid,
             client_ip=client_ip,
+            user_id=str(owner_id) if owner_id is not None else str(session.owner_id),
         )
 
         # Step 4: invalid variant query enum -> 400.
@@ -2244,11 +2305,19 @@ class MediaAssetService:
                         store.backend.value,
                     )
 
-    async def revoke_session_published_media(self, session_id: uuid.UUID) -> None:
-        """DeletionCoordinator step 1: revoke all non-revoked published media."""
+    async def revoke_session_published_media(
+        self,
+        session_id: uuid.UUID,
+        *,
+        schedule_blob_gc: bool = False,
+    ) -> None:
+        """Revoke non-revoked published media for one session (preserving drafts)."""
         now = utc_now()
         tokens: list[str] = []
+        asset_ids: list[uuid.UUID] = []
+        gc_targets: list[BlobGcTarget] = []
         async with self._db() as db:
+            await acquire_session_media_advisory_lock(db, session_id)
             bindings = (
                 await db.scalars(
                     select(AssetBinding).where(
@@ -2265,6 +2334,7 @@ class MediaAssetService:
             for binding in bindings:
                 if binding.public_token:
                     tokens.append(binding.public_token)
+                asset_ids.append(binding.asset_id)
             # Revoke physical objects BEFORE marking bindings revoked so retries
             # remain idempotent if a store call fails.
             stores = self._blobs.all_configured_stores()
@@ -2274,7 +2344,12 @@ class MediaAssetService:
             for binding in bindings:
                 binding.status = AssetBindingStatus.REVOKED
                 binding.deleted_at = now
+            await db.flush()
+            if schedule_blob_gc and asset_ids:
+                gc_targets = await release_unreferenced_assets(db, asset_ids)
             await db.commit()
+        if schedule_blob_gc and gc_targets:
+            self.schedule_gc_blobs(gc_targets)
 
     async def clean_session_media_files(self, session_id: uuid.UUID) -> None:
         """DeletionCoordinator step 2: cancel jobs, wipe uploads, release bindings."""

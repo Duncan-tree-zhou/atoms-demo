@@ -1,23 +1,27 @@
 """Fail-closed HTTP and WebSocket authentication gate for /api/* routes."""
 
 import contextlib
+import inspect
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.errors import ErrorCode, error_payload
 from atoms_backend.services.auth import (
     AuthStoreUnavailableError,
     extract_session_tokens,
-    get_auth_session_username,
+    resolve_authenticated_session,
 )
 from atoms_backend.web.middleware import ASGIApp
 from atoms_backend.web.request_paths import (
     canonical_route_path,
+    is_admin_namespace,
     is_api_scope,
     is_auth_namespace,
+    is_usage_endpoint_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -143,20 +147,41 @@ async def _send_websocket_denial(
             await send({"type": "websocket.close", "code": 1008})
 
 
-def _no_store_send(
+def _security_headers_send(
     send: Callable[[dict[str, Any]], Awaitable[None]],
 ) -> Callable[[dict[str, Any]], Awaitable[None]]:
-    """Wrap an ASGI send callable to add Cache-Control: no-store."""
+    """Wrap an ASGI send callable to add Cache-Control: no-store and nosniff."""
 
     async def wrapper(message: dict[str, Any]) -> None:
         if message.get("type") == "http.response.start":
             headers = list(message.get("headers", []))
             if not any(name.lower() == b"cache-control" for name, _ in headers):
                 headers.append((b"cache-control", b"no-store"))
+            if not any(
+                name.lower() == b"x-content-type-options" for name, _ in headers
+            ):
+                headers.append((b"x-content-type-options", b"nosniff"))
             message = {**message, "headers": headers}
         await send(message)
 
     return wrapper
+
+
+def _resolve_db_override(app: Any) -> Any:
+    """Return an overridden AsyncSession for savepoint-based unit tests, if any."""
+    overrides = getattr(app, "dependency_overrides", None)
+    if not isinstance(overrides, dict):
+        return None
+    override = overrides.get(get_db_session)
+    if override is None:
+        return None
+    if inspect.iscoroutinefunction(override) or inspect.isasyncgenfunction(override):
+        return None
+    try:
+        candidate = override()
+    except TypeError:
+        return None
+    return candidate
 
 
 class AuthMiddleware:
@@ -171,13 +196,17 @@ class AuthMiddleware:
         receive: Callable[[], Awaitable[dict[str, Any]]],
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
-        """Allow only exact public routes or requests with a valid session."""
+        """Allow only exact public routes or requests with a valid active session."""
         scope_type = scope.get("type")
         if scope_type not in {"http", "websocket"} or not is_api_scope(scope):
             await self.app(scope, receive, send)
             return
-        add_no_store = is_auth_namespace(scope)
-        response_send = _no_store_send(send) if add_no_store else send
+        add_security_headers = (
+            is_auth_namespace(scope)
+            or is_admin_namespace(scope)
+            or is_usage_endpoint_scope(scope)
+        )
+        response_send = _security_headers_send(send) if add_security_headers else send
 
         if scope_type == "http" and is_public_allowlisted(scope):
             await self.app(scope, receive, response_send)
@@ -191,7 +220,7 @@ class AuthMiddleware:
         scope: dict[str, Any],
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> bool:
-        """Validate the session cookie or send a fail-closed denial."""
+        """Validate cookie, Redis JSON session, and live user state cache."""
         token = _single_session_token(scope)
         if token is None:
             await self._deny_not_authenticated(scope, send)
@@ -203,15 +232,27 @@ class AuthMiddleware:
             logger.error("Authentication session store unavailable")
             await self._deny_unavailable(scope, send)
             return False
+        db_session_factory: Any = getattr(state, "db_session_factory", None)
+        db_override = _resolve_db_override(app)
         try:
-            username = await get_auth_session_username(pool, token)
+            resolved = await resolve_authenticated_session(
+                pool,
+                db_session_factory,
+                token,
+                db_session=db_override,
+            )
         except AuthStoreUnavailableError:
             logger.error("Authentication session store unavailable")
             await self._deny_unavailable(scope, send)
             return False
-        if username is None:
+        if resolved is None:
             await self._deny_not_authenticated(scope, send)
             return False
+        auth_user, token_hash = resolved
+        scope_state = scope.setdefault("state", {})
+        if isinstance(scope_state, dict):
+            scope_state["auth_user"] = auth_user
+            scope_state["auth_token_hash"] = token_hash
         return True
 
     @classmethod

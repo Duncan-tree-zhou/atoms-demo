@@ -22,7 +22,6 @@ from pytest import MonkeyPatch
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
-    async_sessionmaker,
     create_async_engine,
 )
 from starlette.testclient import WebSocketDenialResponse
@@ -33,7 +32,6 @@ from atoms_backend.db.models.session_model import (
     MessageRole,
     Session,
     SessionStatus,
-    TitleSource,
 )
 from atoms_backend.services import deletion_storage
 from atoms_backend.services.deletion import (
@@ -415,26 +413,36 @@ async def _seed_migration_rows(
     engine_url: str,
     rows: list[dict[str, Any]],
 ) -> None:
-    """Insert raw Session rows into a scratch migration database."""
+    """Insert raw Session rows into a pre-RBAC scratch migration database."""
     engine = create_async_engine(engine_url)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
-        async with factory() as session:
-            session.add_all(
-                Session(
-                    id=uuid.UUID(str(row["id"])),
-                    title=str(row.get("title", "migration")),
-                    title_source=TitleSource.DEFAULT,
-                    status=row["status"],
-                    published_url=row.get("published_url"),
-                    published_at=row.get("published_at"),
-                    last_error=row.get("last_error"),
-                    created_at=datetime.now(UTC),
-                    updated_at=datetime.now(UTC),
+        async with engine.begin() as conn:
+            now = datetime.now(UTC)
+            for row in rows:
+                status_val = (
+                    row["status"].value
+                    if isinstance(row["status"], SessionStatus)
+                    else str(row["status"])
                 )
-                for row in rows
-            )
-            await session.commit()
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions "
+                        "(id, title, status, published_url, published_at, "
+                        "last_error, created_at, updated_at) "
+                        "VALUES (:id, :title, :status, :published_url, "
+                        ":published_at, :last_error, :created_at, :updated_at)",
+                    ),
+                    {
+                        "id": uuid.UUID(str(row["id"])),
+                        "title": str(row.get("title", "migration")),
+                        "status": status_val,
+                        "published_url": row.get("published_url"),
+                        "published_at": row.get("published_at"),
+                        "last_error": row.get("last_error"),
+                        "created_at": now,
+                        "updated_at": now,
+                    },
+                )
     finally:
         await engine.dispose()
 
@@ -445,23 +453,25 @@ async def _read_migration_rows(
 ) -> dict[str, dict[str, Any]]:
     """Read Session fields back from a scratch migration database."""
     engine = create_async_engine(engine_url)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
-        async with factory() as session:
+        async with engine.connect() as conn:
             rows = (
-                await session.execute(
-                    select(Session).where(
-                        Session.id.in_([uuid.UUID(item) for item in ids]),
+                await conn.execute(
+                    text(
+                        "SELECT id, status::text, last_error, published_url, "
+                        "published_at, updated_at FROM sessions "
+                        "WHERE id = ANY(:ids)",
                     ),
+                    {"ids": [uuid.UUID(item) for item in ids]},
                 )
-            ).scalars()
+            ).all()
             return {
-                str(row.id): {
-                    "status": row.status.value,
-                    "last_error": row.last_error,
-                    "published_url": row.published_url,
-                    "published_at": row.published_at,
-                    "updated_at": row.updated_at,
+                str(row[0]): {
+                    "status": str(row[1]),
+                    "last_error": row[2],
+                    "published_url": row[3],
+                    "published_at": row[4],
+                    "updated_at": row[5],
                 }
                 for row in rows
             }
@@ -626,7 +636,7 @@ def test_alembic_upgrade_preserves_rows_from_b7e4c2d91f03() -> None:
         before = asyncio.run(_read_migration_rows(url, row_ids))
         upgrade = _run_alembic(db_name, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr
-        assert "c8e2a4f1b6d9 (head)" in _run_alembic(db_name, "current").stdout
+        assert "e4a7c9d2f1b8 (head)" in _run_alembic(db_name, "current").stdout
         assert asyncio.run(_enum_labels(url)) == [
             "idle",
             "queued",

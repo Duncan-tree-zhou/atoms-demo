@@ -47,7 +47,7 @@ from atoms_backend.services.media_storage import (
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.time_utils import utc_now
 from atoms_backend.web.application import get_app
-from tests.auth_helpers import authenticate_client
+from tests.auth_helpers import authenticate_client, current_test_account
 
 
 @pytest.fixture
@@ -1073,6 +1073,7 @@ async def test_option_1a_shared_blob_dedup_put_2560px_and_legacy_source_compat( 
     dbsession.add(
         MediaAsset(
             id=legacy_asset_id,
+            owner_id=current_test_account().id,
             kind=MediaAssetKind.IMAGE,
             status=MediaAssetStatus.READY,
             display_name="Legacy Photo",

@@ -1,8 +1,9 @@
-"""WebSocket session chat endpoint."""
+"""WebSocket session chat endpoint (owner-scoped with active auth revocation)."""
 
 import contextlib
 import json
 import logging
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, WebSocket
@@ -11,11 +12,17 @@ from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
 from atoms_backend.db.models.session_model import Plan, PlanStatus, Session
-from atoms_backend.errors import ErrorCode, error_payload
+from atoms_backend.errors import ApiError, ErrorCode, error_payload
+from atoms_backend.services.auth import (
+    AuthenticatedUser,
+    AuthStoreUnavailableError,
+    validate_active_user_state,
+)
 from atoms_backend.services.serialization import serialize_plan, serialize_session
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import InvalidSessionIdError, parse_session_id
+from atoms_backend.web.auth_deps import get_current_ws_user
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +61,7 @@ async def _deny_upgrade(
     response = JSONResponse(
         status_code=status_code,
         content=error_payload(code, message),
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
     try:
         await websocket.send_denial_response(response)
@@ -65,11 +73,12 @@ class _SessionGoneError(Exception):
     """Raised when a session disappears between upgrade check and ready."""
 
 
-async def _session_exists_for_upgrade(
+async def _session_owned_for_upgrade(
     websocket: WebSocket,
-    parsed_session_id: Any,
+    parsed_session_id: uuid.UUID,
+    owner_id: uuid.UUID,
 ) -> bool:
-    """Check the session for an upgrade or send the appropriate denial."""
+    """Verify the session exists and is owned by ``owner_id`` BEFORE accept()."""
     factory = websocket.app.state.db_session_factory
     try:
         async with factory() as db_session:
@@ -83,7 +92,7 @@ async def _session_exists_for_upgrade(
             "Internal server error.",
         )
         return False
-    if session is None:
+    if session is None or session.owner_id != owner_id:
         await _deny_upgrade(
             websocket,
             404,
@@ -103,16 +112,19 @@ async def _close_socket(websocket: WebSocket, code: int) -> None:
 async def _register_connection(
     websocket: WebSocket,
     canonical_id: str,
-    parsed_session_id: Any,
+    parsed_session_id: uuid.UUID,
     hub: SessionHub,
     factory: Any,
+    *,
+    auth_user: AuthenticatedUser,
+    token_hash: str,
 ) -> bool:
     """Attach the connection and load its fresh ready snapshot in order."""
 
     async def ready_provider() -> dict[str, Any]:
         async with factory() as db_session:
             session = await db_session.get(Session, parsed_session_id)
-            if session is None:
+            if session is None or session.owner_id != auth_user.id:
                 raise _SessionGoneError
             return {"type": "ready", "session": serialize_session(session)}
 
@@ -150,6 +162,9 @@ async def _register_connection(
             websocket,
             ready_provider=ready_provider,
             snapshot_provider=snapshot_provider,
+            user_id=str(auth_user.id),
+            token_hash=token_hash,
+            auth_version=auth_user.auth_version,
         )
     except _SessionGoneError:
         await _close_socket(websocket, 1008)
@@ -173,14 +188,68 @@ async def _send_error(
     await hub.send_to(session_id, websocket, _error_frame(code_value, message))
 
 
-async def _handle_user_message_frame(
+async def _recheck_ws_auth_state(
     websocket: WebSocket,
     canonical_id: str,
     hub: SessionHub,
+    auth_user: AuthenticatedUser,
+) -> str:
+    """Re-verify ``auth:user_state:<user_id>`` on inbound client frames.
+
+    Returns ``"ok"``, ``"revoked"`` (socket closed with 1008), or
+    ``"unavailable"`` (error frame sent, no mutation).
+    """
+    state = websocket.app.state
+    pool = getattr(state, "redis_pool", None)
+    factory = getattr(state, "db_session_factory", None)
+    if pool is None:
+        await _send_error(
+            hub,
+            canonical_id,
+            websocket,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The service is temporarily unavailable.",
+        )
+        return "unavailable"
+    try:
+        active = await validate_active_user_state(
+            pool,
+            factory,
+            user_id=auth_user.id,
+            role=auth_user.role,
+            auth_version=auth_user.auth_version,
+        )
+    except AuthStoreUnavailableError:
+        await _send_error(
+            hub,
+            canonical_id,
+            websocket,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The service is temporarily unavailable.",
+        )
+        return "unavailable"
+    if not active:
+        await hub.disconnect(canonical_id, websocket, code=1008)
+        return "revoked"
+    return "ok"
+
+
+async def _handle_user_message_frame(  # noqa: PLR0911
+    websocket: WebSocket,
+    canonical_id: str,
+    *,
+    hub: SessionHub,
     coordinator: TurnCoordinator,
+    auth_user: AuthenticatedUser,
     data: dict[str, Any],
-) -> None:
-    """Validate and submit a user_message frame."""
+) -> bool:
+    """Validate and submit a user_message frame; return False to close loop."""
+    auth_status = await _recheck_ws_auth_state(websocket, canonical_id, hub, auth_user)
+    if auth_status == "revoked":
+        return False
+    if auth_status != "ok":
+        return True
+
     validated = _validate_user_message(data)
     if validated is None:
         await _send_error(
@@ -190,13 +259,15 @@ async def _handle_user_message_frame(
             ErrorCode.INVALID_REQUEST,
             "user_message requires non-empty text.",
         )
-        return
+        return True
     text, client_message_id = validated
     try:
         rejection = await coordinator.handle_user_message(
             canonical_id,
             text,
             client_message_id,
+            owner_id=auth_user.id,
+            user_role=auth_user.role,
         )
     except Exception:
         logger.error("Failed to accept WebSocket user message")
@@ -207,24 +278,30 @@ async def _handle_user_message_frame(
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         )
-        return
+        return True
     if rejection is None:
-        return
+        return True
     code, detail = rejection
+    if code == ErrorCode.NOT_AUTHENTICATED.value:
+        await hub.disconnect(canonical_id, websocket, code=1008)
+        return False
     if code == ErrorCode.SESSION_NOT_FOUND.value:
         code = ErrorCode.INTERNAL_ERROR.value
         detail = "Session is no longer available."
     await _send_error(hub, canonical_id, websocket, code, detail)
+    return True
 
 
-async def _handle_text_frame(
+async def _handle_text_frame(  # noqa: PLR0911
     websocket: WebSocket,
     canonical_id: str,
+    *,
     hub: SessionHub,
     coordinator: TurnCoordinator,
+    auth_user: AuthenticatedUser,
     raw_text: str,
-) -> None:
-    """Parse and dispatch one client JSON text frame."""
+) -> bool:
+    """Parse and dispatch one client JSON text frame; return False if closed."""
     try:
         data: Any = json.loads(raw_text)
     except json.JSONDecodeError:
@@ -235,7 +312,7 @@ async def _handle_text_frame(
             ErrorCode.INVALID_REQUEST,
             "Frames must be valid JSON.",
         )
-        return
+        return True
     if not isinstance(data, dict):
         await _send_error(
             hub,
@@ -244,17 +321,28 @@ async def _handle_text_frame(
             ErrorCode.INVALID_REQUEST,
             "Frames must be JSON objects.",
         )
-        return
+        return True
     frame_type = data.get("type")
     if frame_type == "user_message":
-        await _handle_user_message_frame(
+        return await _handle_user_message_frame(
+            websocket,
+            canonical_id,
+            hub=hub,
+            coordinator=coordinator,
+            auth_user=auth_user,
+            data=data,
+        )
+    if frame_type == "cancel":
+        auth_status = await _recheck_ws_auth_state(
             websocket,
             canonical_id,
             hub,
-            coordinator,
-            data,
+            auth_user,
         )
-    elif frame_type == "cancel":
+        if auth_status == "revoked":
+            return False
+        if auth_status != "ok":
+            return True
         try:
             await coordinator.cancel(canonical_id)
         except Exception:
@@ -266,19 +354,34 @@ async def _handle_text_frame(
                 ErrorCode.INTERNAL_ERROR,
                 "Internal server error.",
             )
-    else:
-        await _send_error(
-            hub,
-            canonical_id,
-            websocket,
-            ErrorCode.INVALID_REQUEST,
-            "Unsupported frame type.",
-        )
+        return True
+    await _send_error(
+        hub,
+        canonical_id,
+        websocket,
+        ErrorCode.INVALID_REQUEST,
+        "Unsupported frame type.",
+    )
+    return True
 
 
 @router.websocket("/sessions/{session_id}/ws")
-async def session_websocket(websocket: WebSocket, session_id: str) -> None:
-    """Live chat and session event stream for one session."""
+async def session_websocket(  # noqa: C901
+    websocket: WebSocket,
+    session_id: str,
+) -> None:
+    """Live chat and session event stream for one owner-scoped session."""
+    try:
+        auth_user, token_hash = get_current_ws_user(websocket)
+    except ApiError:
+        await _deny_upgrade(
+            websocket,
+            401,
+            ErrorCode.NOT_AUTHENTICATED,
+            "Authentication required.",
+        )
+        return
+
     try:
         parsed = parse_session_id(session_id)
     except InvalidSessionIdError:
@@ -290,7 +393,7 @@ async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         )
         return
     canonical_id = str(parsed)
-    if not await _session_exists_for_upgrade(websocket, parsed):
+    if not await _session_owned_for_upgrade(websocket, parsed, auth_user.id):
         return
 
     await websocket.accept()
@@ -303,6 +406,8 @@ async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         parsed,
         hub,
         app_state.db_session_factory,
+        auth_user=auth_user,
+        token_hash=token_hash,
     ):
         return
 
@@ -323,13 +428,16 @@ async def session_websocket(websocket: WebSocket, session_id: str) -> None:
                     "Only JSON text frames are supported.",
                 )
                 continue
-            await _handle_text_frame(
+            keep_open = await _handle_text_frame(
                 websocket,
                 canonical_id,
-                hub,
-                coordinator,
-                raw_text,
+                hub=hub,
+                coordinator=coordinator,
+                auth_user=auth_user,
+                raw_text=raw_text,
             )
+            if not keep_open:
+                break
     except WebSocketDisconnect:
         pass
     except Exception:

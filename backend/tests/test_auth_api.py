@@ -24,25 +24,29 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.testclient import WebSocketDenialResponse
 
+from atoms_backend.constants import UNINITIALIZED_PASSWORD_HASH_SENTINEL
+from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session
+from atoms_backend.db.models.user_model import User, UserRole
 from atoms_backend.services import auth as auth_module
 from atoms_backend.services.auth import (
     AUTH_RATE_LIMIT_WINDOW_SECONDS,
-    MAX_PBKDF2_ITERATIONS,
     SESSION_COOKIE_NAME,
     hash_session_token,
     parse_password_hash,
     session_redis_key,
+    user_state_redis_key,
 )
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.settings import settings
 from atoms_backend.web import auth_middleware as auth_middleware_module
 from tests.auth_helpers import (
+    TestAuthAccount,
     authenticate_client,
     authenticated_test_client,
+    create_db_user,
     current_test_session_token,
 )
-from tests.conftest import TemporaryAuthAccount
 from tests.ws_helpers import make_ws_app, prepare_test_database
 
 FIXED_NOW = 1_000_000_000.0
@@ -117,12 +121,12 @@ def _token_from_set_cookie(header: str) -> str:
     return token
 
 
-def _write_users(path: Path, entries: list[dict[str, str]]) -> Path:
-    path.write_text(
-        json.dumps({"users": entries}),
-        encoding="utf-8",
-    )
-    return path
+def _expected_auth_user(account: TestAuthAccount) -> dict[str, str]:
+    return {
+        "id": str(account.id),
+        "username": account.username,
+        "role": account.role.value,
+    }
 
 
 def _assert_auth_error(
@@ -177,11 +181,11 @@ def login_clock(monkeypatch: MonkeyPatch) -> tuple[int, int]:
 async def test_login_success_cookie_session_ttl_and_no_secret_leaks(
     fastapi_app: FastAPI,
     test_redis_pool: ConnectionPool,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Login returns user JSON, exact cookie, hashed Redis session, no leaks."""
+    """Login returns AuthUser JSON, exact cookie, JSON Redis session, no leaks."""
     monkeypatch.setattr(settings, "environment", "pytest")
     caplog.set_level(logging.DEBUG)
     password = auth_test_account.password
@@ -194,10 +198,9 @@ async def test_login_success_cookie_session_ttl_and_no_secret_leaks(
             extra={"ignored": "extra-value"},
         )
         assert response.status_code == 200
-        assert response.json() == {
-            "user": {"username": auth_test_account.username},
-        }
+        assert response.json() == {"user": _expected_auth_user(auth_test_account)}
         assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-content-type-options"] == "nosniff"
         assert not response.headers.get_list("set-cookie")[0].endswith("; Secure")
         header = _set_cookie_header(response)
         token = _token_from_set_cookie(header)
@@ -215,10 +218,23 @@ async def test_login_success_cookie_session_ttl_and_no_secret_leaks(
         async with Redis(connection_pool=test_redis_pool) as redis:
             stored = await redis.get(key)
             assert isinstance(stored, bytes)
-            assert stored.decode("utf-8") == auth_test_account.username
+            assert json.loads(stored.decode("utf-8")) == {
+                "user_id": str(auth_test_account.id),
+                "username": auth_test_account.username,
+                "role": auth_test_account.role.value,
+                "auth_version": auth_test_account.auth_version,
+            }
             ttl = await redis.ttl(key)
             assert 604700 <= ttl <= 604800
             assert await redis.get(f"auth:session:{token}") is None
+            state_raw = await redis.get(user_state_redis_key(auth_test_account.id))
+            assert isinstance(state_raw, bytes)
+            assert json.loads(state_raw.decode("utf-8")) == {
+                "is_active": True,
+                "role": auth_test_account.role.value,
+                "auth_version": auth_test_account.auth_version,
+                "username": auth_test_account.username,
+            }
 
         sessions = await client.get("/api/sessions")
         assert sessions.status_code == 200
@@ -231,7 +247,7 @@ async def test_login_success_cookie_session_ttl_and_no_secret_leaks(
 
 async def test_login_production_cookie_has_secure_flag(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Production login cookies add the exact Secure attribute."""
@@ -253,7 +269,7 @@ async def test_login_production_cookie_has_secure_flag(
 
 async def test_login_validation_matrix_400_no_rate_count_no_echo(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Malformed/invalid login bodies are 400, not counted, and never echoed."""
@@ -310,7 +326,7 @@ async def test_login_validation_matrix_400_no_rate_count_no_echo(
 
 async def test_login_wrong_password_and_unknown_user_identical_401(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     login_clock: tuple[int, int],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -346,7 +362,7 @@ async def test_login_wrong_password_and_unknown_user_identical_401(
 async def test_login_rate_limit_20_per_window_order_and_retry_after(  # noqa: PLR0917
     fastapi_app: FastAPI,
     test_redis_pool: ConnectionPool,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     login_clock: tuple[int, int],
     monkeypatch: MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -462,27 +478,24 @@ async def test_login_rate_limit_trusted_proxy_and_xff_ignored(
         assert not any("203.0.113.9" in key for key in keys)
 
 
-async def test_login_users_file_reloaded_each_login_and_config_errors(
+async def test_login_postgresql_users_active_disabled_and_db_errors(
     fastapi_app: FastAPI,
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-    monkeypatch: MonkeyPatch,
+    dbsession: AsyncSession,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Edits apply immediately; invalid/missing files map to safe 503."""
+    """PostgreSQL users apply immediately; disabled gets 401; DB error gets 503."""
     caplog.set_level(logging.DEBUG)
-    users_path = tmp_path / "auth_users.json"
-    monkeypatch.setattr(settings, "auth_users_file", users_path)
-    _write_users(
-        users_path,
-        [
-            {
-                "username": auth_test_account.username,
-                "password_hash": auth_test_account.password_hash,
-            },
-        ],
+    second_user, second_pw = await create_db_user(
+        dbsession,
+        role=UserRole.USER,
+        is_active=True,
     )
-    second_user = "second-" + secrets.token_hex(4)
+    disabled_user, disabled_pw = await create_db_user(
+        dbsession,
+        role=UserRole.USER,
+        is_active=False,
+    )
     async with _client(fastapi_app, peer="127.0.0.4") as client:
         first = await _login(
             client,
@@ -492,39 +505,24 @@ async def test_login_users_file_reloaded_each_login_and_config_errors(
         assert first.status_code == 200
         _clear_login_rate_keys()
 
-        _write_users(
-            users_path,
-            [
-                {
-                    "username": auth_test_account.username,
-                    "password_hash": auth_test_account.password_hash,
-                },
-                {
-                    "username": second_user,
-                    "password_hash": auth_test_account.password_hash,
-                },
-            ],
-        )
-        added = await _login(client, second_user, auth_test_account.password)
+        added = await _login(client, second_user.username, second_pw)
         assert added.status_code == 200
+        assert added.json() == {
+            "user": {
+                "id": str(second_user.id),
+                "username": second_user.username,
+                "role": "user",
+            },
+        }
         _clear_login_rate_keys()
 
-        _write_users(users_path, [])
-        empty = await _login(client, second_user, auth_test_account.password)
-        _assert_auth_error(empty, 401, "invalid_credentials")
-        _clear_login_rate_keys()
-
-        _write_users(
-            users_path,
-            [
-                {
-                    "username": auth_test_account.username,
-                    "password_hash": auth_test_account.password_hash,
-                },
-            ],
+        disabled_resp = await _login(client, disabled_user.username, disabled_pw)
+        _assert_auth_error(
+            disabled_resp,
+            401,
+            "invalid_credentials",
+            message="Invalid username or password.",
         )
-        removed = await _login(client, second_user, auth_test_account.password)
-        _assert_auth_error(removed, 401, "invalid_credentials")
         _clear_login_rate_keys()
 
         bad_body = await client.post(
@@ -534,93 +532,73 @@ async def test_login_users_file_reloaded_each_login_and_config_errors(
         )
         _assert_auth_error(bad_body, 400, "invalid_request")
 
-        users_path.unlink()
-        marker = "USERS_FILE_MARKER_DO_NOT_LOG"
-        missing = await _login(
-            client,
-            auth_test_account.username,
-            auth_test_account.password,
-        )
-        _assert_auth_error(missing, 503, "service_unavailable")
-        assert marker not in caplog.text
-        assert auth_test_account.password not in caplog.text
-        assert auth_test_account.password_hash not in caplog.text
-        assert "Authentication configuration error" in caplog.text
-        _clear_login_rate_keys()
+    class _BrokenDb:
+        async def scalar(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("DB_SECRET_DO_NOT_LEAK")
 
-        users_path.write_text(f'{{"users":[ "{marker}"', encoding="utf-8")
-        malformed = await _login(
-            client,
-            auth_test_account.username,
-            auth_test_account.password,
-        )
-        _assert_auth_error(malformed, 503, "service_unavailable")
-        assert marker not in malformed.text
-        assert marker not in caplog.text
-        assert auth_test_account.password not in caplog.text
-        assert auth_test_account.password_hash not in caplog.text
-        _clear_login_rate_keys()
+        async def rollback(self) -> None:
+            return None
 
-        _write_users(
-            users_path,
-            [
-                {
-                    "username": auth_test_account.username,
-                    "password_hash": auth_test_account.password_hash,
-                },
-                {
-                    "username": auth_test_account.username,
-                    "password_hash": auth_test_account.password_hash,
-                },
-            ],
-        )
-        duplicate = await _login(
-            client,
-            auth_test_account.username,
-            auth_test_account.password,
-        )
-        _assert_auth_error(duplicate, 503, "service_unavailable")
-        assert auth_test_account.password not in caplog.text
-        assert auth_test_account.password_hash not in caplog.text
-
-
-async def test_login_rate_limit_precedes_users_file_config_error(
-    fastapi_app: FastAPI,
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-    login_clock: tuple[int, int],
-    monkeypatch: MonkeyPatch,
-) -> None:
-    """Rate limit runs before users-file load (21st attempt is 429, not 503)."""
-    _window, _retry_after = login_clock
-    users_path = tmp_path / "missing-users.json"
-    monkeypatch.setattr(settings, "auth_users_file", users_path)
-    async with _client(fastapi_app, peer="127.0.0.5") as client:
-        for _ in range(20):
-            response = await _login(
+    original_db = fastapi_app.dependency_overrides[get_db_session]
+    fastapi_app.dependency_overrides[get_db_session] = _BrokenDb
+    try:
+        async with _client(fastapi_app, peer="127.0.0.4") as client:
+            db_down = await _login(
                 client,
                 auth_test_account.username,
                 auth_test_account.password,
             )
-            _assert_auth_error(response, 503, "service_unavailable")
-        limited = await _login(
-            client,
-            auth_test_account.username,
-            auth_test_account.password,
-        )
-        _assert_auth_error(limited, 429, "rate_limited")
+            _assert_auth_error(db_down, 503, "service_unavailable")
+            assert "DB_SECRET_DO_NOT_LEAK" not in db_down.text
+            assert auth_test_account.password not in caplog.text
+            assert auth_test_account.password_hash not in caplog.text
+    finally:
+        fastapi_app.dependency_overrides[get_db_session] = original_db
 
 
-async def test_login_redis_unavailable_fails_closed_503_before_users_file(
+async def test_login_rate_limit_precedes_db_error(
     fastapi_app: FastAPI,
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-    monkeypatch: MonkeyPatch,
+    auth_test_account: TestAuthAccount,
+    login_clock: tuple[int, int],
+) -> None:
+    """Rate limit runs before DB query (21st attempt is 429, not 503)."""
+    _window, _retry_after = login_clock
+
+    class _BrokenDb:
+        async def scalar(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("db unavailable")
+
+        async def rollback(self) -> None:
+            return None
+
+    original_db = fastapi_app.dependency_overrides[get_db_session]
+    fastapi_app.dependency_overrides[get_db_session] = _BrokenDb
+    try:
+        async with _client(fastapi_app, peer="127.0.0.5") as client:
+            for _ in range(20):
+                response = await _login(
+                    client,
+                    auth_test_account.username,
+                    auth_test_account.password,
+                )
+                _assert_auth_error(response, 503, "service_unavailable")
+            limited = await _login(
+                client,
+                auth_test_account.username,
+                auth_test_account.password,
+            )
+            _assert_auth_error(limited, 429, "rate_limited")
+    finally:
+        fastapi_app.dependency_overrides[get_db_session] = original_db
+
+
+async def test_login_redis_unavailable_fails_closed_503_before_db(
+    fastapi_app: FastAPI,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Redis errors fail closed 503 after body validation, before users file."""
+    """Redis errors fail closed 503 after body validation, before DB lookup."""
     caplog.set_level(logging.DEBUG)
-    monkeypatch.setattr(settings, "auth_users_file", tmp_path / "missing.json")
     bad_pool = ConnectionPool.from_url(
         "redis://127.0.0.1:1/0",
         socket_connect_timeout=0.1,
@@ -645,7 +623,6 @@ async def test_login_redis_unavailable_fails_closed_503_before_users_file(
             assert auth_test_account.password not in response.text
             assert auth_test_account.password_hash not in response.text
             assert "Login rate limiter unavailable" in caplog.text
-            assert "Authentication configuration error" not in caplog.text
             assert auth_test_account.password not in caplog.text
             assert auth_test_account.password_hash not in caplog.text
     finally:
@@ -655,7 +632,7 @@ async def test_login_redis_unavailable_fails_closed_503_before_users_file(
 
 async def test_logout_revocation_idempotent_and_cookie_clearing(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -728,7 +705,7 @@ async def test_logout_revocation_idempotent_and_cookie_clearing(
 async def test_logout_redis_unavailable_503_keeps_cookie(
     fastapi_app: FastAPI,
     test_redis_pool: ConnectionPool,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Logout Redis failure returns 503 and leaves the session/cookie valid."""
@@ -771,7 +748,7 @@ async def test_logout_redis_unavailable_503_keeps_cookie(
 async def test_me_states_expiry_logout_ambiguity_and_redis_down(  # noqa: PLR0915
     fastapi_app: FastAPI,
     test_redis_pool: ConnectionPool,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """/me covers valid, missing, invalid, expired, logged-out, and 503."""
@@ -820,9 +797,18 @@ async def test_me_states_expiry_logout_ambiguity_and_redis_down(  # noqa: PLR091
         token = _token_from_set_cookie(_set_cookie_header(login_response))
         me = await login_client.get("/api/auth/me")
         assert me.status_code == 200
-        assert me.json() == {"user": {"username": auth_test_account.username}}
+        assert me.json() == {"user": _expected_auth_user(auth_test_account)}
         assert me.headers["cache-control"] == "no-store"
+        assert me.headers["x-content-type-options"] == "nosniff"
         assert not me.headers.get_list("set-cookie")
+
+        # Legacy plain-string Redis session fails closed with 401.
+        async with Redis(connection_pool=test_redis_pool) as redis:
+            await redis.set(session_redis_key(token), auth_test_account.username)
+        legacy = await login_client.get("/api/auth/me")
+        _assert_auth_error(legacy, 401, "not_authenticated")
+        legacy_protected = await login_client.get("/api/sessions")
+        _assert_auth_error(legacy_protected, 401, "not_authenticated")
 
         async with Redis(connection_pool=test_redis_pool) as redis:
             await redis.delete(session_redis_key(token))
@@ -1364,7 +1350,7 @@ async def test_middleware_redis_unavailable_fails_closed_503(
 
 async def test_login_unknown_and_known_wrong_same_pbkdf2_and_compare_paths(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     login_clock: tuple[int, int],
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -1426,7 +1412,7 @@ async def test_login_unknown_and_known_wrong_same_pbkdf2_and_compare_paths(
 
 async def test_login_timing_unknown_vs_known_wrong_tolerant(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     login_clock: tuple[int, int],
 ) -> None:
     """Unknown/known-wrong HTTP login medians stay within a tolerant ratio.
@@ -1463,81 +1449,37 @@ async def test_login_timing_unknown_vs_known_wrong_tolerant(
     assert 0.25 <= ratio <= 4.0, f"API unknown/known timing ratio {ratio:.3f}"
 
 
-async def test_login_extreme_iteration_config_returns_503_not_500_fast(
+async def test_login_unparseable_or_sentinel_hash_in_db_returns_401_safely(
     fastapi_app: FastAPI,
-    tmp_path: Path,
-    auth_test_account: TemporaryAuthAccount,
-    monkeypatch: MonkeyPatch,
+    dbsession: AsyncSession,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Malformed/extreme iteration config maps to safe 503 quickly, never 500."""
+    """Sentinel/corrupt DB password_hash fails closed 401 via dummy PBKDF2."""
     caplog.set_level(logging.DEBUG)
-    users_path = tmp_path / "extreme-iterations.json"
-    monkeypatch.setattr(settings, "auth_users_file", users_path)
-    parts = auth_test_account.password_hash.split("$")
-    salt_b64, digest_b64 = parts[2], parts[3]
-    huge_digits = "9" * 5000
-    cases = [
-        huge_digits,
-        "9" * 100_000,
-        "a" * 5000,
-        str(MAX_PBKDF2_ITERATIONS + 1),
-        "999999999999",
-        "0",
-        "-1",
-        "abc",
-        "",
-    ]
-
-    def forbid_pbkdf2(*_args: Any, **_kwargs: Any) -> bytes:
-        raise AssertionError("PBKDF2 must not run for invalid iteration config")
-
-    monkeypatch.setattr(auth_module.hashlib, "pbkdf2_hmac", forbid_pbkdf2)
+    user_row = await dbsession.get(User, auth_test_account.id)
+    assert user_row is not None
+    user_row.password_hash = UNINITIALIZED_PASSWORD_HASH_SENTINEL
+    await dbsession.flush()
     async with _client(fastapi_app, peer="127.0.0.22") as client:
-        for iterations_text in cases:
-            _write_users(
-                users_path,
-                [
-                    {
-                        "username": auth_test_account.username,
-                        "password_hash": (
-                            f"pbkdf2_sha256${iterations_text}${salt_b64}${digest_b64}"
-                        ),
-                    },
-                ],
-            )
-            started = time.perf_counter()
-            response = await _login(
-                client,
-                auth_test_account.username,
-                auth_test_account.password,
-            )
-            elapsed = time.perf_counter() - started
-            assert elapsed < 1.0, f"iteration config login too slow: {elapsed:.3f}s"
-            _assert_auth_error(
-                response,
-                503,
-                "service_unavailable",
-                message="The service is temporarily unavailable.",
-            )
-            assert "internal_error" not in response.text
-            assert auth_test_account.username not in response.text
-            assert auth_test_account.password not in response.text
-            assert auth_test_account.password_hash not in response.text
-            if iterations_text:
-                assert iterations_text not in response.text
-    assert "Authentication configuration error" in caplog.text
-    assert huge_digits not in caplog.text
-    assert "a" * 5000 not in caplog.text
-    assert "Traceback" not in caplog.text
-    assert "ValueError" not in caplog.text
-    assert auth_test_account.password not in caplog.text
-    assert auth_test_account.password_hash not in caplog.text
+        response = await _login(
+            client,
+            auth_test_account.username,
+            auth_test_account.password,
+        )
+        _assert_auth_error(
+            response,
+            401,
+            "invalid_credentials",
+            message="Invalid username or password.",
+        )
+        assert auth_test_account.password not in response.text
+        assert auth_test_account.password not in caplog.text
 
 
 async def test_unhandled_500_auth_has_no_store_and_generic_body(  # noqa: PLR0915
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -1584,7 +1526,7 @@ async def test_unhandled_500_auth_has_no_store_and_generic_body(  # noqa: PLR091
     with monkeypatch.context() as mp:
         mp.setattr(
             auth_middleware_module,
-            "get_auth_session_username",
+            "resolve_authenticated_session",
             broken_session_lookup,
         )
         async with _client(
@@ -1733,7 +1675,7 @@ async def test_root_path_public_data_endpoint_keeps_no_store(
 
 async def test_root_path_api_scope_allowlist_and_lookalikes(
     fastapi_app: FastAPI,
-    auth_test_account: TemporaryAuthAccount,
+    auth_test_account: TestAuthAccount,
 ) -> None:
     """Non-empty ASGI root_path keeps /api fail-closed and allowlist working."""
     status, headers, body, _sent = await _raw_http(
@@ -1804,7 +1746,7 @@ async def test_root_path_api_scope_allowlist_and_lookalikes(
         root_path="/prefix",
     )
     assert status == 200
-    assert json.loads(body) == {"user": {"username": auth_test_account.username}}
+    assert json.loads(body) == {"user": _expected_auth_user(auth_test_account)}
     assert headers.get("cache-control") == "no-store"
     assert "set-cookie" in headers
 

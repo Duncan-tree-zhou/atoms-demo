@@ -14,7 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.session_model import Session, SessionStatus
+from atoms_backend.db.models.user_model import User
 from atoms_backend.errors import ApiError, ErrorCode
+from atoms_backend.services.auth import AuthenticatedUser
 from atoms_backend.services.data_rate_limit import (
     DataRateLimiter,
     RateLimiterUnavailableError,
@@ -39,6 +41,7 @@ from atoms_backend.services.session_data_storage import (
 from atoms_backend.services.trusted_proxy import resolve_client_ip
 from atoms_backend.services.workspace import InvalidSessionIdError, parse_session_id
 from atoms_backend.settings import settings
+from atoms_backend.web.auth_deps import get_current_user
 
 logger = logging.getLogger(__name__)
 
@@ -93,11 +96,15 @@ async def _ensure_session_writable(
     db_session: AsyncSession,
     parsed_session: uuid.UUID,
 ) -> None:
-    """Re-check session existence/deletion state under the storage lock."""
+    """Re-check session existence, deletion state, and active owner under lock."""
     try:
-        status = await db_session.scalar(
-            select(Session.status).where(Session.id == parsed_session),
-        )
+        row = (
+            await db_session.execute(
+                select(Session.status, User.is_active)
+                .join(User, User.id == Session.owner_id)
+                .where(Session.id == parsed_session),
+            )
+        ).first()
     except Exception as exc:
         logger.error("Failed to recheck session status for data submission")
         raise ApiError(
@@ -105,7 +112,7 @@ async def _ensure_session_writable(
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         ) from exc
-    if status is None or status in _DELETION_STATUSES:
+    if row is None or row[0] in _DELETION_STATUSES or not bool(row[1]):
         raise ApiError(
             404,
             ErrorCode.SESSION_NOT_FOUND,
@@ -164,8 +171,10 @@ def _schedule_submission_notifications(
 async def _get_session_or_404(
     db_session: AsyncSession,
     raw_session_id: str,
+    *,
+    owner_id: uuid.UUID | None = None,
 ) -> Session:
-    """Load a session row or raise 404 session_not_found."""
+    """Load a session row (optionally owner-scoped) or raise 404 session_not_found."""
     parsed = _parse_session_id(raw_session_id)
     try:
         session = await db_session.get(Session, parsed)
@@ -176,7 +185,44 @@ async def _get_session_or_404(
             ErrorCode.INTERNAL_ERROR,
             "Internal server error.",
         ) from exc
-    if session is None:
+    if session is None or (owner_id is not None and session.owner_id != owner_id):
+        raise ApiError(
+            404,
+            ErrorCode.SESSION_NOT_FOUND,
+            "Session not found.",
+        )
+    return session
+
+
+async def _get_public_writable_session_or_404(
+    db_session: AsyncSession,
+    raw_session_id: str,
+) -> Session:
+    """Load a non-deleting session whose owner has ``is_active=True``."""
+    parsed = _parse_session_id(raw_session_id)
+    try:
+        row = (
+            await db_session.execute(
+                select(Session, User.is_active)
+                .join(User, User.id == Session.owner_id)
+                .where(Session.id == parsed),
+            )
+        ).first()
+    except Exception as exc:
+        logger.error("Failed to load session for public data submission")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        ) from exc
+    if row is None:
+        raise ApiError(
+            404,
+            ErrorCode.SESSION_NOT_FOUND,
+            "Session not found.",
+        )
+    session, owner_active = row
+    if session.status in _DELETION_STATUSES or not bool(owner_active):
         raise ApiError(
             404,
             ErrorCode.SESSION_NOT_FOUND,
@@ -232,15 +278,9 @@ async def submit_public_data(
             headers={"Retry-After": str(decision.retry_after)},
         )
 
-    # (3) Session existence and deletion status.
+    # (3) Session existence, deletion status, and active owner check.
     parsed_session = _parse_session_id(session_id)
-    session = await _get_session_or_404(db_session, session_id)
-    if session.status in _DELETION_STATUSES:
-        raise ApiError(
-            404,
-            ErrorCode.SESSION_NOT_FOUND,
-            "Session not found.",
-        )
+    session = await _get_public_writable_session_or_404(db_session, session_id)
 
     # (4) Raw body size, content type, strict JSON object and data limits.
     # The body is read with a bounded stream so >16 KiB aborts immediately
@@ -356,12 +396,13 @@ def _parse_read_query(request: Request) -> tuple[str | None, int]:
 async def read_session_data(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Return collection summaries and newest-first stored records."""
+    """Return collection summaries and newest-first stored records (owner-scoped)."""
     parsed_session = _parse_session_id(session_id)
     collection, limit = _parse_read_query(request)
-    await _get_session_or_404(db_session, session_id)
+    await _get_session_or_404(db_session, session_id, owner_id=current_user.id)
     store = _get_data_store(request)
     try:
         payload: dict[str, Any] = await store.read_session_data(
@@ -412,11 +453,12 @@ def _parse_export_collection(request: Request) -> str | None:
 async def read_session_data_stats(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """Return compact submission statistics for a session's storage."""
+    """Return compact submission statistics for an owned session's storage."""
     parsed_session = _parse_session_id(session_id)
-    await _get_session_or_404(db_session, session_id)
+    await _get_session_or_404(db_session, session_id, owner_id=current_user.id)
     store = _get_data_store(request)
     try:
         payload: dict[str, Any] = await store.read_session_stats(
@@ -447,12 +489,13 @@ async def read_session_data_stats(
 async def export_session_data_csv(
     session_id: str,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     """Export valid stored submissions as a UTF-8 BOM RFC 4180 CSV file."""
     parsed_session = _parse_session_id(session_id)
     collection = _parse_export_collection(request)
-    await _get_session_or_404(db_session, session_id)
+    await _get_session_or_404(db_session, session_id, owner_id=current_user.id)
     store = _get_data_store(request)
     try:
         content = await store.export_session_csv(

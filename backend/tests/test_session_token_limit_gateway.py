@@ -122,7 +122,7 @@ async def test_gateway_allows_below_cap_then_blocks_after_recorded_usage(
 ) -> None:
     """Below 100M forwards; an in-flight call may cross the cap, then blocks."""
     configure_gateway(monkeypatch)
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
         captured: list[httpx.Request] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -227,7 +227,7 @@ async def test_gateway_serializes_session_calls_under_delayed_persistence(
     hit. Releasing the lock yields the documented single-call overshoot total.
     """
     configure_gateway(monkeypatch)
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
         captured: list[httpx.Request] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -305,7 +305,7 @@ async def test_gateway_write_failure_keeps_in_process_usage_floor(
     import atoms_backend.services.usage as usage_service
 
     configure_gateway(monkeypatch)
-    async with feature_client() as (app, client, _publish):
+    async with feature_client(as_admin=True) as (app, client, _publish):
         captured: list[httpx.Request] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
