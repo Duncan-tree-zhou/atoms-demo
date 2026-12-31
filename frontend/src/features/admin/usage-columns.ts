@@ -9,6 +9,7 @@
 
 export type UsageColumnId =
   | 'session'
+  | 'owner'
   | 'total_tokens'
   | 'input_tokens'
   | 'output_tokens'
@@ -25,7 +26,7 @@ export type UsageTokenField =
   | 'request_count';
 
 export type UsageColumnFormat =
-  'session' | 'token' | 'number' | 'last_used' | 'providers';
+  'session' | 'owner' | 'token' | 'number' | 'last_used' | 'providers';
 
 export interface UsageColumnDefinition {
   readonly id: UsageColumnId;
@@ -45,6 +46,14 @@ export const USAGE_COLUMNS: readonly UsageColumnDefinition[] = [
     align: 'left',
     format: 'session',
     locked: true,
+    defaultVisible: true,
+  },
+  {
+    id: 'owner',
+    label: 'Owner',
+    align: 'left',
+    format: 'owner',
+    locked: false,
     defaultVisible: true,
   },
   {
@@ -114,6 +123,7 @@ export const USAGE_COLUMNS: readonly UsageColumnDefinition[] = [
 /** Default visible columns: the common, compact set. */
 export const DEFAULT_VISIBLE_USAGE_COLUMNS: readonly UsageColumnId[] = [
   'session',
+  'owner',
   'total_tokens',
   'input_tokens',
   'output_tokens',
@@ -123,14 +133,15 @@ export const DEFAULT_VISIBLE_USAGE_COLUMNS: readonly UsageColumnId[] = [
 
 export const LOCKED_USAGE_COLUMN_ID: UsageColumnId = 'session';
 
-export const USAGE_COLUMNS_STORAGE_VERSION = 1;
+export const USAGE_COLUMNS_STORAGE_VERSION = 2;
 
 /** Versioned localStorage key; bump the version when the rules change. */
-export const USAGE_COLUMNS_STORAGE_KEY = 'atoms.admin.usage-columns.v1';
+export const USAGE_COLUMNS_STORAGE_KEY = 'atoms.admin.usage-columns.v2';
 
 /** Older/removed storage keys that must never be honored. */
 export const LEGACY_USAGE_COLUMNS_STORAGE_KEYS: readonly string[] = [
   'atoms.admin.usage-columns',
+  'atoms.admin.usage-columns.v1',
 ];
 
 export const USAGE_COLUMN_IDS: readonly UsageColumnId[] = USAGE_COLUMNS.map(

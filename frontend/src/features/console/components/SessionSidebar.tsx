@@ -43,6 +43,7 @@ type SessionSidebarProps = {
   onNewSession: () => void;
   onRetry: () => void;
   onClose?: () => void;
+  showAdminLink?: boolean;
   username?: string;
   signOutPending?: boolean;
   signOutError?: string | null;
@@ -148,6 +149,7 @@ export function SessionSidebar({
   onNewSession,
   onRetry,
   onClose,
+  showAdminLink = false,
   username,
   signOutPending = false,
   signOutError = null,
@@ -174,18 +176,20 @@ export function SessionSidebar({
         AI app builder console
       </p>
 
-      <div className="px-4 pt-3">
-        <Link
-          className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-sidebar-border px-3 py-2 text-sm font-medium text-sidebar-foreground transition-colors outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
-          to="/admin"
-        >
-          <span className="inline-flex min-w-0 items-center gap-2">
-            <DatabaseIcon className="size-4 shrink-0" />
-            <span className="truncate">Admin console</span>
-          </span>
-          <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-        </Link>
-      </div>
+      {showAdminLink && (
+        <div className="px-4 pt-3">
+          <Link
+            className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-sidebar-border px-3 py-2 text-sm font-medium text-sidebar-foreground transition-colors outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            to="/admin"
+          >
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <DatabaseIcon className="size-4 shrink-0" />
+              <span className="truncate">Admin console</span>
+            </span>
+            <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+          </Link>
+        </div>
+      )}
 
       <div className="px-4 pt-4">
         <Button

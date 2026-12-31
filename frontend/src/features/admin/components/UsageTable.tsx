@@ -23,7 +23,7 @@ import { TokenCountValue } from './TokenCountValue';
 
 export interface UsageTableProps {
   usage: UsageSessionsResponse;
-  sessionMap: ReadonlyMap<string, Session>;
+  sessionMap?: ReadonlyMap<string, Session>;
   visibleColumns: readonly UsageColumnId[];
 }
 
@@ -34,6 +34,26 @@ function UsageDataCell({
   column: UsageColumnDefinition;
   usage: SessionUsage;
 }) {
+  if (column.id === 'owner') {
+    const owner = usage.owner_username?.trim() ?? '';
+    return (
+      <td
+        className="px-3 py-1.5 whitespace-nowrap"
+        data-usage-column={column.id}
+      >
+        {owner === '' ? (
+          <span className="text-xs text-muted-foreground">—</span>
+        ) : (
+          <span
+            className="block max-w-36 truncate text-xs font-medium text-foreground"
+            title={owner}
+          >
+            {owner}
+          </span>
+        )}
+      </td>
+    );
+  }
   if (column.id === 'providers') {
     const summary = usage.by_provider
       .map((provider) => providerLabel(provider.provider))
@@ -227,7 +247,12 @@ function UsageRow({
   onToggleProviders: () => void;
 }) {
   const providerRowId = useId();
-  const title = session?.title ?? usage.session_id;
+  const title =
+    (usage.session_title !== undefined && usage.session_title.trim() !== ''
+      ? usage.session_title
+      : undefined) ??
+    session?.title ??
+    usage.session_id;
   const fullId = usage.session_id;
   const shortId = shortSessionId(fullId);
   const providerCount = usage.by_provider.length;
@@ -371,7 +396,7 @@ export function UsageTable({
                 <UsageRow
                   expanded={expanded}
                   onToggleProviders={() => handleToggleProviders(sessionId)}
-                  session={sessionMap.get(sessionId)}
+                  session={sessionMap?.get(sessionId)}
                   sessionTokenLimit={sessionTokenLimit}
                   usage={sessionUsage}
                   visibleColumns={columns}

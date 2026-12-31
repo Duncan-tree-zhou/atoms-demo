@@ -1,5 +1,6 @@
 import {
   currentAuthEpoch,
+  notifyForbidden,
   notifyUnauthorized,
 } from '@/features/auth/auth-session';
 import {
@@ -11,6 +12,18 @@ import {
 } from '@/features/share/share';
 import { env } from '@/shared/config/env';
 import {
+  type AdminOverviewResponse,
+  type AdminSessionSummary,
+  type AdminSessionsResponse,
+  type AdminSessionsSort,
+  type AdminUserPatchBody,
+  type AdminUserPatchResponse,
+  type AdminUsersResponse,
+  parseAdminOverviewResponse,
+  parseAdminSessionSummary,
+  parseAdminSessionsResponse,
+  parseAdminUserPatchResponse,
+  parseAdminUsersResponse,
   parseSessionRouteConfig,
   parseUsageSessionsResponse,
   type SessionRouteConfig,
@@ -65,6 +78,7 @@ import {
   type Session,
   type SessionListResponse,
   type SessionNotifications,
+  type SessionStatus,
   type SiteDataResponse,
   type SiteDataStatsResponse,
   type TurnRecord,
@@ -152,6 +166,19 @@ export interface UploadSessionAssetOptions {
   onProgress?: (progress: MediaUploadProgress) => void;
 }
 
+export interface GetUsageSessionsOptions {
+  ownerId?: string;
+  signal?: AbortSignal;
+}
+
+export interface ListAdminSessionsOptions {
+  ownerId?: string;
+  status?: SessionStatus;
+  q?: string;
+  sort?: AdminSessionsSort;
+  signal?: AbortSignal;
+}
+
 export interface ConsoleApi {
   listSessions: (signal?: AbortSignal) => Promise<SessionListResponse>;
   createSession: (signal?: AbortSignal) => Promise<Session>;
@@ -188,7 +215,48 @@ export interface ConsoleApi {
     body: NotificationsPutBody,
     signal?: AbortSignal,
   ) => Promise<SessionNotifications>;
-  getUsageSessions: (signal?: AbortSignal) => Promise<UsageSessionsResponse>;
+  getUsageSessions: (
+    options?: AbortSignal | GetUsageSessionsOptions,
+  ) => Promise<UsageSessionsResponse>;
+  getAdminOverview: (signal?: AbortSignal) => Promise<AdminOverviewResponse>;
+  listAdminSessions: (
+    options?: ListAdminSessionsOptions,
+  ) => Promise<AdminSessionsResponse>;
+  getAdminSession: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<AdminSessionSummary>;
+  getAdminSessionMessages: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<Message[]>;
+  exportAdminSessionTranscript: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<ExportedSessionTranscript>;
+  getAdminSessionData: (
+    id: string,
+    options?: GetSessionDataOptions,
+  ) => Promise<SiteDataResponse>;
+  getAdminSessionDataStats: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<SiteDataStatsResponse>;
+  exportAdminSessionDataCsv: (
+    id: string,
+    options?: ExportSessionDataCsvOptions,
+  ) => Promise<ExportedSessionDataCsv>;
+  startAdminSessionDeletion: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<Session>;
+  deleteAdminSession: (id: string, signal?: AbortSignal) => Promise<void>;
+  listAdminUsers: (signal?: AbortSignal) => Promise<AdminUsersResponse>;
+  updateAdminUser: (
+    userId: string,
+    body: AdminUserPatchBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminUserPatchResponse>;
   getSessionConfig: (
     id: string,
     signal?: AbortSignal,
@@ -404,6 +472,15 @@ export function resolveTranscriptFilename(
   return sanitizeTranscriptFilename(parsed, fallback);
 }
 
+function isAdminApiPath(path: string): boolean {
+  return (
+    path === '/admin' ||
+    path.startsWith('/admin/') ||
+    path.startsWith('/admin?') ||
+    path.startsWith('/usage/')
+  );
+}
+
 export function createConsoleApi(
   apiBase: string = env.API_URL,
   fetchImpl: typeof fetch = defaultFetch,
@@ -447,6 +524,8 @@ export function createConsoleApi(
       const error = errorFromEnvelope(payload, response.status);
       if (response.status === 401) {
         notifyUnauthorized(requestEpoch);
+      } else if (response.status === 403 && isAdminApiPath(path)) {
+        notifyForbidden(requestEpoch);
       }
       throw error;
     }
@@ -454,6 +533,70 @@ export function createConsoleApi(
       throw malformedResponseError();
     }
     return payload;
+  }
+
+  async function fetchBinaryDownload(
+    path: string,
+    accept: string,
+    expectedContentType: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; contentDisposition: string | null }> {
+    const requestEpoch = currentAuthEpoch();
+    let response: Response;
+    try {
+      response = await fetchImpl(url(path), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { Accept: accept },
+        signal,
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw networkError();
+    }
+
+    if (!response.ok) {
+      let payload: unknown = null;
+      try {
+        const text = await response.text();
+        if (text !== '') {
+          try {
+            payload = JSON.parse(text);
+          } catch {
+            payload = null;
+          }
+        }
+      } catch {
+        payload = null;
+      }
+      const error = errorFromEnvelope(payload, response.status);
+      if (response.status === 401) {
+        notifyUnauthorized(requestEpoch);
+      } else if (response.status === 403 && isAdminApiPath(path)) {
+        notifyForbidden(requestEpoch);
+      }
+      throw error;
+    }
+
+    const contentType = (
+      response.headers.get('Content-Type') ?? ''
+    ).toLowerCase();
+    if (contentType !== '' && !contentType.includes(expectedContentType)) {
+      throw malformedResponseError();
+    }
+    let blob: Blob;
+    try {
+      blob = await response.blob();
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw malformedResponseError();
+    }
+    if (blob.size === 0) throw malformedResponseError();
+    return {
+      blob,
+      contentDisposition: response.headers.get('Content-Disposition'),
+    };
   }
 
   return {
@@ -718,12 +861,203 @@ export function createConsoleApi(
       return parsed;
     },
 
-    async getUsageSessions(signal) {
-      const payload = await request('/usage/sessions', {
+    async getUsageSessions(options) {
+      const isSignal =
+        options !== undefined &&
+        typeof options === 'object' &&
+        'aborted' in options;
+      const signal = isSignal ? options : options?.signal;
+      const ownerId = isSignal ? undefined : options?.ownerId;
+      const query = new URLSearchParams();
+      if (ownerId !== undefined && ownerId.trim() !== '') {
+        query.set('owner_id', ownerId.trim());
+      }
+      const queryString = query.toString();
+      const path = `/usage/sessions${queryString === '' ? '' : `?${queryString}`}`;
+      const payload = await request(path, {
         signal,
         cache: 'no-store',
       });
       const parsed = parseUsageSessionsResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getAdminOverview(signal) {
+      const payload = await request('/admin/overview', {
+        signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminOverviewResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async listAdminSessions(options = {}) {
+      const query = new URLSearchParams();
+      if (options.ownerId !== undefined && options.ownerId.trim() !== '') {
+        query.set('owner_id', options.ownerId.trim());
+      }
+      if (options.status !== undefined) {
+        query.set('status', options.status);
+      }
+      if (options.q !== undefined && options.q.trim() !== '') {
+        query.set('q', options.q.trim());
+      }
+      if (options.sort !== undefined) {
+        query.set('sort', options.sort);
+      }
+      const queryString = query.toString();
+      const path = `/admin/sessions${queryString === '' ? '' : `?${queryString}`}`;
+      const payload = await request(path, {
+        signal: options.signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminSessionsResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getAdminSession(id, signal) {
+      const payload = await request(
+        `/admin/sessions/${encodeURIComponent(id)}`,
+        { signal, cache: 'no-store' },
+      );
+      const parsed = parseAdminSessionSummary(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getAdminSessionMessages(id, signal) {
+      const payload = await request(
+        `/admin/sessions/${encodeURIComponent(id)}/messages`,
+        { signal, cache: 'no-store' },
+      );
+      if (!isRecord(payload) || !Array.isArray(payload.messages)) {
+        throw malformedResponseError();
+      }
+      const messages = payload.messages;
+      if (!messages.every(isMessage)) throw malformedResponseError();
+      return messages;
+    },
+
+    async exportAdminSessionTranscript(id, signal) {
+      const { blob, contentDisposition } = await fetchBinaryDownload(
+        `/admin/sessions/${encodeURIComponent(id)}/transcript.md`,
+        'text/markdown',
+        'text/markdown',
+        signal,
+      );
+      const filename = resolveTranscriptFilename(contentDisposition, id);
+      return { blob, filename };
+    },
+
+    async getAdminSessionData(id, options = {}) {
+      const { collection, limit, signal } = options;
+      if (collection !== undefined && !isDataCollectionSlug(collection)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      if (limit !== undefined && !isValidDataLimit(limit)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      const query = new URLSearchParams();
+      if (collection !== undefined) query.set('collection', collection);
+      if (limit !== undefined) query.set('limit', String(limit));
+      const queryString = query.toString();
+      const path = `/admin/sessions/${encodeURIComponent(id)}/data${
+        queryString === '' ? '' : `?${queryString}`
+      }`;
+      const payload = await request(path, { signal, cache: 'no-store' });
+      const parsed = parseSiteDataResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async getAdminSessionDataStats(id, signal) {
+      const payload = await request(
+        `/admin/sessions/${encodeURIComponent(id)}/data/stats`,
+        { signal, cache: 'no-store' },
+      );
+      const parsed = parseSiteDataStats(payload, { sessionId: id });
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async exportAdminSessionDataCsv(id, options = {}) {
+      const { collection, signal } = options;
+      if (collection !== undefined && !isDataCollectionSlug(collection)) {
+        throw new ConsoleApiError(
+          'invalid_request',
+          messageForErrorCode('invalid_request'),
+          0,
+        );
+      }
+      const query = new URLSearchParams();
+      if (collection !== undefined) query.set('collection', collection);
+      const queryString = query.toString();
+      const path = `/admin/sessions/${encodeURIComponent(id)}/data/export.csv${
+        queryString === '' ? '' : `?${queryString}`
+      }`;
+      const { blob, contentDisposition } = await fetchBinaryDownload(
+        path,
+        'text/csv',
+        'text/csv',
+        signal,
+      );
+      const filename = resolveExportCsvFilename(
+        contentDisposition,
+        id,
+        collection,
+      );
+      return { blob, filename };
+    },
+
+    async startAdminSessionDeletion(id, signal) {
+      const payload = await request(
+        `/admin/sessions/${encodeURIComponent(id)}/delete`,
+        { method: 'POST', signal, cache: 'no-store' },
+      );
+      if (!isSession(payload)) throw malformedResponseError();
+      return payload;
+    },
+
+    async deleteAdminSession(id, signal) {
+      await request(`/admin/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        signal,
+        cache: 'no-store',
+      });
+    },
+
+    async listAdminUsers(signal) {
+      const payload = await request('/admin/users', {
+        signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminUsersResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async updateAdminUser(userId, body, signal) {
+      const payload = await request(
+        `/admin/users/${encodeURIComponent(userId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminUserPatchResponse(payload);
       if (!parsed) throw malformedResponseError();
       return parsed;
     },

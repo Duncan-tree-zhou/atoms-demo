@@ -2,7 +2,12 @@ import '@/UI/Layout/global.css';
 import { cleanup, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { page } from 'vitest/browser';
-import { configureMockAdmin, seedMockSession } from '@/mocks/handlers';
+import {
+  configureMockAdmin,
+  configureMockAuth,
+  MOCK_ADMIN_USER,
+  seedMockSession,
+} from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import { makeProviderUsage, makeSession } from '@/test/console-test-utils';
 import { renderRoutes } from '@/test/render';
@@ -15,7 +20,8 @@ afterEach(async () => {
 
 describe('Admin scroll containment', () => {
   test('Should keep the token usage document within its content bounds while preserving inner table and short-viewport page scrolling', async () => {
-    await page.viewport(1280, 720);
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+    await page.viewport(1280, 900);
     configureMockAdmin({ providers: ['deepseek', 'future-provider'] });
     for (let index = 0; index < 10; index += 1) {
       const id = `11111111-1111-4111-8111-${String(index + 1).padStart(12, '0')}`;
@@ -47,7 +53,7 @@ describe('Admin scroll containment', () => {
     }
     const user = userEvent.setup();
 
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('heading', { name: 'Admin console' });
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
@@ -72,14 +78,29 @@ describe('Admin scroll containment', () => {
     );
 
     const doc = document.documentElement;
-    // At 1280x720 the admin content fits the viewport; only off-screen
-    // sr-only helpers could previously stretch document scrollHeight.
-    expect(doc.scrollHeight).toBeLessThanOrEqual(window.innerHeight + 1);
+    const shell = document.querySelector<HTMLElement>('main')?.parentElement;
+    expect(shell).not.toBeNull();
+    if (!shell) throw new Error('Missing admin shell');
+    // Desktop: zero horizontal overflow and document height matches the shell
+    // (no off-screen sr-only blank scroll area).
+    expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth + 1);
+    expect(doc.scrollHeight).toBeLessThanOrEqual(
+      Math.max(
+        window.innerHeight,
+        Math.ceil(shell.getBoundingClientRect().height),
+      ) + 1,
+    );
 
-    // Mobile 390x844: same containment, no blank scroll area.
+    // Mobile 390x844: zero horizontal overflow and document height matches shell.
     await page.viewport(390, 844);
     await waitFor(() =>
-      expect(doc.scrollHeight).toBeLessThanOrEqual(window.innerHeight + 1),
+      expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth + 1),
+    );
+    expect(doc.scrollHeight).toBeLessThanOrEqual(
+      Math.max(
+        window.innerHeight,
+        Math.ceil(shell.getBoundingClientRect().height),
+      ) + 1,
     );
 
     // A genuinely short viewport still scrolls the document to its real
@@ -88,11 +109,6 @@ describe('Admin scroll containment', () => {
     await waitFor(() =>
       expect(doc.scrollHeight).toBeGreaterThan(window.innerHeight),
     );
-    const shell = document.querySelector<HTMLElement>(
-      '[data-admin-usage-section="true"]',
-    )?.parentElement?.parentElement;
-    expect(shell).not.toBeNull();
-    if (!shell) throw new Error('Missing admin shell');
     expect(doc.scrollHeight).toBeLessThanOrEqual(
       Math.ceil(shell.getBoundingClientRect().height) + 1,
     );

@@ -3,14 +3,20 @@ import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
-import { configureMockAuth, seedMockSession } from '@/mocks/handlers';
+import {
+  configureMockAuth,
+  MOCK_ADMIN_USER,
+  MOCK_FIXTURE_USER,
+  seedMockSession,
+} from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
+  adminOverviewUrl,
+  adminSessionsUrl,
+  adminUsersUrl,
   authLogoutUrl,
-  configUrl,
   installMockWebSocket,
   makeSession,
-  publishedUrl,
   SESSION_ID,
   sessionsUrl,
   usageUrl,
@@ -30,13 +36,11 @@ afterAll(async () => {
 describe('Admin routes, auth gate and navigation', () => {
   test.each([
     ['/admin', '?next=%2Fadmin'],
+    ['/admin/sessions', '?next=%2Fadmin%2Fsessions'],
+    ['/admin/users', '?next=%2Fadmin%2Fusers'],
     [
       `/admin/sessions/${SESSION_ID}`,
       `?next=${encodeURIComponent(`/admin/sessions/${SESSION_ID}`)}`,
-    ],
-    [
-      `/admin/sessions/${SESSION_ID}?tab=routes`,
-      `?next=${encodeURIComponent(`/admin/sessions/${SESSION_ID}?tab=routes`)}`,
     ],
   ])(
     'Should redirect unauthenticated %s to /login with encoded next and replace without admin API calls',
@@ -52,9 +56,17 @@ describe('Admin routes, auth gate and navigation', () => {
           adminCalls += 1;
           return HttpResponse.json({ providers: [], sessions: [] });
         }),
-        http.get(configUrl(SESSION_ID), () => {
+        http.get(adminOverviewUrl, () => {
           adminCalls += 1;
           return HttpResponse.json({});
+        }),
+        http.get(adminSessionsUrl, () => {
+          adminCalls += 1;
+          return HttpResponse.json({ sessions: [], total: 0 });
+        }),
+        http.get(adminUsersUrl, () => {
+          adminCalls += 1;
+          return HttpResponse.json({ users: [], total: 0 });
         }),
       );
       const { router } = renderRoutes(createRoutes, {
@@ -72,15 +84,14 @@ describe('Admin routes, auth gate and navigation', () => {
       expect(
         screen.queryByRole('heading', { name: 'Admin console' }),
       ).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole('heading', { name: 'Route configuration' }),
-      ).not.toBeInTheDocument();
       expect(adminCalls).toBe(0);
     },
   );
 
-  test('Should reload deep links for /admin as token usage only and redirect the old session config page to the Site config tab', async () => {
+  test('Should reload deep links for /admin and /admin/sessions/:id for an admin account', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
     seedMockSession({
+      ownerId: MOCK_FIXTURE_USER.id,
       session: makeSession({ title: 'Deep link app' }),
       routeNames: ['deep-shop'],
     });
@@ -98,97 +109,65 @@ describe('Admin routes, auth gate and navigation', () => {
       await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
     expect(await screen.findByText('Deep link app')).toBeInTheDocument();
-    expect(
-      screen.queryByRole('heading', { name: 'Sessions' }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('table', { name: 'Retained sessions' }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('button', { name: 'Session columns' }),
-    ).not.toBeInTheDocument();
     expect(adminView.router.state.location.pathname).toBe('/admin');
     adminView.unmount();
 
-    const configView = renderRoutes(createRoutes, {
+    const inspectorView = renderRoutes(createRoutes, {
       route: `/admin/sessions/${SESSION_ID}`,
       auth: 'boot',
     });
-    await waitFor(() =>
-      expect(configView.router.state.location.pathname).toBe('/'),
-    );
-    expect(configView.router.state.location.search).toBe(
-      `?session=${SESSION_ID}&tab=site-config`,
-    );
+    expect(await screen.findByText('Read-only admin view')).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', { name: 'Site configuration' }),
+      await screen.findByRole('heading', { name: 'Deep link app' }),
     ).toBeInTheDocument();
-    expect(
-      await screen.findByRole('heading', { name: 'Default route' }),
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText('Route name 1')).toHaveValue('deep-shop');
-    expect(screen.getByLabelText('Default route URL')).toHaveValue(
-      publishedUrl(SESSION_ID),
+    expect(inspectorView.router.state.location.pathname).toBe(
+      `/admin/sessions/${SESSION_ID}`,
     );
-    expect(screen.getByRole('tab', { name: 'Site config' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    expect(
-      screen.queryByRole('heading', { name: 'Route configuration' }),
-    ).not.toBeInTheDocument();
-    configView.unmount();
+    inspectorView.unmount();
   });
 
-  test('Should fall back cleanly to the console welcome screen when the old session config deep link points at a missing session', async () => {
+  test('Should render Session not found cleanly in the inspector for a missing session id', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
     const view = renderRoutes(createRoutes, {
-      route: '/admin/sessions/missing-session?tab=routes',
+      route: '/admin/sessions/missing-session',
+      auth: 'admin',
     });
-    await waitFor(() => expect(view.router.state.location.pathname).toBe('/'));
-    expect(view.router.state.location.search).toBe(
-      '?session=missing-session&tab=site-config',
-    );
+    expect(await screen.findByText('Session not found')).toBeInTheDocument();
     expect(
-      await screen.findByRole('heading', { name: 'Build a site with Aether' }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole('tablist', { name: 'Console views' }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('heading', { name: 'Admin console' }),
-    ).not.toBeInTheDocument();
+      screen.getByRole('link', { name: 'Back to All Sessions' }),
+    ).toHaveAttribute('href', '/admin/sessions');
     view.unmount();
   });
 
   test('Should keep unknown admin routes as NotFound without admin API calls', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
     let adminCalls = 0;
     worker.use(
-      http.get(sessionsUrl, () => {
+      http.get(adminOverviewUrl, () => {
         adminCalls += 1;
-        return HttpResponse.json({ sessions: [], limit: 10 });
+        return HttpResponse.json({});
       }),
       http.get(usageUrl, () => {
         adminCalls += 1;
         return HttpResponse.json({ providers: [], sessions: [] });
       }),
     );
-    for (const route of ['/admin/unknown', '/admin/sessions']) {
-      const view = renderRoutes(createRoutes, {
-        route,
-        auth: 'authenticated',
-      });
-      expect(
-        await screen.findByRole('heading', { name: /page not found/i }),
-      ).toBeInTheDocument();
-      expect(view.router.state.location.pathname).toBe(route);
-      view.unmount();
-    }
+    const view = renderRoutes(createRoutes, {
+      route: '/admin/unknown',
+      auth: 'admin',
+    });
+    expect(
+      await screen.findByRole('heading', { name: /page not found/i }),
+    ).toBeInTheDocument();
+    expect(view.router.state.location.pathname).toBe('/admin/unknown');
+    view.unmount();
     expect(adminCalls).toBe(0);
   });
 
-  test('Should navigate from console chrome to /admin with keyboard accessible focus-visible links on desktop and mobile', async () => {
+  test('Should navigate from Builder chrome to /admin and back for admin accounts on desktop', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/' });
+    renderRoutes(createRoutes, { route: '/', auth: 'admin' });
     expect(
       await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
@@ -206,23 +185,24 @@ describe('Admin routes, auth gate and navigation', () => {
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
     expect(await screen.findByText('No token usage yet')).toBeInTheDocument();
-    expect(
-      screen.queryByRole('heading', { name: 'Sessions' }),
-    ).not.toBeInTheDocument();
-    const chatLink = screen.getByRole('link', { name: 'Chat console' });
-    expect(chatLink.className).toContain('focus-visible:ring');
-    chatLink.focus();
-    expect(chatLink).toHaveFocus();
+    const builderLink = screen.getByRole('link', { name: 'Switch to Builder' });
+    expect(builderLink.className).toContain('focus-visible:ring');
+    builderLink.focus();
+    expect(builderLink).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(
       await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
   });
 
-  test('Should expose the mobile admin link and avoid horizontal overflow at 390px', async () => {
+  test('Should expose the mobile admin link for admin accounts and avoid horizontal overflow at 390px', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
     await page.viewport(390, 844);
     const user = userEvent.setup();
-    const { router } = renderRoutes(createRoutes, { route: '/' });
+    const { router } = renderRoutes(createRoutes, {
+      route: '/',
+      auth: 'admin',
+    });
     expect(
       await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
@@ -240,17 +220,15 @@ describe('Admin routes, auth gate and navigation', () => {
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();
     expect(await screen.findByText('No token usage yet')).toBeInTheDocument();
-    expect(
-      screen.queryByRole('heading', { name: 'Sessions' }),
-    ).not.toBeInTheDocument();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       document.documentElement.clientWidth + 1,
     );
   });
 
   test('Should sign out from the admin chrome and surface logout errors inline', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
     const user = userEvent.setup();
-    const view = renderRoutes(createRoutes, { route: '/admin' });
+    const view = renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     expect(
       await screen.findByRole('heading', { name: 'Admin console' }),
     ).toBeInTheDocument();

@@ -93,6 +93,7 @@ function ConsolePage() {
   const auth = useAuth();
   const { signOutSucceeded } = auth;
   const username = auth.user?.username ?? '';
+  const isAdmin = auth.user?.role === 'admin';
   const [signOutPending, setSignOutPending] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const signOutPendingRef = useRef(false);
@@ -673,6 +674,7 @@ function ConsolePage() {
           onSignOut={isDesktop ? handleSignOutClick : undefined}
           selectedId={selectedId}
           sessions={sessions}
+          showAdminLink={isAdmin}
           signOutError={isDesktop ? signOutError : null}
           signOutPending={isDesktop ? signOutPending : false}
           username={isDesktop ? username : undefined}
@@ -713,6 +715,7 @@ function ConsolePage() {
               onSelect={handleSelect}
               selectedId={selectedId}
               sessions={sessions}
+              showAdminLink={isAdmin}
             />
           </div>
         </div>
@@ -744,13 +747,15 @@ function ConsolePage() {
                 Aether
               </span>
             </span>
-            <Link
-              aria-label="Admin console"
-              className="rounded-md px-2 py-1 text-sm font-medium text-foreground transition-colors outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
-              to="/admin"
-            >
-              Admin
-            </Link>
+            {isAdmin && (
+              <Link
+                aria-label="Admin console"
+                className="rounded-md px-2 py-1 text-sm font-medium text-foreground transition-colors outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
+                to="/admin"
+              >
+                Admin
+              </Link>
+            )}
           </div>
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
             {selectedSession && (

@@ -48,12 +48,18 @@ function setupFetch(
   return { api: createAuthApi('/api', fetchImpl), calls };
 }
 
+const FIXTURE_USER = {
+  id: '2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f',
+  username: 'fixture-user',
+  role: 'user' as const,
+};
+
 describe('Auth REST client', () => {
   test('Should fetch /me with same-origin credentials and no auth headers', async () => {
     const { api, calls } = setupFetch(() =>
-      jsonResponse({ user: { username: 'fixture-user' } }),
+      jsonResponse({ user: FIXTURE_USER }),
     );
-    await expect(api.me()).resolves.toEqual({ username: 'fixture-user' });
+    await expect(api.me()).resolves.toEqual(FIXTURE_USER);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe('/api/auth/me');
     expect(calls[0]?.init?.method).toBeUndefined();
@@ -120,11 +126,11 @@ describe('Auth REST client', () => {
 
   test('Should log in with JSON body and same-origin credentials, never in the URL', async () => {
     const { api, calls } = setupFetch(() =>
-      jsonResponse({ user: { username: 'fixture-user' } }),
+      jsonResponse({ user: FIXTURE_USER }),
     );
     await expect(
       api.login({ username: 'fixture-user', password: 'secret-pass' }),
-    ).resolves.toEqual({ username: 'fixture-user' });
+    ).resolves.toEqual(FIXTURE_USER);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe('/api/auth/login');
     expect(calls[0]?.url).not.toContain('secret-pass');
@@ -261,11 +267,53 @@ describe('Auth REST client', () => {
   });
 
   test('Should parse users, Retry-After and error messages defensively', () => {
-    expect(parseAuthUser({ user: { username: ' fixture-user ' } })).toEqual({
-      username: 'fixture-user',
+    expect(
+      parseAuthUser({
+        user: {
+          id: ` ${FIXTURE_USER.id} `,
+          username: ' fixture-user ',
+          role: 'user',
+        },
+      }),
+    ).toEqual(FIXTURE_USER);
+    expect(
+      parseAuthUser({
+        user: {
+          id: FIXTURE_USER.id,
+          username: 'mock-admin',
+          role: 'admin',
+        },
+      }),
+    ).toEqual({
+      id: FIXTURE_USER.id,
+      username: 'mock-admin',
+      role: 'admin',
     });
-    expect(parseAuthUser({ user: { username: '   ' } })).toBeNull();
-    expect(parseAuthUser({ user: { username: 'a'.repeat(129) } })).toBeNull();
+    expect(parseAuthUser({ user: { username: 'fixture-user' } })).toBeNull();
+    expect(
+      parseAuthUser({
+        user: { id: FIXTURE_USER.id, username: 'fixture-user', role: 'owner' },
+      }),
+    ).toBeNull();
+    expect(
+      parseAuthUser({
+        user: { id: '   ', username: 'fixture-user', role: 'user' },
+      }),
+    ).toBeNull();
+    expect(
+      parseAuthUser({
+        user: { id: FIXTURE_USER.id, username: '   ', role: 'user' },
+      }),
+    ).toBeNull();
+    expect(
+      parseAuthUser({
+        user: {
+          id: FIXTURE_USER.id,
+          username: 'a'.repeat(129),
+          role: 'user',
+        },
+      }),
+    ).toBeNull();
     expect(parseAuthUser({ user: 'fixture-user' })).toBeNull();
     expect(parseAuthUser({})).toBeNull();
     expect(parseAuthUser(null)).toBeNull();

@@ -23,7 +23,7 @@ import {
   toLoginError,
   writeStoredLoginLocale,
 } from '../login-i18n';
-import { nextParamFromSearch } from '../next';
+import { nextParamForRoleFromSearch } from '../next';
 import { AuthCheckErrorScreen, AuthCheckingScreen } from './AuthGate';
 import { AuthSpinner } from './AuthSpinner';
 
@@ -352,9 +352,9 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
 export function LoginPage() {
   const auth = useAuth();
   const location = useLocation();
-  const next = nextParamFromSearch(location.search);
   const {
     status,
+    user,
     reason,
     errorMessage,
     retryCheck,
@@ -372,8 +372,13 @@ export function LoginPage() {
   if (status === 'error') {
     return <AuthCheckErrorScreen message={errorMessage} onRetry={retryCheck} />;
   }
-  if (status === 'authenticated') {
-    return <Navigate replace to={next} />;
+  if (status === 'authenticated' && user !== null) {
+    return (
+      <Navigate
+        replace
+        to={nextParamForRoleFromSearch(location.search, user.role)}
+      />
+    );
   }
   return <LoginForm onSignedIn={signInSucceeded} />;
 }

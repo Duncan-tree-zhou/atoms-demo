@@ -12,7 +12,12 @@ import '@/UI/Layout/global.css';
 import { USAGE_COLUMNS_STORAGE_KEY } from '@/features/admin/usage-columns';
 import type { UsageSessionsResponse } from '@/features/console/admin-types';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
-import { configureMockAdmin, seedMockSession } from '@/mocks/handlers';
+import {
+  configureMockAdmin,
+  configureMockAuth,
+  MOCK_ADMIN_USER,
+  seedMockSession,
+} from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
 import {
   makeProviderUsage,
@@ -30,12 +35,45 @@ import AdminPage from './AdminPage';
 
 const DEFAULT_HEADERS = [
   'Session',
+  'Owner',
   'Total tokens',
   'Input tokens',
   'Output tokens',
   'Requests',
   'Last used',
 ];
+
+const mockOverviewPayload: Awaited<ReturnType<ConsoleApi['getAdminOverview']>> =
+  {
+    users: { total: 2, active: 2, admins: 1, active_admins: 1 },
+    sessions: { total: 1, published: 0, deleting: 0, global_limit: 100 },
+    runtime: {
+      generating_turns: 0,
+      queued_turns: 0,
+      max_concurrent_turns: 3,
+      publish_busy: false,
+      publishing_session_id: null,
+    },
+    usage: {
+      total_tokens: 100,
+      input_tokens: 80,
+      output_tokens: 20,
+      cached_input_tokens: 0,
+      request_count: 1,
+      session_token_limit: 100_000_000,
+    },
+    storage: {
+      host_disk_free_pct: 68.4,
+      host_disk_free_bytes: 29_360_128_000,
+      host_disk_total_bytes: 42_949_672_960,
+      host_disk_min_free_pct: 20.0,
+      media_backend: 'aliyun_oss',
+      media_blob_count: 0,
+      media_physical_bytes: 0,
+      media_logical_bytes: 0,
+      media_asset_count: 0,
+    },
+  };
 
 const errorEnvelope = (status: number, code: string, message: string) =>
   HttpResponse.json(
@@ -123,6 +161,7 @@ function expectNoSessionsManagementUi() {
 }
 
 beforeEach(async () => {
+  configureMockAuth({ user: MOCK_ADMIN_USER });
   await page.viewport(1280, 900);
   setDocumentVisibility('visible');
 });
@@ -183,7 +222,7 @@ describe('Admin console page', () => {
     seedMockSession({ session: fresh });
     const user = userEvent.setup();
 
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
 
     expect(screen.getByText('Loading token usage…')).toBeInTheDocument();
     expect(screen.queryByText('Loading sessions…')).not.toBeInTheDocument();
@@ -194,7 +233,7 @@ describe('Admin console page', () => {
     expect(document.title).toBe('Admin console | Aether');
     expect(
       screen.getByText(
-        'Monitor token usage across providers for sessions created in the chat console.',
+        'Monitor platform health, capacity, and provider token usage across all accounts.',
       ),
     ).toBeInTheDocument();
     expect(
@@ -399,7 +438,7 @@ describe('Admin console page', () => {
       },
     });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
     expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
     const row = await waitFor(() => usageRowFor('Optional columns app'));
@@ -430,6 +469,7 @@ describe('Admin console page', () => {
     await user.click(screen.getByRole('checkbox', { name: 'Providers' }));
     expect(usageHeaders()).toEqual([
       'Session',
+      'Owner',
       'Total tokens',
       'Input tokens',
       'Output tokens',
@@ -520,7 +560,7 @@ describe('Admin console page', () => {
       },
     });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
     const row = await waitFor(() => usageRowFor('Huge tokens app'));
     expect(row.textContent).not.toMatch(/[eE][+-]|Infinity|NaN/);
@@ -615,7 +655,7 @@ describe('Admin console page', () => {
       },
     });
 
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
     });
@@ -625,7 +665,7 @@ describe('Admin console page', () => {
     );
     expect(table.querySelector('thead')).not.toBeNull();
     expect(table.querySelector('tbody')).not.toBeNull();
-    expect(table.querySelectorAll('th[scope="col"]').length).toBe(6);
+    expect(table.querySelectorAll('th[scope="col"]').length).toBe(7);
     expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
     const thead = table.querySelector('thead');
     expect(thead?.className).toContain('sticky');
@@ -707,7 +747,7 @@ describe('Admin console page', () => {
       },
     });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
     });
@@ -733,7 +773,10 @@ describe('Admin console page', () => {
     expect(
       within(dialog).getByText('Session cannot be hidden.'),
     ).toBeInTheDocument();
-    expect(within(dialog).getByText('7 optional columns')).toBeInTheDocument();
+    expect(within(dialog).getByText('8 optional columns')).toBeInTheDocument();
+    const ownerCheckbox = within(dialog).getByRole('checkbox', {
+      name: 'Owner',
+    });
     const totalCheckbox = within(dialog).getByRole('checkbox', {
       name: 'Total tokens',
     });
@@ -743,10 +786,13 @@ describe('Admin console page', () => {
     const providersCheckbox = within(dialog).getByRole('checkbox', {
       name: 'Providers',
     });
+    expect(ownerCheckbox).toBeChecked();
     expect(totalCheckbox).toBeChecked();
     expect(cachedCheckbox).not.toBeChecked();
     expect(providersCheckbox).not.toBeChecked();
 
+    await user.tab();
+    expect(ownerCheckbox).toHaveFocus();
     await user.tab();
     expect(totalCheckbox).toHaveFocus();
     await user.keyboard(' ');
@@ -758,7 +804,7 @@ describe('Admin console page', () => {
     const storedAfterToggle = JSON.parse(
       localStorage.getItem(USAGE_COLUMNS_STORAGE_KEY) ?? '{}',
     );
-    expect(storedAfterToggle).toMatchObject({ version: 1 });
+    expect(storedAfterToggle).toMatchObject({ version: 2 });
     expect(storedAfterToggle.visible).not.toContain('total_tokens');
 
     await user.click(totalCheckbox);
@@ -859,12 +905,12 @@ describe('Admin console page', () => {
     localStorage.setItem(
       USAGE_COLUMNS_STORAGE_KEY,
       JSON.stringify({
-        version: 1,
+        version: 2,
         visible: ['session', 'cached_input_tokens', 'providers'],
       }),
     );
     const user = userEvent.setup();
-    const view = renderRoutes(createRoutes, { route: '/admin' });
+    const view = renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
     expect(usageHeaders()).toEqual([
       'Session',
@@ -889,11 +935,14 @@ describe('Admin console page', () => {
     for (const invalid of [
       '{not json',
       JSON.stringify({ version: 99, visible: ['session', 'providers'] }),
-      JSON.stringify({ version: 1, visible: ['unknown', 'unknown'] }),
+      JSON.stringify({ version: 2, visible: ['unknown', 'unknown'] }),
       JSON.stringify(['session', 'providers']),
     ]) {
       localStorage.setItem(USAGE_COLUMNS_STORAGE_KEY, invalid);
-      const fallbackView = renderRoutes(createRoutes, { route: '/admin' });
+      const fallbackView = renderRoutes(createRoutes, {
+        route: '/admin',
+        auth: 'admin',
+      });
       const fallbackTable = await screen.findByRole('table', {
         name: 'Token usage by session',
       });
@@ -931,7 +980,7 @@ describe('Admin console page', () => {
         throw new Error('denied');
       });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
     expect(usageHeaders()).toEqual(DEFAULT_HEADERS);
     await user.click(
@@ -970,6 +1019,9 @@ describe('Admin console page', () => {
           sessions: [
             makeSessionUsage({
               session_id: SESSION_ID,
+              session_title: session.title,
+              owner_id: MOCK_ADMIN_USER.id,
+              owner_username: MOCK_ADMIN_USER.username,
               total_tokens: usageCalls * 1000,
               input_tokens: 50,
               output_tokens: 50,
@@ -985,9 +1037,15 @@ describe('Admin console page', () => {
       ...consoleApi,
       listSessions,
       getSessionConfig,
+      getAdminOverview: vi
+        .fn<ConsoleApi['getAdminOverview']>()
+        .mockResolvedValue(mockOverviewPayload),
+      listAdminUsers: vi
+        .fn<ConsoleApi['listAdminUsers']>()
+        .mockResolvedValue({ users: [], total: 0 }),
       getUsageSessions,
     };
-    renderWithProviders(<AdminPage api={api} />);
+    renderWithProviders(<AdminPage api={api} />, { auth: 'admin' });
     expect((await screen.findAllByText('1k')).length).toBeGreaterThan(0);
     expect(
       within(usageRowFor('Refresh columns app')).getByText('1k'),
@@ -1043,11 +1101,11 @@ describe('Admin console page', () => {
     expect(usageHeaders()).toContain('Cached input tokens');
     expect(usageHeaders()).not.toContain('Requests');
     expect(getSessionConfig).not.toHaveBeenCalled();
-    expect(listSessions).toHaveBeenCalled();
+    expect(listSessions).not.toHaveBeenCalled();
   });
 
   test('Should show empty states and render unsafe session titles as plain text without links', async () => {
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     expect(await screen.findByText('No token usage yet')).toBeInTheDocument();
     expect(
       await screen.findByText('Configured providers: DeepSeek'),
@@ -1098,6 +1156,9 @@ describe('Admin console page', () => {
             sessions: [
               makeSessionUsage({
                 session_id: session.id,
+                session_title: session.title,
+                owner_id: MOCK_ADMIN_USER.id,
+                owner_username: MOCK_ADMIN_USER.username,
                 by_provider: [makeProviderUsage({ provider: 'deepseek' })],
               }),
             ],
@@ -1106,7 +1167,10 @@ describe('Admin console page', () => {
       }),
     );
     const user = userEvent.setup();
-    const firstView = renderRoutes(createRoutes, { route: '/admin' });
+    const firstView = renderRoutes(createRoutes, {
+      route: '/admin',
+      auth: 'admin',
+    });
     expect(
       await screen.findByText('Could not load token usage'),
     ).toBeInTheDocument();
@@ -1124,30 +1188,38 @@ describe('Admin console page', () => {
     expect(usageCalls).toBe(2);
     firstView.unmount();
 
-    let listCalls = 0;
-    const listSessions = vi
-      .fn<ConsoleApi['listSessions']>()
+    let usersCalls = 0;
+    const listAdminUsers = vi
+      .fn<ConsoleApi['listAdminUsers']>()
       .mockImplementation(async () => {
-        listCalls += 1;
-        if (listCalls === 1) throw new Error('offline titles');
-        return {
-          sessions: [makeSession({ id: SESSION_ID, title: 'Recovered app' })],
-          limit: 10,
-        };
+        usersCalls += 1;
+        if (usersCalls === 1) throw new Error('offline users');
+        return { users: [], total: 0 };
       });
+    let usageTitleCalls = 0;
     const getUsageSessions = vi
       .fn<ConsoleApi['getUsageSessions']>()
-      .mockResolvedValue(
-        makeUsageSessionsResponse({
-          sessions: [makeSessionUsage({ session_id: SESSION_ID })],
-        }),
-      );
+      .mockImplementation(async () => {
+        usageTitleCalls += 1;
+        return makeUsageSessionsResponse({
+          sessions: [
+            makeSessionUsage({
+              session_id: SESSION_ID,
+              ...(usageTitleCalls > 1
+                ? { session_title: 'Recovered app' }
+                : {}),
+            }),
+          ],
+        });
+      });
     const api: ConsoleApi = {
       ...consoleApi,
-      listSessions,
+      listAdminUsers,
       getUsageSessions,
     };
-    const view = renderWithProviders(<AdminPage api={api} />);
+    const view = renderWithProviders(<AdminPage api={api} />, {
+      auth: 'admin',
+    });
     expect(
       await screen.findByRole('table', { name: 'Token usage by session' }),
     ).toBeInTheDocument();
@@ -1208,14 +1280,22 @@ describe('Admin console page', () => {
     const api: ConsoleApi = {
       ...consoleApi,
       listSessions,
+      getAdminOverview: vi
+        .fn<ConsoleApi['getAdminOverview']>()
+        .mockResolvedValue(mockOverviewPayload),
+      listAdminUsers: vi
+        .fn<ConsoleApi['listAdminUsers']>()
+        .mockResolvedValue({ users: [], total: 0 }),
       getUsageSessions,
     };
-    renderWithProviders(<AdminPage api={api} />);
+    renderWithProviders(<AdminPage api={api} />, { auth: 'admin' });
 
     expect((await screen.findAllByText('100')).length).toBeGreaterThan(0);
-    expect(listCalls).toBe(1);
+    expect(listCalls).toBe(0);
     expect(usageCalls).toBe(1);
-    expect(screen.getByText(/Last updated 08:15:00 UTC\./)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Last updated 08:15:00 UTC\./),
+    ).toBeInTheDocument();
 
     await act(async () => {
       vi.advanceTimersByTime(10_000);
@@ -1311,10 +1391,19 @@ describe('Admin console page', () => {
     const api: ConsoleApi = {
       ...consoleApi,
       listSessions,
+      getAdminOverview: vi
+        .fn<ConsoleApi['getAdminOverview']>()
+        .mockResolvedValue(mockOverviewPayload),
+      listAdminUsers: vi
+        .fn<ConsoleApi['listAdminUsers']>()
+        .mockResolvedValue({ users: [], total: 0 }),
       getUsageSessions,
     };
-    renderWithProviders(<AdminPage api={api} />);
+    renderWithProviders(<AdminPage api={api} />, { auth: 'admin' });
     expect((await screen.findAllByText('90')).length).toBeGreaterThan(0);
+    expect(
+      await screen.findByText(/Last updated 08:15:00 UTC\./),
+    ).toBeInTheDocument();
 
     await act(async () => {
       vi.advanceTimersByTime(10_000);
@@ -1337,32 +1426,34 @@ describe('Admin console page', () => {
   });
 
   test('Should abort in-flight admin requests on unmount', async () => {
-    const listSignal = deferred<{
-      sessions: ReturnType<typeof makeSession>[];
-      limit: number;
-    }>();
+    const overviewSignal =
+      deferred<Awaited<ReturnType<ConsoleApi['getAdminOverview']>>>();
     const usageSignal = deferred<UsageSessionsResponse>();
     const signals: AbortSignal[] = [];
     const api: ConsoleApi = {
       ...consoleApi,
-      listSessions: (signal?: AbortSignal) => {
+      getAdminOverview: (signal?: AbortSignal) => {
         if (signal) signals.push(signal);
-        return listSignal.promise;
+        return overviewSignal.promise;
       },
-      getUsageSessions: (signal?: AbortSignal) => {
+      getUsageSessions: (options) => {
+        const signal =
+          options !== undefined &&
+          typeof options === 'object' &&
+          'aborted' in options
+            ? options
+            : options?.signal;
         if (signal) signals.push(signal);
         return usageSignal.promise;
       },
     };
-    const { unmount } = renderWithProviders(<AdminPage api={api} />);
+    const { unmount } = renderWithProviders(<AdminPage api={api} />, {
+      auth: 'admin',
+    });
     await waitFor(() => expect(signals.length).toBeGreaterThanOrEqual(2));
     unmount();
     expect(signals.every((signal) => signal.aborted)).toBe(true);
     await act(async () => {
-      listSignal.resolve({
-        sessions: [makeSession({ id: SESSION_ID, title: 'Abort app' })],
-        limit: 10,
-      });
       usageSignal.resolve(makeUsageSessionsResponse());
     });
   });
@@ -1381,7 +1472,7 @@ describe('Admin console page', () => {
       usage: { by_provider: [makeProviderUsage({ provider: 'deepseek' })] },
     });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
     });
@@ -1416,13 +1507,11 @@ describe('Admin console page', () => {
     await user.keyboard('{Escape}');
     expect(columnsTrigger).toHaveFocus();
 
-    const chatLink = screen.getByRole('link', { name: 'Chat console' });
-    const adminLink = screen.getByRole('link', { name: 'Admin console' });
-    expect(adminLink).toHaveAttribute('aria-current', 'page');
-    expect(adminLink.className).toContain('focus-visible:ring');
-    chatLink.focus();
-    expect(chatLink).toHaveFocus();
-    await user.click(chatLink);
+    const builderLink = screen.getByRole('link', { name: 'Switch to Builder' });
+    expect(builderLink.className).toContain('focus-visible:ring');
+    builderLink.focus();
+    expect(builderLink).toHaveFocus();
+    await user.click(builderLink);
     expect(
       await screen.findByRole('heading', { name: 'Build a site with Aether' }),
     ).toBeInTheDocument();
@@ -1435,7 +1524,7 @@ describe('Admin console page', () => {
     ).toBeInTheDocument();
     expect(
       await screen.findByText(
-        'Monitor token usage across providers for sessions created in the chat console.',
+        'Monitor platform health, capacity, and provider token usage across all accounts.',
       ),
     ).toBeInTheDocument();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
@@ -1491,7 +1580,7 @@ describe('Admin console page', () => {
     seed(belowLimit, 99_999_999);
     const user = userEvent.setup();
 
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
 
     const note = await screen.findByText(
@@ -1501,9 +1590,7 @@ describe('Admin console page', () => {
     expect(note).toHaveAttribute('data-admin-fixed-token-limit', 'true');
     expect(note.tagName).toBe('P');
     expect(note.querySelector('input, button, select, textarea')).toBeNull();
-    expect(document.querySelectorAll('input, select, textarea')).toHaveLength(
-      0,
-    );
+    expect(document.querySelectorAll('input, textarea')).toHaveLength(0);
     const limitEditControls = screen
       .getAllByRole('button')
       .filter((button) =>
@@ -1586,7 +1673,7 @@ describe('Admin console page', () => {
       },
     });
     const user = userEvent.setup();
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     await screen.findByRole('table', { name: 'Token usage by session' });
     await waitFor(() => usageRowFor('Legacy usage app'));
 
@@ -1642,7 +1729,7 @@ describe('Admin console page', () => {
         ],
       },
     });
-    renderRoutes(createRoutes, { route: '/admin' });
+    renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
     const table = await screen.findByRole('table', {
       name: 'Token usage by session',
     });
@@ -1681,6 +1768,7 @@ describe('Admin console page', () => {
     );
     const { router } = renderRoutes(createRoutes, {
       route: '/admin?view=usage',
+      auth: 'admin',
     });
     expect(
       await screen.findByRole('heading', { name: '登录 Aether' }),

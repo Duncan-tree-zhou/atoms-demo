@@ -5,7 +5,12 @@ import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
 import { configureMockAuth } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
-import { authMeUrl, sessionsUrl, worker } from '@/test/console-test-utils';
+import {
+  authMeUrl,
+  MOCK_FIXTURE_USER,
+  sessionsUrl,
+  worker,
+} from '@/test/console-test-utils';
 import { renderRoutes } from '@/test/render';
 
 beforeEach(async () => {
@@ -27,7 +32,7 @@ describe('Auth gate', () => {
         await new Promise<void>((resolve) => {
           releaseMe = resolve;
         });
-        return HttpResponse.json({ user: { username: 'fixture-user' } });
+        return HttpResponse.json({ user: MOCK_FIXTURE_USER });
       }),
       http.get(sessionsUrl, () => {
         sessionCalls += 1;
@@ -134,7 +139,7 @@ describe('Auth gate', () => {
         await new Promise<void>((resolve) => {
           releaseRetry = resolve;
         });
-        return HttpResponse.json({ user: { username: 'fixture-user' } });
+        return HttpResponse.json({ user: MOCK_FIXTURE_USER });
       }),
       http.get(sessionsUrl, () => {
         sessionCalls += 1;

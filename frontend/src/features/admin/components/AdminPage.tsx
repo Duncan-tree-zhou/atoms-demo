@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useId, useState } from 'react';
+import { useLocation, useParams } from 'react-router';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
 import { RetryIcon } from '@/features/console/components/Icons';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
@@ -9,6 +10,7 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from '@/UI/Base/empty';
+import { Label } from '@/UI/Base/label';
 import { Skeleton } from '@/UI/Base/skeleton';
 import {
   formatTokenCount,
@@ -23,7 +25,16 @@ import {
   writeStoredUsageColumns,
 } from '../usage-columns';
 import { useAdminUsage } from '../useAdminUsage';
-import { AdminShell } from './AdminShell';
+import { AdminOverviewCards } from './AdminOverviewCards';
+import { AdminSessionInspector } from './AdminSessionInspector';
+import { AdminSessionsTab } from './AdminSessionsTab';
+import {
+  type AdminSectionTab,
+  AdminShell,
+  adminPanelIdFor,
+  adminTabIdFor,
+} from './AdminShell';
+import { AdminUsersTab } from './AdminUsersTab';
 import { UsageColumnsControl } from './UsageColumnsControl';
 import { UsageTable } from './UsageTable';
 
@@ -77,11 +88,14 @@ function SectionError({
   );
 }
 
-function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
-  const admin = useAdminUsage(api);
+function AdminOverviewAndUsage({ api }: { api: ConsoleApi }) {
+  const ownerFilterId = useId();
+  const [ownerFilter, setOwnerFilter] = useState('');
+  const admin = useAdminUsage(api, ownerFilter);
   const [visibleUsageColumns, setVisibleUsageColumns] = useState<
     UsageColumnId[]
   >(() => readStoredUsageColumns());
+
   const handleToggleUsageColumn = useCallback(
     (id: UsageColumnId) => {
       const next = toggleUsageColumn(visibleUsageColumns, id);
@@ -92,25 +106,21 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
   const handleResetUsageColumns = useCallback(() => {
     setVisibleUsageColumns(resetStoredUsageColumns());
   }, []);
-  const sessionMap = useMemo(
-    () => new Map(admin.sessions.map((session) => [session.id, session])),
-    [admin.sessions],
-  );
+
   const hasLoadedUsage = admin.usageState !== 'loading';
   const updatedTime = formatUpdatedTime(admin.lastUpdatedAt);
   const usage = admin.usage;
 
   return (
-    <AdminShell>
-      <title>Admin console | Aether</title>
+    <div className="flex min-w-0 flex-col gap-5">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
           <h1 className="text-2xl font-semibold tracking-tight">
             Admin console
           </h1>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            Monitor token usage across providers for sessions created in the
-            chat console.
+            Monitor platform health, capacity, and provider token usage across
+            all accounts.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -136,11 +146,19 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
           </Button>
         </div>
       </div>
+
       <p className="text-xs leading-relaxed text-muted-foreground">
         Auto-refreshes every 10 seconds while this page is visible.
         {admin.documentVisible ? '' : ' Auto-refresh paused while hidden.'}
         {updatedTime === null ? '' : ` Last updated ${updatedTime} UTC.`}
       </p>
+
+      <AdminOverviewCards
+        error={admin.overviewError}
+        onRetry={admin.refresh}
+        overview={admin.overview}
+        state={admin.overviewState}
+      />
 
       <section
         aria-labelledby="admin-usage-heading"
@@ -165,11 +183,35 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
               </span>
             )}
           </div>
-          <UsageColumnsControl
-            onReset={handleResetUsageColumns}
-            onToggle={handleToggleUsageColumn}
-            visibleColumns={visibleUsageColumns}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <Label
+                className="text-xs whitespace-nowrap text-muted-foreground"
+                htmlFor={ownerFilterId}
+              >
+                Owner
+              </Label>
+              <select
+                aria-label="Filter usage by owner"
+                className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                id={ownerFilterId}
+                onChange={(event) => setOwnerFilter(event.target.value)}
+                value={ownerFilter}
+              >
+                <option value="">All owners</option>
+                {admin.users.map((user) => (
+                  <option key={user.id} value={user.id}>
+                    {user.username}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <UsageColumnsControl
+              onReset={handleResetUsageColumns}
+              onToggle={handleToggleUsageColumn}
+              visibleColumns={visibleUsageColumns}
+            />
+          </div>
         </div>
 
         {usage?.session_token_limit !== undefined && (
@@ -210,7 +252,9 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
                   No token usage yet
                 </EmptyTitle>
                 <EmptyDescription>
-                  Token usage appears here after a session makes model requests.
+                  {ownerFilter !== ''
+                    ? 'No sessions with recorded usage match this owner.'
+                    : 'Token usage appears here after a session makes model requests.'}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -219,13 +263,48 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         {admin.usageState === 'ready' &&
           usage !== null &&
           usage.sessions.length > 0 && (
-            <UsageTable
-              sessionMap={sessionMap}
-              usage={usage}
-              visibleColumns={visibleUsageColumns}
-            />
+            <UsageTable usage={usage} visibleColumns={visibleUsageColumns} />
           )}
       </section>
+    </div>
+  );
+}
+
+function resolveAdminTab(pathname: string): AdminSectionTab {
+  const normalized = pathname.replace(/\/+$/, '').toLowerCase();
+  if (normalized === '/admin/users') return 'users';
+  if (
+    normalized === '/admin/sessions' ||
+    normalized.startsWith('/admin/sessions/')
+  ) {
+    return 'sessions';
+  }
+  return 'overview';
+}
+
+function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
+  const location = useLocation();
+  const { sessionId } = useParams<{ sessionId?: string }>();
+  const activeTab = resolveAdminTab(location.pathname);
+
+  return (
+    <AdminShell activeTab={activeTab}>
+      <title>Admin console | Aether</title>
+      <div
+        aria-labelledby={adminTabIdFor(activeTab)}
+        className="flex min-w-0 flex-1 flex-col"
+        id={adminPanelIdFor(activeTab)}
+        role="tabpanel"
+      >
+        {activeTab === 'overview' && <AdminOverviewAndUsage api={api} />}
+        {activeTab === 'sessions' &&
+          (sessionId !== undefined && sessionId.trim() !== '' ? (
+            <AdminSessionInspector api={api} sessionId={sessionId} />
+          ) : (
+            <AdminSessionsTab api={api} />
+          ))}
+        {activeTab === 'users' && <AdminUsersTab api={api} />}
+      </div>
     </AdminShell>
   );
 }

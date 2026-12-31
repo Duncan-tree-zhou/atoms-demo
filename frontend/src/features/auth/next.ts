@@ -1,4 +1,7 @@
+import type { AuthRole } from './auth-api';
+
 export const DEFAULT_NEXT_PATH = '/';
+export const DEFAULT_ADMIN_NEXT_PATH = '/admin';
 
 const FAKE_ORIGIN = 'https://atoms.local';
 const MAX_DECODE_ROUNDS = 5;
@@ -62,12 +65,57 @@ function isSafeDecodedPath(value: string): boolean {
   return true;
 }
 
+function normalizePathname(pathname: string): string {
+  return pathname.replace(/\/+$/, '').toLowerCase();
+}
+
 function isLoginPath(pathname: string): boolean {
-  return pathname.replace(/\/+$/, '').toLowerCase() === '/login';
+  const normalized = normalizePathname(pathname);
+  return normalized === '/login' || normalized === '/admin/login';
+}
+
+export function isAdminPath(pathname: string): boolean {
+  const normalized = normalizePathname(pathnamePart(pathname));
+  return normalized === '/admin' || normalized.startsWith('/admin/');
 }
 
 function pathnamePart(value: string): string {
   return value.split(/[?#]/, 1)[0] ?? '';
+}
+
+function parseSafeNextWithDecoded(
+  raw: string | null | undefined,
+): { raw: string; decoded: string } | null {
+  if (typeof raw !== 'string') return null;
+  if (!isSafeRawNext(raw)) return null;
+  const decoded = decodeFully(raw);
+  if (decoded === null) return null;
+  if (!isSafeDecodedPath(decoded)) return null;
+  if (hasDotSegment(raw)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw, FAKE_ORIGIN);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== FAKE_ORIGIN) return null;
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.host !== 'atoms.local') return null;
+  if (parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+  if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) {
+    return null;
+  }
+  if (hasDotSegment(parsed.pathname)) return null;
+  if (isLoginPath(parsed.pathname) || isLoginPath(pathnamePart(decoded))) {
+    return null;
+  }
+  if (parsed.pathname + parsed.search + parsed.hash !== raw) {
+    return null;
+  }
+  return { raw, decoded };
 }
 
 /**
@@ -75,36 +123,30 @@ function pathnamePart(value: string): string {
  * starting with a single `/` is honored; everything else falls back to `/`.
  */
 export function sanitizeNext(raw: string | null | undefined): string {
-  if (typeof raw !== 'string') return DEFAULT_NEXT_PATH;
-  if (!isSafeRawNext(raw)) return DEFAULT_NEXT_PATH;
-  const decoded = decodeFully(raw);
-  if (decoded === null) return DEFAULT_NEXT_PATH;
-  if (!isSafeDecodedPath(decoded)) return DEFAULT_NEXT_PATH;
-  if (hasDotSegment(raw)) return DEFAULT_NEXT_PATH;
+  return parseSafeNextWithDecoded(raw)?.raw ?? DEFAULT_NEXT_PATH;
+}
 
-  let parsed: URL;
-  try {
-    parsed = new URL(raw, FAKE_ORIGIN);
-  } catch {
+/**
+ * Role-aware `next` sanitization per Phase 1 RBAC contract:
+ * - `admin`: honors any safe non-login `next`, else defaults to `/admin`.
+ * - `user`: honors any safe non-login, non-`/admin*` `next`, else downgrades
+ *   safely to `/`.
+ */
+export function sanitizeNextForRole(
+  raw: string | null | undefined,
+  role: AuthRole,
+): string {
+  const safe = parseSafeNextWithDecoded(raw);
+  if (safe === null) {
+    return role === 'admin' ? DEFAULT_ADMIN_NEXT_PATH : DEFAULT_NEXT_PATH;
+  }
+  if (
+    role !== 'admin' &&
+    (isAdminPath(safe.raw) || isAdminPath(safe.decoded))
+  ) {
     return DEFAULT_NEXT_PATH;
   }
-  if (parsed.origin !== FAKE_ORIGIN) return DEFAULT_NEXT_PATH;
-  if (parsed.protocol !== 'https:') return DEFAULT_NEXT_PATH;
-  if (parsed.host !== 'atoms.local') return DEFAULT_NEXT_PATH;
-  if (parsed.username !== '' || parsed.password !== '') {
-    return DEFAULT_NEXT_PATH;
-  }
-  if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) {
-    return DEFAULT_NEXT_PATH;
-  }
-  if (hasDotSegment(parsed.pathname)) return DEFAULT_NEXT_PATH;
-  if (isLoginPath(parsed.pathname) || isLoginPath(pathnamePart(decoded))) {
-    return DEFAULT_NEXT_PATH;
-  }
-  if (parsed.pathname + parsed.search + parsed.hash !== raw) {
-    return DEFAULT_NEXT_PATH;
-  }
-  return raw;
+  return safe.raw;
 }
 
 /**
@@ -120,4 +162,12 @@ export function loginPathFor(pathname: string, search = ''): string {
 export function nextParamFromSearch(search: string): string {
   const params = new URLSearchParams(search);
   return sanitizeNext(params.get('next'));
+}
+
+export function nextParamForRoleFromSearch(
+  search: string,
+  role: AuthRole,
+): string {
+  const params = new URLSearchParams(search);
+  return sanitizeNextForRole(params.get('next'), role);
 }

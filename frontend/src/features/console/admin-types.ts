@@ -1,3 +1,7 @@
+import type { AuthRole } from '@/features/auth/auth-api';
+import { isSession } from './frames';
+import type { Session } from './types';
+
 export interface ProviderUsage {
   provider: string;
   input_tokens: number;
@@ -10,6 +14,9 @@ export interface ProviderUsage {
 
 export interface SessionUsage {
   session_id: string;
+  session_title?: string;
+  owner_id?: string;
+  owner_username?: string;
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens: number;
@@ -40,6 +47,111 @@ export interface SessionRouteConfig {
   routes: SessionRoute[];
 }
 
+export type AdminMediaBackend = 'local_fs' | 'aliyun_oss';
+
+export interface AdminOverviewUsers {
+  total: number;
+  active: number;
+  admins: number;
+  active_admins: number;
+}
+
+export interface AdminOverviewSessions {
+  total: number;
+  published: number;
+  deleting: number;
+  global_limit: number;
+}
+
+export interface AdminOverviewRuntime {
+  generating_turns: number;
+  queued_turns: number;
+  max_concurrent_turns: number;
+  publish_busy: boolean;
+  publishing_session_id: string | null;
+}
+
+export interface AdminOverviewUsage {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  request_count: number;
+  session_token_limit: number;
+}
+
+export interface AdminOverviewStorage {
+  host_disk_free_pct: number | null;
+  host_disk_free_bytes: number | null;
+  host_disk_total_bytes: number | null;
+  host_disk_min_free_pct: number;
+  media_backend: AdminMediaBackend;
+  media_blob_count: number;
+  media_physical_bytes: number;
+  media_logical_bytes: number;
+  media_asset_count: number;
+}
+
+export interface AdminOverviewResponse {
+  users: AdminOverviewUsers;
+  sessions: AdminOverviewSessions;
+  runtime: AdminOverviewRuntime;
+  usage: AdminOverviewUsage;
+  storage: AdminOverviewStorage;
+}
+
+export interface AdminSessionSummary extends Session {
+  owner_id: string;
+  owner_username: string;
+  owner_is_active: boolean;
+  route_names: string[];
+  total_tokens: number;
+  media_count: number;
+  media_bytes: number;
+  submission_count: number;
+}
+
+export interface AdminSessionsResponse {
+  sessions: AdminSessionSummary[];
+  total: number;
+}
+
+export type AdminSessionsSort =
+  'updated_at_desc' | 'created_at_desc' | 'tokens_desc' | 'media_bytes_desc';
+
+export interface AdminUserSummary {
+  id: string;
+  username: string;
+  role: AuthRole;
+  is_active: boolean;
+  max_retained_sessions: number;
+  session_count: number;
+  total_tokens: number;
+  last_login_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminUsersResponse {
+  users: AdminUserSummary[];
+  total: number;
+}
+
+export interface AdminUserPatchBody {
+  is_active?: boolean;
+  max_retained_sessions?: number;
+}
+
+export interface AdminUserOfflineEnforcement {
+  sites_taken_offline: number;
+  failed_session_ids: string[];
+}
+
+export interface AdminUserPatchResponse {
+  user: AdminUserSummary;
+  offline_enforcement: AdminUserOfflineEnforcement;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -56,8 +168,20 @@ function isPositiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1;
 }
 
+function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 function isNullableTimestamp(value: unknown): value is string | null {
   return value === null || (typeof value === 'string' && value.trim() !== '');
+}
+
+function isAuthRole(value: unknown): value is AuthRole {
+  return value === 'user' || value === 'admin';
+}
+
+function isMediaBackend(value: unknown): value is AdminMediaBackend {
+  return value === 'local_fs' || value === 'aliyun_oss';
 }
 
 function parseProviderUsage(value: unknown): ProviderUsage | null {
@@ -88,6 +212,21 @@ function parseSessionUsage(value: unknown): SessionUsage | null {
   if (!isRecord(value)) return null;
   if (!isNonEmptyString(value.session_id)) return null;
   if (
+    value.session_title !== undefined &&
+    typeof value.session_title !== 'string'
+  ) {
+    return null;
+  }
+  if (value.owner_id !== undefined && !isNonEmptyString(value.owner_id)) {
+    return null;
+  }
+  if (
+    value.owner_username !== undefined &&
+    !isNonEmptyString(value.owner_username)
+  ) {
+    return null;
+  }
+  if (
     !isNonNegativeInteger(value.input_tokens) ||
     !isNonNegativeInteger(value.output_tokens) ||
     !isNonNegativeInteger(value.cached_input_tokens) ||
@@ -106,6 +245,13 @@ function parseSessionUsage(value: unknown): SessionUsage | null {
   }
   return {
     session_id: value.session_id,
+    ...(value.session_title !== undefined
+      ? { session_title: value.session_title }
+      : {}),
+    ...(value.owner_id !== undefined ? { owner_id: value.owner_id } : {}),
+    ...(value.owner_username !== undefined
+      ? { owner_username: value.owner_username }
+      : {}),
     input_tokens: value.input_tokens,
     output_tokens: value.output_tokens,
     cached_input_tokens: value.cached_input_tokens,
@@ -193,5 +339,234 @@ export function parseSessionRouteConfig(
     default_route_name: payload.default_route_name,
     default_url: payload.default_url,
     routes,
+  };
+}
+
+export function parseAdminOverviewResponse(
+  payload: unknown,
+): AdminOverviewResponse | null {
+  if (!isRecord(payload)) return null;
+  const { users, sessions, runtime, usage, storage } = payload;
+  if (
+    !isRecord(users) ||
+    !isRecord(sessions) ||
+    !isRecord(runtime) ||
+    !isRecord(usage) ||
+    !isRecord(storage)
+  ) {
+    return null;
+  }
+  if (
+    !isNonNegativeInteger(users.total) ||
+    !isNonNegativeInteger(users.active) ||
+    !isNonNegativeInteger(users.admins) ||
+    !isNonNegativeInteger(users.active_admins)
+  ) {
+    return null;
+  }
+  if (
+    !isNonNegativeInteger(sessions.total) ||
+    !isNonNegativeInteger(sessions.published) ||
+    !isNonNegativeInteger(sessions.deleting) ||
+    !isPositiveInteger(sessions.global_limit)
+  ) {
+    return null;
+  }
+  if (
+    !isNonNegativeInteger(runtime.generating_turns) ||
+    !isNonNegativeInteger(runtime.queued_turns) ||
+    !isPositiveInteger(runtime.max_concurrent_turns) ||
+    typeof runtime.publish_busy !== 'boolean' ||
+    (runtime.publishing_session_id !== null &&
+      !isNonEmptyString(runtime.publishing_session_id))
+  ) {
+    return null;
+  }
+  if (
+    !isNonNegativeInteger(usage.total_tokens) ||
+    !isNonNegativeInteger(usage.input_tokens) ||
+    !isNonNegativeInteger(usage.output_tokens) ||
+    !isNonNegativeInteger(usage.cached_input_tokens) ||
+    !isNonNegativeInteger(usage.request_count) ||
+    !isPositiveInteger(usage.session_token_limit)
+  ) {
+    return null;
+  }
+  if (
+    (storage.host_disk_free_pct !== null &&
+      !isFiniteNonNegativeNumber(storage.host_disk_free_pct)) ||
+    (storage.host_disk_free_bytes !== null &&
+      !isNonNegativeInteger(storage.host_disk_free_bytes)) ||
+    (storage.host_disk_total_bytes !== null &&
+      !isNonNegativeInteger(storage.host_disk_total_bytes)) ||
+    !isFiniteNonNegativeNumber(storage.host_disk_min_free_pct) ||
+    !isMediaBackend(storage.media_backend) ||
+    !isNonNegativeInteger(storage.media_blob_count) ||
+    !isNonNegativeInteger(storage.media_physical_bytes) ||
+    !isNonNegativeInteger(storage.media_logical_bytes) ||
+    !isNonNegativeInteger(storage.media_asset_count)
+  ) {
+    return null;
+  }
+  return {
+    users: {
+      total: users.total,
+      active: users.active,
+      admins: users.admins,
+      active_admins: users.active_admins,
+    },
+    sessions: {
+      total: sessions.total,
+      published: sessions.published,
+      deleting: sessions.deleting,
+      global_limit: sessions.global_limit,
+    },
+    runtime: {
+      generating_turns: runtime.generating_turns,
+      queued_turns: runtime.queued_turns,
+      max_concurrent_turns: runtime.max_concurrent_turns,
+      publish_busy: runtime.publish_busy,
+      publishing_session_id: runtime.publishing_session_id,
+    },
+    usage: {
+      total_tokens: usage.total_tokens,
+      input_tokens: usage.input_tokens,
+      output_tokens: usage.output_tokens,
+      cached_input_tokens: usage.cached_input_tokens,
+      request_count: usage.request_count,
+      session_token_limit: usage.session_token_limit,
+    },
+    storage: {
+      host_disk_free_pct: storage.host_disk_free_pct,
+      host_disk_free_bytes: storage.host_disk_free_bytes,
+      host_disk_total_bytes: storage.host_disk_total_bytes,
+      host_disk_min_free_pct: storage.host_disk_min_free_pct,
+      media_backend: storage.media_backend,
+      media_blob_count: storage.media_blob_count,
+      media_physical_bytes: storage.media_physical_bytes,
+      media_logical_bytes: storage.media_logical_bytes,
+      media_asset_count: storage.media_asset_count,
+    },
+  };
+}
+
+export function parseAdminSessionSummary(
+  payload: unknown,
+): AdminSessionSummary | null {
+  if (!isSession(payload) || !isRecord(payload)) return null;
+  if (
+    !isNonEmptyString(payload.owner_id) ||
+    !isNonEmptyString(payload.owner_username) ||
+    typeof payload.owner_is_active !== 'boolean' ||
+    !Array.isArray(payload.route_names) ||
+    !payload.route_names.every((item) => typeof item === 'string') ||
+    !isNonNegativeInteger(payload.total_tokens) ||
+    !isNonNegativeInteger(payload.media_count) ||
+    !isNonNegativeInteger(payload.media_bytes) ||
+    !isNonNegativeInteger(payload.submission_count)
+  ) {
+    return null;
+  }
+  return {
+    ...payload,
+    owner_id: payload.owner_id,
+    owner_username: payload.owner_username,
+    owner_is_active: payload.owner_is_active,
+    route_names: [...payload.route_names],
+    total_tokens: payload.total_tokens,
+    media_count: payload.media_count,
+    media_bytes: payload.media_bytes,
+    submission_count: payload.submission_count,
+  };
+}
+
+export function parseAdminSessionsResponse(
+  payload: unknown,
+): AdminSessionsResponse | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !Array.isArray(payload.sessions) ||
+    !isNonNegativeInteger(payload.total)
+  ) {
+    return null;
+  }
+  const sessions: AdminSessionSummary[] = [];
+  for (const item of payload.sessions) {
+    const parsed = parseAdminSessionSummary(item);
+    if (!parsed) return null;
+    sessions.push(parsed);
+  }
+  return { sessions, total: payload.total };
+}
+
+export function parseAdminUserSummary(
+  payload: unknown,
+): AdminUserSummary | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !isNonEmptyString(payload.id) ||
+    !isNonEmptyString(payload.username) ||
+    !isAuthRole(payload.role) ||
+    typeof payload.is_active !== 'boolean' ||
+    !isPositiveInteger(payload.max_retained_sessions) ||
+    !isNonNegativeInteger(payload.session_count) ||
+    !isNonNegativeInteger(payload.total_tokens) ||
+    !isNullableTimestamp(payload.last_login_at) ||
+    !isNonEmptyString(payload.created_at) ||
+    !isNonEmptyString(payload.updated_at)
+  ) {
+    return null;
+  }
+  return {
+    id: payload.id,
+    username: payload.username,
+    role: payload.role,
+    is_active: payload.is_active,
+    max_retained_sessions: payload.max_retained_sessions,
+    session_count: payload.session_count,
+    total_tokens: payload.total_tokens,
+    last_login_at: payload.last_login_at,
+    created_at: payload.created_at,
+    updated_at: payload.updated_at,
+  };
+}
+
+export function parseAdminUsersResponse(
+  payload: unknown,
+): AdminUsersResponse | null {
+  if (!isRecord(payload)) return null;
+  if (!Array.isArray(payload.users) || !isNonNegativeInteger(payload.total)) {
+    return null;
+  }
+  const users: AdminUserSummary[] = [];
+  for (const item of payload.users) {
+    const parsed = parseAdminUserSummary(item);
+    if (!parsed) return null;
+    users.push(parsed);
+  }
+  return { users, total: payload.total };
+}
+
+export function parseAdminUserPatchResponse(
+  payload: unknown,
+): AdminUserPatchResponse | null {
+  if (!isRecord(payload)) return null;
+  const user = parseAdminUserSummary(payload.user);
+  if (!user) return null;
+  const enforcement = payload.offline_enforcement;
+  if (
+    !isRecord(enforcement) ||
+    !isNonNegativeInteger(enforcement.sites_taken_offline) ||
+    !Array.isArray(enforcement.failed_session_ids) ||
+    !enforcement.failed_session_ids.every(isNonEmptyString)
+  ) {
+    return null;
+  }
+  return {
+    user,
+    offline_enforcement: {
+      sites_taken_offline: enforcement.sites_taken_offline,
+      failed_session_ids: [...enforcement.failed_session_ids],
+    },
   };
 }

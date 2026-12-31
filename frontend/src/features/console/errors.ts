@@ -11,6 +11,12 @@ export function sessionLimitReachedMessage(limit: number): string {
 }
 
 const errorMessages: Record<string, string> = {
+  forbidden: 'Admin access required.',
+  user_not_found: 'This user account could not be found.',
+  cannot_disable_self: 'You cannot disable your own account.',
+  cannot_disable_last_admin: 'Cannot disable the last active admin account.',
+  user_turn_limit_reached:
+    'You already have 2 active turns in progress. Wait for one to finish before starting another.',
   turn_in_progress:
     'A turn is already in progress for this session. Wait for it to finish or cancel it.',
   publish_in_progress:
@@ -159,6 +165,13 @@ export function isUnauthorizedError(error: unknown): boolean {
   return (
     error instanceof ConsoleApiError &&
     (error.status === 401 || error.code === 'not_authenticated')
+  );
+}
+
+export function isForbiddenError(error: unknown): boolean {
+  return (
+    error instanceof ConsoleApiError &&
+    (error.status === 403 || error.code === 'forbidden')
   );
 }
 

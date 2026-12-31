@@ -15,7 +15,11 @@ import {
   authApi,
   isUnauthenticatedAuthError,
 } from './auth-api';
-import { bumpAuthEpoch, setUnauthorizedHandler } from './auth-session';
+import {
+  bumpAuthEpoch,
+  setForbiddenHandler,
+  setUnauthorizedHandler,
+} from './auth-session';
 
 export type AuthStatus =
   'checking' | 'authenticated' | 'unauthenticated' | 'error';
@@ -182,6 +186,57 @@ export function AuthProvider({
       });
     });
   }, [updateState]);
+
+  // Any runtime 403 forbidden from an Admin API call re-checks GET /api/auth/me
+  // so a demoted account transitions cleanly to 403 Unauthorized (or /login on 401).
+  useEffect(() => {
+    return setForbiddenHandler(() => {
+      const current = stateRef.current;
+      if (current.status !== 'authenticated') return;
+      const controller = new AbortController();
+      const generation = checkGenerationRef.current + 1;
+      checkGenerationRef.current = generation;
+      checkAbortRef.current?.abort();
+      checkAbortRef.current = controller;
+
+      void api.me(controller.signal).then(
+        (user) => {
+          if (
+            generation !== checkGenerationRef.current ||
+            !mountedRef.current
+          ) {
+            return;
+          }
+          checkAbortRef.current = null;
+          updateState({
+            status: 'authenticated',
+            user,
+            reason: null,
+            errorMessage: null,
+          });
+        },
+        (error: unknown) => {
+          if (
+            generation !== checkGenerationRef.current ||
+            !mountedRef.current ||
+            isAbortError(error)
+          ) {
+            return;
+          }
+          checkAbortRef.current = null;
+          if (isUnauthenticatedAuthError(error)) {
+            bumpAuthEpoch();
+            updateState({
+              status: 'unauthenticated',
+              user: null,
+              reason: 'expired',
+              errorMessage: null,
+            });
+          }
+        },
+      );
+    });
+  }, [api, updateState]);
 
   const retryCheck = useCallback(() => {
     if (hasInitialAuthRef.current) return;

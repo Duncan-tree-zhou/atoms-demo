@@ -1,8 +1,12 @@
 import { env } from '@/shared/config/env';
 import { buildApiUrl } from '@/shared/helpers/api-url';
 
+export type AuthRole = 'user' | 'admin';
+
 export interface AuthUser {
+  id: string;
   username: string;
+  role: AuthRole;
 }
 
 export type AuthOperation = 'me' | 'login' | 'logout';
@@ -86,11 +90,20 @@ function extractErrorEnvelope(payload: unknown): {
 
 export function parseAuthUser(payload: unknown): AuthUser | null {
   if (!isRecord(payload) || !isRecord(payload.user)) return null;
-  const { username } = payload.user;
-  if (typeof username !== 'string') return null;
-  const trimmed = username.trim();
-  if (trimmed === '' || trimmed.length > 128) return null;
-  return { username: trimmed };
+  const { id, username, role } = payload.user;
+  if (typeof id !== 'string' || typeof username !== 'string') return null;
+  const trimmedId = id.trim();
+  const trimmedUsername = username.trim();
+  if (
+    trimmedId === '' ||
+    trimmedId.length > 128 ||
+    trimmedUsername === '' ||
+    trimmedUsername.length > 128
+  ) {
+    return null;
+  }
+  if (role !== 'user' && role !== 'admin') return null;
+  return { id: trimmedId, username: trimmedUsername, role };
 }
 
 export function retryAfterSeconds(

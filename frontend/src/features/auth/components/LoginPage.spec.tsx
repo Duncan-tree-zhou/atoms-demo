@@ -5,7 +5,12 @@ import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
 import { configureMockAuth, MOCK_FIXTURE_PASSWORD } from '@/mocks/handlers';
 import { createRoutes } from '@/routes';
-import { authLoginUrl, authMeUrl, worker } from '@/test/console-test-utils';
+import {
+  authLoginUrl,
+  authMeUrl,
+  MOCK_FIXTURE_USER,
+  worker,
+} from '@/test/console-test-utils';
 import { renderRoutes } from '@/test/render';
 
 const LOCALE_KEY = 'atoms.login.locale.v1';
@@ -315,7 +320,7 @@ describe('Login page', () => {
         await new Promise<void>((resolve) => {
           releaseLogin = resolve;
         });
-        return HttpResponse.json({ user: { username: 'fixture-user' } });
+        return HttpResponse.json({ user: MOCK_FIXTURE_USER });
       }),
     );
     const user = userEvent.setup();
@@ -625,7 +630,7 @@ describe('Login page', () => {
         capturedBody = await request.json();
         capturedAuthorization = request.headers.get('authorization');
         capturedCredentials = request.credentials;
-        return HttpResponse.json({ user: { username: 'fixture-user' } });
+        return HttpResponse.json({ user: MOCK_FIXTURE_USER });
       }),
     );
     const user = userEvent.setup();
@@ -657,7 +662,7 @@ describe('Login page', () => {
         await new Promise<void>((resolve) => {
           releaseLogin = resolve;
         });
-        return HttpResponse.json({ user: { username: 'fixture-user' } });
+        return HttpResponse.json({ user: MOCK_FIXTURE_USER });
       }),
     );
     const user = userEvent.setup();
@@ -942,7 +947,7 @@ describe('Login page', () => {
         await new Promise<void>((resolve) => {
           releaseMe = resolve;
         });
-        return HttpResponse.json({ user: { username: 'fixture-user' } });
+        return HttpResponse.json({ user: MOCK_FIXTURE_USER });
       }),
     );
     const authenticated = renderRoutes(createRoutes, {
@@ -1276,7 +1281,7 @@ describe('Login page', () => {
           await new Promise<void>((resolve) => {
             releaseLogin = resolve;
           });
-          return HttpResponse.json({ user: { username: 'fixture-user' } });
+          return HttpResponse.json({ user: MOCK_FIXTURE_USER });
         }),
       );
       const loadingView = renderRoutes(createRoutes, {
