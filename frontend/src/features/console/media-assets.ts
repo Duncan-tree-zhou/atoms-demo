@@ -48,7 +48,7 @@ export const MEDIA_ACCEPT_ATTRIBUTE =
   'image/jpeg,image/png,image/webp,image/gif,video/mp4,.jpg,.jpeg,.png,.webp,.gif,.mp4';
 
 export const MEDIA_FORMAT_HINTS =
-  'JPEG / PNG / WebP / GIF ≤ 15 MiB; MP4 ≤ 100 MiB, ≤ 5 min; SVG unsupported';
+  'JPEG / PNG / WebP / GIF ≤ 15 MiB (up to 40 MiB before resize); MP4 ≤ 100 MiB, ≤ 5 min; SVG unsupported';
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const ISO_UTC_PATTERN =

@@ -84,6 +84,11 @@ export interface UseSessionAssetsResult {
     files: readonly File[] | FileList,
     options?: UploadFilesOptions,
   ) => Promise<MediaAsset[]>;
+  reportUploadError: (
+    filename: string,
+    message: string,
+    source: 'assets' | 'composer',
+  ) => void;
   cancelUpload: (localId: string) => void;
   dismissUploadError: (errorId: string) => void;
   clearPublishedDeleteNotice: () => void;
@@ -514,6 +519,24 @@ export function useSessionAssets({
     setUploadErrors((current) => current.filter((item) => item.id !== errorId));
   }, []);
 
+  const reportUploadError = useCallback(
+    (filename: string, message: string, source: 'assets' | 'composer') => {
+      if (!mountedRef.current) return;
+      uploadSeqRef.current += 1;
+      const errorId = `upload-error-${uploadSeqRef.current}`;
+      setUploadErrors((current) => [
+        {
+          id: errorId,
+          filename,
+          message,
+          source,
+        },
+        ...current,
+      ]);
+    },
+    [],
+  );
+
   const clearPublishedDeleteNotice = useCallback(() => {
     setPublishedDeleteNotice(null);
   }, []);
@@ -809,6 +832,7 @@ export function useSessionAssets({
     publishedDeleteNotice,
     refresh,
     uploadFiles,
+    reportUploadError,
     cancelUpload,
     dismissUploadError,
     clearPublishedDeleteNotice,

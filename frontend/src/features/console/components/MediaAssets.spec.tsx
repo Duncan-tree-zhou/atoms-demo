@@ -182,6 +182,12 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
       new Uint8Array(20),
     );
     fireEvent.change(fileInput, { target: { files: [file] } });
+    const cropDialog = await screen.findByRole('dialog', {
+      name: 'Crop & optimize image',
+    });
+    await user.click(
+      within(cropDialog).getByRole('button', { name: 'Confirm & Upload' }),
+    );
 
     expect(
       await within(assetsRegion).findByText('cake-hero.jpg'),
@@ -247,10 +253,12 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     ).toBeInTheDocument();
     expect(uploadRequests).toBe(0);
 
-    const hugeImage = makeFile('huge.png', 16 * 1024 * 1024, 'image/png');
+    const hugeImage = makeFile('huge.png', 41 * 1024 * 1024, 'image/png');
     fireEvent.change(fileInput, { target: { files: [hugeImage] } });
     expect(
-      await within(assetsRegion).findByText(/exceeds the 15 MiB limit/i),
+      await within(assetsRegion).findByText(
+        /exceeds the 40 MiB pre-upload limit/i,
+      ),
     ).toBeInTheDocument();
     expect(uploadRequests).toBe(0);
 
@@ -268,6 +276,12 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
       new Uint8Array(128),
     );
     fireEvent.change(fileInput, { target: { files: [validImage] } });
+    const cropDialog = await screen.findByRole('dialog', {
+      name: 'Crop & optimize image',
+    });
+    await user.click(
+      within(cropDialog).getByRole('button', { name: 'Confirm & Upload' }),
+    );
     expect(
       await within(assetsRegion).findByText(
         /Server media storage is temporarily full/i,
@@ -456,6 +470,12 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     ) as HTMLInputElement;
     const pngFile = makeFile('hero.png', 16, 'image/png', new Uint8Array(16));
     fireEvent.change(composerAttachInput, { target: { files: [pngFile] } });
+    const cropDialog = await screen.findByRole('dialog', {
+      name: 'Crop & optimize image',
+    });
+    await user.click(
+      within(cropDialog).getByRole('button', { name: 'Confirm & Upload' }),
+    );
 
     expect(await screen.findByText('Processing…')).toBeInTheDocument();
 
@@ -899,6 +919,35 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     expect(await badShaRes.json()).toMatchObject({
       error: { code: 'invalid_request' },
     });
+
+    // Option 1A parity: completed static image upload normalizes source & web variants to shared image/webp
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const putOkRes = await fetch(
+      assetUploadPartUrl(badInit.upload_id, 1, session.id),
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: jpegBytes,
+      },
+    );
+    expect(putOkRes.status).toBe(200);
+    const completedRes = await fetch(
+      assetUploadCompleteUrl(badInit.upload_id, session.id),
+      { method: 'POST' },
+    );
+    expect(completedRes.status).toBe(201);
+    const completedAsset = (await completedRes.json()) as {
+      mime_type: string;
+      variants: { name: string; mime_type: string; size_bytes: number }[];
+    };
+    expect(completedAsset.mime_type).toBe('image/webp');
+    const webVariant = completedAsset.variants.find((v) => v.name === 'web');
+    const sourceVariant = completedAsset.variants.find(
+      (v) => v.name === 'source',
+    );
+    expect(webVariant?.mime_type).toBe('image/webp');
+    expect(sourceVariant?.mime_type).toBe('image/webp');
+    expect(sourceVariant?.size_bytes).toBe(webVariant?.size_bytes);
   });
 
   test('Should hydrate assets cleanly on session switch and zoom image in preview lightbox', async () => {
@@ -1052,6 +1101,14 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
       makeFile('third.png', 8, 'image/png', new Uint8Array(8)),
     ];
     fireEvent.change(fileInput, { target: { files } });
+    const batchDialog = await screen.findByRole('dialog', {
+      name: 'Optimize & upload images (3)',
+    });
+    await user.click(
+      within(batchDialog).getByRole('button', {
+        name: 'Optimize & Upload All (3)',
+      }),
+    );
 
     await waitFor(() => expect(uploadedNames).toEqual(['first.png']));
 
@@ -1137,6 +1194,12 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
         files: [makeFile('fast-worker.png', 8, 'image/png', new Uint8Array(8))],
       },
     });
+    const cropDialog = await screen.findByRole('dialog', {
+      name: 'Crop & optimize image',
+    });
+    await user.click(
+      within(cropDialog).getByRole('button', { name: 'Confirm & Upload' }),
+    );
 
     // Wait for upload to reach completing phase (after onInit registered callback)
     await screen.findByText('Finalizing…');

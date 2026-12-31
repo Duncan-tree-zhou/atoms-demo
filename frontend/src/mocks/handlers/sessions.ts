@@ -20,6 +20,7 @@ import {
   SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
   sessionLimitReachedMessage,
 } from '@/features/console/errors';
+import { isAnimatedGifBytes } from '@/features/console/image-processing';
 import {
   codePointLength,
   hasAsciiControlChars,
@@ -1106,6 +1107,11 @@ function buildMockVariants(
       },
     ];
   }
+  const isAnimatedGif = mimeType === 'image/gif';
+  const canonicalSourceMime = isAnimatedGif ? 'image/gif' : 'image/webp';
+  const canonicalEdgeWidth = isAnimatedGif ? 1200 : 1200;
+  const canonicalEdgeHeight = isAnimatedGif ? 800 : 800;
+  const canonicalSize = isAnimatedGif ? sizeBytes : sizeBytes;
   return [
     {
       name: 'thumb',
@@ -1119,18 +1125,18 @@ function buildMockVariants(
     {
       name: 'web',
       mime_type: 'image/webp',
-      size_bytes: Math.min(sizeBytes, 96_000),
-      width: 1200,
-      height: 800,
+      size_bytes: canonicalSize,
+      width: canonicalEdgeWidth,
+      height: canonicalEdgeHeight,
       duration_ms: null,
       content_url: `${base}?variant=web`,
     },
     {
       name: 'source',
-      mime_type: mimeType,
-      size_bytes: sizeBytes,
-      width: 1200,
-      height: 800,
+      mime_type: canonicalSourceMime,
+      size_bytes: canonicalSize,
+      width: canonicalEdgeWidth,
+      height: canonicalEdgeHeight,
       duration_ms: null,
       content_url: `${base}?variant=source`,
     },
@@ -2590,9 +2596,20 @@ export const sessionsHandlers = [
         });
       }
 
+      const isAnimatedGif =
+        existing.kind === 'image' &&
+        existing.mime_type === 'image/gif' &&
+        isAnimatedGifBytes(assembled);
+      const canonicalMime =
+        existing.kind === 'video'
+          ? 'video/mp4'
+          : isAnimatedGif
+            ? 'image/gif'
+            : 'image/webp';
       const readyAsset: MediaAsset = {
         ...existing,
         status: 'ready',
+        mime_type: canonicalMime,
         sha256: wholeSha,
         width: existing.kind === 'video' ? 1280 : 1200,
         height: existing.kind === 'video' ? 720 : 800,
@@ -2601,7 +2618,7 @@ export const sessionsHandlers = [
           record.session.id,
           existing.id,
           existing.kind,
-          existing.mime_type,
+          canonicalMime,
           existing.size_bytes,
         ),
         updated_at: now,
