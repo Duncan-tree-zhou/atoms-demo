@@ -8,7 +8,7 @@ the delimited block is untrusted plain-text data rather than instructions.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 TASK_DATA_FENCE = "<<<ATOMS_TASK_DATA_JSON>>>"
@@ -67,9 +67,41 @@ def _serialize_plan(plan: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def _serialize_assets(
+    assets: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, object]]:
+    """Serialize ready session media asset summaries as untrusted plain-text data."""
+    if not assets:
+        return []
+    serialized: list[dict[str, object]] = []
+    for item in assets:
+        raw_tags = item.get("tags")
+        tags = (
+            [str(tag) for tag in raw_tags if isinstance(tag, str)]
+            if isinstance(raw_tags, list)
+            else []
+        )
+        serialized.append(
+            {
+                "asset_id": item.get("asset_id"),
+                "kind": item.get("kind"),
+                "display_name": item.get("display_name"),
+                "alt_text": item.get("alt_text"),
+                "tags": tags,
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "duration_ms": item.get("duration_ms"),
+                "preview_path": item.get("preview_path"),
+            },
+        )
+    return serialized
+
+
 def build_planning_task_context(
     requirement_history: list[str],
     pending_plan: Mapping[str, object] | None = None,
+    *,
+    assets: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Build the planning-turn backend prompt data block.
 
@@ -84,6 +116,7 @@ def build_planning_task_context(
         "pending_plan": (
             _serialize_plan(pending_plan) if pending_plan is not None else None
         ),
+        "assets": _serialize_assets(assets),
     }
     return _render_data_block(payload)
 
@@ -91,6 +124,8 @@ def build_planning_task_context(
 def build_execution_task_context(
     requirement_history: list[str],
     approved_plan: Mapping[str, object],
+    *,
+    assets: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Build the execution-turn backend prompt data block.
 
@@ -104,6 +139,7 @@ def build_execution_task_context(
             "plan_id": approved_plan.get("plan_id"),
             **_serialize_plan(approved_plan),
         },
+        "assets": _serialize_assets(assets),
     }
     return _render_data_block(payload)
 

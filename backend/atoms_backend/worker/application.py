@@ -71,6 +71,7 @@ class PublishRequestPayload(PublishMetadataPayload):
     """Internal request body to build and stage one session site."""
 
     session_id: str
+    assets_manifest: dict[str, Any] | None = None
 
     @field_validator("session_id")
     @classmethod
@@ -179,6 +180,7 @@ async def publish_worker_site(
         published_url=payload.published_url,
         published_at=payload.published_at,
         version=payload.version,
+        assets_manifest=payload.assets_manifest,
     )
     try:
         return await supervisor.publish(metadata)

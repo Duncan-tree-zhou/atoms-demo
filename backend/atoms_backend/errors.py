@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from atoms_backend.web.request_paths import (
     is_auth_namespace,
     is_data_endpoint_scope,
+    is_media_assets_endpoint_scope,
 )
 
 
@@ -38,11 +39,20 @@ class ErrorCode(enum.StrEnum):
     PLAN_PENDING = "plan_pending"
     PLAN_NOT_PENDING = "plan_not_pending"
     PLAN_NOT_FOUND = "plan_not_found"
+    ASSET_NOT_FOUND = "asset_not_found"
+    UPLOAD_NOT_FOUND = "upload_not_found"
+    ASSET_QUOTA_EXCEEDED = "asset_quota_exceeded"
+    ASSET_NOT_READY = "asset_not_ready"
+    UPLOAD_INCOMPLETE = "upload_incomplete"
     PAYLOAD_TOO_LARGE = "payload_too_large"
     STORAGE_QUOTA_EXCEEDED = "storage_quota_exceeded"
+    UNSUPPORTED_MEDIA_TYPE = "unsupported_media_type"
+    RANGE_NOT_SATISFIABLE = "range_not_satisfiable"
+    MEDIA_VALIDATION_FAILED = "media_validation_failed"
     RATE_LIMITED = "rate_limited"
     INTERNAL_ERROR = "internal_error"
     SERVICE_UNAVAILABLE = "service_unavailable"
+    INSUFFICIENT_STORAGE = "insufficient_storage"
 
     # Internal trust-boundary codes (never used by the public contract).
     UNAUTHORIZED = "unauthorized"
@@ -120,12 +130,19 @@ def data_endpoint_headers(
     request: Request,
     headers: dict[str, str] | None,
 ) -> dict[str, str] | None:
-    """Add ``Cache-Control: no-store`` for website-data and auth responses."""
-    if not (is_data_endpoint_scope(request.scope) or is_auth_namespace(request.scope)):
+    """Add ``Cache-Control: no-store`` (and ``nosniff`` for media assets)."""
+    is_media = is_media_assets_endpoint_scope(request.scope)
+    if not (
+        is_media
+        or is_data_endpoint_scope(request.scope)
+        or is_auth_namespace(request.scope)
+    ):
         return headers
     merged = dict(headers) if headers else {}
     if not any(key.lower() == "cache-control" for key in merged):
         merged["Cache-Control"] = "no-store"
+    if is_media and not any(key.lower() == "x-content-type-options" for key in merged):
+        merged["X-Content-Type-Options"] = "nosniff"
     return merged
 
 

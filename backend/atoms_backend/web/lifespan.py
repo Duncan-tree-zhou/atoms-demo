@@ -49,12 +49,14 @@ async def lifespan_setup(
     _setup_db(app)
     reconciled = await app.state.turn_coordinator.reconcile_on_startup()
     app.state.publish_coordinator.reconcile_on_startup(reconciled)
+    await app.state.publish_coordinator.reconcile_media_on_startup(reconciled)
     init_redis(app)
     app.middleware_stack = app.build_middleware_stack()
 
     yield
     await app.state.publish_coordinator.shutdown()
     await app.state.deletion_coordinator.shutdown()
+    await app.state.media_service.shutdown()
     await app.state.turn_coordinator.shutdown()
     await app.state.session_hub.shutdown()
     await drain_notification_tasks(app)

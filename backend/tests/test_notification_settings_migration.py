@@ -17,6 +17,7 @@ from tests.test_deletion import (
 
 PREVIOUS_HEAD_REVISION = "f2b8c4e6d1a9"
 NEW_HEAD_REVISION = "a3c9e5f7b2d4"
+LATEST_HEAD_REVISION = "c8e2a4f1b6d9"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -67,15 +68,16 @@ async def _columns(engine_url: str, table: str) -> list[str]:
 
 
 def test_notification_settings_migration_single_head_after_f2b8() -> None:
-    """There is exactly one Alembic head and it directly follows f2b8."""
+    """There is exactly one Alembic head and a3c9e5f7b2d4 follows f2b8."""
     heads = _run_alembic("atoms_unused_heads_140", "heads")
     assert heads.returncode == 0, heads.stderr
     lines = [line for line in heads.stdout.splitlines() if line.strip()]
     assert len(lines) == 1
-    assert NEW_HEAD_REVISION in lines[0]
+    assert LATEST_HEAD_REVISION in lines[0]
     history = _run_alembic("atoms_unused_heads_140", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
+    assert f"{NEW_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_fresh_upgrade_downgrade_roundtrip_and_legacy_data_preserved() -> None:
@@ -107,11 +109,11 @@ def test_fresh_upgrade_downgrade_roundtrip_and_legacy_data_preserved() -> None:
             ),
         )
 
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert upgrade.returncode == 0, upgrade.stderr
         current = _run_alembic(db_name, "current")
         assert current.returncode == 0
-        assert f"{NEW_HEAD_REVISION} (head)" in current.stdout
+        assert NEW_HEAD_REVISION in current.stdout
         assert asyncio.run(_table_exists(url, "session_notification_settings"))
         assert asyncio.run(_columns(url, "session_notification_settings")) == [
             "session_id",
@@ -178,7 +180,7 @@ def test_fresh_upgrade_downgrade_roundtrip_and_legacy_data_preserved() -> None:
             == 1
         )
 
-        reupgrade = _run_alembic(db_name, "upgrade", "head")
+        reupgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert asyncio.run(_table_exists(url, "session_notification_settings"))
         assert (
@@ -269,7 +271,7 @@ def test_fresh_database_upgrade_and_downgrade_no_data_loss() -> None:
     session_id = str(uuid.uuid4())
     now = datetime.now(UTC)
     try:
-        upgrade = _run_alembic(db_name, "upgrade", "head")
+        upgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert upgrade.returncode == 0, upgrade.stderr
         asyncio.run(
             _execute(
@@ -311,7 +313,7 @@ def test_fresh_database_upgrade_and_downgrade_no_data_loss() -> None:
             )
             == 1
         )
-        reupgrade = _run_alembic(db_name, "upgrade", "head")
+        reupgrade = _run_alembic(db_name, "upgrade", NEW_HEAD_REVISION)
         assert reupgrade.returncode == 0, reupgrade.stderr
         assert asyncio.run(_table_exists(url, "session_notification_settings"))
     finally:

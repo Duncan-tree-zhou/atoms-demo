@@ -67,10 +67,11 @@ def _single_session_token(scope: dict[str, Any]) -> str | None:
 
 
 def _error_headers(payload: bytes) -> list[tuple[bytes, bytes]]:
-    """Build denial/error response headers with no-store caching."""
+    """Build denial/error response headers with no-store and nosniff."""
     return [
         (b"content-type", b"application/json"),
         (b"cache-control", b"no-store"),
+        (b"x-content-type-options", b"nosniff"),
         (b"content-length", str(len(payload)).encode("ascii")),
     ]
 

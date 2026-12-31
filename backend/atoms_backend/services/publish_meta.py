@@ -344,6 +344,7 @@ def inject_session_meta_file(
     *,
     session_title: str | None = None,
     public_origin: str | None = None,
+    allowed_media_tokens: set[str] | None = None,
 ) -> None:
     """Stamp a staged index.html; with title/origin, full normalization.
 
@@ -362,6 +363,7 @@ def inject_session_meta_file(
             session_id=session_id,
             session_title=session_title,
             public_origin=public_origin,
+            allowed_media_tokens=allowed_media_tokens,
         )
         return
     try:
@@ -844,6 +846,29 @@ def _own_route_file_present(
     return _resolve_snapshot_regular_file(snapshot_root, local.normalized)
 
 
+_PUBLISHED_MEDIA_PATH_RE = re.compile(
+    r"^/m/([A-Za-z0-9_-]{22,48})/([a-z_]+\.[a-z0-9]{2,5})$",
+)
+
+
+def _resolve_published_media_og_image(
+    value: str,
+    public_origin: str,
+    allowed_media_tokens: set[str] | None,
+) -> str | None:
+    """Resolve root-relative ``/m/<token>/<file>`` to ``<origin>/m/<token>/<file>``."""
+    if not allowed_media_tokens:
+        return None
+    trimmed = value.strip()
+    match = _PUBLISHED_MEDIA_PATH_RE.fullmatch(trimmed)
+    if match is None:
+        return None
+    token = match.group(1)
+    if token not in allowed_media_tokens:
+        return None
+    return f"{public_origin.rstrip('/')}{trimmed}"
+
+
 def _resolve_og_image_value(
     value: str,
     snapshot_root: Path,
@@ -851,6 +876,7 @@ def _resolve_og_image_value(
     session_id: str,
     *,
     check_own_files: bool,
+    allowed_media_tokens: set[str] | None = None,
 ) -> str | None:
     """Resolve/validate one og:image candidate to an absolute http(s) URL."""
     absolute = _absolute_http_url(value)
@@ -865,6 +891,13 @@ def _resolve_og_image_value(
             if present is False:
                 return None
         return absolute
+    media_url = _resolve_published_media_og_image(
+        value,
+        public_origin,
+        allowed_media_tokens,
+    )
+    if media_url is not None:
+        return media_url
     local = _parse_local_path(value)
     if local is None:
         return None
@@ -1002,6 +1035,7 @@ def _select_image_url(
     *,
     allow_copy: bool,
     check_own_files: bool,
+    allowed_media_tokens: set[str] | None = None,
 ) -> str | None:
     """Select og:image per the contract, optionally copying the fallback card."""
     for value in og_values:
@@ -1011,6 +1045,7 @@ def _select_image_url(
             public_origin,
             session_id,
             check_own_files=check_own_files,
+            allowed_media_tokens=allowed_media_tokens,
         )
         if url is not None:
             return url
@@ -1220,6 +1255,7 @@ def _normalize_publish_html(
     session_title: str,
     public_origin: str,
     snapshot_root: Path,
+    allowed_media_tokens: set[str] | None = None,
 ) -> str:
     """Return HTML with normalized share/SEO metadata and fallback assets."""
     _require_real_directory(snapshot_root, "site snapshot")
@@ -1234,6 +1270,7 @@ def _normalize_publish_html(
         session_id,
         allow_copy=True,
         check_own_files=False,
+        allowed_media_tokens=allowed_media_tokens,
     )
     if image_url is None:
         raise PublishMetaError("The share card image could not be resolved.")
@@ -1273,6 +1310,7 @@ def normalize_publish_file(
     session_id: str,
     session_title: str,
     public_origin: str,
+    allowed_media_tokens: set[str] | None = None,
 ) -> None:
     """Atomically normalize a staged snapshot's index.html and fallback assets."""
     snapshot_root = index_path.parent
@@ -1294,6 +1332,7 @@ def normalize_publish_file(
         session_title=session_title,
         public_origin=public_origin,
         snapshot_root=snapshot_root,
+        allowed_media_tokens=allowed_media_tokens,
     )
     if rendered == text:
         return

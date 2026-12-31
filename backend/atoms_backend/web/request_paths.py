@@ -23,6 +23,12 @@ _SESSION_DATA_STATS_PATTERN = re.compile(
 _SESSION_DATA_EXPORT_PATTERN = re.compile(
     r"^/api/sessions/[^/]+/data/export\.csv$",
 )
+_SESSION_MEDIA_ASSETS_PATTERN = re.compile(
+    r"^/api/sessions/[^/]+/assets(?:/.*)?$",
+)
+_SESSION_MEDIA_UPLOAD_PART_PATTERN = re.compile(
+    r"^/api/sessions/[^/]+/assets/uploads/[^/]+/parts/[^/]+$",
+)
 
 
 def normalize_path_for_auth(path: str) -> str:
@@ -171,6 +177,38 @@ def is_public_data_submit_scope(scope: _Scope) -> bool:
     return any(
         is_public_data_submit_path(candidate) for candidate in _path_candidates(scope)
     )
+
+
+def is_media_assets_endpoint_path(path: str) -> bool:
+    """Return whether a route-relative path targets /api/sessions/{id}/assets*."""
+    normalized = _normalized_data_endpoint_path(path)
+    return bool(_SESSION_MEDIA_ASSETS_PATTERN.match(normalized))
+
+
+def is_media_assets_endpoint_scope(scope: _Scope) -> bool:
+    """Return whether any path variant targets /api/sessions/{id}/assets*."""
+    return any(
+        is_media_assets_endpoint_path(candidate)
+        for candidate in _path_candidates(scope)
+    )
+
+
+def is_media_upload_part_scope(scope: _Scope) -> bool:
+    """Return whether scope is a canonical PUT to the chunked part-upload route.
+
+    Strictly checks ``canonical_route_path`` so duplicate slashes, dot segments,
+    trailing slashes, or percent-encoded path tricks can never bypass the
+    1 MiB body-size middleware.
+    """
+    if scope.get("type") != "http":
+        return False
+    method = scope.get("method")
+    if not isinstance(method, str) or method.upper() != "PUT":
+        return False
+    route_path = canonical_route_path(scope)
+    if route_path is None:
+        return False
+    return _SESSION_MEDIA_UPLOAD_PART_PATTERN.fullmatch(route_path) is not None
 
 
 def canonical_route_path(scope: _Scope) -> str | None:

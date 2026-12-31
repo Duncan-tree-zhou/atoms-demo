@@ -122,6 +122,7 @@ class PublishMetadata:
     published_url: str
     published_at: str
     version: str
+    assets_manifest: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -213,6 +214,57 @@ def _is_real_directory(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISDIR(info.st_mode)
+
+
+def _swap_in_publish_manifest_sync(
+    workspace: Path,
+    published_manifest: dict[str, Any],
+    template_dir: Path | None,
+) -> bytes | None:
+    """Save existing draft manifest bytes and write published-mode aetherAssets.json."""
+    from atoms_backend.services.media_workspace import (  # noqa: PLC0415
+        write_workspace_manifest_sync,
+    )
+
+    manifest_path = workspace / APP_DIRNAME / "src" / "lib" / "aetherAssets.json"
+    previous: bytes | None = None
+    try:
+        info = manifest_path.lstat()
+        if (
+            not stat.S_ISLNK(info.st_mode)
+            and stat.S_ISREG(info.st_mode)
+            and info.st_size <= PUBLISH_JSON_MAX_BYTES
+        ):
+            previous = manifest_path.read_bytes()
+    except OSError:
+        previous = None
+    write_workspace_manifest_sync(
+        workspace,
+        published_manifest,
+        template_dir=template_dir,
+    )
+    return previous
+
+
+def _restore_draft_manifest_sync(
+    workspace: Path,
+    previous_bytes: bytes | None,
+) -> None:
+    """Restore previous draft aetherAssets.json (or empty draft) after build."""
+    from atoms_backend.services.media_workspace import (  # noqa: PLC0415
+        EMPTY_DRAFT_MANIFEST,
+        write_workspace_manifest_sync,
+    )
+
+    manifest: dict[str, Any] = dict(EMPTY_DRAFT_MANIFEST)
+    if previous_bytes is not None:
+        try:
+            parsed: Any = json.loads(previous_bytes.decode("utf-8"))
+            if isinstance(parsed, dict) and parsed.get("mode") == "draft":
+                manifest = parsed
+        except (UnicodeDecodeError, ValueError):
+            manifest = dict(EMPTY_DRAFT_MANIFEST)
+    write_workspace_manifest_sync(workspace, manifest, template_dir=None)
 
 
 def _directory_has_entries(path: Path) -> bool:
@@ -490,7 +542,7 @@ class PublishSupervisor:
             await self._cleanup_staging_async(parsed)
         return result
 
-    async def _execute_publish(  # noqa: PLR0911
+    async def _execute_publish(  # noqa: C901, PLR0911, PLR0912
         self,
         active: ActivePublish,
         metadata: PublishMetadata,
@@ -513,6 +565,8 @@ class PublishSupervisor:
         log_handle: BinaryIO | None = None
         log_name: str | None = None
         claimed = False
+        manifest_swapped = False
+        previous_manifest_bytes: bytes | None = None
         try:
             await asyncio.to_thread(
                 reclaim_workspace_for_supervisor,
@@ -556,6 +610,14 @@ class PublishSupervisor:
                     "Publish failed: the build was cancelled (see logs).",
                     log_name,
                 )
+            if metadata.assets_manifest is not None:
+                previous_manifest_bytes = await asyncio.to_thread(
+                    _swap_in_publish_manifest_sync,
+                    workspace,
+                    metadata.assets_manifest,
+                    self._workspace_service.template_dir,
+                )
+                manifest_swapped = True
             try:
                 build_config = await asyncio.to_thread(
                     self._prepare_build_config,
@@ -600,6 +662,20 @@ class PublishSupervisor:
                 with contextlib.suppress(OSError):
                     log_handle.close()
             active.process = None
+            if manifest_swapped:
+                with contextlib.suppress(Exception):
+                    if not claimed and context.is_root_uid_isolation:
+                        await asyncio.to_thread(
+                            reclaim_workspace_for_supervisor,
+                            context,
+                            self._workspace_service,
+                        )
+                        claimed = True
+                    await asyncio.to_thread(
+                        _restore_draft_manifest_sync,
+                        workspace,
+                        previous_manifest_bytes,
+                    )
             if claimed:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
