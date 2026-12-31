@@ -1056,6 +1056,27 @@ function createUploadAbortError(): DOMException {
   return new DOMException('Upload cancelled.', 'AbortError');
 }
 
+function shouldAbortServerUploadOnError(error: unknown): boolean {
+  if (!(error instanceof ConsoleApiError)) return true;
+  if (
+    error.status === 401 ||
+    error.code === 'not_authenticated' ||
+    error.code === 'session_deleting' ||
+    error.code === 'upload_not_found'
+  ) {
+    return false;
+  }
+  // Synchronous complete validation failures (415/422) already abort and clean
+  // up the uncommitted upload on the server per contract.
+  if (
+    (error.status === 415 && error.code === 'unsupported_media_type') ||
+    (error.status === 422 && error.code === 'media_validation_failed')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function uploadSessionAssetWithApi(
   api: Pick<
     ConsoleApi,
@@ -1166,6 +1187,9 @@ export async function uploadSessionAssetWithApi(
         await abortOnServer();
         throw isAbortError(error) ? error : createUploadAbortError();
       }
+      if (shouldAbortServerUploadOnError(error)) {
+        await abortOnServer();
+      }
       throw error;
     }
 
@@ -1213,6 +1237,9 @@ export async function uploadSessionAssetWithApi(
     if (signal?.aborted || isAbortError(error)) {
       await abortOnServer();
       throw isAbortError(error) ? error : createUploadAbortError();
+    }
+    if (shouldAbortServerUploadOnError(error)) {
+      await abortOnServer();
     }
     throw error;
   }

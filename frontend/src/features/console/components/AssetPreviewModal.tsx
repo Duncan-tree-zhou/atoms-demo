@@ -13,6 +13,7 @@ import { ChatIcon, CloseIcon } from './Icons';
 
 export interface AssetPreviewModalProps {
   asset: MediaAsset;
+  disabled?: boolean;
   onClose: () => void;
   onUseInChat: (asset: MediaAsset) => void;
 }
@@ -28,13 +29,19 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 
 export function AssetPreviewModal({
   asset,
+  disabled = false,
   onClose,
   onUseInChat,
 }: AssetPreviewModalProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
   const [zoomed, setZoomed] = useState(false);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const previewUrl = getAssetPreviewUrl(asset);
   const posterUrl = getVideoPosterUrl(asset);
@@ -54,7 +61,7 @@ export function AssetPreviewModal({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -88,7 +95,7 @@ export function AssetPreviewModal({
         previouslyFocused.focus();
       }
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -106,7 +113,7 @@ export function AssetPreviewModal({
         role="dialog"
         tabIndex={-1}
       >
-        <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 sm:gap-3">
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-base font-semibold" id={titleId}>
               {asset.display_name}
@@ -130,6 +137,7 @@ export function AssetPreviewModal({
               </Button>
             )}
             <Button
+              disabled={disabled}
               onClick={() => {
                 onClose();
                 onUseInChat(asset);
@@ -165,6 +173,7 @@ export function AssetPreviewModal({
               src={previewUrl}
             />
           ) : previewUrl ? (
+            // biome-ignore lint/a11y/useKeyWithClickEvents: Keyboard zoom is provided by the dedicated header Zoom button
             <img
               alt={asset.alt_text ?? asset.display_name}
               className={cn(
@@ -174,12 +183,6 @@ export function AssetPreviewModal({
                   : 'max-h-[65dvh] max-w-full cursor-zoom-in object-contain',
               )}
               onClick={() => setZoomed((current) => !current)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault();
-                  setZoomed((current) => !current);
-                }
-              }}
               src={previewUrl}
             />
           ) : (

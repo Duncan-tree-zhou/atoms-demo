@@ -186,11 +186,12 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     expect(
       await within(assetsRegion).findByText('cake-hero.jpg'),
     ).toBeInTheDocument();
-    expect(
-      await within(assetsRegion).findByRole('progressbar', {
-        name: 'Upload progress for cake-hero.jpg',
-      }),
-    ).toHaveAttribute('aria-valuenow', '40');
+    const progressBar = await within(assetsRegion).findByRole('progressbar', {
+      name: 'Upload progress for cake-hero.jpg',
+    });
+    await waitFor(() =>
+      expect(progressBar).toHaveAttribute('aria-valuenow', '40'),
+    );
     expect(initCalls).toBe(1);
 
     await user.click(
@@ -380,12 +381,17 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     const nameInput = within(assetsRegion).getByLabelText('Display name');
     expect(nameInput).toHaveValue('Hero Coffee Pour');
 
-    // IME composing Enter & Escape must be ignored
+    // IME composing Enter & Escape (including WebKit keyCode 229 / Process) must be ignored
     fireEvent.keyDown(nameInput, { key: 'Enter', isComposing: true });
     fireEvent.keyDown(nameInput, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(nameInput, { key: 'Process', keyCode: 229 });
     expect(
       within(assetsRegion).getByLabelText('Display name'),
     ).toBeInTheDocument();
+    // Save button stays disabled when metadata is unchanged
+    expect(
+      within(assetsRegion).getByRole('button', { name: 'Save' }),
+    ).toBeDisabled();
 
     // Non-composing Escape cancels edit
     await user.keyboard('{Escape}');
@@ -711,6 +717,9 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
           name: 'Delete Locked Asset',
         }),
       ).toBeDisabled();
+      expect(
+        within(assetsRegion).getByRole('button', { name: 'Use in chat' }),
+      ).toBeDisabled();
 
       view.unmount();
     }
@@ -854,6 +863,42 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     expect(getRes.status).toBe(200);
     const missingRes = await fetch(assetUrl('missing-asset', session.id));
     expect(missingRes.status).toBe(404);
+
+    // Contract step 6 precedence: invalid parts / sha256 types on /complete -> 400 invalid_request
+    const badInitRes = await fetch(assetUploadsUrl(session.id), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: 'check.png',
+        size_bytes: 4,
+        declared_mime: 'image/png',
+      }),
+    });
+    const badInit = (await badInitRes.json()) as { upload_id: string };
+    const badPartsRes = await fetch(
+      assetUploadCompleteUrl(badInit.upload_id, session.id),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parts: 'not-an-array' }),
+      },
+    );
+    expect(badPartsRes.status).toBe(400);
+    expect(await badPartsRes.json()).toMatchObject({
+      error: { code: 'invalid_request' },
+    });
+    const badShaRes = await fetch(
+      assetUploadCompleteUrl(badInit.upload_id, session.id),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha256: 'not-hex' }),
+      },
+    );
+    expect(badShaRes.status).toBe(400);
+    expect(await badShaRes.json()).toMatchObject({
+      error: { code: 'invalid_request' },
+    });
   });
 
   test('Should hydrate assets cleanly on session switch and zoom image in preview lightbox', async () => {
@@ -925,5 +970,290 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
 
     expect(await screen.findByText('Beta Gallery Shot')).toBeInTheDocument();
     expect(screen.queryByText('Alpha Hero Photo')).not.toBeInTheDocument();
+  });
+
+  test('Should stop queued multi-file uploads when session switches or enters deletion status', async () => {
+    const first = makeSession({
+      id: SESSION_ID,
+      title: 'Batch Session A',
+      updated_at: '2026-12-30T10:10:00Z',
+    });
+    const second = makeSession({
+      id: OTHER_SESSION_ID,
+      title: 'Batch Session B',
+      updated_at: '2026-12-30T10:09:00Z',
+    });
+    seedMockSession({ session: first });
+    seedMockSession({ session: second });
+
+    const uploadedNames: string[] = [];
+    const part1Gate = deferred<void>();
+    worker.use(
+      http.post(assetUploadsUrl(first.id), async ({ request }) => {
+        const body = (await request.json()) as { filename: string };
+        uploadedNames.push(body.filename);
+        return HttpResponse.json(
+          {
+            upload_id: `up-${uploadedNames.length}`,
+            asset_id: `asset-${uploadedNames.length}`,
+            part_size_bytes: 16,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(assetUploadsUrl(second.id), async ({ request }) => {
+        const body = (await request.json()) as { filename: string };
+        uploadedNames.push(`SECOND:${body.filename}`);
+        return HttpResponse.json(
+          {
+            upload_id: 'up-wrong',
+            asset_id: 'asset-wrong',
+            part_size_bytes: 16,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.put(assetUploadPartUrl('up-1', 1, first.id), async ({ request }) => {
+        await new Promise<void>((resolve) => {
+          request.signal.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
+          void part1Gate.promise.then(resolve);
+        });
+        return HttpResponse.json({
+          part_no: 1,
+          size_bytes: 8,
+          sha256: SAMPLE_SHA256,
+        });
+      }),
+      http.delete(
+        assetUploadUrl('up-1', first.id),
+        () => new HttpResponse(null, { status: 204 }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    await openSession(user, first);
+    await user.click(screen.getByRole('tab', { name: 'Assets' }));
+    const assetsRegion = await screen.findByRole('region', {
+      name: 'Session assets',
+    });
+    const fileInput = within(assetsRegion).getByLabelText(
+      'Upload media files',
+    ) as HTMLInputElement;
+
+    const files = [
+      makeFile('first.png', 8, 'image/png', new Uint8Array(8)),
+      makeFile('second.png', 8, 'image/png', new Uint8Array(8)),
+      makeFile('third.png', 8, 'image/png', new Uint8Array(8)),
+    ];
+    fireEvent.change(fileInput, { target: { files } });
+
+    await waitFor(() => expect(uploadedNames).toEqual(['first.png']));
+
+    // Switch to Session B while first.png is in flight
+    const sidebar = screen.getByRole('complementary', {
+      name: 'Session sidebar',
+    });
+    await user.click(
+      within(sidebar).getByRole('button', { name: /^Batch Session B/ }),
+    );
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(2));
+    await connectSocket(latestSocket(), second);
+
+    part1Gate.resolve();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+
+    // Neither second.png nor third.png may be uploaded to Session A or Session B
+    expect(uploadedNames).toEqual(['first.png']);
+  });
+
+  test('Should handle WS ready arriving before 202 complete settles and GET single-asset fallback polling', async () => {
+    const session = makeSession({ title: 'Async race app' });
+    seedMockSession({ session });
+
+    const completeGate = deferred<void>();
+    const raceAssetId = 'asset-race-ready';
+    const readyAsset = makeMediaAsset({
+      id: raceAssetId,
+      session_id: session.id,
+      display_name: 'Fast Worker Shot',
+      original_filename: 'fast-worker.png',
+      mime_type: 'image/png',
+      status: 'ready',
+      updated_at: '2026-12-30T10:05:00Z',
+    });
+    const staleProcessing = makeMediaAsset({
+      id: raceAssetId,
+      session_id: session.id,
+      display_name: 'Fast Worker Shot',
+      original_filename: 'fast-worker.png',
+      mime_type: 'image/png',
+      status: 'processing',
+      variants: [],
+      updated_at: '2026-12-30T10:04:59Z',
+    });
+
+    worker.use(
+      http.post(assetUploadsUrl(session.id), () =>
+        HttpResponse.json(
+          {
+            upload_id: 'up-race',
+            asset_id: raceAssetId,
+            part_size_bytes: 16,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          { status: 201 },
+        ),
+      ),
+      http.put(assetUploadPartUrl('up-race', 1, session.id), () =>
+        HttpResponse.json({
+          part_no: 1,
+          size_bytes: 8,
+          sha256: SAMPLE_SHA256,
+        }),
+      ),
+      http.post(assetUploadCompleteUrl('up-race', session.id), async () => {
+        await completeGate.promise;
+        return HttpResponse.json(staleProcessing, { status: 202 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    const socket = await openSession(user, session);
+
+    const composerAttachInput = screen.getByLabelText(
+      'Attach media files',
+    ) as HTMLInputElement;
+    fireEvent.change(composerAttachInput, {
+      target: {
+        files: [makeFile('fast-worker.png', 8, 'image/png', new Uint8Array(8))],
+      },
+    });
+
+    // Wait for upload to reach completing phase (after onInit registered callback)
+    await screen.findByText('Finalizing…');
+
+    // WS `asset_updated(ready)` arrives BEFORE HTTP 202 complete resolves!
+    await emitFrame(socket, makeAssetUpdatedFrame(readyAsset));
+
+    const composer = screen.getByRole('textbox', { name: 'Message' });
+    await waitFor(() =>
+      expect(composer).toHaveValue(
+        `Use uploaded image "Fast Worker Shot" (asset_id: ${raceAssetId})`,
+      ),
+    );
+
+    // Now HTTP 202 processing settles — must NOT regress card or add Processing chip!
+    await act(async () => {
+      completeGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(screen.queryByText('Processing…')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Assets' }));
+    const assetsRegion = await screen.findByRole('region', {
+      name: 'Session assets',
+    });
+    const card = await within(assetsRegion).findByRole('article', {
+      name: 'Media asset Fast Worker Shot',
+    });
+    expect(card).toHaveAttribute('data-asset-status', 'ready');
+
+    // Also verify bounded GET /api/sessions/{id}/assets/{asset_id} fallback
+    // transitions a processing asset when no WS frame arrives
+    const fallbackAssetId = 'asset-poll-fallback';
+    const processingOnly = makeMediaAsset({
+      id: fallbackAssetId,
+      session_id: session.id,
+      display_name: 'Fallback Polled Image',
+      status: 'processing',
+      variants: [],
+      updated_at: '2026-12-30T10:06:00Z',
+    });
+    const fallbackReady = makeMediaAsset({
+      id: fallbackAssetId,
+      session_id: session.id,
+      display_name: 'Fallback Polled Image',
+      status: 'ready',
+      updated_at: '2026-12-30T10:06:05Z',
+    });
+    let singleAssetPolls = 0;
+    worker.use(
+      http.get(assetUrl(fallbackAssetId, session.id), () => {
+        singleAssetPolls += 1;
+        return HttpResponse.json(fallbackReady);
+      }),
+    );
+
+    await emitFrame(socket, makeAssetUpdatedFrame(processingOnly));
+    expect(
+      await within(assetsRegion).findByRole('article', {
+        name: 'Media asset Fallback Polled Image',
+      }),
+    ).toHaveAttribute('data-asset-status', 'processing');
+
+    await waitFor(
+      () => {
+        expect(singleAssetPolls).toBeGreaterThanOrEqual(1);
+        expect(
+          within(assetsRegion).getByRole('article', {
+            name: 'Media asset Fallback Polled Image',
+          }),
+        ).toHaveAttribute('data-asset-status', 'ready');
+      },
+      { timeout: 4000 },
+    );
+  });
+
+  test('Should preserve focus inside AssetPreviewModal when parent re-renders from live WS frames', async () => {
+    const session = makeSession({ title: 'Modal focus app' });
+    const asset = makeMediaAsset({
+      id: ASSET_ID,
+      session_id: session.id,
+      display_name: 'Focus Stable Image',
+    });
+    seedMockSession({ session, assets: { assets: [asset] } });
+
+    const user = userEvent.setup();
+    const socket = await openSession(user, session);
+    await user.click(screen.getByRole('tab', { name: 'Assets' }));
+    await screen.findByText('Focus Stable Image');
+
+    await user.click(
+      screen.getByRole('button', { name: 'Preview Focus Stable Image' }),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Focus Stable Image',
+    });
+    const zoomBtn = within(dialog).getByRole('button', { name: 'Zoom in' });
+    zoomBtn.focus();
+    expect(document.activeElement).toBe(zoomBtn);
+
+    // Emit a live WS frame that triggers parent ChatView & AssetsPanel re-render
+    await emitFrame(
+      socket,
+      makeAssetUpdatedFrame(
+        makeMediaAsset({
+          id: VIDEO_ASSET_ID,
+          session_id: session.id,
+          kind: 'video',
+          display_name: 'Background Arrived Video',
+        }),
+      ),
+    );
+    expect(
+      await screen.findByText('Background Arrived Video'),
+    ).toBeInTheDocument();
+
+    // Focus must remain on Zoom in — not stolen back to Close preview!
+    expect(document.activeElement).toBe(zoomBtn);
   });
 });

@@ -69,6 +69,22 @@ const statusConfig: Record<
   },
 };
 
+function isImeComposing(event: ReactKeyboardEvent<HTMLElement>): boolean {
+  return (
+    event.nativeEvent.isComposing ||
+    event.key === 'Process' ||
+    event.nativeEvent.keyCode === 229
+  );
+}
+
+function areTagsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
 export function AssetCard({
   asset,
   disabled,
@@ -138,6 +154,19 @@ export function AssetCard({
     setRestoreEditFocus(true);
   };
 
+  const metadataValidation = editing
+    ? validateAssetMetadataEdit({
+        displayName: displayNameDraft,
+        altText: altTextDraft,
+        tagsText: tagsDraft,
+      })
+    : null;
+  const isMetadataUnchanged =
+    metadataValidation?.ok === true &&
+    metadataValidation.value.display_name === asset.display_name &&
+    metadataValidation.value.alt_text === asset.alt_text &&
+    areTagsEqual(metadataValidation.value.tags, asset.tags);
+
   const submitEdit = async () => {
     if (saving || disabled) return;
     const validated = validateAssetMetadataEdit({
@@ -147,6 +176,16 @@ export function AssetCard({
     });
     if (!validated.ok) {
       setEditError(validated.error);
+      return;
+    }
+    if (
+      validated.value.display_name === asset.display_name &&
+      validated.value.alt_text === asset.alt_text &&
+      areTagsEqual(validated.value.tags, asset.tags)
+    ) {
+      setEditing(false);
+      setEditError(null);
+      setRestoreEditFocus(true);
       return;
     }
     setSaving(true);
@@ -171,7 +210,7 @@ export function AssetCard({
   };
 
   const handleEditKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeComposing(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       cancelEdit();
@@ -355,7 +394,11 @@ export function AssetCard({
             )}
 
             <div className="flex items-center gap-1.5 pt-0.5">
-              <Button disabled={saving} size="xs" type="submit">
+              <Button
+                disabled={saving || isMetadataUnchanged}
+                size="xs"
+                type="submit"
+              >
                 {saving ? 'Saving…' : 'Save'}
               </Button>
               <Button
@@ -435,6 +478,7 @@ export function AssetCard({
             <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-1">
               {isReady && (
                 <Button
+                  disabled={disabled}
                   onClick={() => onUseInChat(asset)}
                   size="xs"
                   type="button"

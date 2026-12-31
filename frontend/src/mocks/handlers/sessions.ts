@@ -2399,6 +2399,65 @@ export const sessionsHandlers = [
         body = parsed;
       }
 
+      // Step 6: validate optional parts & sha256 body field types/formats before
+      // part completeness checks (contract precedence).
+      let validatedParts: { part_no: number; sha256?: string }[] | null = null;
+      if (body.parts !== undefined && body.parts !== null) {
+        if (!Array.isArray(body.parts)) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'parts must be an array or null.',
+          );
+        }
+        validatedParts = [];
+        for (const item of body.parts) {
+          if (
+            !isPlainRecord(item) ||
+            typeof item.part_no !== 'number' ||
+            !Number.isInteger(item.part_no) ||
+            item.part_no < 1
+          ) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              'Each part entry must have a positive integer part_no.',
+            );
+          }
+          if (
+            item.sha256 !== undefined &&
+            item.sha256 !== null &&
+            (typeof item.sha256 !== 'string' ||
+              !SHA256_HEX_REGEX.test(item.sha256))
+          ) {
+            return mediaErrorResponse(
+              400,
+              'invalid_request',
+              'Invalid part sha256 format.',
+            );
+          }
+          validatedParts.push({
+            part_no: item.part_no,
+            ...(typeof item.sha256 === 'string' ? { sha256: item.sha256 } : {}),
+          });
+        }
+      }
+
+      let bodySha: string | null = null;
+      if (body.sha256 !== undefined && body.sha256 !== null) {
+        if (
+          typeof body.sha256 !== 'string' ||
+          !SHA256_HEX_REGEX.test(body.sha256)
+        ) {
+          return mediaErrorResponse(
+            400,
+            'invalid_request',
+            'Invalid sha256 format.',
+          );
+        }
+        bodySha = body.sha256;
+      }
+
       const partCount = upload.parts.size;
       if (partCount < 1) {
         return mediaErrorResponse(
@@ -2433,8 +2492,8 @@ export const sessionsHandlers = [
           'Uploaded size does not match declared size.',
         );
       }
-      if (Array.isArray(body.parts)) {
-        if (body.parts.length !== orderedParts.length) {
+      if (validatedParts !== null) {
+        if (validatedParts.length !== orderedParts.length) {
           return mediaErrorResponse(
             409,
             'upload_incomplete',
@@ -2442,12 +2501,11 @@ export const sessionsHandlers = [
           );
         }
         for (let index = 0; index < orderedParts.length; index += 1) {
-          const supplied = body.parts[index];
+          const supplied = validatedParts[index];
           const stored = orderedParts[index];
           if (
-            !isPlainRecord(supplied) ||
-            supplied.part_no !== stored?.part_no ||
-            (supplied.sha256 !== undefined &&
+            supplied?.part_no !== stored?.part_no ||
+            (supplied?.sha256 !== undefined &&
               supplied.sha256 !== stored?.sha256)
           ) {
             return mediaErrorResponse(
@@ -2466,7 +2524,6 @@ export const sessionsHandlers = [
         offset += part.size_bytes;
       }
       const wholeSha = await computeSha256Hex(assembled);
-      const bodySha = typeof body.sha256 === 'string' ? body.sha256 : null;
       if (
         (upload.expected_sha256 !== null &&
           upload.expected_sha256 !== wholeSha) ||

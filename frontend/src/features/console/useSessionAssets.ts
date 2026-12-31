@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type ConsoleApi,
   consoleApi,
@@ -6,6 +6,7 @@ import {
   type MediaUploadProgress,
 } from './api';
 import {
+  ConsoleApiError,
   describeMediaError,
   isAbortError,
   isUnauthorizedError,
@@ -20,9 +21,13 @@ import {
 import type {
   MediaAsset,
   MediaAssetKind,
+  MediaAssetStatus,
   MediaDeleteResult,
   MediaQuota,
 } from './types';
+
+export const ASSET_PROCESSING_POLL_INTERVAL_MS = 2000;
+const ASSET_PROCESSING_MAX_POLL_ATTEMPTS = 60;
 
 export interface ActiveMediaUpload {
   localId: string;
@@ -57,6 +62,7 @@ export interface UseSessionAssetsParams {
   enabled: boolean;
   disabled: boolean;
   api?: ConsoleApi;
+  processingPollIntervalMs?: number;
 }
 
 export interface UploadFilesOptions {
@@ -91,21 +97,73 @@ export interface UseSessionAssetsResult {
   handleSocketReady: (incomingSessionId: string, isReconnect: boolean) => void;
 }
 
-const DEFAULT_QUOTA: MediaQuota = {
-  used_bytes: 0,
+interface QuotaLimits {
+  limit_bytes: number;
+  max_assets: number;
+}
+
+const DEFAULT_QUOTA_LIMITS: QuotaLimits = {
   limit_bytes: MEDIA_SESSION_QUOTA_BYTES,
-  asset_count: 0,
   max_assets: MEDIA_SESSION_MAX_ASSETS,
 };
+
+const ASSET_STATUS_RANK: Record<MediaAssetStatus, number> = {
+  uploading: 0,
+  processing: 1,
+  ready: 2,
+  failed: 2,
+  deleting: 3,
+  deleted: 4,
+};
+
+function shouldApplyIncomingAsset(
+  existing: MediaAsset | undefined,
+  incoming: MediaAsset,
+): boolean {
+  if (!existing) return true;
+  const existingRank = ASSET_STATUS_RANK[existing.status];
+  const incomingRank = ASSET_STATUS_RANK[incoming.status];
+  if (incomingRank < existingRank) return false;
+  if (incomingRank > existingRank) return true;
+  const existingMs = Date.parse(existing.updated_at);
+  const incomingMs = Date.parse(incoming.updated_at);
+  if (
+    Number.isFinite(existingMs) &&
+    Number.isFinite(incomingMs) &&
+    incomingMs < existingMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function mergeIncomingAsset(
+  current: MediaAsset[],
+  incoming: MediaAsset,
+): MediaAsset[] {
+  if (incoming.status === 'deleted' || incoming.status === 'deleting') {
+    return current.filter((item) => item.id !== incoming.id);
+  }
+  const existing = current.find((item) => item.id === incoming.id);
+  if (!shouldApplyIncomingAsset(existing, incoming)) {
+    return current;
+  }
+  if (existing) {
+    return current.map((item) => (item.id === incoming.id ? incoming : item));
+  }
+  return sortMediaAssets([incoming, ...current]);
+}
 
 export function useSessionAssets({
   sessionId,
   enabled,
   disabled,
   api = consoleApi,
+  processingPollIntervalMs = ASSET_PROCESSING_POLL_INTERVAL_MS,
 }: UseSessionAssetsParams): UseSessionAssetsResult {
   const [assets, setAssets] = useState<MediaAsset[]>([]);
-  const [quota, setQuota] = useState<MediaQuota>(DEFAULT_QUOTA);
+  const [quotaLimits, setQuotaLimits] =
+    useState<QuotaLimits>(DEFAULT_QUOTA_LIMITS);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -118,6 +176,7 @@ export function useSessionAssets({
 
   const mountedRef = useRef(true);
   const sessionIdRef = useRef(sessionId);
+  const disabledRef = useRef(disabled);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const fetchGenerationRef = useRef(0);
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -125,16 +184,26 @@ export function useSessionAssets({
     Map<string, (asset: MediaAsset) => void>
   >(new Map());
   const uploadSeqRef = useRef(0);
-  const quotaRef = useRef<MediaQuota>(DEFAULT_QUOTA);
   const assetsRef = useRef<MediaAsset[]>(assets);
-
-  useEffect(() => {
-    quotaRef.current = quota;
-  }, [quota]);
 
   useEffect(() => {
     assetsRef.current = assets;
   }, [assets]);
+
+  useEffect(() => {
+    disabledRef.current = disabled;
+  }, [disabled]);
+
+  const quota = useMemo(
+    () =>
+      computeQuotaFromAssets(assets, {
+        used_bytes: 0,
+        asset_count: 0,
+        limit_bytes: quotaLimits.limit_bytes,
+        max_assets: quotaLimits.max_assets,
+      }),
+    [assets, quotaLimits.limit_bytes, quotaLimits.max_assets],
+  );
 
   const abortAllUploads = useCallback(() => {
     for (const controller of uploadControllersRef.current.values()) {
@@ -167,10 +236,33 @@ export function useSessionAssets({
         ) {
           return;
         }
-        setAssets(sortMediaAssets(result.assets));
-        setQuota(result.quota);
+        const sorted = sortMediaAssets(result.assets);
+        setAssets(sorted);
+        setQuotaLimits({
+          limit_bytes: result.quota.limit_bytes,
+          max_assets: result.quota.max_assets,
+        });
         setHasLoaded(true);
         setError(null);
+
+        // Drain any Composer auto-insert callbacks that finished while WS was
+        // disconnected and recovered via reconnect hydration.
+        for (const [assetId, callback] of [
+          ...pendingReadyCallbacksRef.current.entries(),
+        ]) {
+          const hydrated = sorted.find((item) => item.id === assetId);
+          if (
+            !hydrated ||
+            hydrated.status === 'failed' ||
+            hydrated.status === 'deleted' ||
+            hydrated.status === 'deleting'
+          ) {
+            pendingReadyCallbacksRef.current.delete(assetId);
+          } else if (hydrated.status === 'ready') {
+            pendingReadyCallbacksRef.current.delete(assetId);
+            callback(hydrated);
+          }
+        }
       } catch (caught) {
         if (
           !mountedRef.current ||
@@ -219,7 +311,7 @@ export function useSessionAssets({
     fetchAbortRef.current = null;
     abortAllUploads();
     setAssets([]);
-    setQuota(DEFAULT_QUOTA);
+    setQuotaLimits(DEFAULT_QUOTA_LIMITS);
     setHasLoaded(false);
     setRefreshing(false);
     setError(null);
@@ -244,29 +336,16 @@ export function useSessionAssets({
   const handleAssetUpdated = useCallback(
     (incomingSessionId: string, incomingAsset: MediaAsset) => {
       if (incomingSessionId !== sessionIdRef.current) return;
+      setAssets((current) => mergeIncomingAsset(current, incomingAsset));
+
       if (
         incomingAsset.status === 'deleted' ||
-        incomingAsset.status === 'deleting'
+        incomingAsset.status === 'deleting' ||
+        incomingAsset.status === 'failed'
       ) {
-        setAssets((current) => {
-          const next = current.filter((item) => item.id !== incomingAsset.id);
-          setQuota(computeQuotaFromAssets(next, quotaRef.current));
-          return next;
-        });
         pendingReadyCallbacksRef.current.delete(incomingAsset.id);
         return;
       }
-
-      setAssets((current) => {
-        const exists = current.some((item) => item.id === incomingAsset.id);
-        const next = exists
-          ? current.map((item) =>
-              item.id === incomingAsset.id ? incomingAsset : item,
-            )
-          : sortMediaAssets([incomingAsset, ...current]);
-        setQuota(computeQuotaFromAssets(next, quotaRef.current));
-        return next;
-      });
 
       if (incomingAsset.status === 'ready') {
         const pendingCallback = pendingReadyCallbacksRef.current.get(
@@ -276,8 +355,6 @@ export function useSessionAssets({
           pendingReadyCallbacksRef.current.delete(incomingAsset.id);
           pendingCallback(incomingAsset);
         }
-      } else if (incomingAsset.status === 'failed') {
-        pendingReadyCallbacksRef.current.delete(incomingAsset.id);
       }
     },
     [],
@@ -287,11 +364,7 @@ export function useSessionAssets({
     (incomingSessionId: string, assetId: string) => {
       if (incomingSessionId !== sessionIdRef.current) return;
       pendingReadyCallbacksRef.current.delete(assetId);
-      setAssets((current) => {
-        const next = current.filter((item) => item.id !== assetId);
-        setQuota(computeQuotaFromAssets(next, quotaRef.current));
-        return next;
-      });
+      setAssets((current) => current.filter((item) => item.id !== assetId));
     },
     [],
   );
@@ -303,6 +376,128 @@ export function useSessionAssets({
     },
     [fetchAssets],
   );
+
+  // Bounded GET /api/sessions/{id}/assets/{asset_id} fallback polling whenever
+  // any asset remains in `processing` (contract requires WS + single-asset GET
+  // fallback in case a live WS frame is missed).
+  const processingKey = useMemo(
+    () =>
+      assets
+        .filter((item) => item.status === 'processing')
+        .map((item) => item.id)
+        .sort()
+        .join(','),
+    [assets],
+  );
+
+  useEffect(() => {
+    if (!enabled || processingKey === '') return;
+    const ids = processingKey.split(',');
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let activeController: AbortController | null = null;
+    let attempts = 0;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      if (
+        disposed ||
+        attempts >= ASSET_PROCESSING_MAX_POLL_ATTEMPTS ||
+        (typeof document !== 'undefined' &&
+          document.visibilityState !== 'visible')
+      ) {
+        return;
+      }
+      clearTimer();
+      timer = setTimeout(() => {
+        timer = null;
+        void runPoll();
+      }, processingPollIntervalMs);
+    };
+
+    const runPoll = async () => {
+      if (
+        disposed ||
+        !mountedRef.current ||
+        sessionIdRef.current !== sessionId
+      ) {
+        return;
+      }
+      attempts += 1;
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        for (const assetId of ids) {
+          if (disposed || controller.signal.aborted) return;
+          try {
+            const latest = await api.getSessionAsset(
+              sessionId,
+              assetId,
+              controller.signal,
+            );
+            if (disposed || controller.signal.aborted) return;
+            handleAssetUpdated(sessionId, latest);
+          } catch (caught) {
+            if (isAbortError(caught) || isUnauthorizedError(caught)) return;
+            if (
+              caught instanceof ConsoleApiError &&
+              caught.code === 'asset_not_found'
+            ) {
+              handleAssetDeleted(sessionId, assetId);
+            }
+          }
+        }
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+      }
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        timer === null &&
+        activeController === null
+      ) {
+        scheduleNext();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    scheduleNext();
+
+    return () => {
+      disposed = true;
+      clearTimer();
+      activeController?.abort();
+      activeController = null;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener(
+          'visibilitychange',
+          handleVisibilityChange,
+        );
+      }
+    };
+  }, [
+    api,
+    enabled,
+    handleAssetDeleted,
+    handleAssetUpdated,
+    processingKey,
+    processingPollIntervalMs,
+    sessionId,
+  ]);
 
   const cancelUpload = useCallback((localId: string) => {
     const controller = uploadControllersRef.current.get(localId);
@@ -325,11 +520,19 @@ export function useSessionAssets({
 
   const uploadSingleFile = useCallback(
     async (
+      targetSessionId: string,
       file: File,
       source: 'assets' | 'composer',
       onAssetReady?: (asset: MediaAsset) => void,
     ): Promise<MediaAsset | null> => {
-      const targetSessionId = sessionIdRef.current;
+      if (
+        !mountedRef.current ||
+        sessionIdRef.current !== targetSessionId ||
+        disabledRef.current
+      ) {
+        return null;
+      }
+
       uploadSeqRef.current += 1;
       const localId = `upload-${uploadSeqRef.current}`;
 
@@ -346,6 +549,14 @@ export function useSessionAssets({
             ...current,
           ]);
         }
+        return null;
+      }
+
+      if (
+        !mountedRef.current ||
+        sessionIdRef.current !== targetSessionId ||
+        disabledRef.current
+      ) {
         return null;
       }
 
@@ -380,6 +591,12 @@ export function useSessionAssets({
               sessionIdRef.current !== targetSessionId
             ) {
               return;
+            }
+            // Register onAssetReady as soon as asset_id is known so a fast WS
+            // `asset_updated(ready)` arriving before HTTP 202 settles still
+            // triggers Composer auto-insert.
+            if (onAssetReady) {
+              pendingReadyCallbacksRef.current.set(init.asset_id, onAssetReady);
             }
             setActiveUploads((current) =>
               current.map((item) =>
@@ -425,26 +642,41 @@ export function useSessionAssets({
         });
 
         if (!mountedRef.current || sessionIdRef.current !== targetSessionId) {
+          if (initializedAssetId !== null) {
+            pendingReadyCallbacksRef.current.delete(initializedAssetId);
+          }
           return null;
         }
-        setAssets((current) => {
-          const exists = current.some((item) => item.id === asset.id);
-          const next = exists
-            ? current.map((item) => (item.id === asset.id ? asset : item))
-            : sortMediaAssets([asset, ...current]);
-          setQuota(computeQuotaFromAssets(next, quotaRef.current));
-          return next;
-        });
 
-        if (onAssetReady) {
-          if (asset.status === 'ready') {
-            onAssetReady(asset);
-          } else if (asset.status === 'processing') {
-            pendingReadyCallbacksRef.current.set(asset.id, onAssetReady);
+        const existing = assetsRef.current.find((item) => item.id === asset.id);
+        const effectiveAsset =
+          existing && !shouldApplyIncomingAsset(existing, asset)
+            ? existing
+            : asset;
+
+        setAssets((current) => mergeIncomingAsset(current, asset));
+
+        if (effectiveAsset.status === 'ready') {
+          const pendingCallback = pendingReadyCallbacksRef.current.get(
+            effectiveAsset.id,
+          );
+          if (pendingCallback) {
+            pendingReadyCallbacksRef.current.delete(effectiveAsset.id);
+            pendingCallback(effectiveAsset);
           }
+        } else if (
+          effectiveAsset.status === 'failed' ||
+          effectiveAsset.status === 'deleted' ||
+          effectiveAsset.status === 'deleting'
+        ) {
+          pendingReadyCallbacksRef.current.delete(effectiveAsset.id);
         }
-        return asset;
+
+        return effectiveAsset;
       } catch (caught) {
+        if (initializedAssetId !== null) {
+          pendingReadyCallbacksRef.current.delete(initializedAssetId);
+        }
         if (isUnauthorizedError(caught)) return null;
         if (isAbortError(caught)) {
           if (
@@ -453,22 +685,18 @@ export function useSessionAssets({
             sessionIdRef.current === targetSessionId
           ) {
             const removedId = initializedAssetId;
-            setAssets((current) => {
-              const next = current.filter((item) => item.id !== removedId);
-              setQuota(computeQuotaFromAssets(next, quotaRef.current));
-              return next;
-            });
+            setAssets((current) =>
+              current.filter((item) => item.id !== removedId),
+            );
           }
           return null;
         }
         if (mountedRef.current && sessionIdRef.current === targetSessionId) {
           if (initializedAssetId !== null) {
             const removedId = initializedAssetId;
-            setAssets((current) => {
-              const next = current.filter((item) => item.id !== removedId);
-              setQuota(computeQuotaFromAssets(next, quotaRef.current));
-              return next;
-            });
+            setAssets((current) =>
+              current.filter((item) => item.id !== removedId),
+            );
           }
           setUploadErrors((current) => [
             {
@@ -498,13 +726,22 @@ export function useSessionAssets({
       files: readonly File[] | FileList,
       options: UploadFilesOptions = {},
     ): Promise<MediaAsset[]> => {
-      if (disabled) return [];
+      const startedSessionId = sessionIdRef.current;
+      if (!mountedRef.current || disabledRef.current) return [];
       const list = Array.from(files);
       if (list.length === 0) return [];
       const source = options.source ?? 'assets';
       const uploaded: MediaAsset[] = [];
       for (const file of list) {
+        if (
+          !mountedRef.current ||
+          sessionIdRef.current !== startedSessionId ||
+          disabledRef.current
+        ) {
+          break;
+        }
         const result = await uploadSingleFile(
+          startedSessionId,
           file,
           source,
           options.onAssetReady,
@@ -513,7 +750,7 @@ export function useSessionAssets({
       }
       return uploaded;
     },
-    [disabled, uploadSingleFile],
+    [uploadSingleFile],
   );
 
   const updateAsset = useCallback(
@@ -528,9 +765,7 @@ export function useSessionAssets({
         body,
       );
       if (mountedRef.current && sessionIdRef.current === targetSessionId) {
-        setAssets((current) =>
-          current.map((item) => (item.id === updated.id ? updated : item)),
-        );
+        setAssets((current) => mergeIncomingAsset(current, updated));
       }
       return updated;
     },
@@ -544,11 +779,7 @@ export function useSessionAssets({
       const result = await api.deleteSessionAsset(targetSessionId, assetId);
       if (mountedRef.current && sessionIdRef.current === targetSessionId) {
         pendingReadyCallbacksRef.current.delete(assetId);
-        setAssets((current) => {
-          const next = current.filter((item) => item.id !== assetId);
-          setQuota(computeQuotaFromAssets(next, quotaRef.current));
-          return next;
-        });
+        setAssets((current) => current.filter((item) => item.id !== assetId));
         if (result.still_used_by_published) {
           setPublishedDeleteNotice({
             assetId,

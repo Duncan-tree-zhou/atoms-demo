@@ -1144,4 +1144,120 @@ describe('Console media assets client and chunked upload', () => {
     expect(events).toEqual(['unauth']);
     unregister();
   });
+
+  test('Should abort open server upload on post-init non-abort failures to prevent quota leaks, while skipping redundant aborts', async () => {
+    const file = new File([new Uint8Array(8)], 'quota-safe.png', {
+      type: 'image/png',
+    });
+
+    // 1. PUT part fails with 507 insufficient_storage -> DELETE /uploads/{id} called
+    let abortedOnPart507 = false;
+    const part507 = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-507',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 4,
+            max_parts: 2,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        return jsonResponse(
+          {
+            error: {
+              code: 'insufficient_storage',
+              message: 'Disk full.',
+            },
+          },
+          507,
+        );
+      }
+      if (url.endsWith('/uploads/up-507') && init?.method === 'DELETE') {
+        abortedOnPart507 = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+    await expect(
+      part507.api.uploadSessionAsset('s1', file),
+    ).rejects.toMatchObject({ status: 507, code: 'insufficient_storage' });
+    expect(abortedOnPart507).toBe(true);
+
+    // 2. Complete fails with 409 upload_incomplete -> DELETE /uploads/{id} called
+    let abortedOnComplete409 = false;
+    const complete409 = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-409',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 8,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        return jsonResponse({
+          part_no: 1,
+          size_bytes: 8,
+          sha256: sampleMediaSha,
+        });
+      }
+      if (url.endsWith('/complete') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            error: { code: 'upload_incomplete', message: 'Checksum mismatch' },
+          },
+          409,
+        );
+      }
+      if (url.endsWith('/uploads/up-409') && init?.method === 'DELETE') {
+        abortedOnComplete409 = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+    await expect(
+      complete409.api.uploadSessionAsset('s1', file),
+    ).rejects.toMatchObject({ status: 409, code: 'upload_incomplete' });
+    expect(abortedOnComplete409).toBe(true);
+
+    // 3. PUT fails with 409 session_deleting -> should NOT send DELETE
+    let abortedOnDeleting = false;
+    const deleting409 = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-del',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 8,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        return jsonResponse(
+          { error: { code: 'session_deleting', message: 'Deleting.' } },
+          409,
+        );
+      }
+      if (url.endsWith('/uploads/up-del') && init?.method === 'DELETE') {
+        abortedOnDeleting = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+    await expect(
+      deleting409.api.uploadSessionAsset('s1', file),
+    ).rejects.toMatchObject({ status: 409, code: 'session_deleting' });
+    expect(abortedOnDeleting).toBe(false);
+  });
 });

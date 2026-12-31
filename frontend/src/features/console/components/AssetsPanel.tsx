@@ -1,5 +1,11 @@
 import { cn } from 'cn';
-import { type ChangeEvent, type DragEvent, useRef, useState } from 'react';
+import {
+  type ChangeEvent,
+  type DragEvent,
+  useCallback,
+  useRef,
+  useState,
+} from 'react';
 import {
   Alert,
   AlertAction,
@@ -84,6 +90,10 @@ export function AssetsPanel({
   const [dragging, setDragging] = useState(false);
   const [previewAssetId, setPreviewAssetId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewAssetId(null);
+  }, []);
 
   const deletionDisabled = isDeletionStatus(sessionStatus);
   const previewAsset =
@@ -466,7 +476,8 @@ export function AssetsPanel({
       {previewAsset && (
         <AssetPreviewModal
           asset={previewAsset}
-          onClose={() => setPreviewAssetId(null)}
+          disabled={deletionDisabled}
+          onClose={handleClosePreview}
           onUseInChat={onUseInChat}
         />
       )}
