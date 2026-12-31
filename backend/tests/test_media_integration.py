@@ -1230,3 +1230,240 @@ async def test_worker_publish_preserves_assets_manifest_roundtrip_and_restore(  
         assert pub_cdn_url in seen_during_failed_build.read_text(encoding="utf-8")
         restored_after_fail = json.loads(manifest_file.read_text(encoding="utf-8"))
         assert restored_after_fail == draft_manifest
+
+
+@pytest.mark.anyio
+async def test_option_1a_shared_blob_full_lifecycle_publish_delete_and_gc(  # noqa: PLR0915
+    _engine: AsyncEngine,
+    isolated_data_dir: Path,
+) -> None:
+    """Option 1A lifecycle: shared blob (ref_count==2) -> publish -> delete -> GC."""
+    from atoms_backend.db.models.media_model import MediaVariantName
+
+    session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+    ws_service = WorkspaceService(
+        data_dir=isolated_data_dir,
+        template_dir=DEFAULT_TEMPLATE_DIR,
+    )
+    hub = SessionHub()
+    local_store = LocalFSBlobStore(
+        blobs_root=isolated_data_dir / "media-blobs",
+        published_root=isolated_data_dir / "published-media",
+    )
+    blob_router = BlobStoreRouter(local_store=local_store)
+    media_service = MediaAssetService(
+        hub=hub,
+        workspace_service=ws_service,
+        blob_router=blob_router,
+        get_session_factory=lambda: session_factory,
+    )
+    turn_coordinator = TurnCoordinator(
+        hub=hub,
+        workspace_service=ws_service,
+        get_engine=FakeEngine,
+        get_session_factory=lambda: session_factory,
+        media_service=media_service,
+    )
+    fake_pub_client = _FakePublishClient(ws_service)
+    publish_coordinator = PublishCoordinator(
+        hub=hub,
+        workspace_service=ws_service,
+        turn_coordinator=turn_coordinator,
+        get_publish_client=lambda: fake_pub_client,
+        get_session_factory=lambda: session_factory,
+        media_service=media_service,
+    )
+    deletion_coordinator = DeletionCoordinator(
+        hub=hub,
+        workspace_service=ws_service,
+        turn_coordinator=turn_coordinator,
+        get_session_factory=lambda: session_factory,
+        media_service=media_service,
+    )
+
+    session_id = uuid.uuid4()
+    ws_service.create_session_workspace(session_id)
+    now = utc_now()
+    async with session_factory() as db:
+        db.add(
+            Session(
+                id=session_id,
+                title="Option 1A GC Lifecycle",
+                status=SessionStatus.IDLE,
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+        await db.commit()
+
+    def _make_textured_jpeg(
+        width: int, height: int, color: tuple[int, int, int]
+    ) -> bytes:
+        im = Image.new("RGB", (width, height), color)
+        im.paste(Image.new("RGB", (width // 2, height // 2), (240, 210, 60)), (0, 0))
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=92)
+        return out.getvalue()
+
+    async def _upload_bytes(data: bytes, filename: str) -> str:
+        from redis.asyncio import ConnectionPool
+
+        from atoms_backend.db.models.media_model import MediaUpload
+
+        sha = hashlib.sha256(data).hexdigest()
+        pool = ConnectionPool.from_url(str(settings.redis_url))
+        try:
+            async with session_factory() as db:
+                init = await media_service.init_upload(
+                    db,
+                    str(session_id),
+                    json.dumps(
+                        {
+                            "filename": filename,
+                            "size_bytes": len(data),
+                            "declared_mime": "image/jpeg",
+                            "sha256": sha,
+                        },
+                    ).encode("utf-8"),
+                    content_type="application/json",
+                    client_ip="127.0.0.1",
+                    redis_pool=pool,
+                )
+                upload_id = init["upload_id"]
+                upload_dir = settings.media_uploads_path / str(session_id) / upload_id
+                upload_dir.mkdir(parents=True, exist_ok=True)
+                (upload_dir / "part-1.bin").write_bytes(data)
+                upload = await db.get(MediaUpload, uuid.UUID(upload_id))
+                assert upload is not None
+                upload.parts_json = {"1": {"size_bytes": len(data), "sha256": sha}}
+                await db.commit()
+                status_code, body = await media_service.complete_upload(
+                    db,
+                    str(session_id),
+                    upload_id,
+                    b"{}",
+                    content_type="application/json",
+                    client_ip="127.0.0.1",
+                    redis_pool=pool,
+                )
+                assert status_code == 201
+                return str(body["id"])
+        finally:
+            await pool.disconnect()
+
+    try:
+        # 1. Upload 640x480 static JPEG -> source & web share blob_id (ref_count==2).
+        asset1_id = await _upload_bytes(
+            _make_textured_jpeg(640, 480, (40, 110, 180)),
+            "hero1.jpg",
+        )
+        async with session_factory() as db:
+            v1_rows = (
+                await db.scalars(
+                    select(MediaVariant).where(
+                        MediaVariant.asset_id == uuid.UUID(asset1_id),
+                    ),
+                )
+            ).all()
+            v1_map = {v.variant_name: v for v in v1_rows}
+            assert (
+                v1_map[MediaVariantName.SOURCE].blob_id
+                == v1_map[MediaVariantName.WEB].blob_id
+            )
+            shared_blob_1 = await db.get(
+                MediaBlob,
+                v1_map[MediaVariantName.SOURCE].blob_id,
+            )
+            assert shared_blob_1 is not None
+            assert shared_blob_1.ref_count == 2
+            shared_key_1 = shared_blob_1.storage_key
+        assert await local_store.blob_exists(shared_key_1)
+
+        # 2. Publish v1 -> both /m/<token>/web.webp and /m/<token>/source.webp exist.
+        await publish_coordinator.request_publish(str(session_id))
+        while publish_coordinator._active_job is not None:  # noqa: SLF001
+            await asyncio.sleep(0.02)
+        async with session_factory() as db:
+            pub1 = await db.scalar(
+                select(AssetBinding).where(
+                    AssetBinding.session_id == session_id,
+                    AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
+                    AssetBinding.status == AssetBindingStatus.ACTIVE,
+                ),
+            )
+            assert pub1 is not None and pub1.public_token is not None
+            token_v1 = pub1.public_token
+        pub_web_1 = isolated_data_dir / "published-media" / "m" / token_v1 / "web.webp"
+        pub_src_1 = (
+            isolated_data_dir / "published-media" / "m" / token_v1 / "source.webp"
+        )
+        assert pub_web_1.is_file()
+        assert pub_src_1.is_file()
+        assert pub_web_1.read_bytes() == pub_src_1.read_bytes()
+
+        # 3. Soft-delete draft -> still_used_by_published=True; ref_count stays 2.
+        async with session_factory() as db:
+            del_res = await media_service.delete_asset(db, str(session_id), asset1_id)
+        assert del_res["still_used_by_published"] is True
+        async with session_factory() as db:
+            still_blob_1 = await db.get(MediaBlob, shared_blob_1.id)
+            assert still_blob_1 is not None
+            assert still_blob_1.ref_count == 2
+        assert await local_store.blob_exists(shared_key_1)
+
+        # 4. Republish with 0 assets -> revokes v1, ref_count 2->0, deletes blob!
+        await publish_coordinator.request_publish(str(session_id))
+        while publish_coordinator._active_job is not None:  # noqa: SLF001
+            await asyncio.sleep(0.02)
+        assert not (isolated_data_dir / "published-media" / "m" / token_v1).exists()
+        assert not await local_store.blob_exists(shared_key_1)
+        async with session_factory() as db:
+            assert (await db.scalars(select(MediaBlob))).all() == []
+
+        # 5. Upload 2nd JPEG (ref_count==2), publish, then 3-step delete -> GC!
+        asset2_id = await _upload_bytes(
+            _make_textured_jpeg(800, 600, (170, 50, 90)),
+            "hero2.jpg",
+        )
+        async with session_factory() as db:
+            v2_rows = (
+                await db.scalars(
+                    select(MediaVariant).where(
+                        MediaVariant.asset_id == uuid.UUID(asset2_id),
+                    ),
+                )
+            ).all()
+            v2_map = {v.variant_name: v for v in v2_rows}
+            assert (
+                v2_map[MediaVariantName.SOURCE].blob_id
+                == v2_map[MediaVariantName.WEB].blob_id
+            )
+            shared_blob_2 = await db.get(
+                MediaBlob,
+                v2_map[MediaVariantName.SOURCE].blob_id,
+            )
+            assert shared_blob_2 is not None
+            assert shared_blob_2.ref_count == 2
+            shared_key_2 = shared_blob_2.storage_key
+
+        await publish_coordinator.request_publish(str(session_id))
+        while publish_coordinator._active_job is not None:  # noqa: SLF001
+            await asyncio.sleep(0.02)
+
+        await deletion_coordinator.request_delete(str(session_id))
+        while deletion_coordinator._has_live_task(str(session_id)):  # noqa: SLF001
+            await asyncio.sleep(0.02)
+        await deletion_coordinator.delete_session(str(session_id))
+
+        assert not await local_store.blob_exists(shared_key_2)
+        async with session_factory() as db:
+            assert (await db.scalars(select(MediaAsset))).all() == []
+            assert (await db.scalars(select(MediaVariant))).all() == []
+            assert (await db.scalars(select(MediaBlob))).all() == []
+            assert (await db.scalars(select(AssetBinding))).all() == []
+    finally:
+        await publish_coordinator.shutdown()
+        await deletion_coordinator.shutdown()
+        await media_service.shutdown()
+        await turn_coordinator.shutdown()
+        await hub.shutdown()

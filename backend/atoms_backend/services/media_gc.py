@@ -66,7 +66,7 @@ async def upsert_media_blob(
     blob_id = await db.scalar(stmt)
     if blob_id is None:
         raise RuntimeError("Failed to upsert media blob row.")
-    blob = await db.get(MediaBlob, blob_id)
+    blob = await db.get(MediaBlob, blob_id, populate_existing=True)
     if blob is None:
         raise RuntimeError("Upserted media blob row disappeared.")
     return blob

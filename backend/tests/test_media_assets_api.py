@@ -25,9 +25,17 @@ from sqlalchemy.ext.asyncio import (
 
 from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.media_model import (
+    AssetBinding,
+    AssetBindingScope,
+    AssetBindingStatus,
+    MediaAsset,
+    MediaAssetKind,
+    MediaAssetStatus,
     MediaBlob,
     MediaStorageBackend,
     MediaUpload,
+    MediaVariant,
+    MediaVariantName,
 )
 from atoms_backend.db.models.session_model import Session, SessionStatus
 from atoms_backend.services.media_storage import (
@@ -245,6 +253,7 @@ async def test_full_multipart_upload_list_patch_content_range_and_delete(  # noq
     assert asset["kind"] == "image"
     assert asset["original_filename"] == "pour.jpg"
     assert asset["display_name"] == "pour"
+    assert asset["mime_type"] == "image/webp"
     assert asset["width"] == 200
     assert asset["height"] == 120
     assert [v["name"] for v in asset["variants"]] == [
@@ -253,6 +262,14 @@ async def test_full_multipart_upload_list_patch_content_range_and_delete(  # noq
         "source",
         "agent_preview",
     ]
+    variants_by_name = {v["name"]: v for v in asset["variants"]}
+    assert variants_by_name["source"]["mime_type"] == "image/webp"
+    assert variants_by_name["web"]["mime_type"] == "image/webp"
+    assert (
+        variants_by_name["source"]["size_bytes"]
+        == variants_by_name["web"]["size_bytes"]
+    )
+    assert asset["size_bytes"] == variants_by_name["source"]["size_bytes"]
 
     # GET single asset and list filtering.
     fetched = await client.get(f"/api/sessions/{sid}/assets/{aid}")
@@ -911,3 +928,213 @@ async def test_adversarial_inputs_and_duplicate_or_empty_range_headers(
     )
     assert non_ascii_range.status_code == 416
     assert non_ascii_range.json()["error"]["code"] == "range_not_satisfiable"
+
+
+@pytest.mark.anyio
+async def test_option_1a_shared_blob_dedup_put_2560px_and_legacy_source_compat(  # noqa: PLR0915
+    client: AsyncClient,
+    fastapi_app: FastAPI,
+    dbsession: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Option 1A shares source/web blob with 1 put call; legacy JPEG stays readable."""
+    sid = await _create_session(client, "Option1A")
+
+    # Create a 3200x1800 textured JPEG so raw upload size != normalized WebP
+    # size and thumb (480x270) has a distinct sha256 from shared source/web.
+    img = Image.new("RGB", (3200, 1800), (30, 80, 140))
+    img.paste(Image.new("RGB", (1600, 900), (220, 120, 40)), (0, 0))
+    img.paste(Image.new("RGB", (800, 900), (40, 190, 90)), (1600, 900))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    raw_jpeg = buf.getvalue()
+
+    local_store = fastapi_app.state.media_service.blob_router.primary_store()
+    orig_put = LocalFSBlobStore.put_private_blob
+    put_shas: list[str] = []
+
+    async def _spy_put(self: LocalFSBlobStore, **kwargs: Any) -> Any:
+        put_shas.append(str(kwargs["sha256"]))
+        return await orig_put(self, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(LocalFSBlobStore, "put_private_blob", _spy_put)
+        asset = await _upload_image_end_to_end(
+            client,
+            sid,
+            raw_jpeg,
+            filename="hero-4k.jpg",
+            declared_mime="image/jpeg",
+            display_name="Hero 4K",
+        )
+
+    aid = asset["id"]
+    assert asset["status"] == "ready"
+    assert asset["original_filename"] == "hero-4k.jpg"
+    assert asset["mime_type"] == "image/webp"
+    assert (asset["width"], asset["height"]) == (2560, 1440)
+    by_name = {v["name"]: v for v in asset["variants"]}
+    assert by_name["source"]["mime_type"] == "image/webp"
+    assert by_name["web"]["mime_type"] == "image/webp"
+    assert by_name["source"]["size_bytes"] == by_name["web"]["size_bytes"]
+    assert asset["size_bytes"] == by_name["source"]["size_bytes"]
+
+    # Quota records normalized WebP size rather than raw JPEG upload size.
+    listed = await client.get(f"/api/sessions/{sid}/assets")
+    assert listed.status_code == 200
+    assert listed.json()["quota"]["used_bytes"] == asset["size_bytes"]
+
+    # put_private_blob was called ONCE per unique sha256 (3 calls for 4 variants).
+    assert len(put_shas) == len(set(put_shas)) == 3
+    assert put_shas.count(asset["sha256"]) == 1
+
+    # DB: source and web MediaVariant rows share the EXACT same blob_id, ref_count == 2.
+    db_variants = (
+        await dbsession.scalars(
+            select(MediaVariant).where(MediaVariant.asset_id == uuid.UUID(aid)),
+        )
+    ).all()
+    var_map = {v.variant_name: v for v in db_variants}
+    assert (
+        var_map[MediaVariantName.SOURCE].blob_id
+        == var_map[MediaVariantName.WEB].blob_id
+    )
+    shared_blob = await dbsession.get(
+        MediaBlob,
+        var_map[MediaVariantName.SOURCE].blob_id,
+    )
+    assert shared_blob is not None
+    assert shared_blob.ref_count == 2
+    assert shared_blob.mime_type == "image/webp"
+    assert shared_blob.sha256 == asset["sha256"]
+
+    # /content?variant=source and ?variant=web stream identical 2560x1440 WebP bytes.
+    src_resp = await client.get(
+        f"/api/sessions/{sid}/assets/{aid}/content?variant=source"
+    )
+    web_resp = await client.get(f"/api/sessions/{sid}/assets/{aid}/content?variant=web")
+    assert src_resp.status_code == 200
+    assert web_resp.status_code == 200
+    assert src_resp.headers["content-type"] == "image/webp"
+    assert src_resp.content == web_resp.content
+    with Image.open(io.BytesIO(src_resp.content)) as streamed:
+        assert streamed.format == "WEBP"
+        assert streamed.size == (2560, 1440)
+
+    # Backward compatibility: pre-existing legacy asset with distinct JPEG source blob.
+    legacy_jpg = _make_jpeg_bytes(320, 200)
+    legacy_jpg_sha = hashlib.sha256(legacy_jpg).hexdigest()
+    legacy_jpg_path = tmp_path / "legacy_source.jpg"
+    legacy_jpg_path.write_bytes(legacy_jpg)
+    legacy_ref = await local_store.put_private_blob(
+        sha256=legacy_jpg_sha,
+        source_path=legacy_jpg_path,
+        mime_type="image/jpeg",
+        size_bytes=len(legacy_jpg),
+    )
+
+    legacy_webp_buf = io.BytesIO()
+    Image.new("RGB", (320, 200), (220, 140, 50)).save(legacy_webp_buf, format="WEBP")
+    legacy_webp = legacy_webp_buf.getvalue()
+    legacy_webp_sha = hashlib.sha256(legacy_webp).hexdigest()
+    legacy_webp_path = tmp_path / "legacy_web.webp"
+    legacy_webp_path.write_bytes(legacy_webp)
+    legacy_web_ref = await local_store.put_private_blob(
+        sha256=legacy_webp_sha,
+        source_path=legacy_webp_path,
+        mime_type="image/webp",
+        size_bytes=len(legacy_webp),
+    )
+
+    now = utc_now()
+    legacy_asset_id = uuid.uuid4()
+    legacy_src_blob = MediaBlob(
+        id=uuid.uuid4(),
+        sha256=legacy_jpg_sha,
+        size_bytes=len(legacy_jpg),
+        mime_type="image/jpeg",
+        storage_backend=legacy_ref.storage_backend,
+        storage_key=legacy_ref.storage_key,
+        ref_count=1,
+        created_at=now,
+    )
+    legacy_web_blob = MediaBlob(
+        id=uuid.uuid4(),
+        sha256=legacy_webp_sha,
+        size_bytes=len(legacy_webp),
+        mime_type="image/webp",
+        storage_backend=legacy_web_ref.storage_backend,
+        storage_key=legacy_web_ref.storage_key,
+        ref_count=1,
+        created_at=now,
+    )
+    dbsession.add_all([legacy_src_blob, legacy_web_blob])
+    dbsession.add(
+        MediaAsset(
+            id=legacy_asset_id,
+            kind=MediaAssetKind.IMAGE,
+            status=MediaAssetStatus.READY,
+            display_name="Legacy Photo",
+            original_filename="legacy.jpg",
+            mime_type="image/jpeg",
+            size_bytes=len(legacy_jpg),
+            sha256=legacy_jpg_sha,
+            width=320,
+            height=200,
+            tags=[],
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+    await dbsession.flush()
+    dbsession.add_all(
+        [
+            AssetBinding(
+                id=uuid.uuid4(),
+                asset_id=legacy_asset_id,
+                session_id=uuid.UUID(sid),
+                scope=AssetBindingScope.SESSION_DRAFT,
+                status=AssetBindingStatus.ACTIVE,
+                created_at=now,
+            ),
+            MediaVariant(
+                id=uuid.uuid4(),
+                asset_id=legacy_asset_id,
+                blob_id=legacy_src_blob.id,
+                variant_name=MediaVariantName.SOURCE,
+                mime_type="image/jpeg",
+                size_bytes=len(legacy_jpg),
+                width=320,
+                height=200,
+                created_at=now,
+            ),
+            MediaVariant(
+                id=uuid.uuid4(),
+                asset_id=legacy_asset_id,
+                blob_id=legacy_web_blob.id,
+                variant_name=MediaVariantName.WEB,
+                mime_type="image/webp",
+                size_bytes=len(legacy_webp),
+                width=320,
+                height=200,
+                created_at=now,
+            ),
+        ],
+    )
+    await dbsession.commit()
+
+    legacy_get = await client.get(f"/api/sessions/{sid}/assets/{legacy_asset_id}")
+    assert legacy_get.status_code == 200
+    assert legacy_get.json()["mime_type"] == "image/jpeg"
+    legacy_content = await client.get(
+        f"/api/sessions/{sid}/assets/{legacy_asset_id}/content?variant=source",
+    )
+    assert legacy_content.status_code == 200
+    assert legacy_content.headers["content-type"] == "image/jpeg"
+    assert legacy_content.content == legacy_jpg
+
+    del_legacy = await client.delete(f"/api/sessions/{sid}/assets/{legacy_asset_id}")
+    assert del_legacy.status_code == 200
+    assert not await local_store.blob_exists(legacy_ref.storage_key)
+    assert not await local_store.blob_exists(legacy_web_ref.storage_key)

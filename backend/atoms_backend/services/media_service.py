@@ -51,6 +51,7 @@ from atoms_backend.services.media_gc import (
 from atoms_backend.services.media_processor import (
     MediaProcessingError,
     ProcessedMediaResult,
+    ProcessedVariant,
     probe_mp4_video,
     process_image_file,
     process_video_file,
@@ -62,6 +63,7 @@ from atoms_backend.services.media_storage import (
     BlobStoreError,
     BlobStoreRouter,
     BlobStoreUnavailableError,
+    StoredBlobRef,
     sanitize_disposition_filename,
 )
 from atoms_backend.services.media_validation import (
@@ -1356,6 +1358,35 @@ class MediaAssetService:
             return None
         return session, asset
 
+    async def _upload_unique_variant_blobs(
+        self,
+        variants: Sequence[ProcessedVariant],
+        uploaded_targets: list[BlobGcTarget],
+    ) -> list[tuple[ProcessedVariant, StoredBlobRef]]:
+        """Upload each unique variant ``sha256`` once to the primary BlobStore."""
+        store = self._blobs.primary_store()
+        stored_refs: list[tuple[ProcessedVariant, StoredBlobRef]] = []
+        refs_by_sha: dict[str, StoredBlobRef] = {}
+        for variant in variants:
+            ref = refs_by_sha.get(variant.sha256)
+            if ref is None:
+                ref = await store.put_private_blob(
+                    sha256=variant.sha256,
+                    source_path=variant.path,
+                    mime_type=variant.mime_type,
+                    size_bytes=variant.size_bytes,
+                )
+                refs_by_sha[variant.sha256] = ref
+                uploaded_targets.append(
+                    BlobGcTarget(
+                        storage_backend=ref.storage_backend,
+                        storage_key=ref.storage_key,
+                        sha256=ref.sha256,
+                    ),
+                )
+            stored_refs.append((variant, ref))
+        return stored_refs
+
     async def _persist_processed_result(  # noqa: PLR0915
         self,
         db: AsyncSession,
@@ -1379,25 +1410,13 @@ class MediaAssetService:
         await db.rollback()
 
         store = self._blobs.primary_store()
-        stored_refs = []
         uploaded_targets: list[BlobGcTarget] = []
         committed = False
         try:
-            for variant in result.variants:
-                ref = await store.put_private_blob(
-                    sha256=variant.sha256,
-                    source_path=variant.path,
-                    mime_type=variant.mime_type,
-                    size_bytes=variant.size_bytes,
-                )
-                stored_refs.append((variant, ref))
-                uploaded_targets.append(
-                    BlobGcTarget(
-                        storage_backend=ref.storage_backend,
-                        storage_key=ref.storage_key,
-                        sha256=ref.sha256,
-                    ),
-                )
+            stored_refs = await self._upload_unique_variant_blobs(
+                result.variants,
+                uploaded_targets,
+            )
 
             await acquire_session_media_advisory_lock(db, session_id)
             live = await self._is_asset_processing_still_live(
@@ -1417,21 +1436,25 @@ class MediaAssetService:
                 await acquire_blob_sha256_advisory_lock(db, sha)
 
             now = utc_now()
+            verified_refs_by_sha: dict[str, StoredBlobRef] = {}
             persisted_variants: list[MediaVariant] = []
             for processed, stored_ref in sorted(
                 stored_refs,
                 key=lambda item: (item[0].sha256, item[0].variant_name.value),
             ):
-                # Guard against a concurrent GC deleting the physical blob
-                # between put_private_blob() and acquiring the sha256 lock.
-                active_ref = stored_ref
-                if not await store.blob_exists(active_ref.storage_key):
-                    active_ref = await store.put_private_blob(
-                        sha256=processed.sha256,
-                        source_path=processed.path,
-                        mime_type=processed.mime_type,
-                        size_bytes=processed.size_bytes,
-                    )
+                # Guard once per unique sha256 against a concurrent GC deleting
+                # the physical blob before we acquired the sha256 lock.
+                active_ref = verified_refs_by_sha.get(processed.sha256)
+                if active_ref is None:
+                    active_ref = stored_ref
+                    if not await store.blob_exists(active_ref.storage_key):
+                        active_ref = await store.put_private_blob(
+                            sha256=processed.sha256,
+                            source_path=processed.path,
+                            mime_type=processed.mime_type,
+                            size_bytes=processed.size_bytes,
+                        )
+                    verified_refs_by_sha[processed.sha256] = active_ref
                 blob = await upsert_media_blob(
                     db,
                     blob_ref=active_ref,
