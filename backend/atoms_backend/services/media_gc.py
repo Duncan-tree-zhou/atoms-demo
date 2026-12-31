@@ -5,14 +5,14 @@ from __future__ import annotations
 import logging
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import sqlalchemy as sa
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from atoms_backend.db.models.media_model import (
     AssetBinding,
@@ -35,6 +35,7 @@ class BlobGcTarget:
 
     storage_backend: MediaStorageBackend
     storage_key: str
+    sha256: str = ""
 
 
 async def upsert_media_blob(
@@ -104,6 +105,7 @@ async def decrement_blob_refcounts(
                     BlobGcTarget(
                         storage_backend=blob.storage_backend,
                         storage_key=blob.storage_key,
+                        sha256=blob.sha256,
                     ),
                 )
                 await db.delete(blob)
@@ -182,18 +184,57 @@ async def release_unreferenced_assets(
 async def gc_physical_blobs(
     blob_router: BlobStoreRouter,
     targets: Sequence[BlobGcTarget],
+    *,
+    get_session_factory: Callable[[], async_sessionmaker[AsyncSession]] | None = None,
 ) -> None:
-    """Best-effort remove unreferenced physical blobs after DB commit."""
-    for target in targets:
+    """Best-effort remove unreferenced physical blobs after DB commit.
+
+    When ``get_session_factory`` is supplied, each target's ``sha256`` is
+    locked via :func:`acquire_blob_sha256_advisory_lock` and re-verified
+    against ``media_blobs`` before deleting the physical object, preventing a
+    concurrent same-``sha256`` re-upload from losing its newly written file.
+    """
+    unique_targets = sorted(
+        set(targets),
+        key=lambda t: (t.sha256, t.storage_backend.value, t.storage_key),
+    )
+    for target in unique_targets:
         try:
             store = blob_router.store_for(target.storage_backend)
-            await store.delete_private_blob(target.storage_key)
+            if get_session_factory is not None and target.sha256:
+                session_factory = get_session_factory()
+                async with session_factory() as db:
+                    await acquire_blob_sha256_advisory_lock(db, target.sha256)
+                    still_live = await db.scalar(
+                        select(MediaBlob.id).where(
+                            MediaBlob.sha256 == target.sha256,
+                            MediaBlob.storage_backend == target.storage_backend,
+                        ),
+                    )
+                    if still_live is not None:
+                        continue
+                    await store.delete_private_blob(target.storage_key)
+            else:
+                await store.delete_private_blob(target.storage_key)
         except Exception:
             logger.warning(
                 "Could not delete unreferenced media blob key=%s backend=%s",
                 target.storage_key,
                 target.storage_backend.value,
             )
+
+
+async def acquire_blob_sha256_advisory_lock(
+    db: AsyncSession,
+    sha256: str,
+) -> None:
+    """Acquire a transaction-scoped PG advisory lock keyed on a blob ``sha256``."""
+    prefix = int(sha256[:16], 16) if len(sha256) >= 16 else 0
+    lock_key = (prefix ^ 0x424C4F425F47435F) & 0x7FFFFFFFFFFFFFFF
+    await db.execute(
+        sa.text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": lock_key},
+    )
 
 
 async def acquire_session_media_advisory_lock(

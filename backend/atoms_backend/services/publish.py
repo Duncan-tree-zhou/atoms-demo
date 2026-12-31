@@ -22,7 +22,10 @@ from atoms_backend.db.models.media_model import (
 from atoms_backend.db.models.session_model import Session, SessionStatus
 
 if TYPE_CHECKING:
-    from atoms_backend.services.media_service import MediaAssetService
+    from atoms_backend.services.media_service import (
+        MediaAssetService,
+        PublishMediaActivationCleanup,
+    )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.publish_meta import (
     PublishMetaError,
@@ -782,6 +785,8 @@ class PublishCoordinator:
                 attempt.metadata,
                 session_json,
             )
+            if self._media_service is not None and attempt.media_tokens:
+                await self._media_service.restore_draft_manifest(uuid.UUID(session_id))
 
     async def _apply_success_locked(
         self,
@@ -898,25 +903,19 @@ class PublishCoordinator:
                     ),
                     previous_publication=previous,
                 )
-            if self._media_service is not None:
-                try:
-                    await self._media_service.activate_publish_snapshot(
-                        uuid.UUID(session_id),
-                        metadata.version,
-                    )
-                except Exception:
-                    logger.error(
-                        "Failed to activate published media snapshot for session %s",
-                        session_id,
-                    )
-                await self._media_service.restore_draft_manifest(uuid.UUID(session_id))
-            session_json = await self._persist_success_for_swap(
+            session_json, media_cleanup = await self._persist_success_for_swap(
                 session_id,
                 metadata,
                 previous,
             )
             commit_published_swap(swap)
             cleanup_staging_path(staging_path)
+            if (
+                self._media_service is not None
+                and media_cleanup is not None
+                and media_cleanup.has_work
+            ):
+                await self._media_service.finalize_publish_media_cleanup(media_cleanup)
             return session_json
         except asyncio.CancelledError:
             if finalize_started and not reconcile_state.completed:
@@ -1021,7 +1020,7 @@ class PublishCoordinator:
         session_id: str,
         metadata: PublishMetadata,
         previous: _PreviousPublication,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], "PublishMediaActivationCleanup | None"]:
         """Persist success fields with the previous snapshot on ambiguity.
 
         If the success COMMIT actually landed but the API sees an exception
@@ -1177,13 +1176,23 @@ class PublishCoordinator:
         self,
         session_id: str,
         metadata: PublishMetadata,
-    ) -> dict[str, Any]:
-        """Update the session with successful publication fields."""
+    ) -> tuple[dict[str, Any], "PublishMediaActivationCleanup | None"]:
+        """Update session success fields and activate media snapshot atomically."""
+        parsed = uuid.UUID(session_id)
+        media_cleanup: PublishMediaActivationCleanup | None = None
         async with self._db() as db:
-            session = await db.get(Session, uuid.UUID(session_id))
+            session = await db.get(Session, parsed)
             if session is None:
                 raise _PublishFailureError(
                     "Publish failed: the session is no longer available.",
+                )
+            if self._media_service is not None:
+                media_cleanup = (
+                    await self._media_service.activate_publish_snapshot_in_tx(
+                        db,
+                        parsed,
+                        metadata.version,
+                    )
                 )
             session.status = SessionStatus.IDLE
             session.published_url = metadata.published_url
@@ -1191,7 +1200,7 @@ class PublishCoordinator:
             session.last_error = None
             session.updated_at = next_after(session.updated_at, utc_now())
             await db.commit()
-            return serialize_session(session)
+            return serialize_session(session), media_cleanup
 
     async def _restore_publication_after_cancel(
         self,

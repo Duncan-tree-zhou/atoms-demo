@@ -42,6 +42,7 @@ from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services.media_backfill import public_variant_filename
 from atoms_backend.services.media_gc import (
     BlobGcTarget,
+    acquire_blob_sha256_advisory_lock,
     acquire_session_media_advisory_lock,
     gc_physical_blobs,
     release_unreferenced_assets,
@@ -53,7 +54,7 @@ from atoms_backend.services.media_processor import (
     probe_mp4_video,
     process_image_file,
     process_video_file,
-    validate_magic_bytes_match,
+    validate_image_file_sync,
 )
 from atoms_backend.services.media_rate_limit import MediaRateLimiter
 from atoms_backend.services.media_storage import (
@@ -65,7 +66,6 @@ from atoms_backend.services.media_storage import (
 )
 from atoms_backend.services.media_validation import (
     DEFAULT_PART_SIZE_BYTES,
-    MAX_IMAGE_PIXELS,
     MAX_PART_BYTES,
     SESSION_MAX_ASSETS,
     SESSION_QUOTA_BYTES,
@@ -152,6 +152,19 @@ class PublishMediaStage:
     publish_version: str
     manifest: dict[str, Any]
     public_tokens: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PublishMediaActivationCleanup:
+    """Post-commit physical revocation and blob GC work from publish activation."""
+
+    revoked_tokens: tuple[str, ...] = ()
+    gc_targets: tuple[BlobGcTarget, ...] = ()
+
+    @property
+    def has_work(self) -> bool:
+        """Return True if there are revoked public tokens or blobs to clean up."""
+        return bool(self.revoked_tokens or self.gc_targets)
 
 
 def serialize_media_variant(
@@ -315,54 +328,14 @@ def _quick_sync_validate_media(
     declared_mime: str,
 ) -> None:
     """Perform fast synchronous validation (steps 8-9 of POST .../complete)."""
-    validate_magic_bytes_match(assembled_path, declared_mime)
     if kind == MediaAssetKind.IMAGE:
-        from PIL import Image, UnidentifiedImageError  # noqa: PLC0415
-
-        prev_max = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-        try:
-            with Image.open(assembled_path) as img:
-                fmt = (img.format or "").upper()
-                expected = {
-                    "JPEG": "image/jpeg",
-                    "PNG": "image/png",
-                    "WEBP": "image/webp",
-                    "GIF": "image/gif",
-                }.get(fmt)
-                if expected != declared_mime:
-                    raise MediaProcessingError(
-                        status_code=415,
-                        code=ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                        message="Image content does not match declared MIME type.",
-                    )
-                w, h = img.size
-                if w < 1 or h < 1 or (w * h) > MAX_IMAGE_PIXELS:
-                    raise MediaProcessingError(
-                        status_code=422,
-                        code=ErrorCode.MEDIA_VALIDATION_FAILED,
-                        message=(
-                            "Image dimensions exceed the 40 megapixel safety limit."
-                        ),
-                    )
-                img.load()
-        except MediaProcessingError:
-            raise
-        except Image.DecompressionBombError as exc:
-            raise MediaProcessingError(
-                status_code=422,
-                code=ErrorCode.MEDIA_VALIDATION_FAILED,
-                message="Image dimensions exceed the 40 megapixel safety limit.",
-            ) from exc
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise MediaProcessingError(
-                status_code=422,
-                code=ErrorCode.MEDIA_VALIDATION_FAILED,
-                message="Image file could not be decoded safely.",
-            ) from exc
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_max
+        validate_image_file_sync(assembled_path, declared_mime=declared_mime)
     else:
+        from atoms_backend.services.media_processor import (  # noqa: PLC0415
+            validate_magic_bytes_match,
+        )
+
+        validate_magic_bytes_match(assembled_path, declared_mime)
         probe_mp4_video(assembled_path)
 
 
@@ -388,7 +361,7 @@ class MediaAssetService:
         )
         self._sync_complete_wait_seconds = sync_complete_wait_seconds
         self._semaphore = asyncio.Semaphore(settings.media_max_concurrent_jobs)
-        self._asset_tasks: dict[str, asyncio.Task[None]] = {}
+        self._asset_tasks: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
         self._session_assets: dict[str, set[str]] = {}
         self._cancelled_assets: set[str] = set()
         self._suppressed_sessions: set[str] = set()
@@ -653,9 +626,21 @@ class MediaAssetService:
                 _INSUFFICIENT_STORAGE_MSG,
             )
 
-        await acquire_session_media_advisory_lock(db, session.id)
-        await self.prune_expired_uploads(db, session.id)
-        quota = await self.compute_quota(db, session.id)
+        session_uuid = session.id
+        await db.rollback()
+        await acquire_session_media_advisory_lock(db, session_uuid)
+        fresh_session = await db.get(Session, session_uuid)
+        if fresh_session is None:
+            raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+        _require_not_deleting(fresh_session)
+        if sid in self._suppressed_sessions:
+            raise ApiError(
+                409,
+                ErrorCode.SESSION_DELETING,
+                "This session is being deleted and media cannot be modified.",
+            )
+        await self.prune_expired_uploads(db, session_uuid)
+        quota = await self.compute_quota(db, session_uuid)
         if (
             quota["asset_count"] + 1 > SESSION_MAX_ASSETS
             or quota["used_bytes"] + size_bytes > SESSION_QUOTA_BYTES
@@ -695,7 +680,7 @@ class MediaAssetService:
         binding = AssetBinding(
             id=uuid.uuid4(),
             asset_id=asset.id,
-            session_id=session.id,
+            session_id=session_uuid,
             scope=AssetBindingScope.SESSION_DRAFT,
             publish_version=None,
             public_token=None,
@@ -705,7 +690,7 @@ class MediaAssetService:
         )
         upload = MediaUpload(
             upload_id=uuid.uuid4(),
-            session_id=session.id,
+            session_id=session_uuid,
             asset_id=asset.id,
             declared_size_bytes=size_bytes,
             declared_mime=declared_mime,
@@ -881,12 +866,15 @@ class MediaAssetService:
                 )
 
             # Re-verify upload row under lock before atomically replacing part.
-            await acquire_session_media_advisory_lock(db, session.id)
-            fresh_session = await db.get(Session, session.id)
+            session_uuid = session.id
+            upload_uuid = upload.upload_id
+            await db.rollback()
+            await acquire_session_media_advisory_lock(db, session_uuid)
+            fresh_session = await db.get(Session, session_uuid)
             if fresh_session is None:
                 raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
             _require_not_deleting(fresh_session)
-            fresh_upload = await db.get(MediaUpload, upload.upload_id)
+            fresh_upload = await db.get(MediaUpload, upload_uuid)
             if (
                 fresh_upload is None
                 or fresh_upload.status != MediaUploadStatus.OPEN
@@ -924,7 +912,7 @@ class MediaAssetService:
                 tmp_path.unlink(missing_ok=True)
             raise
 
-    async def complete_upload(  # noqa: PLR0915
+    async def complete_upload(  # noqa: C901, PLR0915
         self,
         db: AsyncSession,
         session_id_raw: str,
@@ -1006,78 +994,182 @@ class MediaAssetService:
                 assembled_path.unlink(missing_ok=True)
             raise ApiError(404, ErrorCode.UPLOAD_NOT_FOUND, "Upload not found.")
 
+        session_uuid = session.id
+        upload_uuid = upload.upload_id
+        asset_uuid = asset.id
+        declared_mime = upload.declared_mime
+        asset_kind = asset.kind
+
         # Steps 8-9: synchronous magic-byte + decode/probe validation.
         try:
             await asyncio.to_thread(
                 _quick_sync_validate_media,
                 assembled_path,
-                kind=asset.kind,
-                declared_mime=upload.declared_mime,
+                kind=asset_kind,
+                declared_mime=declared_mime,
             )
         except MediaProcessingError as exc:
-            await self._abort_uncommitted_upload(db, session.id, upload, asset)
-            await self._safe_broadcast(
-                sid,
-                {
-                    "type": "asset_deleted",
-                    "session_id": sid,
-                    "asset_id": str(asset.id),
-                },
+            should_broadcast = await self._abort_validation_failure_locked(
+                db,
+                session_id=session_uuid,
+                upload_id=upload_uuid,
+                asset_id=asset_uuid,
+                assembled_path=assembled_path,
             )
+            if should_broadcast:
+                await self._safe_broadcast(
+                    sid,
+                    {
+                        "type": "asset_deleted",
+                        "session_id": sid,
+                        "asset_id": str(asset_uuid),
+                    },
+                )
             raise ApiError(exc.status_code, exc.code, exc.message) from exc
 
-        # Transition upload -> completed, asset -> processing.
-        now = utc_now()
-        upload.status = MediaUploadStatus.COMPLETED
-        upload.updated_at = now
-        asset.status = MediaAssetStatus.PROCESSING
-        asset.updated_at = next_after(asset.updated_at, now)
-        await db.commit()
+        # Serialize OPEN -> COMPLETED transition & deletion re-check under lock.
+        try:
+            fresh_asset = await self._commit_complete_transition(
+                db,
+                session_id=session_uuid,
+                upload_id=upload_uuid,
+                expected_parts=persisted_parts,
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                assembled_path.unlink(missing_ok=True)
+            raise
 
-        processing_json = serialize_media_asset(sid, asset)
+        processing_json = serialize_media_asset(sid, fresh_asset)
         await self._safe_broadcast(
             sid,
             {"type": "asset_updated", "session_id": sid, "asset": processing_json},
         )
 
-        # Fast-path synchronous processing within bounded semaphore & wait window.
-        if self._sync_complete_wait_seconds > 0 and not self._semaphore.locked():
+        # Launch a single background task owning work_dir/upload_dir cleanup,
+        # then optionally await it via asyncio.shield() for the sync fast path.
+        should_wait_sync = (
+            self._sync_complete_wait_seconds > 0 and not self._semaphore.locked()
+        )
+        task = self._launch_processing_task(
+            session_id=session_uuid,
+            asset_id=fresh_asset.id,
+            upload_id=upload_uuid,
+            assembled_path=assembled_path,
+            kind=fresh_asset.kind,
+            declared_mime=declared_mime,
+        )
+        if should_wait_sync:
             try:
-                ready_json = await asyncio.wait_for(
-                    self._process_and_commit_in_session(
-                        db=db,
-                        session_id=session.id,
-                        asset_id=asset.id,
-                        upload_id=upload.upload_id,
-                        assembled_path=assembled_path,
-                        kind=asset.kind,
-                        declared_mime=upload.declared_mime,
-                    ),
+                result_json = await asyncio.wait_for(
+                    asyncio.shield(task),
                     timeout=self._sync_complete_wait_seconds,
                 )
-                if ready_json is not None:
-                    return 201, ready_json
             except TimeoutError:
-                pass
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception(
-                    "Synchronous media processing failed for asset %s",
-                    asset.id,
-                )
                 return 202, processing_json
-
-        # Asynchronous background processing path (202 Accepted).
-        self._launch_processing_task(
-            session_id=session.id,
-            asset_id=asset.id,
-            upload_id=upload.upload_id,
-            assembled_path=assembled_path,
-            kind=asset.kind,
-            declared_mime=upload.declared_mime,
-        )
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                return 202, processing_json
+            if result_json is not None:
+                if result_json.get("status") == MediaAssetStatus.READY.value:
+                    return 201, result_json
+                return 202, result_json
         return 202, processing_json
+
+    async def _abort_validation_failure_locked(
+        self,
+        db: AsyncSession,
+        *,
+        session_id: uuid.UUID,
+        upload_id: uuid.UUID,
+        asset_id: uuid.UUID,
+        assembled_path: Path,
+    ) -> bool:
+        """Abort an OPEN upload on sync validation failure under advisory lock."""
+        try:
+            await db.rollback()
+            await acquire_session_media_advisory_lock(db, session_id)
+            fresh_upload = await db.get(MediaUpload, upload_id)
+            fresh_asset = await db.get(MediaAsset, asset_id)
+            if (
+                fresh_upload is None
+                or fresh_upload.session_id != session_id
+                or fresh_upload.status != MediaUploadStatus.OPEN
+                or fresh_asset is None
+            ):
+                return False
+            await self._abort_uncommitted_upload(
+                db,
+                session_id,
+                fresh_upload,
+                fresh_asset,
+            )
+            return True
+        finally:
+            with contextlib.suppress(OSError):
+                assembled_path.unlink(missing_ok=True)
+
+    async def _commit_complete_transition(
+        self,
+        db: AsyncSession,
+        *,
+        session_id: uuid.UUID,
+        upload_id: uuid.UUID,
+        expected_parts: dict[str, Any],
+    ) -> MediaAsset:
+        """Atomically transition OPEN upload -> COMPLETED and asset -> PROCESSING."""
+        sid = str(session_id)
+        await db.rollback()
+        await acquire_session_media_advisory_lock(db, session_id)
+        fresh_session = await db.get(Session, session_id)
+        if fresh_session is None:
+            raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+        _require_not_deleting(fresh_session)
+        if sid in self._suppressed_sessions:
+            raise ApiError(
+                409,
+                ErrorCode.SESSION_DELETING,
+                "This session is being deleted and media cannot be modified.",
+            )
+        fresh_upload = await db.get(MediaUpload, upload_id)
+        if (
+            fresh_upload is None
+            or fresh_upload.session_id != session_id
+            or fresh_upload.status != MediaUploadStatus.OPEN
+            or fresh_upload.expires_at <= utc_now()
+        ):
+            raise ApiError(404, ErrorCode.UPLOAD_NOT_FOUND, "Upload not found.")
+        current_parts = (
+            dict(fresh_upload.parts_json)
+            if isinstance(fresh_upload.parts_json, dict)
+            else {}
+        )
+        if current_parts != expected_parts:
+            raise ApiError(
+                409,
+                ErrorCode.UPLOAD_INCOMPLETE,
+                "Upload parts changed concurrently; retry completion.",
+            )
+        fresh_asset = await db.get(MediaAsset, fresh_upload.asset_id)
+        active_binding = await db.scalar(
+            select(AssetBinding.id).where(
+                AssetBinding.session_id == session_id,
+                AssetBinding.asset_id == fresh_upload.asset_id,
+                AssetBinding.scope == AssetBindingScope.SESSION_DRAFT,
+                AssetBinding.status == AssetBindingStatus.ACTIVE,
+            ),
+        )
+        if fresh_asset is None or active_binding is None:
+            raise ApiError(404, ErrorCode.UPLOAD_NOT_FOUND, "Upload not found.")
+
+        now = utc_now()
+        fresh_upload.status = MediaUploadStatus.COMPLETED
+        fresh_upload.updated_at = now
+        fresh_asset.status = MediaAssetStatus.PROCESSING
+        fresh_asset.updated_at = next_after(fresh_asset.updated_at, now)
+        await db.commit()
+        return fresh_asset
 
     async def _abort_uncommitted_upload(
         self,
@@ -1169,14 +1261,14 @@ class MediaAssetService:
         assembled_path: Path,
         kind: MediaAssetKind,
         declared_mime: str,
-    ) -> None:
+    ) -> asyncio.Task[dict[str, Any] | None]:
         sid = str(session_id)
         aid = str(asset_id)
 
-        async def _runner() -> None:
+        async def _runner() -> dict[str, Any] | None:
             try:
                 async with self._db() as bg_db:
-                    await self._process_and_commit_in_session(
+                    return await self._process_and_commit_in_session(
                         db=bg_db,
                         session_id=session_id,
                         asset_id=asset_id,
@@ -1196,12 +1288,34 @@ class MediaAssetService:
                     "Background media processing task failed for asset %s",
                     aid,
                 )
+                await asyncio.to_thread(
+                    _remove_path_safe,
+                    _upload_dir_for(session_id, upload_id),
+                )
+                try:
+                    async with self._db() as fail_db:
+                        return await self._commit_failed_asset(
+                            fail_db,
+                            session_id=session_id,
+                            asset_id=asset_id,
+                            error_code=ErrorCode.INTERNAL_ERROR.value,
+                            error_message="Media processing failed.",
+                        )
+                except Exception:
+                    logger.exception(
+                        "Failed to mark asset %s as failed after background error",
+                        aid,
+                    )
+                    return None
 
-        task = asyncio.create_task(_runner(), name=f"media-process-{aid}")
+        task: asyncio.Task[dict[str, Any] | None] = asyncio.create_task(
+            _runner(),
+            name=f"media-process-{aid}",
+        )
         self._asset_tasks[aid] = task
         self._session_assets.setdefault(sid, set()).add(aid)
 
-        def _cleanup(done_task: asyncio.Task[None]) -> None:
+        def _cleanup(done_task: asyncio.Task[dict[str, Any] | None]) -> None:
             if self._asset_tasks.get(aid) is done_task:
                 del self._asset_tasks[aid]
             asset_set = self._session_assets.get(sid)
@@ -1212,37 +1326,25 @@ class MediaAssetService:
             self._cancelled_assets.discard(aid)
 
         task.add_done_callback(_cleanup)
+        return task
 
-    async def _persist_processed_result(
+    async def _is_asset_processing_still_live(
         self,
         db: AsyncSession,
         *,
         session_id: uuid.UUID,
         asset_id: uuid.UUID,
-        result: ProcessedMediaResult,
-    ) -> dict[str, Any] | None:
-        """Store variant blobs, check deletion race, commit ready, sync, broadcast."""
+    ) -> tuple[Session, MediaAsset] | None:
+        """Return ``(session, asset)`` if processing is not cancelled or deleted."""
         sid = str(session_id)
         aid = str(asset_id)
-        store = self._blobs.primary_store()
-        stored_refs = []
-        for variant in result.variants:
-            ref = await store.put_private_blob(
-                sha256=variant.sha256,
-                source_path=variant.path,
-                mime_type=variant.mime_type,
-                size_bytes=variant.size_bytes,
-            )
-            stored_refs.append((variant, ref))
-
-        await acquire_session_media_advisory_lock(db, session_id)
         if aid in self._cancelled_assets or sid in self._suppressed_sessions:
             return None
         session = await db.get(Session, session_id)
         if session is None or session.status in _DELETING_STATUSES:
             return None
         binding = await db.scalar(
-            select(AssetBinding).where(
+            select(AssetBinding.id).where(
                 AssetBinding.session_id == session_id,
                 AssetBinding.asset_id == asset_id,
                 AssetBinding.scope == AssetBindingScope.SESSION_DRAFT,
@@ -1252,41 +1354,127 @@ class MediaAssetService:
         asset = await db.get(MediaAsset, asset_id)
         if binding is None or asset is None:
             return None
+        return session, asset
 
-        now = utc_now()
-        persisted_variants: list[MediaVariant] = []
-        for processed, ref in stored_refs:
-            blob = await upsert_media_blob(
+    async def _persist_processed_result(  # noqa: PLR0915
+        self,
+        db: AsyncSession,
+        *,
+        session_id: uuid.UUID,
+        asset_id: uuid.UUID,
+        result: ProcessedMediaResult,
+    ) -> dict[str, Any] | None:
+        """Store variant blobs, check deletion race, commit ready, sync, broadcast."""
+        sid = str(session_id)
+        # Fast pre-upload cancellation/deletion guard so we avoid uploading
+        # blobs for an already-cancelled asset or deleting session.
+        pre_live = await self._is_asset_processing_still_live(
+            db,
+            session_id=session_id,
+            asset_id=asset_id,
+        )
+        if pre_live is None:
+            return None
+        # Release any read snapshot before uploading blobs and acquiring locks.
+        await db.rollback()
+
+        store = self._blobs.primary_store()
+        stored_refs = []
+        uploaded_targets: list[BlobGcTarget] = []
+        committed = False
+        try:
+            for variant in result.variants:
+                ref = await store.put_private_blob(
+                    sha256=variant.sha256,
+                    source_path=variant.path,
+                    mime_type=variant.mime_type,
+                    size_bytes=variant.size_bytes,
+                )
+                stored_refs.append((variant, ref))
+                uploaded_targets.append(
+                    BlobGcTarget(
+                        storage_backend=ref.storage_backend,
+                        storage_key=ref.storage_key,
+                        sha256=ref.sha256,
+                    ),
+                )
+
+            await acquire_session_media_advisory_lock(db, session_id)
+            live = await self._is_asset_processing_still_live(
                 db,
-                blob_ref=ref,
-                mime_type=processed.mime_type,
+                session_id=session_id,
+                asset_id=asset_id,
             )
-            variant_row = MediaVariant(
-                id=uuid.uuid4(),
-                asset_id=asset.id,
-                blob_id=blob.id,
-                variant_name=processed.variant_name,
-                mime_type=processed.mime_type,
-                size_bytes=processed.size_bytes,
-                width=processed.width,
-                height=processed.height,
-                duration_ms=processed.duration_ms,
-                created_at=now,
-            )
-            db.add(variant_row)
-            persisted_variants.append(variant_row)
+            if live is None:
+                await db.rollback()
+                return None
+            session, asset = live
 
-        asset.status = MediaAssetStatus.READY
-        asset.mime_type = result.mime_type
-        asset.size_bytes = result.source_size_bytes
-        asset.sha256 = result.source_sha256
-        asset.width = result.width
-        asset.height = result.height
-        asset.duration_ms = result.duration_ms
-        asset.error_code = None
-        asset.error_message = None
-        asset.updated_at = next_after(asset.updated_at, now)
-        await db.commit()
+            # Lock all blob sha256s in deterministic sorted order to serialize
+            # against concurrent post-commit physical blob GC on identical hashes.
+            unique_shas = sorted({processed.sha256 for processed, _ in stored_refs})
+            for sha in unique_shas:
+                await acquire_blob_sha256_advisory_lock(db, sha)
+
+            now = utc_now()
+            persisted_variants: list[MediaVariant] = []
+            for processed, stored_ref in sorted(
+                stored_refs,
+                key=lambda item: (item[0].sha256, item[0].variant_name.value),
+            ):
+                # Guard against a concurrent GC deleting the physical blob
+                # between put_private_blob() and acquiring the sha256 lock.
+                active_ref = stored_ref
+                if not await store.blob_exists(active_ref.storage_key):
+                    active_ref = await store.put_private_blob(
+                        sha256=processed.sha256,
+                        source_path=processed.path,
+                        mime_type=processed.mime_type,
+                        size_bytes=processed.size_bytes,
+                    )
+                blob = await upsert_media_blob(
+                    db,
+                    blob_ref=active_ref,
+                    mime_type=processed.mime_type,
+                )
+                variant_row = MediaVariant(
+                    id=uuid.uuid4(),
+                    asset_id=asset.id,
+                    blob_id=blob.id,
+                    variant_name=processed.variant_name,
+                    mime_type=processed.mime_type,
+                    size_bytes=processed.size_bytes,
+                    width=processed.width,
+                    height=processed.height,
+                    duration_ms=processed.duration_ms,
+                    created_at=now,
+                )
+                db.add(variant_row)
+                persisted_variants.append(variant_row)
+
+            asset.status = MediaAssetStatus.READY
+            asset.mime_type = result.mime_type
+            asset.size_bytes = result.source_size_bytes
+            asset.sha256 = result.source_sha256
+            asset.width = result.width
+            asset.height = result.height
+            asset.duration_ms = result.duration_ms
+            asset.error_code = None
+            asset.error_message = None
+            asset.updated_at = next_after(asset.updated_at, now)
+            await db.commit()
+            committed = True
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await db.rollback()
+            raise
+        finally:
+            if not committed and uploaded_targets:
+                await gc_physical_blobs(
+                    self._blobs,
+                    uploaded_targets,
+                    get_session_factory=self._get_session_factory,
+                )
 
         if session.status in _QUIET_SYNC_STATUSES:
             await self._best_effort_sync_workspace(db, session_id)
@@ -1349,19 +1537,26 @@ class MediaAssetService:
         """Handle ``DELETE /api/sessions/{id}/assets/uploads/{upload_id}``."""
         session = await self._load_session_or_404(db, session_id_raw)
         _require_not_deleting(session)
-        upload = await self._load_open_upload(db, session.id, upload_id_raw)
+        session_uuid = session.id
+        await db.rollback()
+        await acquire_session_media_advisory_lock(db, session_uuid)
+        fresh_session = await db.get(Session, session_uuid)
+        if fresh_session is None:
+            raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+        _require_not_deleting(fresh_session)
+        upload = await self._load_open_upload(db, fresh_session.id, upload_id_raw)
         asset = await db.get(MediaAsset, upload.asset_id)
-        sid = str(session.id)
+        sid = str(fresh_session.id)
         asset_id_str = str(upload.asset_id)
         if asset is not None:
-            await self._abort_uncommitted_upload(db, session.id, upload, asset)
+            await self._abort_uncommitted_upload(db, fresh_session.id, upload, asset)
         else:
             upload.status = MediaUploadStatus.ABORTED
             upload.updated_at = utc_now()
             await db.commit()
             await asyncio.to_thread(
                 _remove_path_safe,
-                _upload_dir_for(session.id, upload.upload_id),
+                _upload_dir_for(fresh_session.id, upload.upload_id),
             )
         await self._safe_broadcast(
             sid,
@@ -1486,14 +1681,30 @@ class MediaAssetService:
         """Handle ``DELETE /api/sessions/{id}/assets/{asset_id}``."""
         session = await self._load_session_or_404(db, session_id_raw)
         _require_not_deleting(session)
-        asset, binding = await self._load_active_draft_asset(
+        session_uuid = session.id
+        pre_asset, _ = await self._load_active_draft_asset(
             db,
-            session.id,
+            session_uuid,
             asset_id_raw,
         )
-        sid = str(session.id)
-        aid = str(asset.id)
+        sid = str(session_uuid)
+        aid = str(pre_asset.id)
+        # Release any read transaction and cancel in-flight processing BEFORE
+        # acquiring the DB advisory lock so a background job waiting on the
+        # lock cannot deadlock with cancel_asset_processing().
+        await db.rollback()
         await self.cancel_asset_processing(aid)
+
+        await acquire_session_media_advisory_lock(db, session_uuid)
+        fresh_session = await db.get(Session, session_uuid)
+        if fresh_session is None:
+            raise ApiError(404, ErrorCode.SESSION_NOT_FOUND, "Session not found.")
+        _require_not_deleting(fresh_session)
+        asset, binding = await self._load_active_draft_asset(
+            db,
+            fresh_session.id,
+            asset_id_raw,
+        )
 
         now = utc_now()
         binding.status = AssetBindingStatus.DELETED
@@ -1503,24 +1714,24 @@ class MediaAssetService:
         open_uploads = (
             await db.scalars(
                 select(MediaUpload).where(
-                    MediaUpload.session_id == session.id,
+                    MediaUpload.session_id == fresh_session.id,
                     MediaUpload.asset_id == asset.id,
                     MediaUpload.status == MediaUploadStatus.OPEN,
                 ),
             )
         ).all()
+        upload_dirs_to_remove: list[Path] = []
         for upload in open_uploads:
             upload.status = MediaUploadStatus.ABORTED
             upload.updated_at = now
-            await asyncio.to_thread(
-                _remove_path_safe,
-                _upload_dir_for(session.id, upload.upload_id),
+            upload_dirs_to_remove.append(
+                _upload_dir_for(fresh_session.id, upload.upload_id),
             )
 
         # Check live published snapshot binding (explicitly excluding staging).
         live_pub = await db.scalar(
             select(AssetBinding.id).where(
-                AssetBinding.session_id == session.id,
+                AssetBinding.session_id == fresh_session.id,
                 AssetBinding.asset_id == asset.id,
                 AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
                 AssetBinding.status == AssetBindingStatus.ACTIVE,
@@ -1531,11 +1742,17 @@ class MediaAssetService:
         await db.flush()
         gc_targets = await release_unreferenced_assets(db, [asset.id])
         await db.commit()
+        for upload_dir in upload_dirs_to_remove:
+            await asyncio.to_thread(_remove_path_safe, upload_dir)
         if gc_targets:
-            await gc_physical_blobs(self._blobs, gc_targets)
+            await gc_physical_blobs(
+                self._blobs,
+                gc_targets,
+                get_session_factory=self._get_session_factory,
+            )
 
-        if session.status in _QUIET_SYNC_STATUSES:
-            await self._best_effort_sync_workspace(db, session.id)
+        if fresh_session.status in _QUIET_SYNC_STATUSES:
+            await self._best_effort_sync_workspace(db, fresh_session.id)
 
         await self._safe_broadcast(
             sid,
@@ -1554,7 +1771,8 @@ class MediaAssetService:
         asset_id_raw: str,
         *,
         variant_param: str | None,
-        range_header: str | None,
+        range_header: str | None = None,
+        range_headers: Sequence[str] | None = None,
         client_ip: str,
         redis_pool: ConnectionPool | None,
     ) -> PresignedContentRedirect | StreamedContent:
@@ -1616,24 +1834,11 @@ class MediaAssetService:
 
         total_size = int(variant.size_bytes)
         # Step 7: Range validation BEFORE both direct streaming and 302 presign.
-        start = 0
-        end = max(0, total_size - 1)
-        is_partial = False
-        if range_header is not None and range_header.strip():
-            try:
-                start, end = parse_http_range(range_header, total_size)
-            except RangeNotSatisfiableError as exc:
-                raise ApiError(
-                    416,
-                    ErrorCode.RANGE_NOT_SATISFIABLE,
-                    "Requested byte range is not satisfiable.",
-                    headers={
-                        "Content-Range": f"bytes */{total_size}",
-                        "Cache-Control": "private, no-store",
-                        "X-Content-Type-Options": "nosniff",
-                    },
-                ) from exc
-            is_partial = True
+        start, end, is_partial = _resolve_requested_range(
+            total_size=total_size,
+            range_header=range_header,
+            range_headers=range_headers,
+        )
 
         # Step 8: Store lookup & presign vs direct stream.
         try:
@@ -1843,54 +2048,95 @@ class MediaAssetService:
                 public_tokens=tuple(created_tokens),
             )
 
+    async def activate_publish_snapshot_in_tx(
+        self,
+        db: AsyncSession,
+        session_id: uuid.UUID,
+        publish_version: str,
+    ) -> PublishMediaActivationCleanup:
+        """Flip ``staging -> active`` and prior ``active -> revoked`` inside ``db``.
+
+        Does NOT commit ``db`` and does NOT delete physical ``/m/`` objects;
+        the caller commits atomically with the ``sessions`` row and then invokes
+        :meth:`finalize_publish_media_cleanup` only after commit + swap succeed.
+        """
+        now = utc_now()
+        revoked_tokens: list[str] = []
+        revoked_asset_ids: list[uuid.UUID] = []
+        gc_targets: list[BlobGcTarget] = []
+        await acquire_session_media_advisory_lock(db, session_id)
+        prior_active = (
+            await db.scalars(
+                select(AssetBinding).where(
+                    AssetBinding.session_id == session_id,
+                    AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
+                    AssetBinding.status == AssetBindingStatus.ACTIVE,
+                ),
+            )
+        ).all()
+        staged = (
+            await db.scalars(
+                select(AssetBinding).where(
+                    AssetBinding.session_id == session_id,
+                    AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
+                    AssetBinding.publish_version == publish_version,
+                    AssetBinding.status == AssetBindingStatus.STAGING,
+                ),
+            )
+        ).all()
+        if not prior_active and not staged:
+            return PublishMediaActivationCleanup()
+        for binding in prior_active:
+            binding.status = AssetBindingStatus.REVOKED
+            binding.deleted_at = now
+            if binding.public_token:
+                revoked_tokens.append(binding.public_token)
+            revoked_asset_ids.append(binding.asset_id)
+        for binding in staged:
+            binding.status = AssetBindingStatus.ACTIVE
+        await db.flush()
+        if revoked_asset_ids:
+            gc_targets = await release_unreferenced_assets(db, revoked_asset_ids)
+        return PublishMediaActivationCleanup(
+            revoked_tokens=tuple(revoked_tokens),
+            gc_targets=tuple(gc_targets),
+        )
+
+    async def finalize_publish_media_cleanup(
+        self,
+        cleanup: PublishMediaActivationCleanup,
+    ) -> None:
+        """Best-effort revoke superseded physical ``/m/`` prefixes and GC blobs."""
+        if not cleanup.has_work:
+            return
+        try:
+            await self._revoke_tokens_all_stores(cleanup.revoked_tokens)
+        except Exception:
+            logger.warning("Post-commit public media revocation encountered an error")
+        if cleanup.gc_targets:
+            try:
+                await gc_physical_blobs(
+                    self._blobs,
+                    cleanup.gc_targets,
+                    get_session_factory=self._get_session_factory,
+                )
+            except Exception:
+                logger.warning("Post-commit media blob GC encountered an error")
+
     async def activate_publish_snapshot(
         self,
         session_id: uuid.UUID,
         publish_version: str,
     ) -> None:
         """Atomically activate ``staging`` bindings and revoke prior ``active`` ones."""
-        now = utc_now()
-        revoked_tokens: list[str] = []
-        revoked_asset_ids: list[uuid.UUID] = []
-        gc_targets: list[BlobGcTarget] = []
         async with self._db() as db:
-            prior_active = (
-                await db.scalars(
-                    select(AssetBinding).where(
-                        AssetBinding.session_id == session_id,
-                        AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
-                        AssetBinding.status == AssetBindingStatus.ACTIVE,
-                    ),
-                )
-            ).all()
-            staged = (
-                await db.scalars(
-                    select(AssetBinding).where(
-                        AssetBinding.session_id == session_id,
-                        AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
-                        AssetBinding.publish_version == publish_version,
-                        AssetBinding.status == AssetBindingStatus.STAGING,
-                    ),
-                )
-            ).all()
-            if not prior_active and not staged:
-                return
-            for binding in prior_active:
-                binding.status = AssetBindingStatus.REVOKED
-                binding.deleted_at = now
-                if binding.public_token:
-                    revoked_tokens.append(binding.public_token)
-                revoked_asset_ids.append(binding.asset_id)
-            for binding in staged:
-                binding.status = AssetBindingStatus.ACTIVE
-            await db.flush()
-            if revoked_asset_ids:
-                gc_targets = await release_unreferenced_assets(db, revoked_asset_ids)
+            cleanup = await self.activate_publish_snapshot_in_tx(
+                db,
+                session_id,
+                publish_version,
+            )
             await db.commit()
-
-        await self._revoke_tokens_all_stores(revoked_tokens)
-        if gc_targets:
-            await gc_physical_blobs(self._blobs, gc_targets)
+        await self.finalize_publish_media_cleanup(cleanup)
 
     async def rollback_publish_staging(
         self,
@@ -1905,6 +2151,7 @@ class MediaAssetService:
         gc_targets: list[BlobGcTarget] = []
         try:
             async with self._db() as db:
+                await acquire_session_media_advisory_lock(db, session_id)
                 stmt = select(AssetBinding).where(
                     AssetBinding.session_id == session_id,
                     AssetBinding.scope == AssetBindingScope.PUBLISHED_SNAPSHOT,
@@ -1932,7 +2179,11 @@ class MediaAssetService:
             )
         await self._revoke_tokens_all_stores(tokens)
         if gc_targets:
-            await gc_physical_blobs(self._blobs, gc_targets)
+            await gc_physical_blobs(
+                self._blobs,
+                gc_targets,
+                get_session_factory=self._get_session_factory,
+            )
 
     async def load_session_public_tokens(
         self,
@@ -2009,6 +2260,7 @@ class MediaAssetService:
         now = utc_now()
         gc_targets: list[BlobGcTarget] = []
         async with self._db() as db:
+            await acquire_session_media_advisory_lock(db, session_id)
             uploads = (
                 await db.scalars(
                     select(MediaUpload).where(
@@ -2045,7 +2297,11 @@ class MediaAssetService:
                 gc_targets = await release_unreferenced_assets(db, asset_ids)
             await db.commit()
         if gc_targets:
-            await gc_physical_blobs(self._blobs, gc_targets)
+            await gc_physical_blobs(
+                self._blobs,
+                gc_targets,
+                get_session_factory=self._get_session_factory,
+            )
 
     async def finalize_session_media_delete(
         self,
@@ -2083,7 +2339,11 @@ class MediaAssetService:
             return
         copied = list(targets)
         task = asyncio.create_task(
-            gc_physical_blobs(self._blobs, copied),
+            gc_physical_blobs(
+                self._blobs,
+                copied,
+                get_session_factory=self._get_session_factory,
+            ),
             name="media-blob-gc",
         )
         self._bg_tasks.add(task)
@@ -2134,8 +2394,47 @@ class MediaAssetService:
         self._bg_tasks.clear()
 
 
+def _raise_range_not_satisfiable(total_size: int) -> None:
+    raise ApiError(
+        416,
+        ErrorCode.RANGE_NOT_SATISFIABLE,
+        "Requested byte range is not satisfiable.",
+        headers={
+            "Content-Range": f"bytes */{total_size}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _resolve_requested_range(
+    *,
+    total_size: int,
+    range_header: str | None,
+    range_headers: Sequence[str] | None,
+) -> tuple[int, int, bool]:
+    """Validate single RFC 9110 Range header, rejecting duplicates and empty values."""
+    if range_headers is not None:
+        if len(range_headers) == 0:
+            return 0, max(0, total_size - 1), False
+        if len(range_headers) > 1:
+            _raise_range_not_satisfiable(total_size)
+        raw_range = range_headers[0]
+    elif range_header is None:
+        return 0, max(0, total_size - 1), False
+    else:
+        raw_range = range_header
+    if not raw_range.strip():
+        _raise_range_not_satisfiable(total_size)
+    try:
+        start, end = parse_http_range(raw_range, total_size)
+    except RangeNotSatisfiableError:
+        _raise_range_not_satisfiable(total_size)
+    return start, end, True
+
+
 def _parse_part_no(raw: str, max_parts: int) -> int:
-    if not raw or not raw.isdigit():
+    if not raw or not raw.isascii() or not raw.isdigit():
         raise ApiError(
             400,
             ErrorCode.INVALID_REQUEST,
@@ -2155,7 +2454,7 @@ def _parse_optional_content_length(raw: str | None) -> int | None:
     if raw is None:
         return None
     stripped = raw.strip()
-    if not stripped or not stripped.isdigit():
+    if not stripped or not stripped.isascii() or not stripped.isdigit():
         raise ApiError(
             400,
             ErrorCode.INVALID_REQUEST,
@@ -2238,7 +2537,7 @@ def _validate_contiguous_parts(  # noqa: C901
         )
     persisted_indices: dict[int, tuple[int, str]] = {}
     for key, meta in persisted_parts.items():
-        if not key.isdigit() or not isinstance(meta, dict):
+        if not key.isascii() or not key.isdigit() or not isinstance(meta, dict):
             raise ApiError(
                 409,
                 ErrorCode.UPLOAD_INCOMPLETE,

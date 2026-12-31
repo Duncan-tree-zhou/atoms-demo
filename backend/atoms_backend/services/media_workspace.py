@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import stat
 import uuid
 from collections.abc import Callable, Sequence
@@ -203,6 +204,14 @@ def _resolve_workspace_uid_gid(workspace: Path) -> tuple[int | None, int | None]
     return None, None
 
 
+def _remove_unexpected_entry(path: Path, info: os.stat_result) -> None:
+    """Remove a symlink, unexpected real directory, or special file safely."""
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
 def _ensure_safe_dir_chain(
     root: Path,
     parts: tuple[str, ...],
@@ -225,10 +234,67 @@ def _ensure_safe_dir_chain(
             _apply_owner_mode(current, mode=_WORKSPACE_DIR_MODE, uid_gid=uid_gid)
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            current.unlink()
+            _remove_unexpected_entry(current, info)
             current.mkdir(mode=_WORKSPACE_DIR_MODE, exist_ok=False)
             _apply_owner_mode(current, mode=_WORKSPACE_DIR_MODE, uid_gid=uid_gid)
     return current
+
+
+def _walk_existing_real_dirs(root: Path, parts: tuple[str, ...]) -> Path | None:
+    """Walk ``root/parts...`` returning the directory only if every step is real."""
+    current = root
+    for step in (None, *parts):
+        if step is not None:
+            current = current / step
+        try:
+            info = current.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+    return current
+
+
+def _read_bounded_fd(fd: int, *, max_bytes: int) -> bytes | None:
+    """Read at most ``max_bytes`` from a regular file descriptor."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65_536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def read_workspace_manifest_bytes_safe(
+    workspace: Path,
+    *,
+    max_bytes: int,
+) -> bytes | None:
+    """Traverse ``app/src/lib`` safely and read ``aetherAssets.json`` via O_NOFOLLOW."""
+    lib_dir = _walk_existing_real_dirs(workspace, (APP_DIRNAME, "src", "lib"))
+    if lib_dir is None:
+        return None
+    manifest_path = lib_dir / "aetherAssets.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(manifest_path, flags)
+    except OSError:
+        return None
+    try:
+        return _read_bounded_fd(fd, max_bytes=max_bytes)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _apply_owner_mode(
@@ -262,7 +328,7 @@ def _safe_atomic_write(
     if info is not None and (
         stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
     ):
-        target.unlink()
+        _remove_unexpected_entry(target, info)
     tmp_path = parent / f".{filename}.tmp-{secrets.token_hex(8)}"
     fd: int | None = None
     try:
@@ -379,8 +445,6 @@ def _sync_previews_dir_sync(
                 entry_path = Path(entry.path)
                 with contextlib.suppress(OSError):
                     if entry.is_dir(follow_symlinks=False):
-                        import shutil  # noqa: PLC0415
-
                         shutil.rmtree(entry_path)
                     else:
                         entry_path.unlink(missing_ok=True)

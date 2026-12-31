@@ -236,6 +236,126 @@ def test_parse_http_range_rfc_9110_cases() -> None:
         "bytes=-",
         "items=0-5",
         "bytes=abc-def",
+        "bytes=\u0660-\u0665",
+        "bytes=\u00b2-\u00b3",
     ):
         with pytest.raises(RangeNotSatisfiableError):
             parse_http_range(bad, 100)
+
+
+def test_adversarial_json_nesting_unicode_digits_and_49mp_warning(
+    tmp_path: Path,
+) -> None:
+    """Deep JSON nesting -> 400, Unicode digits -> 400, 49 MP PNG -> 422."""
+    import warnings
+
+    from atoms_backend.errors import ApiError
+    from atoms_backend.services.media_processor import validate_image_file_sync
+    from atoms_backend.services.media_service import (
+        _parse_optional_content_length,
+        _parse_part_no,
+    )
+    from atoms_backend.services.media_validation import parse_strict_json_object
+
+    # Deeply nested JSON (previously raised unhandled RecursionError -> 500).
+    deep_json = b'{"a":' + b"[" * 1200 + b"]" * 1200 + b"}"
+    with pytest.raises(ApiError) as exc_deep:
+        parse_strict_json_object(deep_json, content_type="application/json")
+    assert exc_deep.value.status_code == 400
+    assert exc_deep.value.code == ErrorCode.INVALID_REQUEST
+
+    # Moderately nested JSON exceeding max depth (64) also maps to 400.
+    nested_80 = b'{"a":' + b"[" * 80 + b"]" * 80 + b"}"
+    with pytest.raises(ApiError) as exc_80:
+        parse_strict_json_object(nested_80, content_type="application/json")
+    assert exc_80.value.status_code == 400
+
+    # Unicode superscript & Arabic-Indic digits rejected with 400 (never ValueError).
+    for bad_digit in ("\u00b2", "\u0665", "1\u00b2", "\u0660"):
+        with pytest.raises(ApiError) as exc_part:
+            _parse_part_no(bad_digit, 10)
+        assert exc_part.value.status_code == 400
+        with pytest.raises(ApiError) as exc_cl:
+            _parse_optional_content_length(bad_digit)
+        assert exc_cl.value.status_code == 400
+
+    # 49 MP PNG (between MAX_IMAGE_PIXELS and 2 * MAX_IMAGE_PIXELS) triggers
+    # Pillow DecompressionBombWarning; must map cleanly to 422 even under
+    # strict warning-as-error filters.
+    png_49mp = tmp_path / "bomb_49mp.png"
+    prev_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = None
+    try:
+        Image.new("L", (7000, 7000), 0).save(png_49mp, format="PNG")
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_limit
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with pytest.raises(MediaProcessingError) as exc_val:
+            validate_image_file_sync(png_49mp, declared_mime="image/png")
+        assert exc_val.value.status_code == 422
+        assert exc_val.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
+
+        work_dir = tmp_path / "work_49mp"
+        work_dir.mkdir()
+        with pytest.raises(MediaProcessingError) as exc_proc:
+            process_image_file(png_49mp, declared_mime="image/png", work_dir=work_dir)
+        assert exc_proc.value.status_code == 422
+        assert exc_proc.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
+
+
+def test_animated_gif_rejects_excess_frames_and_cumulative_pixel_bomb(
+    tmp_path: Path,
+) -> None:
+    """Animated GIFs exceeding frame count or total decoded pixels reject with 422."""
+    from atoms_backend.services.media_processor import validate_image_file_sync
+
+    # 125 distinct frames > MAX_ANIMATED_GIF_FRAMES (120).
+    many_frames_gif = tmp_path / "too_many_frames.gif"
+    tiny_frames = [
+        Image.new("RGB", (8, 8), ((i * 37) % 256, (i * 73) % 256, (i * 19) % 256))
+        for i in range(125)
+    ]
+    tiny_frames[0].save(
+        many_frames_gif,
+        format="GIF",
+        save_all=True,
+        append_images=tiny_frames[1:],
+        duration=20,
+        loop=0,
+    )
+    work1 = tmp_path / "work_gif_frames"
+    work1.mkdir()
+    with pytest.raises(MediaProcessingError) as exc_frames:
+        validate_image_file_sync(many_frames_gif, declared_mime="image/gif")
+    assert exc_frames.value.status_code == 422
+    assert exc_frames.value.code == ErrorCode.MEDIA_VALIDATION_FAILED
+    with pytest.raises(MediaProcessingError) as exc_frames_proc:
+        process_image_file(many_frames_gif, declared_mime="image/gif", work_dir=work1)
+    assert exc_frames_proc.value.status_code == 422
+
+    # 25 distinct frames of 1500x1500 = 56.25 MP cumulative > 48 MP budget.
+    pixel_bomb_gif = tmp_path / "pixel_bomb.gif"
+    big_frames = [
+        Image.new(
+            "RGB",
+            (1500, 1500),
+            ((i * 41) % 256, (i * 83) % 256, (i * 29) % 256),
+        )
+        for i in range(25)
+    ]
+    big_frames[0].save(
+        pixel_bomb_gif,
+        format="GIF",
+        save_all=True,
+        append_images=big_frames[1:],
+        duration=20,
+        loop=0,
+    )
+    work2 = tmp_path / "work_gif_pixels"
+    work2.mkdir()
+    with pytest.raises(MediaProcessingError) as exc_pixels:
+        process_image_file(pixel_bomb_gif, declared_mime="image/gif", work_dir=work2)
+    assert exc_pixels.value.status_code == 422
+    assert exc_pixels.value.code == ErrorCode.MEDIA_VALIDATION_FAILED

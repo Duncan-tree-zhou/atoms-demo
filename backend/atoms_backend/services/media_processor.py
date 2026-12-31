@@ -36,6 +36,11 @@ FFPROBE_TIMEOUT_SECONDS = 20.0
 FFMPEG_REMUX_TIMEOUT_SECONDS = 90.0
 FFMPEG_POSTER_TIMEOUT_SECONDS = 30.0
 MAX_ANIMATED_GIF_FRAMES = 120
+MAX_ANIMATED_GIF_TOTAL_PIXELS = 48_000_000
+
+# Configure Pillow's decompression-bomb limit once at import time so concurrent
+# processing worker threads never race mutating global state.
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 _PIL_FORMAT_TO_MIME: dict[str, str] = {
     "JPEG": "image/jpeg",
@@ -284,17 +289,69 @@ def _save_sanitized_source_image(
     )
 
 
+def _check_gif_frame_limits(img: Image.Image) -> None:
+    """Reject animated GIFs exceeding bounded frame count or total decoded pixels."""
+    n_frames = int(getattr(img, "n_frames", 1))
+    if n_frames > MAX_ANIMATED_GIF_FRAMES:
+        raise MediaProcessingError(
+            status_code=422,
+            code=ErrorCode.MEDIA_VALIDATION_FAILED,
+            message=(
+                f"Animated GIF exceeds the {MAX_ANIMATED_GIF_FRAMES}-frame "
+                "safety limit."
+            ),
+        )
+    width, height = img.size
+    if width * height * max(1, n_frames) > MAX_ANIMATED_GIF_TOTAL_PIXELS:
+        raise MediaProcessingError(
+            status_code=422,
+            code=ErrorCode.MEDIA_VALIDATION_FAILED,
+            message="Animated GIF total decoded pixels exceed the safety limit.",
+        )
+
+
 def _extract_gif_frames(
     img: Image.Image,
 ) -> tuple[list[Image.Image], list[int], int]:
-    """Extract sanitized RGBA frames and durations from an animated GIF."""
+    """Extract bounded RGBA frames and durations from an animated GIF."""
+    _check_gif_frame_limits(img)
     frames: list[Image.Image] = []
     durations: list[int] = []
     loop = int(img.info.get("loop", 0) or 0)
-    for frame in ImageSequence.Iterator(img):
+    total_pixels = 0
+    for frame_index, frame in enumerate(ImageSequence.Iterator(img), start=1):
+        if frame_index > MAX_ANIMATED_GIF_FRAMES:
+            raise MediaProcessingError(
+                status_code=422,
+                code=ErrorCode.MEDIA_VALIDATION_FAILED,
+                message=(
+                    f"Animated GIF exceeds the {MAX_ANIMATED_GIF_FRAMES}-frame "
+                    "safety limit."
+                ),
+            )
+        fw, fh = frame.size
+        if fw < 1 or fh < 1 or (fw * fh) > MAX_IMAGE_PIXELS:
+            raise MediaProcessingError(
+                status_code=422,
+                code=ErrorCode.MEDIA_VALIDATION_FAILED,
+                message="Image dimensions exceed the 40 megapixel safety limit.",
+            )
+        total_pixels += fw * fh
+        if total_pixels > MAX_ANIMATED_GIF_TOTAL_PIXELS:
+            raise MediaProcessingError(
+                status_code=422,
+                code=ErrorCode.MEDIA_VALIDATION_FAILED,
+                message="Animated GIF total decoded pixels exceed the safety limit.",
+            )
         rgba = frame.convert("RGBA")
         frames.append(rgba)
         durations.append(int(frame.info.get("duration", 100) or 100))
+    if not frames:
+        raise MediaProcessingError(
+            status_code=422,
+            code=ErrorCode.MEDIA_VALIDATION_FAILED,
+            message="Image file could not be decoded safely.",
+        )
     return frames, durations, loop
 
 
@@ -383,6 +440,54 @@ def _process_animated_gif(
     )
 
 
+def validate_image_file_sync(
+    input_path: Path,
+    *,
+    declared_mime: str,
+) -> None:
+    """Validate magic bytes, format match, pixel cap, and GIF frame budget."""
+    validate_magic_bytes_match(input_path, declared_mime)
+    try:
+        with Image.open(input_path) as opened:
+            detected_format = (opened.format or "").upper()
+            actual_mime = _PIL_FORMAT_TO_MIME.get(detected_format)
+            if actual_mime is None or actual_mime != declared_mime:
+                raise MediaProcessingError(
+                    status_code=415,
+                    code=ErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                    message="Image content does not match declared MIME type.",
+                )
+            width, height = opened.size
+            if width < 1 or height < 1 or (width * height) > MAX_IMAGE_PIXELS:
+                raise MediaProcessingError(
+                    status_code=422,
+                    code=ErrorCode.MEDIA_VALIDATION_FAILED,
+                    message="Image dimensions exceed the 40 megapixel safety limit.",
+                )
+            is_animated_gif = (
+                actual_mime == "image/gif"
+                and bool(getattr(opened, "is_animated", False))
+                and int(getattr(opened, "n_frames", 1)) > 1
+            )
+            if is_animated_gif:
+                _check_gif_frame_limits(opened)
+            opened.load()
+    except MediaProcessingError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise MediaProcessingError(
+            status_code=422,
+            code=ErrorCode.MEDIA_VALIDATION_FAILED,
+            message="Image dimensions exceed the 40 megapixel safety limit.",
+        ) from exc
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise MediaProcessingError(
+            status_code=422,
+            code=ErrorCode.MEDIA_VALIDATION_FAILED,
+            message="Image file could not be decoded safely.",
+        ) from exc
+
+
 def process_image_file(
     input_path: Path,
     *,
@@ -391,8 +496,6 @@ def process_image_file(
 ) -> ProcessedMediaResult:
     """Validate, EXIF-normalize/strip, and generate all variants for an image."""
     validate_magic_bytes_match(input_path, declared_mime)
-    prev_max = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
         with Image.open(input_path) as opened:
             detected_format = (opened.format or "").upper()
@@ -410,12 +513,14 @@ def process_image_file(
                     code=ErrorCode.MEDIA_VALIDATION_FAILED,
                     message="Image dimensions exceed the 40 megapixel safety limit.",
                 )
-            opened.load()
             is_animated_gif = (
                 actual_mime == "image/gif"
                 and bool(getattr(opened, "is_animated", False))
                 and int(getattr(opened, "n_frames", 1)) > 1
             )
+            if is_animated_gif:
+                _check_gif_frame_limits(opened)
+            opened.load()
             if is_animated_gif:
                 return _process_animated_gif(opened, work_dir)
             normalized = ImageOps.exif_transpose(opened)
@@ -465,7 +570,7 @@ def process_image_file(
             )
     except MediaProcessingError:
         raise
-    except Image.DecompressionBombError as exc:
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise MediaProcessingError(
             status_code=422,
             code=ErrorCode.MEDIA_VALIDATION_FAILED,
@@ -477,8 +582,6 @@ def process_image_file(
             code=ErrorCode.MEDIA_VALIDATION_FAILED,
             message="Image file could not be decoded safely.",
         ) from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_max
 
 
 def _parse_fps(raw_rate: object) -> float | None:

@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import stat
+import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -211,6 +212,32 @@ class BlobStore(Protocol):
         min_free_pct: float | None = None,
     ) -> FreeSpaceStatus:
         """Check whether free disk space satisfies the configured watermark."""
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Write all bytes to a file descriptor, handling POSIX short writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+
+async def _iter_file_chunks(source_path: Path) -> AsyncIterator[bytes]:
+    """Stream regular file bytes in bounded chunks without following symlinks."""
+    fd = await asyncio.to_thread(
+        os.open,
+        source_path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        while True:
+            chunk = await asyncio.to_thread(os.read, fd, STREAM_CHUNK_SIZE)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(os.close, fd)
 
 
 def _ensure_real_dir(path: Path, *, mode: int) -> None:
@@ -543,7 +570,7 @@ class LocalFSBlobStore:
         )
         try:
             async for chunk in source_store.open_private_stream(private_key):
-                await asyncio.to_thread(os.write, fd, chunk)
+                await asyncio.to_thread(_write_all_fd, fd, chunk)
             await asyncio.to_thread(os.fchmod, fd, PUBLIC_FILE_MODE)
             await asyncio.to_thread(os.fsync, fd)
             await asyncio.to_thread(os.close, fd)
@@ -857,25 +884,13 @@ class S3CompatibleBlobStore:
             payload_hash=digest,
         )
 
-        async def _file_chunks() -> AsyncIterator[bytes]:
-            fd = await asyncio.to_thread(
-                os.open,
-                source_path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-            )
-            try:
-                while True:
-                    chunk = await asyncio.to_thread(os.read, fd, STREAM_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    yield chunk
-            finally:
-                with contextlib.suppress(OSError):
-                    await asyncio.to_thread(os.close, fd)
-
         client, owns = self._make_client(timeout=S3_UPLOAD_TIMEOUT_SECONDS)
         try:
-            response = await client.put(url, headers=headers, content=_file_chunks())
+            response = await client.put(
+                url,
+                headers=headers,
+                content=_iter_file_chunks(source_path),
+            )
         except httpx.HTTPError as exc:
             raise BlobStoreUnavailableError(
                 "Could not upload media blob to object storage.",
@@ -1088,34 +1103,51 @@ class S3CompatibleBlobStore:
                 )
             return dest_key
 
-        # Dual-read publish: stream from another backend into OSS public prefix.
-        chunks: list[bytes] = []
-        hasher = hashlib.sha256()
-        async for chunk in source_store.open_private_stream(private_key):
-            hasher.update(chunk)
-            chunks.append(chunk)
-        body = b"".join(chunks)
-        url, headers = self._sign_headers(
-            method="PUT",
-            endpoint=self._internal_endpoint,
-            object_key=dest_key,
-            extra_headers={
-                "Content-Type": mime_type,
-                "Content-Length": str(len(body)),
-                "Cache-Control": "public, max-age=31536000, immutable",
-            },
-            payload_hash=hasher.hexdigest(),
+        # Dual-read publish: stream from another backend via temp file into OSS.
+        tmp_fd, tmp_name = await asyncio.to_thread(
+            tempfile.mkstemp,
+            prefix="atoms-s3-pub-",
         )
-        client, owns = self._make_client(timeout=S3_UPLOAD_TIMEOUT_SECONDS)
+        tmp_path = Path(tmp_name)
+        hasher = hashlib.sha256()
+        total_bytes = 0
         try:
-            response = await client.put(url, headers=headers, content=body)
-        except httpx.HTTPError as exc:
-            raise BlobStoreUnavailableError(
-                "Could not upload published media object to object storage.",
-            ) from exc
+            try:
+                async for chunk in source_store.open_private_stream(private_key):
+                    hasher.update(chunk)
+                    total_bytes += len(chunk)
+                    await asyncio.to_thread(_write_all_fd, tmp_fd, chunk)
+            finally:
+                with contextlib.suppress(OSError):
+                    await asyncio.to_thread(os.close, tmp_fd)
+            url, headers = self._sign_headers(
+                method="PUT",
+                endpoint=self._internal_endpoint,
+                object_key=dest_key,
+                extra_headers={
+                    "Content-Type": mime_type,
+                    "Content-Length": str(total_bytes),
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                },
+                payload_hash=hasher.hexdigest(),
+            )
+            client, owns = self._make_client(timeout=S3_UPLOAD_TIMEOUT_SECONDS)
+            try:
+                response = await client.put(
+                    url,
+                    headers=headers,
+                    content=_iter_file_chunks(tmp_path),
+                )
+            except httpx.HTTPError as exc:
+                raise BlobStoreUnavailableError(
+                    "Could not upload published media object to object storage.",
+                ) from exc
+            finally:
+                if owns:
+                    await client.aclose()
         finally:
-            if owns:
-                await client.aclose()
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
         if response.status_code not in {200, 201, 204}:
             raise BlobStoreUnavailableError(
                 "Object storage rejected public media upload "

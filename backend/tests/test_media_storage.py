@@ -385,3 +385,61 @@ async def test_backfill_local_to_oss_and_reconcile(  # noqa: PLR0915
         assert local_ref.storage_key in reconcile.orphan_in_storage
         assert reconcile.deleted_orphans == 1
         assert not await local.blob_exists(local_ref.storage_key)
+
+
+@pytest.mark.anyio
+async def test_dual_read_publish_local_to_oss_streams_via_temp_file(
+    tmp_path: Path,
+) -> None:
+    """Dual-read publish from LocalFS -> OSS streams chunks without RAM buffering."""
+    local = LocalFSBlobStore(
+        blobs_root=tmp_path / "blobs",
+        published_root=tmp_path / "published",
+    )
+    payload = b"streaming-mp4-chunk-" * 10_000
+    sha = hashlib.sha256(payload).hexdigest()
+    src = tmp_path / "sample.mp4"
+    src.write_bytes(payload)
+    local_ref = await local.put_private_blob(
+        sha256=sha,
+        source_path=src,
+        mime_type="video/mp4",
+        size_bytes=len(payload),
+    )
+
+    uploaded: dict[str, tuple[bytes, dict[str, str]]] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        key = request.url.path.lstrip("/")
+        if request.method == "PUT":
+            uploaded[key] = (request.read(), dict(request.headers))
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+    ) as mock_http:
+        oss = S3CompatibleBlobStore(
+            bucket="aether-priv",
+            region="cn-hangzhou",
+            access_key_id="AKID",
+            access_key_secret="SKSECRET",  # noqa: S106
+            external_endpoint="https://oss-cn-hangzhou.aliyuncs.com",
+            internal_endpoint="https://oss-cn-hangzhou-internal.aliyuncs.com",
+            http_client=mock_http,
+            local_disk_check_path=tmp_path,
+        )
+        pub_id = "DualReadStreamToken123456"
+        dest_key = await oss.publish_public_object(
+            private_key=local_ref.storage_key,
+            public_token=pub_id,
+            filename="source.mp4",
+            mime_type="video/mp4",
+            source_store=local,
+        )
+        assert dest_key == f"public/m/{pub_id}/source.mp4"
+        body, headers = uploaded[dest_key]
+        assert body == payload
+        assert headers["content-length"] == str(len(payload))
+        assert headers["x-amz-content-sha256"] == sha
+        assert headers["cache-control"] == "public, max-age=31536000, immutable"

@@ -209,14 +209,14 @@ async def get_media_asset_content(
 ) -> Any:
     """Authenticated draft preview/playback with RFC 9110 Range or 302 OSS presign."""
     variant = request.query_params.get("variant")
-    range_header = request.headers.get("range")
+    range_headers = request.headers.getlist("range")
     client_ip = _client_ip_from_request(request)
     delivery = await media_service.prepare_content_delivery(
         db,
         session_id,
         asset_id,
         variant_param=variant,
-        range_header=range_header,
+        range_headers=range_headers,
         client_ip=client_ip,
         redis_pool=redis_pool,
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import uuid
+from collections.abc import AsyncGenerator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,15 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from redis.asyncio import ConnectionPool
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
+from atoms_backend.db.dependencies import get_db_session
 from atoms_backend.db.models.media_model import (
     MediaBlob,
     MediaStorageBackend,
@@ -29,7 +36,72 @@ from atoms_backend.services.media_storage import (
     LocalFSBlobStore,
     S3CompatibleBlobStore,
 )
+from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.time_utils import utc_now
+from atoms_backend.web.application import get_app
+from tests.auth_helpers import authenticate_client
+
+
+@pytest.fixture
+async def dbsession(
+    _engine: AsyncEngine,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Provide a real committed DB session so background media tasks share DB state."""
+    session_maker = async_sessionmaker(_engine, expire_on_commit=False)
+    async with session_maker() as session:
+        yield session
+    async with _engine.begin() as conn:
+        await conn.execute(
+            text(
+                "TRUNCATE TABLE media_uploads, asset_bindings, media_variants, "
+                "media_assets, media_blobs, messages, sessions CASCADE",
+            ),
+        )
+
+
+@pytest.fixture
+async def fastapi_app(
+    _engine: AsyncEngine,
+    test_redis_pool: ConnectionPool,
+) -> AsyncGenerator[FastAPI, None]:
+    """Build FastAPI app with real per-request sessions and db_session_factory."""
+    session_maker = async_sessionmaker(_engine, expire_on_commit=False)
+    application = get_app()
+    application.state.db_session_factory = session_maker
+    application.state.redis_pool = test_redis_pool
+
+    async def _override_db() -> AsyncGenerator[AsyncSession, None]:
+        async with session_maker() as session:
+            yield session
+
+    application.dependency_overrides[get_db_session] = _override_db
+    application.dependency_overrides[get_redis_pool] = lambda: test_redis_pool
+    try:
+        yield application
+    finally:
+        await application.state.media_service.shutdown()
+        async with _engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "TRUNCATE TABLE media_uploads, asset_bindings, media_variants, "
+                    "media_assets, media_blobs, messages, sessions CASCADE",
+                ),
+            )
+
+
+@pytest.fixture
+async def client(
+    fastapi_app: FastAPI,
+    anyio_backend: Any,
+) -> AsyncGenerator[AsyncClient, None]:
+    """Authenticated httpx AsyncClient against the real-session FastAPI app."""
+    async with AsyncClient(
+        transport=ASGITransport(fastapi_app),
+        base_url="http://test",
+        timeout=5.0,
+    ) as ac:
+        authenticate_client(ac)
+        yield ac
 
 
 def _make_png_bytes(width: int = 80, height: int = 60) -> bytes:
@@ -486,7 +558,7 @@ async def test_validation_svg_rejection_disk_watermark_quota_and_deleting_status
     ).all()
     for u in uploads:
         u.expires_at = utc_now() - timedelta(seconds=10)
-    await dbsession.flush()
+    await dbsession.commit()
 
     after_expire = await client.post(
         f"/api/sessions/{sid}/assets/uploads",
@@ -502,7 +574,7 @@ async def test_validation_svg_rejection_disk_watermark_quota_and_deleting_status
     session_row = await dbsession.get(Session, uuid.UUID(sid))
     assert session_row is not None
     session_row.status = SessionStatus.DELETING
-    await dbsession.flush()
+    await dbsession.commit()
     del_res = await client.post(
         f"/api/sessions/{sid}/assets/uploads",
         json={
@@ -540,7 +612,7 @@ async def test_content_oss_presigned_302_and_range_416_before_redirect(
     for blob in blobs:
         blob.storage_backend = MediaStorageBackend.ALIYUN_OSS
         blob.storage_key = f"private/blobs/{blob.storage_key}"
-    await dbsession.flush()
+    await dbsession.commit()
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
@@ -643,3 +715,198 @@ async def test_media_rate_limit_429_and_async_202_ws_frames(
     assert second.status_code == 429
     assert second.json()["error"]["code"] == "rate_limited"
     assert int(second.headers["retry-after"]) >= 1
+
+
+@pytest.mark.anyio
+async def test_complete_upload_sync_timeout_preserves_upload_dir_and_finishes_ready(
+    client: AsyncClient,
+    fastapi_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Sync timeout returns 202 and background task finishes ready cleanly."""
+    import asyncio
+    import time
+
+    from atoms_backend.services import media_service as media_service_mod
+    from atoms_backend.settings import settings
+
+    sid = await _create_session(client, "Timeout202")
+    orig_runner = media_service_mod._run_media_processor  # noqa: SLF001
+
+    def _slow_runner(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.25)
+        return orig_runner(*args, **kwargs)
+
+    monkeypatch.setattr(media_service_mod, "_run_media_processor", _slow_runner)
+    fastapi_app.state.media_service._sync_complete_wait_seconds = 0.05  # noqa: SLF001
+
+    png = _make_png_bytes(64, 64)
+    sha = hashlib.sha256(png).hexdigest()
+    init_res = await client.post(
+        f"/api/sessions/{sid}/assets/uploads",
+        json={
+            "filename": "slow.png",
+            "size_bytes": len(png),
+            "declared_mime": "image/png",
+            "sha256": sha,
+        },
+    )
+    assert init_res.status_code == 201
+    upload_id = init_res.json()["upload_id"]
+    asset_id = init_res.json()["asset_id"]
+
+    part_res = await client.put(
+        f"/api/sessions/{sid}/assets/uploads/{upload_id}/parts/1",
+        content=png,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert part_res.status_code == 200
+
+    complete_res = await client.post(
+        f"/api/sessions/{sid}/assets/uploads/{upload_id}/complete",
+        json={"sha256": sha},
+    )
+    assert complete_res.status_code == 202, complete_res.text
+    assert complete_res.json()["status"] == "processing"
+
+    # Poll until the single background task transitions asset to ready.
+    final_body: dict[str, Any] = {}
+    for _ in range(100):
+        get_res = await client.get(f"/api/sessions/{sid}/assets/{asset_id}")
+        assert get_res.status_code == 200
+        final_body = get_res.json()
+        if final_body["status"] in {"ready", "failed"}:
+            break
+        await asyncio.sleep(0.03)
+    assert final_body["status"] == "ready", final_body
+    assert len(final_body["variants"]) == 4
+
+    # upload_dir must be cleaned up after background processing finishes.
+    upload_dir = settings.media_uploads_path / sid / upload_id
+    for _ in range(20):
+        if not upload_dir.exists():
+            break
+        await asyncio.sleep(0.02)
+    assert not upload_dir.exists()
+
+
+@pytest.mark.anyio
+async def test_concurrent_complete_upload_serialized_under_advisory_lock(
+    client: AsyncClient,
+) -> None:
+    """P1-3: Concurrent POST .../complete calls serialize cleanly (one wins, 404)."""
+    import asyncio
+
+    sid = await _create_session(client, "ConcurrentComplete")
+    png = _make_png_bytes(48, 48)
+    sha = hashlib.sha256(png).hexdigest()
+    init_res = await client.post(
+        f"/api/sessions/{sid}/assets/uploads",
+        json={
+            "filename": "race.png",
+            "size_bytes": len(png),
+            "declared_mime": "image/png",
+            "sha256": sha,
+        },
+    )
+    assert init_res.status_code == 201
+    upload_id = init_res.json()["upload_id"]
+    asset_id = init_res.json()["asset_id"]
+
+    part_res = await client.put(
+        f"/api/sessions/{sid}/assets/uploads/{upload_id}/parts/1",
+        content=png,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert part_res.status_code == 200
+
+    res1, res2 = await asyncio.gather(
+        client.post(
+            f"/api/sessions/{sid}/assets/uploads/{upload_id}/complete",
+            json={"sha256": sha},
+        ),
+        client.post(
+            f"/api/sessions/{sid}/assets/uploads/{upload_id}/complete",
+            json={"sha256": sha},
+        ),
+    )
+    statuses = sorted([res1.status_code, res2.status_code])
+    assert statuses in ([201, 404], [202, 404]), (res1.text, res2.text)
+
+    # Asset reaches ready cleanly with exactly 4 variants and zero 500s.
+    for _ in range(50):
+        get_res = await client.get(f"/api/sessions/{sid}/assets/{asset_id}")
+        if get_res.json()["status"] == "ready":
+            break
+        await asyncio.sleep(0.02)
+    assert get_res.json()["status"] == "ready"
+    assert len(get_res.json()["variants"]) == 4
+
+
+@pytest.mark.anyio
+async def test_adversarial_inputs_and_duplicate_or_empty_range_headers(
+    client: AsyncClient,
+) -> None:
+    """P1-4 & P2-2: Deep JSON/Unicode digits -> 400; duplicate/empty Range -> 416."""
+    sid = await _create_session(client, "AdversarialHttp")
+
+    # Deeply nested JSON -> 400 (never 500 RecursionError).
+    deep_body = b'{"a":' + b"[" * 1200 + b"]" * 1200 + b"}"
+    deep_res = await client.post(
+        f"/api/sessions/{sid}/assets/uploads",
+        content=deep_body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert deep_res.status_code == 400
+    assert deep_res.json()["error"]["code"] == "invalid_request"
+
+    # Unicode superscript digit part_no -> 400 (never 500 ValueError).
+    init_res = await client.post(
+        f"/api/sessions/{sid}/assets/uploads",
+        json={
+            "filename": "u.png",
+            "size_bytes": 100,
+            "declared_mime": "image/png",
+        },
+    )
+    assert init_res.status_code == 201
+    upload_id = init_res.json()["upload_id"]
+    bad_part = await client.put(
+        f"/api/sessions/{sid}/assets/uploads/{upload_id}/parts/%C2%B2",
+        content=b"abc",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert bad_part.status_code == 400
+    assert bad_part.json()["error"]["code"] == "invalid_request"
+
+    # Duplicate Range headers and empty Range header -> 416 range_not_satisfiable.
+    png = _make_png_bytes(40, 40)
+    asset = await _upload_image_end_to_end(
+        client,
+        sid,
+        png,
+        filename="range.png",
+        declared_mime="image/png",
+    )
+    aid = asset["id"]
+    dup_range = await client.get(
+        f"/api/sessions/{sid}/assets/{aid}/content?variant=web",
+        headers=[("Range", "bytes=0-1"), ("Range", "bytes=2-3")],
+    )
+    assert dup_range.status_code == 416
+    assert dup_range.json()["error"]["code"] == "range_not_satisfiable"
+    assert dup_range.headers["content-range"].startswith("bytes */")
+
+    empty_range = await client.get(
+        f"/api/sessions/{sid}/assets/{aid}/content?variant=web",
+        headers=[("Range", "")],
+    )
+    assert empty_range.status_code == 416
+    assert empty_range.json()["error"]["code"] == "range_not_satisfiable"
+
+    non_ascii_range = await client.get(
+        f"/api/sessions/{sid}/assets/{aid}/content?variant=web",
+        headers=[(b"range", "bytes=\u00b2-\u00b3".encode("latin-1"))],
+    )
+    assert non_ascii_range.status_code == 416
+    assert non_ascii_range.json()["error"]["code"] == "range_not_satisfiable"

@@ -67,7 +67,8 @@ _MIME_SYNTAX_RE = re.compile(
     r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$",
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_RANGE_SPEC_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_RANGE_SPEC_RE = re.compile(r"^bytes=([0-9]*)-([0-9]*)$", re.ASCII)
+_MAX_JSON_DEPTH = 64
 
 # Recognized MP4 ISO BMFF major/compatible brands (excluding pure MOV 'qt  ').
 _MP4_FTYP_BRANDS = frozenset(
@@ -122,8 +123,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _validate_json_clean(value: Any) -> None:
-    """Reject NaN/Infinity floats and unpaired UTF-16 surrogates recursively."""
+def _validate_json_scalar(value: Any) -> None:
     if isinstance(value, str):
         if _has_unpaired_surrogate(value):
             raise ApiError(
@@ -131,27 +131,39 @@ def _validate_json_clean(value: Any) -> None:
                 ErrorCode.INVALID_REQUEST,
                 "Invalid Unicode string in JSON payload.",
             )
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str) or _has_unpaired_surrogate(key):
-                raise ApiError(
-                    400,
-                    ErrorCode.INVALID_REQUEST,
-                    "Invalid JSON key.",
-                )
-            _validate_json_clean(item)
-        return
-    if isinstance(value, list):
-        for item in value:
-            _validate_json_clean(item)
-        return
-    if isinstance(value, float) and not math.isfinite(value):
+    elif isinstance(value, float) and not math.isfinite(value):
         raise ApiError(
             400,
             ErrorCode.INVALID_REQUEST,
             "Non-finite numbers are not allowed in JSON.",
         )
+
+
+def _validate_json_clean(value: Any) -> None:
+    """Reject deep nesting, NaN/Infinity floats, and unpaired surrogates iteratively."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "JSON payload nesting depth exceeds limit.",
+            )
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if not isinstance(key, str) or _has_unpaired_surrogate(key):
+                    raise ApiError(
+                        400,
+                        ErrorCode.INVALID_REQUEST,
+                        "Invalid JSON key.",
+                    )
+                stack.append((item, depth + 1))
+        elif isinstance(current, list):
+            for item in current:
+                stack.append((item, depth + 1))
+        else:
+            _validate_json_scalar(current)
 
 
 def parse_strict_json_object(

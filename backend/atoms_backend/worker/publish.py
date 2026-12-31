@@ -223,21 +223,14 @@ def _swap_in_publish_manifest_sync(
 ) -> bytes | None:
     """Save existing draft manifest bytes and write published-mode aetherAssets.json."""
     from atoms_backend.services.media_workspace import (  # noqa: PLC0415
+        read_workspace_manifest_bytes_safe,
         write_workspace_manifest_sync,
     )
 
-    manifest_path = workspace / APP_DIRNAME / "src" / "lib" / "aetherAssets.json"
-    previous: bytes | None = None
-    try:
-        info = manifest_path.lstat()
-        if (
-            not stat.S_ISLNK(info.st_mode)
-            and stat.S_ISREG(info.st_mode)
-            and info.st_size <= PUBLISH_JSON_MAX_BYTES
-        ):
-            previous = manifest_path.read_bytes()
-    except OSError:
-        previous = None
+    previous = read_workspace_manifest_bytes_safe(
+        workspace,
+        max_bytes=PUBLISH_JSON_MAX_BYTES,
+    )
     write_workspace_manifest_sync(
         workspace,
         published_manifest,

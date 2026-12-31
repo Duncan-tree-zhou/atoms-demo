@@ -120,6 +120,14 @@ async def backfill_blobs(
     return report
 
 
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Write all bytes to a file descriptor, handling POSIX short writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+
 async def _copy_single_blob(
     *,
     source_store: BlobStore,
@@ -137,7 +145,7 @@ async def _copy_single_blob(
             async for chunk in source_store.open_private_stream(blob.storage_key):
                 hasher.update(chunk)
                 size_bytes += len(chunk)
-                await asyncio.to_thread(os.write, tmp_fd, chunk)
+                await asyncio.to_thread(_write_all_fd, tmp_fd, chunk)
         finally:
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(os.close, tmp_fd)
