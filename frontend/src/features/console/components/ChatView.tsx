@@ -37,6 +37,7 @@ import {
   isAbortError,
   isUnauthorizedError,
 } from '../errors';
+import { classifyMediaFileForIntake } from '../image-processing';
 import {
   appendReferenceToDraft,
   buildAssetChatReference,
@@ -75,6 +76,8 @@ import {
   TrashIcon,
   UploadIcon,
 } from './Icons';
+import { ImageBatchQueueModal } from './ImageBatchQueueModal';
+import { ImageCropResizeModal } from './ImageCropResizeModal';
 import { PlanCard } from './PlanCard';
 import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
@@ -169,6 +172,22 @@ interface TurnRenderGroup {
   activity: TurnActivity | null;
   streamingText: string;
 }
+
+type PendingMediaEditorState =
+  | {
+      id: number;
+      kind: 'single';
+      sessionId: string;
+      source: 'assets' | 'composer';
+      file: File;
+    }
+  | {
+      id: number;
+      kind: 'batch';
+      sessionId: string;
+      source: 'assets' | 'composer';
+      files: File[];
+    };
 
 function LoadingChat({ titleFallback }: { titleFallback?: string }) {
   return (
@@ -307,6 +326,13 @@ export function ChatView({
   const [composerProcessingIds, setComposerProcessingIds] = useState<
     ComposerProcessingAttachment[]
   >([]);
+  const [pendingMediaEditor, setPendingMediaEditor] =
+    useState<PendingMediaEditorState | null>(null);
+  const mediaIntakeGenerationRef = useRef(0);
+  const mediaEditorSeqRef = useRef(0);
+  const sessionStatusRef = useRef<SessionStatus | undefined>(
+    state.session?.status,
+  );
   const [dataCollection, setDataCollection] = useState<string | null>(null);
   const [dataExpandedRecords, setDataExpandedRecords] = useState<Set<string>>(
     () => new Set(),
@@ -427,6 +453,10 @@ export function ChatView({
   );
   const session = state.session;
   const status = session?.status;
+
+  useEffect(() => {
+    sessionStatusRef.current = status;
+  }, [status]);
   const sessionTitle = session
     ? titleOverride?.sessionId === session.id &&
       session.title === titleOverride.baseTitle
@@ -470,6 +500,8 @@ export function ChatView({
     setComposerDraft('');
     setPendingFocusComposer(false);
     setComposerProcessingIds([]);
+    mediaIntakeGenerationRef.current += 1;
+    setPendingMediaEditor(null);
     revokePendingUrls();
   }, [sessionId, revokePendingUrls]);
 
@@ -505,6 +537,8 @@ export function ChatView({
       setRenamePending(false);
       setRenameError(null);
       setTitleDraft('');
+      mediaIntakeGenerationRef.current += 1;
+      setPendingMediaEditor(null);
     }
   }, [status]);
 
@@ -602,8 +636,15 @@ export function ChatView({
     [activeTab, onTabChange],
   );
 
-  const handleComposerAttachFiles = useCallback(
-    (files: readonly File[] | FileList) => {
+  const uploadPreparedFiles = useCallback(
+    (files: readonly File[], source: 'assets' | 'composer') => {
+      if (files.length === 0 || isDeletionStatus(sessionStatusRef.current)) {
+        return;
+      }
+      if (source === 'assets') {
+        void sessionAssets.uploadFiles(files, { source: 'assets' });
+        return;
+      }
       void sessionAssets
         .uploadFiles(files, {
           source: 'composer',
@@ -637,6 +678,94 @@ export function ChatView({
     },
     [sessionAssets],
   );
+
+  const handleMediaFilesSelected = useCallback(
+    (rawFiles: readonly File[] | FileList, source: 'assets' | 'composer') => {
+      if (isDeletionStatus(sessionStatusRef.current)) return;
+      const list = Array.from(rawFiles);
+      if (list.length === 0) return;
+
+      const startedSessionId = sessionId;
+      const generation = mediaIntakeGenerationRef.current + 1;
+      mediaIntakeGenerationRef.current = generation;
+
+      void Promise.all(
+        list.map(async (file) => ({
+          file,
+          intake: await classifyMediaFileForIntake(file),
+        })),
+      ).then((results) => {
+        if (
+          !mountedRef.current ||
+          mediaIntakeGenerationRef.current !== generation ||
+          lastSessionIdRef.current !== startedSessionId ||
+          isDeletionStatus(sessionStatusRef.current)
+        ) {
+          return;
+        }
+
+        const passthroughFiles: File[] = [];
+        const editorFiles: File[] = [];
+
+        for (const entry of results) {
+          if (entry.intake.action === 'reject') {
+            sessionAssets.reportUploadError(
+              entry.file.name,
+              entry.intake.message,
+              source,
+            );
+          } else if (entry.intake.action === 'passthrough') {
+            passthroughFiles.push(entry.file);
+          } else {
+            editorFiles.push(entry.file);
+          }
+        }
+
+        if (passthroughFiles.length > 0) {
+          uploadPreparedFiles(passthroughFiles, source);
+        }
+
+        if (editorFiles.length === 1 && editorFiles[0]) {
+          mediaEditorSeqRef.current += 1;
+          setPendingMediaEditor({
+            id: mediaEditorSeqRef.current,
+            kind: 'single',
+            sessionId: startedSessionId,
+            source,
+            file: editorFiles[0],
+          });
+        } else if (editorFiles.length > 1) {
+          mediaEditorSeqRef.current += 1;
+          setPendingMediaEditor({
+            id: mediaEditorSeqRef.current,
+            kind: 'batch',
+            sessionId: startedSessionId,
+            source,
+            files: editorFiles,
+          });
+        }
+      });
+    },
+    [sessionAssets, sessionId, uploadPreparedFiles],
+  );
+
+  const handleComposerAttachFiles = useCallback(
+    (files: readonly File[] | FileList) => {
+      handleMediaFilesSelected(files, 'composer');
+    },
+    [handleMediaFilesSelected],
+  );
+
+  const handleAssetsUploadFiles = useCallback(
+    (files: readonly File[] | FileList) => {
+      handleMediaFilesSelected(files, 'assets');
+    },
+    [handleMediaFilesSelected],
+  );
+
+  const handleCloseMediaEditor = useCallback(() => {
+    setPendingMediaEditor(null);
+  }, []);
 
   const handleModifyPlan = useCallback(() => {
     setModifyHint(true);
@@ -1484,9 +1613,7 @@ export function ChatView({
               void sessionAssets.refresh();
             }}
             onUpdateAsset={sessionAssets.updateAsset}
-            onUploadFiles={(files) => {
-              void sessionAssets.uploadFiles(files, { source: 'assets' });
-            }}
+            onUploadFiles={handleAssetsUploadFiles}
             onUseInChat={handleUseAssetInChat}
             publishedDeleteNotice={sessionAssets.publishedDeleteNotice}
             quota={sessionAssets.quota}
@@ -1538,6 +1665,44 @@ export function ChatView({
           />
         )}
       </div>
+
+      {pendingMediaEditor &&
+        pendingMediaEditor.sessionId === sessionId &&
+        !isDeletionStatus(currentStatus) &&
+        (pendingMediaEditor.kind === 'single' ? (
+          <ImageCropResizeModal
+            disabled={isDeletionStatus(currentStatus)}
+            file={pendingMediaEditor.file}
+            key={pendingMediaEditor.id}
+            onCancel={handleCloseMediaEditor}
+            onConfirm={(result) => {
+              const source = pendingMediaEditor.source;
+              setPendingMediaEditor(null);
+              uploadPreparedFiles([result.file], source);
+            }}
+          />
+        ) : (
+          <ImageBatchQueueModal
+            disabled={isDeletionStatus(currentStatus)}
+            files={pendingMediaEditor.files}
+            key={pendingMediaEditor.id}
+            onCancel={handleCloseMediaEditor}
+            onConfirm={(result) => {
+              const source = pendingMediaEditor.source;
+              setPendingMediaEditor(null);
+              for (const err of result.errors) {
+                sessionAssets.reportUploadError(
+                  err.filename,
+                  err.message,
+                  source,
+                );
+              }
+              if (result.files.length > 0) {
+                uploadPreparedFiles(result.files, source);
+              }
+            }}
+          />
+        ))}
     </section>
   );
 }

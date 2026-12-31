@@ -275,3 +275,30 @@ export function PlayIcon({ className }: IconProps) {
     </Icon>
   );
 }
+
+export function RotateCcwIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+    </Icon>
+  );
+}
+
+export function RotateCwIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+      <path d="M21 3v5h-5" />
+    </Icon>
+  );
+}
+
+export function CropIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+      <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+    </Icon>
+  );
+}
