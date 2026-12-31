@@ -372,6 +372,36 @@ def validate_version(value: str) -> str:
     return candidate
 
 
+def validate_assets_manifest(
+    value: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Validate and clone an optional published ``aetherAssets.json`` manifest."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("assets_manifest must be a JSON object.")
+    if "version" in value:
+        raw_version = value["version"]
+        if (
+            isinstance(raw_version, bool)
+            or not isinstance(raw_version, int)
+            or raw_version < 1
+        ):
+            raise ValueError("assets_manifest.version must be a positive integer.")
+    if "mode" in value and value["mode"] not in {"draft", "published"}:
+        raise ValueError("assets_manifest.mode must be 'draft' or 'published'.")
+    if "assets" in value and not isinstance(value["assets"], dict):
+        raise ValueError("assets_manifest.assets must be a JSON object.")
+    try:
+        encoded = json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("assets_manifest must be valid JSON.") from exc
+    if len(encoded) > PUBLISH_JSON_MAX_BYTES:
+        raise ValueError("assets_manifest exceeds maximum allowed size.")
+    parsed: dict[str, Any] = json.loads(encoded.decode("utf-8"))
+    return parsed
+
+
 def _validate_metadata(metadata: PublishMetadata) -> PublishMetadata:
     """Validate all metadata fields, raising WorkerPublishError on bad input."""
     try:
@@ -380,6 +410,7 @@ def _validate_metadata(metadata: PublishMetadata) -> PublishMetadata:
             published_url=validate_publish_url(metadata.published_url),
             published_at=validate_published_at(metadata.published_at),
             version=validate_version(metadata.version),
+            assets_manifest=validate_assets_manifest(metadata.assets_manifest),
         )
     except ValueError as exc:
         raise WorkerPublishError(

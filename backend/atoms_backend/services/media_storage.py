@@ -880,6 +880,7 @@ class S3CompatibleBlobStore:
             extra_headers={
                 "Content-Type": mime_type,
                 "Content-Length": str(size_bytes),
+                "Cache-Control": "private, no-store",
             },
             payload_hash=digest,
         )
@@ -1003,7 +1004,15 @@ class S3CompatibleBlobStore:
         ttl_seconds: int,
         now: datetime | None = None,
     ) -> str | None:
-        """Generate a short-lived (<=300s) SigV4 presigned GET URL on external OSS."""
+        """Generate a short-lived (<=300s) SigV4 presigned GET URL on external OSS.
+
+        Aliyun OSS default bucket domains reject ``response-content-type`` (HTTP
+        400 InvalidRequest EC 0017-00000902) and ``response-content-disposition``
+        query overrides; canonical ``Content-Type`` and ``Cache-Control`` are
+        stored natively on object metadata by :meth:`put_private_blob` while
+        ``response-cache-control=private, no-store`` is retained in the query.
+        """
+        del mime_type, filename
         ttl = max(1, min(int(ttl_seconds), MAX_PRESIGN_TTL_SECONDS))
         timestamp = (now or datetime.now(UTC)).astimezone(UTC)
         amz_date = timestamp.strftime("%Y%m%dT%H%M%SZ")
@@ -1013,7 +1022,6 @@ class S3CompatibleBlobStore:
             storage_key,
         )
         credential_scope = f"{date_stamp}/{self._region}/s3/aws4_request"
-        safe_name = sanitize_disposition_filename(filename)
         query_params = {
             "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
             "X-Amz-Credential": f"{self._access_key_id}/{credential_scope}",
@@ -1021,8 +1029,6 @@ class S3CompatibleBlobStore:
             "X-Amz-Expires": str(ttl),
             "X-Amz-SignedHeaders": "host",
             "response-cache-control": "private, no-store",
-            "response-content-disposition": f'inline; filename="{safe_name}"',
-            "response-content-type": mime_type,
         }
         canonical_query = "&".join(
             f"{_s3_uri_encode(k, safe='')}={_s3_uri_encode(v, safe='')}"

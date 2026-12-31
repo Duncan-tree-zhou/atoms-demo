@@ -198,9 +198,12 @@ async def test_s3_compatible_blob_store_internal_and_presign(  # noqa: PLR0915
         )
         assert ref.storage_backend == MediaStorageBackend.ALIYUN_OSS
         assert ref.storage_key == f"private/blobs/sha256/{sha[:2]}/{sha[2:4]}/{sha}"
-        # Server-side PUT used internal endpoint with SigV4 Authorization.
+        # Server-side PUT used internal endpoint with SigV4 Authorization and
+        # canonical object metadata (Content-Type + Cache-Control).
         assert "oss-cn-hangzhou-internal.aliyuncs.com" in seen_requests[-1][1]
         assert seen_requests[-1][2]["authorization"].startswith("AWS4-HMAC-SHA256 ")
+        assert seen_requests[-1][2]["content-type"] == "image/jpeg"
+        assert seen_requests[-1][2]["cache-control"] == "private, no-store"
 
         # Range GET streams exact slice via internal endpoint.
         sliced = b"".join(
@@ -208,7 +211,8 @@ async def test_s3_compatible_blob_store_internal_and_presign(  # noqa: PLR0915
         )
         assert sliced == b"oss"
 
-        # Presigned GET targets EXTERNAL endpoint with TTL<=300 and overrides.
+        # Presigned GET targets EXTERNAL endpoint with TTL<=300, keeping
+        # response-cache-control and omitting OSS-disallowed header overrides.
         presigned = oss.presign_private_get(
             ref.storage_key,
             mime_type="image/jpeg",
@@ -221,9 +225,9 @@ async def test_s3_compatible_blob_store_internal_and_presign(  # noqa: PLR0915
         params = parse_qs(parsed.query)
         assert params["X-Amz-Algorithm"] == ["AWS4-HMAC-SHA256"]
         assert params["X-Amz-Expires"] == ["300"]
-        assert params["response-content-type"] == ["image/jpeg"]
         assert params["response-cache-control"] == ["private, no-store"]
-        assert params["response-content-disposition"] == ['inline; filename="hero.jpg"']
+        assert "response-content-type" not in params
+        assert "response-content-disposition" not in params
         assert "X-Amz-Signature" in params
 
         # Publish uses server-side CopyObject into public/m/<token>/...
