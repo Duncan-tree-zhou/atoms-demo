@@ -299,7 +299,11 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
         {activeTab === 'overview' && <AdminOverviewAndUsage api={api} />}
         {activeTab === 'sessions' &&
           (sessionId !== undefined && sessionId.trim() !== '' ? (
-            <AdminSessionInspector api={api} sessionId={sessionId} />
+            <AdminSessionInspector
+              api={api}
+              key={sessionId}
+              sessionId={sessionId}
+            />
           ) : (
             <AdminSessionsTab api={api} />
           ))}

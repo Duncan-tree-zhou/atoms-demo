@@ -1,6 +1,7 @@
 import { cn } from 'cn';
 import {
   Fragment,
+  type KeyboardEvent,
   useCallback,
   useEffect,
   useId,
@@ -62,18 +63,12 @@ export interface AdminSessionInspectorProps {
 
 type InspectorSubTab = 'chat' | 'data';
 
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => {
-    URL.revokeObjectURL(objectUrl);
-  }, 1000);
-}
+const OBJECT_URL_REVOKE_DELAY_MS = 750;
+
+const INSPECTOR_TABS: readonly { id: InspectorSubTab; label: string }[] = [
+  { id: 'chat', label: 'Chat history' },
+  { id: 'data', label: 'Form submissions' },
+];
 
 function recordRowKey(record: SiteDataRecord): string {
   return `${record.collection}:${record.line}:${record.id}`;
@@ -85,6 +80,7 @@ export function AdminSessionInspector({
 }: AdminSessionInspectorProps) {
   const navigate = useNavigate();
   const collectionSelectId = useId();
+  const tabIdPrefix = useId();
   const [subTab, setSubTab] = useState<InspectorSubTab>('chat');
 
   const [session, setSession] = useState<AdminSessionSummary | null>(null);
@@ -113,31 +109,174 @@ export function AdminSessionInspector({
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
   const mountedRef = useRef(true);
+  const sessionIdRef = useRef(sessionId);
+  const lastSessionIdRef = useRef(sessionId);
+
+  const sessionAbortRef = useRef<AbortController | null>(null);
+  const sessionGenRef = useRef(0);
+  const dataAbortRef = useRef<AbortController | null>(null);
+  const dataGenRef = useRef(0);
+  const statsAbortRef = useRef<AbortController | null>(null);
+  const statsGenRef = useRef(0);
+  const transcriptAbortRef = useRef<AbortController | null>(null);
+  const transcriptGenRef = useRef(0);
+  const csvAbortRef = useRef<AbortController | null>(null);
+  const csvGenRef = useRef(0);
+
+  const pendingRevokeTimersRef = useRef<
+    Map<ReturnType<typeof setTimeout>, string>
+  >(new Map());
+  const subTabRefs = useRef<Record<InspectorSubTab, HTMLButtonElement | null>>({
+    chat: null,
+    data: null,
+  });
+
+  sessionIdRef.current = sessionId;
+
+  const revokePendingUrls = useCallback(() => {
+    for (const [timer, objectUrl] of pendingRevokeTimersRef.current) {
+      clearTimeout(timer);
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // Ignore environments without object URL support.
+      }
+    }
+    pendingRevokeTimersRef.current.clear();
+  }, []);
+
+  const triggerBlobDownload = useCallback((blob: Blob, filename: string) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    let clicked = false;
+    document.body.appendChild(link);
+    try {
+      link.click();
+      clicked = true;
+    } finally {
+      link.remove();
+      if (!clicked) {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore environments without object URL support.
+        }
+      }
+    }
+    if (clicked) {
+      const timer = setTimeout(() => {
+        pendingRevokeTimersRef.current.delete(timer);
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore environments without object URL support.
+        }
+      }, OBJECT_URL_REVOKE_DELAY_MS);
+      pendingRevokeTimersRef.current.set(timer, objectUrl);
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      sessionGenRef.current += 1;
+      dataGenRef.current += 1;
+      statsGenRef.current += 1;
+      transcriptGenRef.current += 1;
+      csvGenRef.current += 1;
+      sessionAbortRef.current?.abort();
+      sessionAbortRef.current = null;
+      dataAbortRef.current?.abort();
+      dataAbortRef.current = null;
+      statsAbortRef.current?.abort();
+      statsAbortRef.current = null;
+      transcriptAbortRef.current?.abort();
+      transcriptAbortRef.current = null;
+      csvAbortRef.current?.abort();
+      csvAbortRef.current = null;
+      revokePendingUrls();
     };
-  }, []);
+  }, [revokePendingUrls]);
+
+  // Reset all per-session state and cancel in-flight requests/timers if
+  // `sessionId` changes without remounting the component.
+  useEffect(() => {
+    if (lastSessionIdRef.current === sessionId) return;
+    lastSessionIdRef.current = sessionId;
+    sessionGenRef.current += 1;
+    dataGenRef.current += 1;
+    statsGenRef.current += 1;
+    transcriptGenRef.current += 1;
+    csvGenRef.current += 1;
+    sessionAbortRef.current?.abort();
+    sessionAbortRef.current = null;
+    dataAbortRef.current?.abort();
+    dataAbortRef.current = null;
+    statsAbortRef.current?.abort();
+    statsAbortRef.current = null;
+    transcriptAbortRef.current?.abort();
+    transcriptAbortRef.current = null;
+    csvAbortRef.current?.abort();
+    csvAbortRef.current = null;
+    revokePendingUrls();
+    setSubTab('chat');
+    setSession(null);
+    setSessionLoading(true);
+    setSessionError(null);
+    setNotFound(false);
+    setMessages([]);
+    setMessagesLoading(true);
+    setMessagesError(null);
+    setTranscriptPending(false);
+    setTranscriptError(null);
+    setCollection(null);
+    setData(null);
+    setDataLoading(false);
+    setDataError(null);
+    setStats(null);
+    setStatsLoading(false);
+    setStatsError(null);
+    setCsvPending(false);
+    setCsvError(null);
+    setExpandedRecords(new Set());
+    setDeleteDialogOpen(false);
+  }, [revokePendingUrls, sessionId]);
 
   const loadSessionAndMessages = useCallback(async () => {
+    const targetSessionId = sessionId;
+    sessionAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionAbortRef.current = controller;
+    const generation = sessionGenRef.current + 1;
+    sessionGenRef.current = generation;
+
     setSessionLoading(true);
     setMessagesLoading(true);
     setSessionError(null);
     setMessagesError(null);
     setNotFound(false);
 
-    const controller = new AbortController();
+    const isStale = () =>
+      !mountedRef.current ||
+      generation !== sessionGenRef.current ||
+      controller.signal.aborted ||
+      sessionIdRef.current !== targetSessionId;
+
     const sessionPromise = api
-      .getAdminSession(sessionId, controller.signal)
+      .getAdminSession(targetSessionId, controller.signal)
       .then((fetched) => {
-        if (!mountedRef.current) return;
+        if (isStale()) return;
         setSession(fetched);
         setSessionLoading(false);
       })
       .catch((caught: unknown) => {
         if (
-          !mountedRef.current ||
+          isStale() ||
           isAbortError(caught) ||
           isUnauthorizedError(caught) ||
           isForbiddenError(caught)
@@ -153,15 +292,15 @@ export function AdminSessionInspector({
       });
 
     const messagesPromise = api
-      .getAdminSessionMessages(sessionId, controller.signal)
+      .getAdminSessionMessages(targetSessionId, controller.signal)
       .then((fetched) => {
-        if (!mountedRef.current) return;
+        if (isStale()) return;
         setMessages(fetched);
         setMessagesLoading(false);
       })
       .catch((caught: unknown) => {
         if (
-          !mountedRef.current ||
+          isStale() ||
           isAbortError(caught) ||
           isUnauthorizedError(caught) ||
           isForbiddenError(caught)
@@ -175,28 +314,57 @@ export function AdminSessionInspector({
       });
 
     await Promise.all([sessionPromise, messagesPromise]);
+    if (sessionAbortRef.current === controller) {
+      sessionAbortRef.current = null;
+    }
   }, [api, sessionId]);
 
   useEffect(() => {
     void loadSessionAndMessages();
+    return () => {
+      sessionGenRef.current += 1;
+      sessionAbortRef.current?.abort();
+      sessionAbortRef.current = null;
+    };
   }, [loadSessionAndMessages]);
 
   const loadData = useCallback(
     async (selectedCollection: string | null) => {
+      const targetSessionId = sessionId;
+      dataAbortRef.current?.abort();
+      const controller = new AbortController();
+      dataAbortRef.current = controller;
+      const generation = dataGenRef.current + 1;
+      dataGenRef.current = generation;
+
       setDataLoading(true);
       setDataError(null);
+
+      const isStale = () =>
+        !mountedRef.current ||
+        generation !== dataGenRef.current ||
+        controller.signal.aborted ||
+        sessionIdRef.current !== targetSessionId;
+
       try {
-        const fetched = await api.getAdminSessionData(sessionId, {
+        const fetched = await api.getAdminSessionData(targetSessionId, {
           ...(selectedCollection !== null
             ? { collection: selectedCollection }
             : {}),
+          signal: controller.signal,
         });
-        if (!mountedRef.current) return;
+        if (isStale()) return;
+        if (dataAbortRef.current === controller) {
+          dataAbortRef.current = null;
+        }
         setData(fetched);
         setDataLoading(false);
       } catch (caught) {
+        if (dataAbortRef.current === controller) {
+          dataAbortRef.current = null;
+        }
         if (
-          !mountedRef.current ||
+          isStale() ||
           isAbortError(caught) ||
           isUnauthorizedError(caught) ||
           isForbiddenError(caught)
@@ -211,16 +379,39 @@ export function AdminSessionInspector({
   );
 
   const loadStats = useCallback(async () => {
+    const targetSessionId = sessionId;
+    statsAbortRef.current?.abort();
+    const controller = new AbortController();
+    statsAbortRef.current = controller;
+    const generation = statsGenRef.current + 1;
+    statsGenRef.current = generation;
+
     setStatsLoading(true);
     setStatsError(null);
+
+    const isStale = () =>
+      !mountedRef.current ||
+      generation !== statsGenRef.current ||
+      controller.signal.aborted ||
+      sessionIdRef.current !== targetSessionId;
+
     try {
-      const fetched = await api.getAdminSessionDataStats(sessionId);
-      if (!mountedRef.current) return;
+      const fetched = await api.getAdminSessionDataStats(
+        targetSessionId,
+        controller.signal,
+      );
+      if (isStale()) return;
+      if (statsAbortRef.current === controller) {
+        statsAbortRef.current = null;
+      }
       setStats(fetched);
       setStatsLoading(false);
     } catch (caught) {
+      if (statsAbortRef.current === controller) {
+        statsAbortRef.current = null;
+      }
       if (
-        !mountedRef.current ||
+        isStale() ||
         isAbortError(caught) ||
         isUnauthorizedError(caught) ||
         isForbiddenError(caught)
@@ -235,43 +426,135 @@ export function AdminSessionInspector({
   useEffect(() => {
     if (subTab !== 'data' || notFound) return;
     void loadData(collection);
+    return () => {
+      dataGenRef.current += 1;
+      dataAbortRef.current?.abort();
+      dataAbortRef.current = null;
+    };
+  }, [collection, loadData, notFound, subTab]);
+
+  useEffect(() => {
+    if (subTab !== 'data' || notFound) return;
     void loadStats();
-  }, [collection, loadData, loadStats, notFound, subTab]);
+    return () => {
+      statsGenRef.current += 1;
+      statsAbortRef.current?.abort();
+      statsAbortRef.current = null;
+    };
+  }, [loadStats, notFound, subTab]);
 
   const handleDownloadTranscript = async () => {
-    if (transcriptPending) return;
+    const targetSessionId = sessionId;
+    transcriptAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcriptAbortRef.current = controller;
+    const generation = transcriptGenRef.current + 1;
+    transcriptGenRef.current = generation;
+
     setTranscriptPending(true);
     setTranscriptError(null);
+
+    const isStale = () =>
+      !mountedRef.current ||
+      generation !== transcriptGenRef.current ||
+      controller.signal.aborted ||
+      sessionIdRef.current !== targetSessionId;
+
     try {
-      const exported = await api.exportAdminSessionTranscript(sessionId);
-      if (!mountedRef.current) return;
+      const exported = await api.exportAdminSessionTranscript(
+        targetSessionId,
+        controller.signal,
+      );
+      if (isStale()) return;
+      if (transcriptAbortRef.current === controller) {
+        transcriptAbortRef.current = null;
+      }
       triggerBlobDownload(exported.blob, exported.filename);
       setTranscriptPending(false);
     } catch (caught) {
-      if (!mountedRef.current) return;
-      if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
+      if (transcriptAbortRef.current === controller) {
+        transcriptAbortRef.current = null;
+      }
+      if (isStale()) return;
+      if (
+        isAbortError(caught) ||
+        isUnauthorizedError(caught) ||
+        isForbiddenError(caught)
+      ) {
+        setTranscriptPending(false);
+        return;
+      }
       setTranscriptError(describeConsoleError(caught));
       setTranscriptPending(false);
     }
   };
 
   const handleExportCsv = async () => {
-    if (csvPending) return;
+    const targetSessionId = sessionId;
+    csvAbortRef.current?.abort();
+    const controller = new AbortController();
+    csvAbortRef.current = controller;
+    const generation = csvGenRef.current + 1;
+    csvGenRef.current = generation;
+
     setCsvPending(true);
     setCsvError(null);
+
+    const isStale = () =>
+      !mountedRef.current ||
+      generation !== csvGenRef.current ||
+      controller.signal.aborted ||
+      sessionIdRef.current !== targetSessionId;
+
     try {
-      const exported = await api.exportAdminSessionDataCsv(sessionId, {
+      const exported = await api.exportAdminSessionDataCsv(targetSessionId, {
         ...(collection !== null ? { collection } : {}),
+        signal: controller.signal,
       });
-      if (!mountedRef.current) return;
+      if (isStale()) return;
+      if (csvAbortRef.current === controller) {
+        csvAbortRef.current = null;
+      }
       triggerBlobDownload(exported.blob, exported.filename);
       setCsvPending(false);
     } catch (caught) {
-      if (!mountedRef.current) return;
-      if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
+      if (csvAbortRef.current === controller) {
+        csvAbortRef.current = null;
+      }
+      if (isStale()) return;
+      if (
+        isAbortError(caught) ||
+        isUnauthorizedError(caught) ||
+        isForbiddenError(caught)
+      ) {
+        setCsvPending(false);
+        return;
+      }
       setCsvError(describeConsoleError(caught));
       setCsvPending(false);
     }
+  };
+
+  const handleSubTabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (index + 1) % INSPECTOR_TABS.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = INSPECTOR_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = INSPECTOR_TABS[nextIndex];
+    if (!nextTab) return;
+    subTabRefs.current[nextTab.id]?.focus();
+    setSubTab(nextTab.id);
   };
 
   const toggleRecord = (key: string) => {
@@ -426,41 +709,41 @@ export function AdminSessionInspector({
         className="flex gap-1 border-b border-border"
         role="tablist"
       >
-        <button
-          aria-selected={subTab === 'chat'}
-          className={cn(
-            'border-b-2 px-3 py-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60',
-            subTab === 'chat'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground',
-          )}
-          onClick={() => setSubTab('chat')}
-          role="tab"
-          type="button"
-        >
-          Chat history
-        </button>
-        <button
-          aria-selected={subTab === 'data'}
-          className={cn(
-            'border-b-2 px-3 py-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60',
-            subTab === 'data'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground',
-          )}
-          onClick={() => setSubTab('data')}
-          role="tab"
-          type="button"
-        >
-          Form submissions
-        </button>
+        {INSPECTOR_TABS.map((tab, index) => {
+          const selected = subTab === tab.id;
+          return (
+            <button
+              aria-controls={`${tabIdPrefix}-panel-${tab.id}`}
+              aria-selected={selected}
+              className={cn(
+                'border-b-2 px-3 py-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60',
+                selected
+                  ? 'border-primary text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+              id={`${tabIdPrefix}-tab-${tab.id}`}
+              key={tab.id}
+              onClick={() => setSubTab(tab.id)}
+              onKeyDown={(event) => handleSubTabKeyDown(event, index)}
+              ref={(node) => {
+                subTabRefs.current[tab.id] = node;
+              }}
+              role="tab"
+              tabIndex={selected ? 0 : -1}
+              type="button"
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {subTab === 'chat' && (
         <div
-          aria-label="Chat history"
+          aria-labelledby={`${tabIdPrefix}-tab-chat`}
           className="flex min-w-0 flex-col gap-3"
           data-admin-inspector-chat="true"
+          id={`${tabIdPrefix}-panel-chat`}
           role="tabpanel"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -528,9 +811,10 @@ export function AdminSessionInspector({
 
       {subTab === 'data' && (
         <div
-          aria-label="Form submissions"
+          aria-labelledby={`${tabIdPrefix}-tab-data`}
           className="flex min-w-0 flex-col gap-4"
           data-admin-inspector-data="true"
+          id={`${tabIdPrefix}-panel-data`}
           role="tabpanel"
         >
           <div className="flex flex-wrap items-end justify-between gap-3">

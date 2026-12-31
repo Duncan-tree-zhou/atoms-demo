@@ -140,7 +140,9 @@ export function AdminOverviewCards({
                   )}
                   data-disk-warning="true"
                 >
-                  {diskCritical ? 'Below 20% watermark' : 'Near 20% watermark'}
+                  {diskCritical
+                    ? `Below ${minFreePct}% watermark`
+                    : `Near ${minFreePct}% watermark`}
                 </span>
               )}
             </div>

@@ -1,8 +1,9 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { page } from 'vitest/browser';
 import '@/UI/Layout/global.css';
+import { consoleApi } from '@/features/console/api';
 import {
   configureMockAdminRuntime,
   configureMockAuth,
@@ -23,7 +24,9 @@ import {
   makeMessage,
   makeProviderUsage,
   makeSession,
+  makeSiteDataCollection,
   makeSiteDataRecord,
+  makeSiteDataResponse,
   OTHER_SESSION_ID,
   publishedUrl,
   SESSION_ID,
@@ -560,8 +563,13 @@ describe('Phase 1 RBAC User UI vs Admin Console separation', () => {
     ).not.toBeInTheDocument();
   });
 
-  test('Should re-check /api/auth/me on runtime 403 forbidden from an Admin API call and transition cleanly to 403 Unauthorized', async () => {
+  test('Should deduplicate concurrent runtime 403 forbidden /api/auth/me re-checks and transition cleanly to 403 Unauthorized', async () => {
     configureMockAuth({ user: MOCK_ADMIN_USER });
+    let meCalls = 0;
+    let releaseMe: () => void = () => {};
+    const meGate = new Promise<void>((resolve) => {
+      releaseMe = resolve;
+    });
     worker.use(
       http.get(adminOverviewUrl, () =>
         HttpResponse.json(
@@ -575,17 +583,482 @@ describe('Phase 1 RBAC User UI vs Admin Console separation', () => {
           { status: 403 },
         ),
       ),
-      http.get(authMeUrl, () =>
-        HttpResponse.json({
-          user: { id: MOCK_ADMIN_ID, username: 'mock-admin', role: 'user' },
-        }),
+      http.get(adminUsersUrl, () =>
+        HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Admin access required.' } },
+          { status: 403 },
+        ),
       ),
+      http.get(authMeUrl, async () => {
+        meCalls += 1;
+        await meGate;
+        return HttpResponse.json({
+          user: { id: MOCK_ADMIN_ID, username: 'mock-admin', role: 'user' },
+        });
+      }),
     );
 
     renderRoutes(createRoutes, { route: '/admin', auth: 'admin' });
+    await waitFor(() => expect(meCalls).toBe(1));
+    // Wait briefly so all three concurrent 403s have fired while /me is in flight.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(meCalls).toBe(1);
+    releaseMe();
+
     expect(
       await screen.findByRole('heading', { name: 'Admin access required' }),
     ).toBeInTheDocument();
     expect(screen.getByText('403 Unauthorized')).toBeVisible();
+    expect(meCalls).toBe(1);
+  });
+
+  test('Should interpolate dynamic host_disk_min_free_pct in disk watermark badges', async () => {
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+    configureMockAdminRuntime({
+      overviewOverrides: {
+        hostDiskMinFreePct: 25,
+        hostDiskFreePct: 22.0,
+      },
+    });
+
+    const criticalView = renderRoutes(createRoutes, {
+      route: '/admin',
+      auth: 'admin',
+    });
+    expect(await screen.findByText('Below 25% watermark')).toBeVisible();
+    criticalView.unmount();
+
+    configureMockAdminRuntime({
+      overviewOverrides: {
+        hostDiskMinFreePct: 25,
+        hostDiskFreePct: 28.0,
+      },
+    });
+    const warningView = renderRoutes(createRoutes, {
+      route: '/admin',
+      auth: 'admin',
+    });
+    expect(await screen.findByText('Near 25% watermark')).toBeVisible();
+    warningView.unmount();
+  });
+
+  test('Should trigger safe transcript .md and CSV downloads with ARIA keyboard sub-tabs and revoke pending blob URLs on unmount', async () => {
+    seedMockAccount({
+      id: TESTER_ID,
+      username: 'tester',
+      role: 'user',
+    });
+    seedMockSession({
+      ownerId: TESTER_ID,
+      session: makeSession({ id: SESSION_ID, title: 'Exportable Site' }),
+      messages: [makeMessage('m1', 'user', 'Build an exportable site')],
+      data: {
+        records: [
+          makeSiteDataRecord({
+            id: 'rec-csv-1',
+            collection: 'orders',
+            line: 1,
+            submitted_at: '2026-12-31T09:30:00Z',
+            data: { customer: 'Ada', item: 'Croissant' },
+          }),
+        ],
+      },
+    });
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const clickedAnchors: {
+      download: string;
+      rel: string;
+      display: string;
+      href: string;
+    }[] = [];
+
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => {
+        const fakeUrl = `blob:mock-${createdUrls.length + 1}`;
+        createdUrls.push(fakeUrl);
+        return fakeUrl;
+      });
+    const revokeObjectUrlSpy = vi
+      .spyOn(URL, 'revokeObjectURL')
+      .mockImplementation((url) => {
+        revokedUrls.push(url);
+      });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function clickStub(this: HTMLAnchorElement) {
+        clickedAnchors.push({
+          download: this.download,
+          rel: this.rel,
+          display: this.style.display,
+          href: this.href,
+        });
+      });
+
+    try {
+      const user = userEvent.setup();
+      const view = renderRoutes(createRoutes, {
+        route: `/admin/sessions/${SESSION_ID}`,
+        auth: 'admin',
+      });
+      expect(
+        await screen.findByText('Build an exportable site'),
+      ).toBeInTheDocument();
+
+      // Verify ARIA wiring & roving tabIndex + keyboard navigation on inspector sub-tabs
+      const chatTab = screen.getByRole('tab', { name: 'Chat history' });
+      const dataTab = screen.getByRole('tab', { name: 'Form submissions' });
+      expect(chatTab).toHaveAttribute('aria-selected', 'true');
+      expect(chatTab).toHaveAttribute('tabindex', '0');
+      expect(dataTab).toHaveAttribute('aria-selected', 'false');
+      expect(dataTab).toHaveAttribute('tabindex', '-1');
+      const chatPanelId = chatTab.getAttribute('aria-controls');
+      expect(chatPanelId).toBeTruthy();
+      expect(document.getElementById(chatPanelId ?? '')).toHaveAttribute(
+        'aria-labelledby',
+        chatTab.id,
+      );
+
+      // Download .md transcript
+      await user.click(screen.getByRole('button', { name: 'Download .md' }));
+      await waitFor(() => expect(clickedAnchors).toHaveLength(1));
+      expect(clickedAnchors[0]).toMatchObject({
+        rel: 'noopener',
+        display: 'none',
+        href: 'blob:mock-1',
+      });
+      expect(clickedAnchors[0]?.download).toMatch(/\.md$/);
+      expect(document.querySelector('a[href="blob:mock-1"]')).toBeNull();
+
+      // Switch to Form submissions via ArrowRight key, then test Home / End / ArrowLeft
+      chatTab.focus();
+      await user.keyboard('{ArrowRight}');
+      expect(dataTab).toHaveFocus();
+      expect(dataTab).toHaveAttribute('aria-selected', 'true');
+      expect(dataTab).toHaveAttribute('tabindex', '0');
+      expect(chatTab).toHaveAttribute('tabindex', '-1');
+      const dataPanelId = dataTab.getAttribute('aria-controls');
+      expect(dataPanelId).toBeTruthy();
+      expect(document.getElementById(dataPanelId ?? '')).toHaveAttribute(
+        'aria-labelledby',
+        dataTab.id,
+      );
+      expect(await screen.findByText('Croissant')).toBeInTheDocument();
+
+      await user.keyboard('{Home}');
+      expect(chatTab).toHaveFocus();
+      expect(chatTab).toHaveAttribute('aria-selected', 'true');
+      await user.keyboard('{End}');
+      expect(dataTab).toHaveFocus();
+      expect(dataTab).toHaveAttribute('aria-selected', 'true');
+
+      // Export CSV and unmount immediately before revoke timeout fires
+      await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+      await waitFor(() => expect(clickedAnchors).toHaveLength(2));
+      expect(clickedAnchors[1]).toMatchObject({
+        rel: 'noopener',
+        display: 'none',
+        href: 'blob:mock-2',
+      });
+      expect(clickedAnchors[1]?.download).toMatch(/\.csv$/);
+      expect(document.querySelector('a[href="blob:mock-2"]')).toBeNull();
+
+      // Unmount immediately: pending revoke timers must be flushed & revoked synchronously
+      view.unmount();
+      expect(revokedUrls).toContain('blob:mock-1');
+      expect(revokedUrls).toContain('blob:mock-2');
+
+      // Verify in-flight transcript download receives an AbortSignal and aborts cleanly on unmount
+      let capturedSignal: AbortSignal | undefined;
+      const transcriptSpy = vi
+        .spyOn(consoleApi, 'exportAdminSessionTranscript')
+        .mockImplementation((_id, signal) => {
+          capturedSignal = signal;
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        });
+      try {
+        const abortView = renderRoutes(createRoutes, {
+          route: `/admin/sessions/${SESSION_ID}`,
+          auth: 'admin',
+        });
+        await screen.findByText('Build an exportable site');
+        await user.click(screen.getByRole('button', { name: 'Download .md' }));
+        await waitFor(() =>
+          expect(
+            screen.getByRole('button', { name: 'Downloading…' }),
+          ).toBeDisabled(),
+        );
+        expect(capturedSignal).toBeDefined();
+        expect(capturedSignal?.aborted).toBe(false);
+        abortView.unmount();
+        expect(capturedSignal?.aborted).toBe(true);
+      } finally {
+        transcriptSpy.mockRestore();
+      }
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  test('Should prevent stale collection responses from overwriting newer collection records on rapid switching', async () => {
+    seedMockAccount({
+      id: TESTER_ID,
+      username: 'tester',
+      role: 'user',
+    });
+    const orderRecord = makeSiteDataRecord({
+      id: 'rec-order-1',
+      collection: 'orders',
+      line: 1,
+      submitted_at: '2026-12-31T09:00:00Z',
+      data: { customer: 'Order Bob' },
+    });
+    const leadRecord = makeSiteDataRecord({
+      id: 'rec-lead-1',
+      collection: 'leads',
+      line: 1,
+      submitted_at: '2026-12-31T09:10:00Z',
+      data: { customer: 'Lead Alice' },
+    });
+    seedMockSession({
+      ownerId: TESTER_ID,
+      session: makeSession({ id: SESSION_ID, title: 'Multi-Collection Site' }),
+      data: {
+        records: [orderRecord, leadRecord],
+      },
+    });
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+
+    const allCollectionsMeta = [
+      makeSiteDataCollection({ name: 'orders', record_count: 1 }),
+      makeSiteDataCollection({ name: 'leads', record_count: 1 }),
+    ];
+
+    let releaseOrders: () => void = () => {};
+    const ordersGate = new Promise<void>((resolve) => {
+      releaseOrders = resolve;
+    });
+    let ordersSignal: AbortSignal | undefined;
+
+    const getDataSpy = vi
+      .spyOn(consoleApi, 'getAdminSessionData')
+      .mockImplementation(async (_id, options) => {
+        const col = options?.collection;
+        if (col === 'orders') {
+          ordersSignal = options?.signal;
+          // Resolve even after abort to verify generation counter ALSO protects state.
+          await ordersGate;
+          return makeSiteDataResponse({
+            collections: allCollectionsMeta,
+            records: [orderRecord],
+            total_records: 1,
+          });
+        }
+        if (col === 'leads') {
+          return makeSiteDataResponse({
+            collections: allCollectionsMeta,
+            records: [leadRecord],
+            total_records: 1,
+          });
+        }
+        return makeSiteDataResponse({
+          collections: allCollectionsMeta,
+          records: [orderRecord, leadRecord],
+          total_records: 2,
+        });
+      });
+
+    try {
+      const user = userEvent.setup();
+      renderRoutes(createRoutes, {
+        route: `/admin/sessions/${SESSION_ID}`,
+        auth: 'admin',
+      });
+      await screen.findByText('Multi-Collection Site');
+      await user.click(screen.getByRole('tab', { name: 'Form submissions' }));
+      expect(await screen.findByText('Order Bob')).toBeInTheDocument();
+      expect(screen.getByText('Lead Alice')).toBeInTheDocument();
+
+      const select = screen.getByLabelText('Collection');
+      // Rapidly switch to orders (slow) then immediately to leads (fast)
+      await user.selectOptions(select, 'orders');
+      await user.selectOptions(select, 'leads');
+
+      await waitFor(() => {
+        expect(screen.queryByText('Order Bob')).not.toBeInTheDocument();
+      });
+      expect(screen.getByText('Lead Alice')).toBeInTheDocument();
+      expect(ordersSignal?.aborted).toBe(true);
+
+      // Resolve the slower stale orders response and confirm it does NOT overwrite leads
+      releaseOrders();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(screen.getByText('Lead Alice')).toBeInTheDocument();
+      expect(screen.queryByText('Order Bob')).not.toBeInTheDocument();
+    } finally {
+      getDataSpy.mockRestore();
+    }
+  });
+
+  test('Should reset inspector state and collection filter when navigating directly between two /admin/sessions/:sessionId routes', async () => {
+    seedMockAccount({
+      id: TESTER_ID,
+      username: 'tester',
+      role: 'user',
+    });
+    const firstRecord = makeSiteDataRecord({
+      id: 'rec-first',
+      collection: 'orders',
+      line: 1,
+      submitted_at: '2026-12-31T09:00:00Z',
+      data: { customer: 'First Customer' },
+    });
+    const secondRecord = makeSiteDataRecord({
+      id: 'rec-second',
+      collection: 'signups',
+      line: 1,
+      submitted_at: '2026-12-31T10:00:00Z',
+      data: { email: 'second@example.com' },
+    });
+    seedMockSession({
+      ownerId: TESTER_ID,
+      session: makeSession({ id: SESSION_ID, title: 'First Inspected Site' }),
+      messages: [makeMessage('m-1', 'user', 'First session prompt')],
+      data: { records: [firstRecord] },
+    });
+    seedMockSession({
+      ownerId: MOCK_ADMIN_ID,
+      session: makeSession({
+        id: OTHER_SESSION_ID,
+        title: 'Second Inspected Site',
+      }),
+      messages: [makeMessage('m-2', 'user', 'Second session prompt')],
+      data: { records: [secondRecord] },
+    });
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+
+    const secondSessionCollectionsRequested: (string | null)[] = [];
+    worker.use(
+      http.get(
+        `${adminSessionsUrl}/${OTHER_SESSION_ID}/data`,
+        ({ request }) => {
+          const col = new URL(request.url).searchParams.get('collection');
+          secondSessionCollectionsRequested.push(col);
+          return HttpResponse.json(
+            makeSiteDataResponse({
+              collections: [
+                makeSiteDataCollection({ name: 'signups', record_count: 1 }),
+              ],
+              records: col === null || col === 'signups' ? [secondRecord] : [],
+              total_records: col === null || col === 'signups' ? 1 : 0,
+            }),
+          );
+        },
+      ),
+    );
+
+    const user = userEvent.setup();
+    const view = renderRoutes(createRoutes, {
+      route: `/admin/sessions/${SESSION_ID}`,
+      auth: 'admin',
+    });
+    expect(await screen.findByText('First Inspected Site')).toBeInTheDocument();
+
+    // Switch to Form submissions and select 'orders' collection on session 1
+    await user.click(screen.getByRole('tab', { name: 'Form submissions' }));
+    expect(await screen.findByText('First Customer')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Collection'), 'orders');
+    expect(screen.getByLabelText('Collection')).toHaveValue('orders');
+
+    // Navigate directly to session 2
+    await act(async () => {
+      await view.router.navigate(`/admin/sessions/${OTHER_SESSION_ID}`);
+    });
+    expect(
+      await screen.findByText('Second Inspected Site'),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText('Second session prompt'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Chat history' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(screen.queryByText('First Inspected Site')).not.toBeInTheDocument();
+
+    // Switching to Form submissions on session 2 must NOT carry over 'orders'
+    await user.click(screen.getByRole('tab', { name: 'Form submissions' }));
+    expect(await screen.findByText('second@example.com')).toBeInTheDocument();
+    expect(screen.getByLabelText('Collection')).toHaveValue('');
+    expect(secondSessionCollectionsRequested).toEqual([null]);
+  });
+
+  test('Should render untrusted chat messages and form submission records safely without XSS execution', async () => {
+    const xssMessage =
+      '<img src=x onerror="window.__xssMsg=1"><script>window.__xssScript=1</script>Untrusted prompt';
+    const xssRecordValue =
+      '<img src=x onerror="window.__xssData=1"><script>window.__xssDataScript=1</script>Untrusted field';
+
+    seedMockAccount({
+      id: TESTER_ID,
+      username: 'tester',
+      role: 'user',
+    });
+    seedMockSession({
+      ownerId: TESTER_ID,
+      session: makeSession({ id: SESSION_ID, title: 'XSS Safety Site' }),
+      messages: [
+        makeMessage('m-xss-1', 'user', xssMessage),
+        makeMessage('m-xss-2', 'assistant', `Echo: ${xssMessage}`),
+      ],
+      data: {
+        records: [
+          makeSiteDataRecord({
+            id: 'rec-xss-1',
+            collection: 'feedback',
+            line: 1,
+            submitted_at: '2026-12-31T10:30:00Z',
+            data: { note: xssRecordValue },
+          }),
+        ],
+      },
+    });
+    configureMockAuth({ user: MOCK_ADMIN_USER });
+
+    const user = userEvent.setup();
+    renderRoutes(createRoutes, {
+      route: `/admin/sessions/${SESSION_ID}`,
+      auth: 'admin',
+    });
+    expect(await screen.findByText('XSS Safety Site')).toBeInTheDocument();
+    const inspector = document.querySelector(
+      `[data-admin-session-inspector="${SESSION_ID}"]`,
+    );
+    expect(inspector).not.toBeNull();
+    expect(await screen.findByText(xssMessage)).toBeInTheDocument();
+    expect(inspector?.querySelector('script')).toBeNull();
+    expect(inspector?.querySelector('img[onerror]')).toBeNull();
+
+    // Check Form submissions table + expanded JSON view
+    await user.click(screen.getByRole('tab', { name: 'Form submissions' }));
+    expect(await screen.findByText(xssRecordValue)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'View JSON' }));
+    expect(inspector?.querySelector('script')).toBeNull();
+    expect(inspector?.querySelector('img[onerror]')).toBeNull();
+
+    const win = window as unknown as Record<string, unknown>;
+    expect(win.__xssMsg).toBeUndefined();
+    expect(win.__xssScript).toBeUndefined();
+    expect(win.__xssData).toBeUndefined();
+    expect(win.__xssDataScript).toBeUndefined();
   });
 });
