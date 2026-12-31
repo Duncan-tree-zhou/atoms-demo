@@ -25,6 +25,10 @@ describe('Console deep links', () => {
       sessionId: null,
       tab: 'data',
     });
+    expect(parseConsoleDeepLink('?session=abc-123&tab=assets')).toEqual({
+      sessionId: 'abc-123',
+      tab: 'assets',
+    });
     expect(parseConsoleDeepLink('?session=%20abc%20')).toEqual({
       sessionId: 'abc',
       tab: 'chat',

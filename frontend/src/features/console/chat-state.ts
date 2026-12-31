@@ -1946,6 +1946,9 @@ function applyServerFrameInner(
       return applyDeleteProgressFrame(state, frame);
     case 'session_deleted':
       return applySessionDeletedFrame(state, frame);
+    case 'asset_updated':
+    case 'asset_deleted':
+      return state;
     case 'error':
       return applyErrorFrame(state, frame);
   }

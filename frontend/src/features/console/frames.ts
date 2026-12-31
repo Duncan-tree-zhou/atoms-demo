@@ -1,4 +1,5 @@
 import { isConsistentDeleteProgress } from './deletion';
+import { parseMediaAsset } from './media-assets';
 import {
   type ActivityItem,
   type DeleteProgress,
@@ -669,6 +670,28 @@ export function parseServerFrameObject(value: unknown): ServerFrame | null {
       return typeof value.session_id === 'string'
         ? { type: 'session_deleted', session_id: value.session_id }
         : null;
+    case 'asset_updated': {
+      if (!isNonEmptyString(value.session_id)) return null;
+      const asset = parseMediaAsset(value.asset);
+      if (!asset || asset.session_id !== value.session_id) return null;
+      return {
+        type: 'asset_updated',
+        session_id: value.session_id,
+        asset,
+      };
+    }
+    case 'asset_deleted':
+      if (
+        !isNonEmptyString(value.session_id) ||
+        !isNonEmptyString(value.asset_id)
+      ) {
+        return null;
+      }
+      return {
+        type: 'asset_deleted',
+        session_id: value.session_id,
+        asset_id: value.asset_id,
+      };
     case 'error':
       return typeof value.code === 'string'
         ? {

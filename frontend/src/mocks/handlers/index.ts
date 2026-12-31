@@ -21,6 +21,7 @@ export {
   configureMockAdmin,
   configureMockSessions,
   type MockAdminConfig,
+  type MockSessionAssetsSeed,
   type MockSessionDataSeed,
   type MockSessionNotificationsSeed,
   type MockSessionSeed,

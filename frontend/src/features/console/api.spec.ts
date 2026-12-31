@@ -882,3 +882,382 @@ describe('Transcript export filename helpers', () => {
     ).toBe('evil.sh.md');
   });
 });
+
+const sampleMediaSha =
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+const sampleMediaAsset = {
+  id: '4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d',
+  session_id: 's/1',
+  kind: 'image' as const,
+  status: 'ready' as const,
+  display_name: 'Hero Coffee Pour',
+  original_filename: 'hero-coffee.jpg',
+  mime_type: 'image/jpeg',
+  size_bytes: 1_398_400,
+  sha256: sampleMediaSha,
+  width: 2400,
+  height: 1600,
+  duration_ms: null,
+  alt_text: 'Barista pouring latte art',
+  tags: ['hero', 'coffee'],
+  error_code: null,
+  error_message: null,
+  variants: [
+    {
+      name: 'thumb' as const,
+      mime_type: 'image/webp',
+      size_bytes: 24_510,
+      width: 480,
+      height: 320,
+      duration_ms: null,
+      content_url:
+        '/api/sessions/s%2F1/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=thumb',
+    },
+  ],
+  created_at: '2026-12-30T10:00:00Z',
+  updated_at: '2026-12-30T10:00:03Z',
+};
+
+describe('Console media assets client and chunked upload', () => {
+  test('Should list, get, update, delete assets and build content URLs per contract', async () => {
+    const quota = {
+      used_bytes: 1_398_400,
+      limit_bytes: 314_572_800,
+      asset_count: 1,
+      max_assets: 100,
+    };
+    const { api, calls } = setupFetch((url, init) => {
+      if (url.includes('/assets/a%2F1') && init?.method === 'PATCH') {
+        return jsonResponse({
+          ...sampleMediaAsset,
+          display_name: 'Updated Hero',
+        });
+      }
+      if (url.includes('/assets/a%2F1') && init?.method === 'DELETE') {
+        return jsonResponse({
+          deleted: true,
+          asset_id: 'a/1',
+          still_used_by_published: true,
+        });
+      }
+      if (url.includes('/assets/a%2F1')) {
+        return jsonResponse(sampleMediaAsset);
+      }
+      return jsonResponse({ assets: [sampleMediaAsset], quota });
+    });
+
+    await expect(
+      api.listSessionAssets('s/1', { kind: 'image', status: 'ready' }),
+    ).resolves.toEqual({ assets: [sampleMediaAsset], quota });
+    expect(calls[0]?.url).toBe(
+      '/api/sessions/s%2F1/assets?kind=image&status=ready',
+    );
+
+    await expect(api.getSessionAsset('s/1', 'a/1')).resolves.toEqual(
+      sampleMediaAsset,
+    );
+    await expect(
+      api.updateSessionAsset('s/1', 'a/1', {
+        display_name: 'Updated Hero',
+        tags: ['hero'],
+      }),
+    ).resolves.toMatchObject({ display_name: 'Updated Hero' });
+    await expect(api.deleteSessionAsset('s/1', 'a/1')).resolves.toEqual({
+      deleted: true,
+      asset_id: 'a/1',
+      still_used_by_published: true,
+    });
+    expect(api.getSessionAssetContentUrl('s/1', 'a/1', 'poster')).toBe(
+      '/api/sessions/s%2F1/assets/a%2F1/content?variant=poster',
+    );
+  });
+
+  test('Should slice files by server part_size_bytes, stream octet-stream parts, report byte progress and accept 201 or 202', async () => {
+    const fileBytes = new Uint8Array(10);
+    fileBytes.fill(0x41);
+    const file = new File([fileBytes], 'banner.png', { type: 'image/png' });
+    const receivedParts: {
+      partNo: number;
+      contentType: string;
+      size: number;
+    }[] = [];
+    const progressEvents: number[] = [];
+
+    const { api, calls } = setupFetch(async (url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-1',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 4,
+            max_parts: 3,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.includes('/parts/') && init?.method === 'PUT') {
+        const partNo = Number(url.split('/parts/')[1]);
+        const headers = new Headers(init.headers);
+        const bodyBlob = init.body as Blob;
+        receivedParts.push({
+          partNo,
+          contentType: headers.get('Content-Type') ?? '',
+          size: bodyBlob.size,
+        });
+        return jsonResponse({
+          part_no: partNo,
+          size_bytes: bodyBlob.size,
+          sha256: sampleMediaSha,
+        });
+      }
+      if (url.endsWith('/complete') && init?.method === 'POST') {
+        return jsonResponse(
+          { ...sampleMediaAsset, status: 'processing', variants: [] },
+          202,
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const result = await api.uploadSessionAsset('s1', file, {
+      onProgress: (p) => progressEvents.push(p.uploadedBytes),
+    });
+
+    expect(result.status).toBe('processing');
+    expect(receivedParts).toEqual([
+      { partNo: 1, contentType: 'application/octet-stream', size: 4 },
+      { partNo: 2, contentType: 'application/octet-stream', size: 4 },
+      { partNo: 3, contentType: 'application/octet-stream', size: 2 },
+    ]);
+    expect(progressEvents).toContain(4);
+    expect(progressEvents).toContain(8);
+    expect(progressEvents).toContain(10);
+    const completeCall = calls.find((c) => c.url.endsWith('/complete'));
+    expect(JSON.parse(String(completeCall?.init?.body))).toEqual({
+      parts: [
+        { part_no: 1, sha256: sampleMediaSha },
+        { part_no: 2, sha256: sampleMediaSha },
+        { part_no: 3, sha256: sampleMediaSha },
+      ],
+    });
+  });
+
+  test('Should cancel upload via DELETE /uploads/{upload_id} when AbortSignal fires', async () => {
+    const file = new File([new Uint8Array(12)], 'photo.jpg', {
+      type: 'image/jpeg',
+    });
+    const controller = new AbortController();
+    let deleteCalled = false;
+
+    const { api } = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-cancel',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 4,
+            max_parts: 3,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        controller.abort();
+        return jsonResponse({
+          part_no: 1,
+          size_bytes: 4,
+          sha256: sampleMediaSha,
+        });
+      }
+      if (url.endsWith('/uploads/up-cancel') && init?.method === 'DELETE') {
+        deleteCalled = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await expect(
+      api.uploadSessionAsset('s1', file, { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(deleteCalled).toBe(true);
+  });
+
+  test('Should pre-reject SVG client-side without fetching and map contract error codes', async () => {
+    const { api: svgApi, calls } = setupFetch(() => jsonResponse({}));
+    const svgFile = new File(['<svg></svg>'], 'icon.svg', {
+      type: 'image/svg+xml',
+    });
+    await expect(
+      svgApi.uploadSessionAsset('s1', svgFile),
+    ).rejects.toMatchObject({
+      code: 'unsupported_media_type',
+    });
+    expect(calls).toHaveLength(0);
+
+    const errorCases = [
+      [413, 'payload_too_large'],
+      [415, 'unsupported_media_type'],
+      [409, 'asset_quota_exceeded'],
+      [409, 'session_deleting'],
+      [422, 'media_validation_failed'],
+      [507, 'insufficient_storage'],
+      [429, 'rate_limited'],
+    ] as const;
+    const validFile = new File([new Uint8Array(8)], 'ok.png', {
+      type: 'image/png',
+    });
+    for (const [status, code] of errorCases) {
+      const { api } = setupFetch(() =>
+        jsonResponse({ error: { code, message: `Server ${code}` } }, status),
+      );
+      await expect(
+        api.uploadSessionAsset('s1', validFile),
+      ).rejects.toMatchObject({
+        name: 'ConsoleApiError',
+        status,
+        code,
+        serverMessage: `Server ${code}`,
+      });
+    }
+  });
+
+  test('Should notify unauthorized handler on 401 part uploads', async () => {
+    const events: string[] = [];
+    const unregister = setUnauthorizedHandler(() => events.push('unauth'));
+    const { api } = setupFetch(() =>
+      jsonResponse(
+        {
+          error: {
+            code: 'not_authenticated',
+            message: 'Authentication required.',
+          },
+        },
+        401,
+      ),
+    );
+    await expect(
+      api.uploadSessionAssetPart('s1', 'up-1', 1, new Uint8Array(4)),
+    ).rejects.toMatchObject({ status: 401, code: 'not_authenticated' });
+    expect(events).toEqual(['unauth']);
+    unregister();
+  });
+
+  test('Should abort open server upload on post-init non-abort failures to prevent quota leaks, while skipping redundant aborts', async () => {
+    const file = new File([new Uint8Array(8)], 'quota-safe.png', {
+      type: 'image/png',
+    });
+
+    // 1. PUT part fails with 507 insufficient_storage -> DELETE /uploads/{id} called
+    let abortedOnPart507 = false;
+    const part507 = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-507',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 4,
+            max_parts: 2,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        return jsonResponse(
+          {
+            error: {
+              code: 'insufficient_storage',
+              message: 'Disk full.',
+            },
+          },
+          507,
+        );
+      }
+      if (url.endsWith('/uploads/up-507') && init?.method === 'DELETE') {
+        abortedOnPart507 = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+    await expect(
+      part507.api.uploadSessionAsset('s1', file),
+    ).rejects.toMatchObject({ status: 507, code: 'insufficient_storage' });
+    expect(abortedOnPart507).toBe(true);
+
+    // 2. Complete fails with 409 upload_incomplete -> DELETE /uploads/{id} called
+    let abortedOnComplete409 = false;
+    const complete409 = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-409',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 8,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        return jsonResponse({
+          part_no: 1,
+          size_bytes: 8,
+          sha256: sampleMediaSha,
+        });
+      }
+      if (url.endsWith('/complete') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            error: { code: 'upload_incomplete', message: 'Checksum mismatch' },
+          },
+          409,
+        );
+      }
+      if (url.endsWith('/uploads/up-409') && init?.method === 'DELETE') {
+        abortedOnComplete409 = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+    await expect(
+      complete409.api.uploadSessionAsset('s1', file),
+    ).rejects.toMatchObject({ status: 409, code: 'upload_incomplete' });
+    expect(abortedOnComplete409).toBe(true);
+
+    // 3. PUT fails with 409 session_deleting -> should NOT send DELETE
+    let abortedOnDeleting = false;
+    const deleting409 = setupFetch((url, init) => {
+      if (url.endsWith('/uploads') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            upload_id: 'up-del',
+            asset_id: sampleMediaAsset.id,
+            part_size_bytes: 8,
+            max_parts: 1,
+            expires_at: '2026-12-30T11:00:00Z',
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/parts/1') && init?.method === 'PUT') {
+        return jsonResponse(
+          { error: { code: 'session_deleting', message: 'Deleting.' } },
+          409,
+        );
+      }
+      if (url.endsWith('/uploads/up-del') && init?.method === 'DELETE') {
+        abortedOnDeleting = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+    await expect(
+      deleting409.api.uploadSessionAsset('s1', file),
+    ).rejects.toMatchObject({ status: 409, code: 'session_deleting' });
+    expect(abortedOnDeleting).toBe(false);
+  });
+});

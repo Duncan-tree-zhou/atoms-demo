@@ -1598,4 +1598,74 @@ describe('Contract frame parsing', () => {
       }),
     ).not.toBeNull();
   });
+
+  test('Should parse valid asset_updated and asset_deleted frames and reject malformed ones', () => {
+    const asset = {
+      id: '4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d',
+      session_id: 's1',
+      kind: 'image',
+      status: 'ready',
+      display_name: 'Hero Coffee Pour',
+      original_filename: 'hero-coffee.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 1_398_400,
+      sha256:
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      width: 2400,
+      height: 1600,
+      duration_ms: null,
+      alt_text: 'Barista pouring latte art',
+      tags: ['hero', 'coffee'],
+      error_code: null,
+      error_message: null,
+      variants: [
+        {
+          name: 'thumb',
+          mime_type: 'image/webp',
+          size_bytes: 24_510,
+          width: 480,
+          height: 320,
+          duration_ms: null,
+          content_url:
+            '/api/sessions/s1/assets/4a9d8c7b-6e5f-4a3b-8c2d-1e0f9a8b7c6d/content?variant=thumb',
+        },
+      ],
+      created_at: '2026-12-30T10:00:00Z',
+      updated_at: '2026-12-30T10:00:03Z',
+    };
+
+    const updated = { type: 'asset_updated', session_id: 's1', asset };
+    expect(parseServerFrame(JSON.stringify(updated))).toEqual(updated);
+
+    const deleted = {
+      type: 'asset_deleted',
+      session_id: 's1',
+      asset_id: asset.id,
+    };
+    expect(parseServerFrame(JSON.stringify(deleted))).toEqual(deleted);
+
+    for (const bad of [
+      { type: 'asset_updated', session_id: 's1', asset: null },
+      {
+        type: 'asset_updated',
+        session_id: 's2',
+        asset,
+      },
+      {
+        type: 'asset_updated',
+        session_id: 's1',
+        asset: { ...asset, kind: 'audio' },
+      },
+      {
+        type: 'asset_updated',
+        session_id: 's1',
+        asset: { ...asset, sha256: 'not-a-hex-sha' },
+      },
+      { type: 'asset_deleted', session_id: '', asset_id: asset.id },
+      { type: 'asset_deleted', session_id: 's1', asset_id: '' },
+      { type: 'asset_deleted', session_id: 's1' },
+    ]) {
+      expect(parseServerFrameObject(bad)).toBeNull();
+    }
+  });
 });

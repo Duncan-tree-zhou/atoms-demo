@@ -1,6 +1,7 @@
 import {
   ConsoleApiError,
   describeConsoleError,
+  describeMediaError,
   errorFromEnvelope,
   extractErrorEnvelope,
   isAbortError,
@@ -264,5 +265,47 @@ describe('Session token limit errors', () => {
         message: '',
       }),
     ).toBe(SESSION_TOKEN_LIMIT_REACHED_MESSAGE);
+  });
+});
+
+describe('Media asset error messages', () => {
+  test('Should map contract media error codes and surface server details cleanly', () => {
+    expect(messageForErrorCode('asset_not_found')).toMatch(/not be found/i);
+    expect(messageForErrorCode('upload_not_found')).toMatch(
+      /expired|cancelled/i,
+    );
+    expect(messageForErrorCode('asset_quota_exceeded')).toMatch(/300 MiB/i);
+    expect(messageForErrorCode('asset_not_ready')).toMatch(/not ready/i);
+    expect(messageForErrorCode('upload_incomplete')).toMatch(/incomplete/i);
+    expect(messageForErrorCode('unsupported_media_type')).toMatch(
+      /SVG is not supported/i,
+    );
+    expect(messageForErrorCode('media_validation_failed')).toMatch(/40 MP/i);
+    expect(messageForErrorCode('insufficient_storage')).toMatch(
+      /temporarily full/i,
+    );
+    expect(messageForErrorCode('rate_limited')).toMatch(/too many requests/i);
+    expect(messageForErrorCode('range_not_satisfiable')).toMatch(/range/i);
+
+    const quotaErr = errorFromEnvelope(
+      {
+        error: {
+          code: 'asset_quota_exceeded',
+          message: 'Quota exceeded: 300 MiB limit reached.',
+        },
+      },
+      409,
+    );
+    expect(describeMediaError(quotaErr)).toBe(
+      'Quota exceeded: 300 MiB limit reached.',
+    );
+
+    const payloadErr = new ConsoleApiError(
+      'payload_too_large',
+      'generic',
+      413,
+      null,
+    );
+    expect(describeMediaError(payloadErr)).toMatch(/15 MiB/);
   });
 });

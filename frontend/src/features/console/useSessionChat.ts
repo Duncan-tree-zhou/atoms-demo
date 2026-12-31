@@ -26,6 +26,7 @@ import {
   type DeleteProgress,
   isDeletionStatus,
   isTurnStatus,
+  type MediaAsset,
   type Session,
   type SessionStatus,
 } from './types';
@@ -44,6 +45,9 @@ export interface SessionChatCallbacks {
     progress: DeleteProgress | null,
   ) => void;
   onSessionDeleted?: (sessionId: string) => void;
+  onAssetUpdated?: (sessionId: string, asset: MediaAsset) => void;
+  onAssetDeleted?: (sessionId: string, assetId: string) => void;
+  onSocketReady?: (sessionId: string, isReconnect: boolean) => void;
   onStateChange?: (sessionId: string, state: ChatState) => void;
 }
 
@@ -79,6 +83,9 @@ export function useSessionChat({
   onPublished,
   onDeleteProgress,
   onSessionDeleted,
+  onAssetUpdated,
+  onAssetDeleted,
+  onSocketReady,
   onStateChange,
   deletionResetToken = 0,
   initialState = null,
@@ -109,6 +116,9 @@ export function useSessionChat({
     onPublished,
     onDeleteProgress,
     onSessionDeleted,
+    onAssetUpdated,
+    onAssetDeleted,
+    onSocketReady,
     onStateChange,
   });
 
@@ -132,6 +142,9 @@ export function useSessionChat({
       onPublished,
       onDeleteProgress,
       onSessionDeleted,
+      onAssetUpdated,
+      onAssetDeleted,
+      onSocketReady,
       onStateChange,
     };
   }, [
@@ -140,6 +153,9 @@ export function useSessionChat({
     onPublished,
     onDeleteProgress,
     onSessionDeleted,
+    onAssetUpdated,
+    onAssetDeleted,
+    onSocketReady,
     onStateChange,
   ]);
 
@@ -420,7 +436,9 @@ export function useSessionChat({
             frame.type === 'progress' ||
             frame.type === 'plan' ||
             frame.type === 'activity_snapshot' ||
-            frame.type === 'session_deleted') &&
+            frame.type === 'session_deleted' ||
+            frame.type === 'asset_updated' ||
+            frame.type === 'asset_deleted') &&
           frame.session_id !== sessionId
         ) {
           return;
@@ -464,7 +482,21 @@ export function useSessionChat({
           dispatch({ type: 'server_frame', frame });
           callbacksRef.current.onDeleteProgress?.(sessionId, null);
           callbacksRef.current.onSessionSnapshot?.(frame.session);
+          callbacksRef.current.onSocketReady?.(sessionId, shouldRefresh);
           if (shouldRefresh) void refreshData();
+          return;
+        }
+
+        if (frame.type === 'asset_updated') {
+          callbacksRef.current.onAssetUpdated?.(frame.session_id, frame.asset);
+          return;
+        }
+
+        if (frame.type === 'asset_deleted') {
+          callbacksRef.current.onAssetDeleted?.(
+            frame.session_id,
+            frame.asset_id,
+          );
           return;
         }
 

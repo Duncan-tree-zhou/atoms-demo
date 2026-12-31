@@ -31,6 +31,23 @@ const errorMessages: Record<string, string> = {
     'This plan is no longer awaiting approval. Refresh the session to see the latest plan.',
   plan_not_found:
     'This plan could not be found. Refresh the session to see the latest plan.',
+  asset_not_found: 'This media asset could not be found.',
+  upload_not_found:
+    'This upload expired or was cancelled. Please upload the file again.',
+  asset_quota_exceeded:
+    'Session media quota reached (300 MiB or 100 assets). Delete unused assets to free space.',
+  asset_not_ready:
+    'This media asset is not ready yet. Wait for processing to finish and try again.',
+  upload_incomplete:
+    'The upload was incomplete or could not be verified. Please try uploading the file again.',
+  unsupported_media_type:
+    'Unsupported media type. Upload JPEG, PNG, WebP, GIF images or H.264/AAC MP4 videos (SVG is not supported).',
+  media_validation_failed:
+    'This media file could not be validated. Images must be valid and up to 40 MP; MP4 videos must be valid and up to 5 minutes.',
+  insufficient_storage:
+    'Server media storage is temporarily full. Please try again later.',
+  rate_limited: 'Too many requests. Please wait a moment and try again.',
+  range_not_satisfiable: 'The requested media range could not be loaded.',
   share_unavailable: 'The published site or selected route is not available.',
   session_not_found:
     'This session no longer exists. Start a new session to continue.',
@@ -184,6 +201,37 @@ export function sessionLimitReachedMessageForError(
 export function describeConsoleError(error: unknown): string {
   if (error instanceof ConsoleApiError && error.message.trim() !== '') {
     return error.message;
+  }
+  return UNKNOWN_ERROR_MESSAGE;
+}
+
+const MEDIA_SERVER_DETAIL_CODES = new Set([
+  'payload_too_large',
+  'unsupported_media_type',
+  'asset_quota_exceeded',
+  'media_validation_failed',
+  'insufficient_storage',
+  'rate_limited',
+  'upload_incomplete',
+  'session_deleting',
+]);
+
+/**
+ * Formats a clear user-facing error message for media upload/asset operations,
+ * surfacing specific server detail when present for contract media errors.
+ */
+export function describeMediaError(error: unknown): string {
+  if (error instanceof ConsoleApiError) {
+    const serverMessage = error.serverMessage?.trim();
+    if (serverMessage && MEDIA_SERVER_DETAIL_CODES.has(error.code)) {
+      return serverMessage;
+    }
+    if (error.code === 'payload_too_large') {
+      return 'File exceeds the upload size limit (images up to 15 MiB; MP4 videos up to 100 MiB).';
+    }
+    if (error.message.trim() !== '') {
+      return error.message;
+    }
   }
   return UNKNOWN_ERROR_MESSAGE;
 }
