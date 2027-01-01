@@ -1,4 +1,5 @@
 import { HttpResponse, http } from 'msw';
+import { ADMIN_USERNAME_PATTERN } from '@/features/auth/password-utils';
 import type {
   AdminOverviewResponse,
   AdminSessionSummary,
@@ -10,10 +11,12 @@ import type {
 import { isSessionStatus } from '@/features/console/types';
 import { env } from '@/shared/config/env';
 import {
+  deleteMockAccountRecord,
   getMockAccountById,
   getMockAccounts,
   getMockAuthUser,
   requireMockAdmin,
+  seedMockAccount,
   updateMockAccountRecord,
 } from './auth';
 import {
@@ -59,6 +62,8 @@ export interface MockAdminRuntimeState {
   };
   /** Optional set of session IDs that fail offline teardown on user disable. */
   failedOfflineSessionIds?: string[];
+  /** Optional set of user IDs that return 409 user_has_sessions on DELETE (e.g. media assets). */
+  usersWithProtectedAssets?: string[];
   /** Auto-transition admin staged delete to `delete_ready` on next GET poll. */
   autoReadyAdminDelete?: boolean;
 }
@@ -461,6 +466,95 @@ export const adminHandlers = [
     );
   }),
 
+  http.post(adminUsersUrl, async ({ request }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return adminError(400, 'invalid_request', 'Malformed JSON body.');
+    }
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      return adminError(400, 'invalid_request', 'Body must be a JSON object.');
+    }
+    const record = body as Record<string, unknown>;
+    if (
+      typeof record.username !== 'string' ||
+      typeof record.password !== 'string'
+    ) {
+      return adminError(
+        400,
+        'invalid_request',
+        'username and password are required.',
+      );
+    }
+    const normalizedUsername = record.username.trim().toLowerCase();
+    if (!ADMIN_USERNAME_PATTERN.test(normalizedUsername)) {
+      return adminError(400, 'invalid_request', 'Invalid username.');
+    }
+    const passwordLen = [...record.password].length;
+    if (passwordLen < 8 || passwordLen > 128 || record.password.trim() === '') {
+      return adminError(400, 'invalid_request', 'Invalid password.');
+    }
+    let role: 'user' | 'admin' = 'user';
+    if (Object.hasOwn(record, 'role')) {
+      if (record.role !== 'user' && record.role !== 'admin') {
+        return adminError(400, 'invalid_request', 'Invalid role.');
+      }
+      role = record.role;
+    }
+    let maxRetainedSessions = 10;
+    if (Object.hasOwn(record, 'max_retained_sessions')) {
+      const q = record.max_retained_sessions;
+      if (typeof q !== 'number' || !Number.isInteger(q) || q < 1 || q > 100) {
+        return adminError(
+          400,
+          'invalid_request',
+          'max_retained_sessions must be an integer between 1 and 100.',
+        );
+      }
+      maxRetainedSessions = q;
+    }
+    let isActive = true;
+    if (Object.hasOwn(record, 'is_active')) {
+      if (typeof record.is_active !== 'boolean') {
+        return adminError(
+          400,
+          'invalid_request',
+          'is_active must be a boolean.',
+        );
+      }
+      isActive = record.is_active;
+    }
+    const duplicate = getMockAccounts().some(
+      (account) => account.username.toLowerCase() === normalizedUsername,
+    );
+    if (duplicate) {
+      return adminError(
+        409,
+        'username_already_exists',
+        'A user with this username already exists.',
+      );
+    }
+    const now = new Date().toISOString();
+    const created = seedMockAccount({
+      id: crypto.randomUUID(),
+      username: normalizedUsername,
+      password: record.password,
+      role,
+      is_active: isActive,
+      max_retained_sessions: maxRetainedSessions,
+      last_login_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    return HttpResponse.json(
+      { user: toAdminUserSummary(created, getAllMockSessionRecords()) },
+      { status: 201, headers: adminHeaders },
+    );
+  }),
+
   http.patch(`${adminUsersUrl}/:userId`, async ({ params, request }) => {
     const denied = requireMockAdmin();
     if (denied) return denied;
@@ -483,8 +577,9 @@ export const adminHandlers = [
     }
     const record = body as Record<string, unknown>;
     const hasIsActive = Object.hasOwn(record, 'is_active');
+    const hasRole = Object.hasOwn(record, 'role');
     const hasQuota = Object.hasOwn(record, 'max_retained_sessions');
-    if (!hasIsActive && !hasQuota) {
+    if (!hasIsActive && !hasRole && !hasQuota) {
       return adminError(
         400,
         'invalid_request',
@@ -502,6 +597,13 @@ export const adminHandlers = [
       }
       nextIsActive = record.is_active;
     }
+    let nextRole = target.role;
+    if (hasRole) {
+      if (record.role !== 'user' && record.role !== 'admin') {
+        return adminError(400, 'invalid_request', 'Invalid role.');
+      }
+      nextRole = record.role;
+    }
     let nextQuota = target.max_retained_sessions;
     if (hasQuota) {
       const q = record.max_retained_sessions;
@@ -516,34 +618,66 @@ export const adminHandlers = [
     }
 
     const currentUser = getMockAuthUser();
-    if (hasIsActive && nextIsActive === false) {
-      if (currentUser && target.id === currentUser.id) {
-        return adminError(
-          409,
-          'cannot_disable_self',
-          'You cannot disable your own account.',
-        );
-      }
-      const activeAdmins = getMockAccounts().filter(
-        (account) => account.role === 'admin' && account.is_active,
+    if (
+      hasIsActive &&
+      nextIsActive === false &&
+      currentUser &&
+      target.id === currentUser.id
+    ) {
+      return adminError(
+        409,
+        'cannot_disable_self',
+        'You cannot disable your own account.',
       );
-      if (
-        target.role === 'admin' &&
-        target.is_active &&
-        activeAdmins.length <= 1
-      ) {
-        return adminError(
-          409,
-          'cannot_disable_last_admin',
-          'Cannot disable the last active admin account.',
-        );
-      }
+    }
+    if (
+      hasRole &&
+      nextRole === 'user' &&
+      target.role === 'admin' &&
+      currentUser &&
+      target.id === currentUser.id
+    ) {
+      return adminError(
+        409,
+        'cannot_demote_self',
+        'You cannot demote your own admin account.',
+      );
+    }
+    const activeAdmins = getMockAccounts().filter(
+      (account) => account.role === 'admin' && account.is_active,
+    );
+    if (
+      hasIsActive &&
+      nextIsActive === false &&
+      target.role === 'admin' &&
+      target.is_active &&
+      activeAdmins.length <= 1
+    ) {
+      return adminError(
+        409,
+        'cannot_disable_last_admin',
+        'Cannot disable the last active admin account.',
+      );
+    }
+    if (
+      hasRole &&
+      nextRole === 'user' &&
+      target.role === 'admin' &&
+      target.is_active &&
+      activeAdmins.length <= 1
+    ) {
+      return adminError(
+        409,
+        'cannot_demote_last_admin',
+        'Cannot demote the last active admin account.',
+      );
     }
 
     const now = new Date().toISOString();
     const updated = updateMockAccountRecord(userId, (current) => ({
       ...current,
       is_active: nextIsActive,
+      role: nextRole,
       max_retained_sessions: nextQuota,
       updated_at: now,
     }));
@@ -570,5 +704,149 @@ export const adminHandlers = [
       },
     };
     return HttpResponse.json(response, { headers: adminHeaders });
+  }),
+
+  http.post(
+    `${adminUsersUrl}/:userId/reset-password`,
+    async ({ params, request }) => {
+      const denied = requireMockAdmin();
+      if (denied) return denied;
+      const userId = String(params.userId);
+      if (!UUID_PATTERN.test(userId)) {
+        return adminError(404, 'user_not_found', 'User not found.');
+      }
+      const target = getMockAccountById(userId);
+      if (!target) {
+        return adminError(404, 'user_not_found', 'User not found.');
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await request.text());
+      } catch {
+        return adminError(400, 'invalid_request', 'Malformed JSON body.');
+      }
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return adminError(
+          400,
+          'invalid_request',
+          'Body must be a JSON object.',
+        );
+      }
+      const { new_password } = body as { new_password?: unknown };
+      const len =
+        typeof new_password === 'string' ? [...new_password].length : 0;
+      if (
+        typeof new_password !== 'string' ||
+        len < 8 ||
+        len > 128 ||
+        new_password.trim() === ''
+      ) {
+        return adminError(400, 'invalid_request', 'Invalid new_password.');
+      }
+      const currentUser = getMockAuthUser();
+      if (currentUser && target.id === currentUser.id) {
+        return adminError(
+          409,
+          'cannot_reset_own_password',
+          'Use Change Password in account settings to update your own password.',
+        );
+      }
+      const now = new Date().toISOString();
+      const updated = updateMockAccountRecord(userId, (current) => ({
+        ...current,
+        password: new_password,
+        updated_at: now,
+      }));
+      if (!updated) {
+        return adminError(404, 'user_not_found', 'User not found.');
+      }
+      return HttpResponse.json(
+        { user: toAdminUserSummary(updated, getAllMockSessionRecords()) },
+        { headers: adminHeaders },
+      );
+    },
+  ),
+
+  http.post(`${adminUsersUrl}/:userId/revoke-sessions`, ({ params }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const userId = String(params.userId);
+    if (!UUID_PATTERN.test(userId)) {
+      return adminError(404, 'user_not_found', 'User not found.');
+    }
+    const target = getMockAccountById(userId);
+    if (!target) {
+      return adminError(404, 'user_not_found', 'User not found.');
+    }
+    const currentUser = getMockAuthUser();
+    if (currentUser && target.id === currentUser.id) {
+      return adminError(
+        409,
+        'cannot_revoke_self',
+        'Use Sign out to end your own session.',
+      );
+    }
+    const now = new Date().toISOString();
+    const updated = updateMockAccountRecord(userId, (current) => ({
+      ...current,
+      updated_at: now,
+    }));
+    if (!updated) {
+      return adminError(404, 'user_not_found', 'User not found.');
+    }
+    return HttpResponse.json(
+      { user: toAdminUserSummary(updated, getAllMockSessionRecords()) },
+      { headers: adminHeaders },
+    );
+  }),
+
+  http.delete(`${adminUsersUrl}/:userId`, ({ params }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const userId = String(params.userId);
+    if (!UUID_PATTERN.test(userId)) {
+      return adminError(404, 'user_not_found', 'User not found.');
+    }
+    const target = getMockAccountById(userId);
+    if (!target) {
+      return adminError(404, 'user_not_found', 'User not found.');
+    }
+    const currentUser = getMockAuthUser();
+    if (currentUser && target.id === currentUser.id) {
+      return adminError(
+        409,
+        'cannot_delete_self',
+        'You cannot delete your own account.',
+      );
+    }
+    const activeAdmins = getMockAccounts().filter(
+      (account) => account.role === 'admin' && account.is_active,
+    );
+    if (
+      target.role === 'admin' &&
+      target.is_active &&
+      activeAdmins.length <= 1
+    ) {
+      return adminError(
+        409,
+        'cannot_delete_last_admin',
+        'Cannot delete the last active admin account.',
+      );
+    }
+    const hasSessions = getAllMockSessionRecords().some(
+      (record) => record.owner_id === userId,
+    );
+    const hasProtectedAssets = (
+      runtimeState.usersWithProtectedAssets ?? []
+    ).includes(userId);
+    if (hasSessions || hasProtectedAssets) {
+      return adminError(
+        409,
+        'user_has_sessions',
+        'Cannot delete a user who still owns sessions or media assets. Delete their sessions first.',
+      );
+    }
+    deleteMockAccountRecord(userId);
+    return new HttpResponse(null, { status: 204, headers: adminHeaders });
   }),
 ];

@@ -48,6 +48,7 @@ type SessionSidebarProps = {
   signOutPending?: boolean;
   signOutError?: string | null;
   onSignOut?: () => void;
+  onChangePassword?: () => void;
 };
 
 function SessionSkeleton() {
@@ -154,6 +155,7 @@ export function SessionSidebar({
   signOutPending = false,
   signOutError = null,
   onSignOut,
+  onChangePassword,
 }: SessionSidebarProps) {
   const limitHintId = useId();
   return (
@@ -299,6 +301,7 @@ export function SessionSidebar({
       {username !== undefined && onSignOut !== undefined && (
         <AccountControls
           error={signOutError}
+          onChangePassword={onChangePassword}
           onSignOut={onSignOut}
           pending={signOutPending}
           username={username}

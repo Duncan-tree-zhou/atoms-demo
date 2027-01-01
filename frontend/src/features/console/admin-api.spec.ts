@@ -1,6 +1,7 @@
 import {
   bumpAuthEpoch,
   currentAuthEpoch,
+  runAuthRotation,
   setForbiddenHandler,
   setUnauthorizedHandler,
 } from '@/features/auth/auth-session';
@@ -13,6 +14,7 @@ import {
   parseAdminOverviewResponse,
   parseAdminSessionsResponse,
   parseAdminUserPatchResponse,
+  parseAdminUserResponse,
   parseAdminUsersResponse,
   parseSessionRouteConfig,
   parseUsageSessionsResponse,
@@ -582,5 +584,134 @@ describe('Admin contract response parsers', () => {
     });
     expect(forbiddenEvents).toEqual(['forbidden']);
     unregisterForbidden();
+  });
+
+  test('Should call all Phase 2 admin user lifecycle endpoints and coordinate 401s with in-flight auth rotation', async () => {
+    const aliceUser: AdminUserSummary = {
+      id: '3f8a1c2d-9b4e-4d7a-8c1e-5a6b7c8d9e0f',
+      username: 'alice',
+      role: 'user',
+      is_active: true,
+      max_retained_sessions: 10,
+      session_count: 0,
+      total_tokens: 0,
+      last_login_at: null,
+      created_at: '2027-01-01T09:00:00Z',
+      updated_at: '2027-01-01T09:00:00Z',
+    };
+
+    expect(parseAdminUserResponse({ user: aliceUser })).toEqual({
+      user: aliceUser,
+    });
+    expect(parseAdminUserResponse({ user: null })).toBeNull();
+
+    const createClient = setupFetch(() =>
+      jsonResponse({ user: aliceUser }, 201),
+    );
+    await expect(
+      createClient.api.createAdminUser({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        role: 'user',
+        max_retained_sessions: 10,
+        is_active: true,
+      }),
+    ).resolves.toEqual(aliceUser);
+    expect(createClient.calls[0]?.url).toBe('/api/admin/users');
+    expect(createClient.calls[0]?.init?.method).toBe('POST');
+
+    const patchRoleClient = setupFetch(() =>
+      jsonResponse({
+        user: { ...aliceUser, role: 'admin' },
+        offline_enforcement: { sites_taken_offline: 0, failed_session_ids: [] },
+      }),
+    );
+    await expect(
+      patchRoleClient.api.updateAdminUser(aliceUser.id, { role: 'admin' }),
+    ).resolves.toMatchObject({ user: { ...aliceUser, role: 'admin' } });
+    expect(patchRoleClient.calls[0]?.init?.body).toBe(
+      JSON.stringify({ role: 'admin' }),
+    );
+
+    const resetClient = setupFetch(() => jsonResponse({ user: aliceUser }));
+    await expect(
+      resetClient.api.resetAdminUserPassword(aliceUser.id, {
+        new_password: 'Example-ResetPass-2027!',
+      }),
+    ).resolves.toEqual(aliceUser);
+    expect(resetClient.calls[0]?.url).toBe(
+      `/api/admin/users/${aliceUser.id}/reset-password`,
+    );
+    expect(resetClient.calls[0]?.init?.method).toBe('POST');
+
+    const revokeClient = setupFetch(() => jsonResponse({ user: aliceUser }));
+    await expect(
+      revokeClient.api.revokeAdminUserSessions(aliceUser.id),
+    ).resolves.toEqual(aliceUser);
+    expect(revokeClient.calls[0]?.url).toBe(
+      `/api/admin/users/${aliceUser.id}/revoke-sessions`,
+    );
+    expect(revokeClient.calls[0]?.init?.method).toBe('POST');
+    expect(revokeClient.calls[0]?.init?.body).toBeUndefined();
+
+    const deleteClient = setupFetch(() => new Response(null, { status: 204 }));
+    await expect(
+      deleteClient.api.deleteAdminUser(aliceUser.id),
+    ).resolves.toBeUndefined();
+    expect(deleteClient.calls[0]?.url).toBe(`/api/admin/users/${aliceUser.id}`);
+    expect(deleteClient.calls[0]?.init?.method).toBe('DELETE');
+
+    // Concurrent background 401 while auth rotation is in flight MUST wait and suppress logout on success.
+    const unauthorizedEvents: string[] = [];
+    const unregister = setUnauthorizedHandler(() =>
+      unauthorizedEvents.push('logout'),
+    );
+    let releaseRotation: (() => void) | undefined;
+    const rotationSuccess = runAuthRotation(async () => {
+      await new Promise<void>((resolve) => {
+        releaseRotation = resolve;
+      });
+    });
+    const bgClient = setupFetch(() =>
+      jsonResponse(
+        {
+          error: {
+            code: 'not_authenticated',
+            message: 'Authentication required.',
+          },
+        },
+        401,
+      ),
+    );
+    const bgReq = bgClient.api.getAdminOverview();
+    // Let the background request reach the 401 handler and await rotation.
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseRotation?.();
+    await rotationSuccess;
+    await expect(bgReq).rejects.toMatchObject({
+      status: 401,
+      code: 'not_authenticated',
+    });
+    expect(unauthorizedEvents).toEqual([]);
+
+    // When auth rotation fails, a concurrent background 401 MUST still trigger logout.
+    let rejectRotation: ((err: Error) => void) | undefined;
+    const rotationFailure = runAuthRotation(async () => {
+      await new Promise<void>((_resolve, reject) => {
+        rejectRotation = reject;
+      });
+    });
+    const bgFailReq = bgClient.api.getAdminOverview();
+    await Promise.resolve();
+    await Promise.resolve();
+    rejectRotation?.(new Error('rotation failed'));
+    await expect(rotationFailure).rejects.toThrow('rotation failed');
+    await expect(bgFailReq).rejects.toMatchObject({
+      status: 401,
+      code: 'not_authenticated',
+    });
+    expect(unauthorizedEvents).toEqual(['logout']);
+    unregister();
   });
 });

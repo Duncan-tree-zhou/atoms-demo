@@ -3,6 +3,9 @@ type AuthEventListener = () => void;
 const unauthorizedListeners = new Set<AuthEventListener>();
 const forbiddenListeners = new Set<AuthEventListener>();
 let authEpoch = 0;
+let activeAuthRotations = 0;
+let authRotationPromise: Promise<void> | null = null;
+let resolveAuthRotation: (() => void) | null = null;
 
 export function currentAuthEpoch(): number {
   return authEpoch;
@@ -10,6 +13,51 @@ export function currentAuthEpoch(): number {
 
 export function bumpAuthEpoch(): void {
   authEpoch += 1;
+}
+
+/**
+ * Run an auth-rotating request (such as POST /api/auth/change-password).
+ * Registers an in-flight rotation promise so concurrent REST 401 handlers and
+ * WebSocket reconnect auth checks wait until the rotation settles.
+ * Calls `bumpAuthEpoch()` on success BEFORE resolving the rotation promise so
+ * stale pre-rotation 401s are suppressed. On failure, `authEpoch` is not
+ * bumped so genuine `401 not_authenticated` responses still log out cleanly.
+ */
+export async function runAuthRotation<T>(work: () => Promise<T>): Promise<T> {
+  if (activeAuthRotations === 0) {
+    authRotationPromise = new Promise<void>((resolve) => {
+      resolveAuthRotation = resolve;
+    });
+  }
+  activeAuthRotations += 1;
+  try {
+    const result = await work();
+    bumpAuthEpoch();
+    return result;
+  } finally {
+    activeAuthRotations -= 1;
+    if (activeAuthRotations === 0) {
+      const finish = resolveAuthRotation;
+      authRotationPromise = null;
+      resolveAuthRotation = null;
+      finish?.();
+    }
+  }
+}
+
+export function hasInFlightAuthRotation(): boolean {
+  return authRotationPromise !== null;
+}
+
+/**
+ * Wait for any in-flight auth-rotation request (e.g. password change cookie
+ * rotation) to settle before deciding whether a 401 or WebSocket close means
+ * session expiry.
+ */
+export async function waitForAuthRotation(): Promise<void> {
+  while (authRotationPromise !== null) {
+    await authRotationPromise;
+  }
 }
 
 /**

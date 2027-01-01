@@ -8,6 +8,7 @@ import {
   isSessionLimitReachedError,
   isSessionNotFoundError,
   isSessionTokenLimitReachedError,
+  isUnauthorizedError,
   messageForErrorCode,
   messageForWsError,
   networkError,
@@ -307,5 +308,54 @@ describe('Media asset error messages', () => {
       null,
     );
     expect(describeMediaError(payloadErr)).toMatch(/15 MiB/);
+  });
+});
+
+describe('Phase 2 auth & admin user lifecycle error mapping', () => {
+  test('Should exclude invalid_current_password from isUnauthorizedError and map Phase 2 codes', () => {
+    expect(
+      isUnauthorizedError(
+        new ConsoleApiError(
+          'invalid_current_password',
+          'Current password is incorrect.',
+          401,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isUnauthorizedError(
+        new ConsoleApiError(
+          'not_authenticated',
+          'Authentication required.',
+          401,
+        ),
+      ),
+    ).toBe(true);
+    expect(messageForErrorCode('invalid_current_password')).toBe(
+      'Current password is incorrect.',
+    );
+    expect(messageForErrorCode('password_unchanged')).toMatch(/different/i);
+    expect(messageForErrorCode('username_already_exists')).toMatch(
+      /already exists/i,
+    );
+    expect(messageForErrorCode('cannot_demote_self')).toMatch(
+      /cannot demote your own/i,
+    );
+    expect(messageForErrorCode('cannot_demote_last_admin')).toMatch(
+      /last active admin/i,
+    );
+    expect(messageForErrorCode('cannot_reset_own_password')).toMatch(
+      /Change Password/i,
+    );
+    expect(messageForErrorCode('cannot_revoke_self')).toMatch(/Sign out/i);
+    expect(messageForErrorCode('cannot_delete_self')).toMatch(
+      /cannot delete your own/i,
+    );
+    expect(messageForErrorCode('cannot_delete_last_admin')).toMatch(
+      /last active admin/i,
+    );
+    expect(messageForErrorCode('user_has_sessions')).toMatch(
+      /Delete their sessions first/i,
+    );
   });
 });

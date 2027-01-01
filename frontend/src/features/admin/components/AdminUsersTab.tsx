@@ -3,8 +3,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/features/auth/AuthProvider';
 import type { AdminUserSummary } from '@/features/console/admin-types';
 import { type ConsoleApi, consoleApi } from '@/features/console/api';
-import { RetryIcon } from '@/features/console/components/Icons';
+import { PlusIcon, RetryIcon } from '@/features/console/components/Icons';
 import {
+  ConsoleApiError,
   describeConsoleError,
   isAbortError,
   isForbiddenError,
@@ -14,7 +15,12 @@ import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { Skeleton } from '@/UI/Base/skeleton';
 import { formatLastUsed, formatNumber } from '../admin-utils';
+import { AdminCreateUserDialog } from './AdminCreateUserDialog';
+import { AdminDeleteUserDialog } from './AdminDeleteUserDialog';
 import { AdminDisableUserDialog } from './AdminDisableUserDialog';
+import { AdminEditUserDialog } from './AdminEditUserDialog';
+import { AdminResetPasswordDialog } from './AdminResetPasswordDialog';
+import { AdminRevokeSessionsDialog } from './AdminRevokeSessionsDialog';
 import { TokenCountValue } from './TokenCountValue';
 
 export interface AdminUsersTabProps {
@@ -30,6 +36,14 @@ interface PartialOfflineFailure {
   failedSessionIds: string[];
 }
 
+function sortAdminUsers(list: AdminUserSummary[]): AdminUserSummary[] {
+  return [...list].sort((a, b) => {
+    if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+    const nameCmp = a.username.localeCompare(b.username);
+    return nameCmp !== 0 ? nameCmp : a.id.localeCompare(b.id);
+  });
+}
+
 export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   const auth = useAuth();
   const currentUserId = auth.user?.id ?? null;
@@ -43,9 +57,20 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   const [partialFailure, setPartialFailure] =
     useState<PartialOfflineFailure | null>(null);
 
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<AdminUserSummary | null>(null);
+  const [resetPasswordTarget, setResetPasswordTarget] =
+    useState<AdminUserSummary | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<AdminUserSummary | null>(
+    null,
+  );
   const [disableTarget, setDisableTarget] = useState<AdminUserSummary | null>(
     null,
   );
+  const [deleteTarget, setDeleteTarget] = useState<AdminUserSummary | null>(
+    null,
+  );
+
   const [mutatingUserId, setMutatingUserId] = useState<string | null>(null);
   const [editingQuotaUserId, setEditingQuotaUserId] = useState<string | null>(
     null,
@@ -56,19 +81,25 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   >(null);
 
   const mountedRef = useRef(true);
-  const abortRef = useRef<AbortController | null>(null);
+  const mutatingRef = useRef(false);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const mutationAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      listAbortRef.current?.abort();
+      listAbortRef.current = null;
+      mutationAbortRef.current?.abort();
+      mutationAbortRef.current = null;
     };
   }, []);
 
   const loadUsers = useCallback(async () => {
-    abortRef.current?.abort();
+    listAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    listAbortRef.current = controller;
     setRefreshing(true);
     setLoadError(null);
     try {
@@ -95,7 +126,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   useEffect(() => {
     void loadUsers();
     return () => {
-      abortRef.current?.abort();
+      listAbortRef.current?.abort();
     };
   }, [loadUsers]);
 
@@ -103,23 +134,48 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
     (user) => user.role === 'admin' && user.is_active,
   ).length;
 
-  const applyUpdatedUser = (updated: AdminUserSummary) => {
+  const applyUpdatedUser = useCallback((updated: AdminUserSummary) => {
     setUsers((current) =>
-      current.map((item) => (item.id === updated.id ? updated : item)),
+      sortAdminUsers(
+        current.map((item) => (item.id === updated.id ? updated : item)),
+      ),
     );
+  }, []);
+
+  const beginMutation = (userId: string): AbortController | null => {
+    if (mutatingRef.current) return null;
+    mutatingRef.current = true;
+    setMutatingUserId(userId);
+    mutationAbortRef.current?.abort();
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
+    return controller;
+  };
+
+  const endMutation = (controller: AbortController) => {
+    if (mutationAbortRef.current === controller) {
+      mutationAbortRef.current = null;
+    }
+    mutatingRef.current = false;
+    setMutatingUserId(null);
   };
 
   const handleDisableUser = async (target: AdminUserSummary) => {
-    setMutatingUserId(target.id);
+    const controller = beginMutation(target.id);
+    if (!controller) return;
     setActionError(null);
     setStatusMessage(null);
     setPartialFailure(null);
     try {
-      const result = await api.updateAdminUser(target.id, { is_active: false });
+      const result = await api.updateAdminUser(
+        target.id,
+        { is_active: false },
+        controller.signal,
+      );
       if (!mountedRef.current) return;
       applyUpdatedUser(result.user);
       setDisableTarget(null);
-      setMutatingUserId(null);
+      endMutation(controller);
       const { sites_taken_offline, failed_session_ids } =
         result.offline_enforcement;
       if (failed_session_ids.length > 0) {
@@ -134,32 +190,90 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
         `Disabled ${result.user.username}. ${formatNumber(sites_taken_offline)} published ${siteWord} taken offline.`,
       );
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || isAbortError(caught)) return;
       if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
       setDisableTarget(null);
-      setMutatingUserId(null);
+      endMutation(controller);
       setActionError(describeConsoleError(caught));
     }
   };
 
   const handleEnableUser = async (target: AdminUserSummary) => {
-    setMutatingUserId(target.id);
+    const controller = beginMutation(target.id);
+    if (!controller) return;
     setActionError(null);
     setStatusMessage(null);
     setPartialFailure(null);
     try {
-      const result = await api.updateAdminUser(target.id, { is_active: true });
+      const result = await api.updateAdminUser(
+        target.id,
+        { is_active: true },
+        controller.signal,
+      );
       if (!mountedRef.current) return;
       applyUpdatedUser(result.user);
-      setMutatingUserId(null);
+      endMutation(controller);
       setStatusMessage(
         `Re-enabled ${result.user.username}. Previously published sites remain offline until manually republished.`,
       );
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || isAbortError(caught)) return;
       if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
-      setMutatingUserId(null);
+      endMutation(controller);
       setActionError(describeConsoleError(caught));
+    }
+  };
+
+  const handleRevokeSessions = async (target: AdminUserSummary) => {
+    const controller = beginMutation(target.id);
+    if (!controller) return;
+    setActionError(null);
+    setStatusMessage(null);
+    try {
+      const updated = await api.revokeAdminUserSessions(
+        target.id,
+        controller.signal,
+      );
+      if (!mountedRef.current) return;
+      applyUpdatedUser(updated);
+      setRevokeTarget(null);
+      endMutation(controller);
+      setStatusMessage(
+        `Signed out all active sessions for ${updated.username}.`,
+      );
+    } catch (caught) {
+      if (!mountedRef.current || isAbortError(caught)) return;
+      if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
+      setRevokeTarget(null);
+      endMutation(controller);
+      setActionError(describeConsoleError(caught));
+    }
+  };
+
+  const handleDeleteUser = async (target: AdminUserSummary) => {
+    const controller = beginMutation(target.id);
+    if (!controller) return;
+    setActionError(null);
+    setStatusMessage(null);
+    try {
+      await api.deleteAdminUser(target.id, controller.signal);
+      if (!mountedRef.current) return;
+      setUsers((current) => current.filter((item) => item.id !== target.id));
+      setDeleteTarget(null);
+      endMutation(controller);
+      setStatusMessage(`Deleted user ${target.username}.`);
+    } catch (caught) {
+      if (!mountedRef.current || isAbortError(caught)) return;
+      if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
+      setDeleteTarget(null);
+      endMutation(controller);
+      setActionError(describeConsoleError(caught));
+      if (
+        caught instanceof ConsoleApiError &&
+        caught.code === 'user_has_sessions'
+      ) {
+        void loadUsers();
+      }
     }
   };
 
@@ -191,29 +305,42 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
       );
       return;
     }
-    setMutatingUserId(user.id);
+    const controller = beginMutation(user.id);
+    if (!controller) return;
     setQuotaValidationError(null);
     setActionError(null);
     setStatusMessage(null);
     try {
-      const result = await api.updateAdminUser(user.id, {
-        max_retained_sessions: parsed,
-      });
+      const result = await api.updateAdminUser(
+        user.id,
+        { max_retained_sessions: parsed },
+        controller.signal,
+      );
       if (!mountedRef.current) return;
       applyUpdatedUser(result.user);
       setEditingQuotaUserId(null);
       setQuotaDraft('');
-      setMutatingUserId(null);
+      endMutation(controller);
       setStatusMessage(
         `Updated session quota for ${result.user.username} to ${formatNumber(result.user.max_retained_sessions)}.`,
       );
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || isAbortError(caught)) return;
       if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
-      setMutatingUserId(null);
+      endMutation(controller);
       setActionError(describeConsoleError(caught));
     }
   };
+
+  const editTargetIsSelf =
+    editTarget !== null &&
+    currentUserId !== null &&
+    editTarget.id === currentUserId;
+  const editTargetIsLastActiveAdmin =
+    editTarget !== null &&
+    editTarget.role === 'admin' &&
+    editTarget.is_active &&
+    activeAdminCount <= 1;
 
   return (
     <section
@@ -230,21 +357,37 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
             Users
           </h1>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            Manage account status and per-user retained-session quotas.
+            Create accounts, manage roles, reset passwords, revoke sessions, and
+            adjust per-user retained-session quotas.
           </p>
         </div>
-        <Button
-          aria-busy={refreshing}
-          onClick={() => {
-            void loadUsers();
-          }}
-          size="sm"
-          type="button"
-          variant="outline"
-        >
-          <RetryIcon className="size-3.5" />
-          Refresh
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            disabled={mutatingUserId !== null}
+            onClick={() => {
+              setActionError(null);
+              setCreateOpen(true);
+            }}
+            size="sm"
+            type="button"
+            variant="default"
+          >
+            <PlusIcon className="size-3.5" />
+            New User
+          </Button>
+          <Button
+            aria-busy={refreshing}
+            onClick={() => {
+              void loadUsers();
+            }}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            <RetryIcon className="size-3.5" />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       {statusMessage !== null && (
@@ -392,9 +535,25 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                   : isLastActiveAdmin
                     ? 'Cannot disable the last active admin account.'
                     : null;
+                const deleteBlockedReason = isSelf
+                  ? 'You cannot delete your own account.'
+                  : isLastActiveAdmin
+                    ? 'Cannot delete the last active admin account.'
+                    : user.session_count > 0
+                      ? "Delete user's sessions first"
+                      : null;
+                const resetBlockedReason = isSelf
+                  ? 'Use Change password in account settings to update your own password.'
+                  : null;
+                const revokeBlockedReason = isSelf
+                  ? 'Use Sign out in the header to end your own session.'
+                  : null;
                 const isEditingQuota = editingQuotaUserId === user.id;
                 const isMutating = mutatingUserId === user.id;
-                const reasonId = `disable-reason-${user.id}`;
+                const disableReasonId = `disable-reason-${user.id}`;
+                const deleteReasonId = `delete-reason-${user.id}`;
+                const resetReasonId = `reset-reason-${user.id}`;
+                const revokeReasonId = `revoke-reason-${user.id}`;
 
                 return (
                   <tr
@@ -522,12 +681,67 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                       {formatLastUsed(user.last_login_at)}
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
-                      <div className="inline-flex flex-col items-end gap-0.5">
-                        {user.is_active ? (
-                          <>
+                      <div className="inline-flex flex-col items-end gap-1">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <Button
+                            aria-label={`Edit ${user.username}`}
+                            disabled={mutatingUserId !== null}
+                            onClick={() => {
+                              setActionError(null);
+                              setEditTarget(user);
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            aria-describedby={
+                              resetBlockedReason ? resetReasonId : undefined
+                            }
+                            aria-label={`Reset password for ${user.username}`}
+                            disabled={
+                              resetBlockedReason !== null ||
+                              mutatingUserId !== null
+                            }
+                            onClick={() => {
+                              setActionError(null);
+                              setResetPasswordTarget(user);
+                            }}
+                            size="sm"
+                            title={resetBlockedReason ?? undefined}
+                            type="button"
+                            variant="outline"
+                          >
+                            Reset password
+                          </Button>
+                          <Button
+                            aria-describedby={
+                              revokeBlockedReason ? revokeReasonId : undefined
+                            }
+                            aria-label={`Sign out ${user.username}`}
+                            disabled={
+                              revokeBlockedReason !== null ||
+                              mutatingUserId !== null
+                            }
+                            onClick={() => {
+                              setActionError(null);
+                              setRevokeTarget(user);
+                            }}
+                            size="sm"
+                            title={revokeBlockedReason ?? undefined}
+                            type="button"
+                            variant="outline"
+                          >
+                            Sign out
+                          </Button>
+                          {user.is_active ? (
                             <Button
                               aria-describedby={
-                                disableBlockedReason ? reasonId : undefined
+                                disableBlockedReason
+                                  ? disableReasonId
+                                  : undefined
                               }
                               aria-label={`Disable ${user.username}`}
                               disabled={
@@ -545,32 +759,77 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                             >
                               Disable
                             </Button>
-                            {disableBlockedReason !== null && (
-                              <span
-                                className="text-[11px] text-muted-foreground"
-                                id={reasonId}
-                              >
-                                {isSelf
-                                  ? 'Cannot disable self'
-                                  : 'Last active admin'}
-                              </span>
-                            )}
-                          </>
-                        ) : (
+                          ) : (
+                            <Button
+                              aria-busy={isMutating}
+                              aria-label={`Enable ${user.username}`}
+                              disabled={mutatingUserId !== null}
+                              onClick={() => {
+                                void handleEnableUser(user);
+                              }}
+                              size="sm"
+                              type="button"
+                              variant="outline"
+                            >
+                              {isMutating ? 'Enabling…' : 'Enable'}
+                            </Button>
+                          )}
                           <Button
-                            aria-busy={isMutating}
-                            aria-label={`Enable ${user.username}`}
-                            disabled={mutatingUserId !== null}
+                            aria-describedby={
+                              deleteBlockedReason ? deleteReasonId : undefined
+                            }
+                            aria-label={`Delete ${user.username}`}
+                            disabled={
+                              deleteBlockedReason !== null ||
+                              mutatingUserId !== null
+                            }
                             onClick={() => {
-                              void handleEnableUser(user);
+                              setActionError(null);
+                              setDeleteTarget(user);
                             }}
                             size="sm"
+                            title={deleteBlockedReason ?? undefined}
                             type="button"
                             variant="outline"
                           >
-                            {isMutating ? 'Enabling…' : 'Enable'}
+                            Delete
                           </Button>
+                        </div>
+                        {disableBlockedReason !== null && (
+                          <span
+                            className="text-[11px] text-muted-foreground"
+                            id={disableReasonId}
+                          >
+                            {isSelf
+                              ? 'Cannot disable self'
+                              : 'Last active admin'}
+                          </span>
                         )}
+                        {resetBlockedReason !== null && (
+                          <span className="sr-only" id={resetReasonId}>
+                            {resetBlockedReason}
+                          </span>
+                        )}
+                        {revokeBlockedReason !== null && (
+                          <span className="sr-only" id={revokeReasonId}>
+                            {revokeBlockedReason}
+                          </span>
+                        )}
+                        {deleteBlockedReason !== null &&
+                          disableBlockedReason === null && (
+                            <span
+                              className="text-[11px] text-muted-foreground"
+                              id={deleteReasonId}
+                            >
+                              {deleteBlockedReason}
+                            </span>
+                          )}
+                        {deleteBlockedReason !== null &&
+                          disableBlockedReason !== null && (
+                            <span className="sr-only" id={deleteReasonId}>
+                              {deleteBlockedReason}
+                            </span>
+                          )}
                       </div>
                     </td>
                   </tr>
@@ -581,6 +840,60 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
         </div>
       )}
 
+      <AdminCreateUserDialog
+        api={api}
+        onClose={() => setCreateOpen(false)}
+        onCreated={(created) => {
+          setUsers((current) => sortAdminUsers([...current, created]));
+          setCreateOpen(false);
+          setStatusMessage(`Created user ${created.username}.`);
+        }}
+        open={createOpen}
+      />
+
+      <AdminEditUserDialog
+        api={api}
+        isLastActiveAdmin={editTargetIsLastActiveAdmin}
+        isSelf={editTargetIsSelf}
+        onClose={() => setEditTarget(null)}
+        onSaved={(updated, roleChanged) => {
+          applyUpdatedUser(updated);
+          setEditTarget(null);
+          if (roleChanged) {
+            setStatusMessage(
+              `Updated ${updated.username} (role: ${updated.role}, quota: ${formatNumber(updated.max_retained_sessions)}). Active sessions have been signed out.`,
+            );
+          } else {
+            setStatusMessage(
+              `Updated session quota for ${updated.username} to ${formatNumber(updated.max_retained_sessions)}.`,
+            );
+          }
+        }}
+        user={editTarget}
+      />
+
+      <AdminResetPasswordDialog
+        api={api}
+        onClose={() => setResetPasswordTarget(null)}
+        onReset={(updated) => {
+          applyUpdatedUser(updated);
+          setResetPasswordTarget(null);
+          setStatusMessage(
+            `Password reset for ${updated.username}. Active sessions have been signed out.`,
+          );
+        }}
+        user={resetPasswordTarget}
+      />
+
+      <AdminRevokeSessionsDialog
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={() => {
+          if (revokeTarget) void handleRevokeSessions(revokeTarget);
+        }}
+        pending={revokeTarget !== null && mutatingUserId === revokeTarget.id}
+        user={revokeTarget}
+      />
+
       <AdminDisableUserDialog
         onCancel={() => setDisableTarget(null)}
         onConfirm={() => {
@@ -588,6 +901,15 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
         }}
         pending={disableTarget !== null && mutatingUserId === disableTarget.id}
         user={disableTarget}
+      />
+
+      <AdminDeleteUserDialog
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (deleteTarget) void handleDeleteUser(deleteTarget);
+        }}
+        pending={deleteTarget !== null && mutatingUserId === deleteTarget.id}
+        user={deleteTarget}
       />
     </section>
   );

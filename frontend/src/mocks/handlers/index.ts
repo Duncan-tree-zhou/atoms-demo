@@ -13,11 +13,13 @@ export {
   resetMockAdminRuntime,
 } from './admin';
 export {
+  authChangePasswordUrl,
   authHandlers,
   authLoginUrl,
   authLogoutUrl,
   authMeUrl,
   configureMockAuth,
+  deleteMockAccountRecord,
   getMockAccountById,
   getMockAccounts,
   getMockAuthUser,
@@ -27,6 +29,7 @@ export {
   MOCK_FIXTURE_USER,
   MOCK_USER_ID,
   type MockAccountRecord,
+  type MockAuthChangePasswordFailure,
   type MockAuthConfig,
   type MockAuthLoginFailure,
   type MockAuthLogoutFailure,

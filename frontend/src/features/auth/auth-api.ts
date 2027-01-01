@@ -1,5 +1,10 @@
 import { env } from '@/shared/config/env';
 import { buildApiUrl } from '@/shared/helpers/api-url';
+import {
+  currentAuthEpoch,
+  notifyUnauthorized,
+  runAuthRotation,
+} from './auth-session';
 
 export type AuthRole = 'user' | 'admin';
 
@@ -9,7 +14,7 @@ export interface AuthUser {
   role: AuthRole;
 }
 
-export type AuthOperation = 'me' | 'login' | 'logout';
+export type AuthOperation = 'me' | 'login' | 'logout' | 'change_password';
 
 export const INVALID_CREDENTIALS_MESSAGE = 'Invalid username or password.';
 export const LOGIN_UNAVAILABLE_MESSAGE =
@@ -29,6 +34,18 @@ export const NETWORK_MESSAGE =
 export const LOGOUT_UNAVAILABLE_MESSAGE =
   'Sign out is temporarily unavailable. Please try again.';
 export const LOGOUT_ERROR_MESSAGE = 'Could not sign out. Please try again.';
+export const INVALID_CURRENT_PASSWORD_MESSAGE =
+  'Current password is incorrect.';
+export const PASSWORD_UNCHANGED_MESSAGE =
+  'New password must be different from your current password.';
+export const CHANGE_PASSWORD_INVALID_REQUEST_MESSAGE =
+  'Check your current and new password and try again.';
+export const CHANGE_PASSWORD_RATE_LIMIT_MESSAGE =
+  'Too many password change attempts. Please wait a moment and try again.';
+export const CHANGE_PASSWORD_UNAVAILABLE_MESSAGE =
+  'Password change is temporarily unavailable. Please try again.';
+export const CHANGE_PASSWORD_ERROR_MESSAGE =
+  'Could not update your password. Please try again.';
 
 export class AuthApiError extends Error {
   readonly code: string;
@@ -52,6 +69,7 @@ export class AuthApiError extends Error {
 export function isUnauthenticatedAuthError(error: unknown): boolean {
   return (
     error instanceof AuthApiError &&
+    error.code !== 'invalid_current_password' &&
     (error.status === 401 || error.code === 'not_authenticated')
   );
 }
@@ -123,6 +141,14 @@ export function rateLimitMessageFor(seconds: number | null): string {
   return `Too many sign-in attempts. Please wait ${seconds} ${unit} and try again.`;
 }
 
+export function changePasswordRateLimitMessageFor(
+  seconds: number | null,
+): string {
+  if (seconds === null) return CHANGE_PASSWORD_RATE_LIMIT_MESSAGE;
+  const unit = seconds === 1 ? 'second' : 'seconds';
+  return `Too many password change attempts. Please wait ${seconds} ${unit} and try again.`;
+}
+
 export function authErrorMessageFor(
   operation: AuthOperation,
   status: number,
@@ -162,6 +188,51 @@ export function authErrorMessageFor(
       message: LOGIN_UNAVAILABLE_MESSAGE,
     };
   }
+  if (operation === 'change_password') {
+    if (status === 400) {
+      if (envelope.code === 'password_unchanged') {
+        return {
+          code: 'password_unchanged',
+          message: envelope.message?.trim() || PASSWORD_UNCHANGED_MESSAGE,
+        };
+      }
+      return {
+        code: envelope.code ?? 'invalid_request',
+        message:
+          envelope.message?.trim() || CHANGE_PASSWORD_INVALID_REQUEST_MESSAGE,
+      };
+    }
+    if (status === 401) {
+      if (envelope.code === 'invalid_current_password') {
+        return {
+          code: 'invalid_current_password',
+          message: envelope.message?.trim() || INVALID_CURRENT_PASSWORD_MESSAGE,
+        };
+      }
+      return {
+        code: envelope.code ?? 'not_authenticated',
+        message: 'Authentication required.',
+      };
+    }
+    if (status === 429) {
+      return {
+        code: envelope.code ?? 'rate_limited',
+        message: changePasswordRateLimitMessageFor(
+          retryAfterSeconds(retryAfter),
+        ),
+      };
+    }
+    if (status >= 500) {
+      return {
+        code: envelope.code ?? 'service_unavailable',
+        message: CHANGE_PASSWORD_UNAVAILABLE_MESSAGE,
+      };
+    }
+    return {
+      code: envelope.code ?? 'change_password_failed',
+      message: CHANGE_PASSWORD_ERROR_MESSAGE,
+    };
+  }
   if (operation === 'logout') {
     if (status >= 500) {
       return {
@@ -192,6 +263,11 @@ export function authErrorMessageFor(
   };
 }
 
+export interface ChangePasswordPayload {
+  current_password: string;
+  new_password: string;
+}
+
 export interface AuthApi {
   me: (signal?: AbortSignal) => Promise<AuthUser>;
   login: (credentials: {
@@ -199,6 +275,10 @@ export interface AuthApi {
     password: string;
   }) => Promise<AuthUser>;
   logout: () => Promise<void>;
+  changePassword: (
+    body: ChangePasswordPayload,
+    signal?: AbortSignal,
+  ) => Promise<AuthUser>;
 }
 
 const defaultFetch: typeof fetch = (input, init) =>
@@ -264,7 +344,8 @@ export function createAuthApi(
         mapped.code,
         mapped.message,
         response.status,
-        operation === 'login' && response.status === 429
+        (operation === 'login' || operation === 'change_password') &&
+          response.status === 429
           ? retryAfterSeconds(retryAfter)
           : null,
       );
@@ -303,6 +384,38 @@ export function createAuthApi(
         await send('logout', '/auth/logout', { method: 'POST' });
       } catch (error) {
         if (isAuthApiError(error) && error.status === 401) return;
+        throw error;
+      }
+    },
+
+    async changePassword({ current_password, new_password }, signal) {
+      const requestEpoch = currentAuthEpoch();
+      try {
+        return await runAuthRotation(async () => {
+          const { payload } = await send(
+            'change_password',
+            '/auth/change-password',
+            {
+              method: 'POST',
+              body: JSON.stringify({ current_password, new_password }),
+              signal,
+              cache: 'no-store',
+            },
+          );
+          const user = parseAuthUser(payload);
+          if (!user) {
+            throw new AuthApiError(
+              'change_password_failed',
+              CHANGE_PASSWORD_ERROR_MESSAGE,
+              200,
+            );
+          }
+          return user;
+        });
+      } catch (error) {
+        if (isUnauthenticatedAuthError(error)) {
+          notifyUnauthorized(requestEpoch);
+        }
         throw error;
       }
     },

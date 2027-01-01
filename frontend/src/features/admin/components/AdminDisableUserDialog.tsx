@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef } from 'react';
+import { useId, useRef } from 'react';
 import type { AdminUserSummary } from '@/features/console/admin-types';
 import { CloseIcon } from '@/features/console/components/Icons';
+import { useDialogA11y } from '@/shared/hooks/useDialogA11y';
 import { Button } from '@/UI/Base/button';
 
 export interface AdminDisableUserDialogProps {
@@ -20,20 +21,12 @@ export function AdminDisableUserDialog({
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!user) return;
-    dialogRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !pending) {
-        event.preventDefault();
-        onCancel();
-      }
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [onCancel, pending, user]);
+  useDialogA11y({
+    open: user !== null,
+    pending,
+    dialogRef,
+    onClose: onCancel,
+  });
 
   if (!user) return null;
 

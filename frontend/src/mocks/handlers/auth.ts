@@ -35,6 +35,14 @@ export type MockAuthLoginFailure =
 export type MockAuthLogoutFailure =
   'none' | 'unauthorized' | 'unavailable' | 'internal' | 'network';
 
+export type MockAuthChangePasswordFailure =
+  | 'none'
+  | 'unauthorized'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'internal'
+  | 'network';
+
 export const MOCK_FIXTURE_PASSWORD = 'fixture-pass-123';
 export const MOCK_USER_ID = '2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f';
 export const MOCK_ADMIN_ID = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
@@ -59,6 +67,7 @@ export interface MockAuthConfig {
   meFailure?: MockAuthMeFailure;
   loginFailure?: MockAuthLoginFailure;
   logoutFailure?: MockAuthLogoutFailure;
+  changePasswordFailure?: MockAuthChangePasswordFailure;
   retryAfterSeconds?: number;
 }
 
@@ -99,11 +108,16 @@ let sessionUser: AuthUser | null = { ...MOCK_FIXTURE_USER };
 let meFailure: MockAuthMeFailure = 'none';
 let loginFailure: MockAuthLoginFailure = 'none';
 let logoutFailure: MockAuthLogoutFailure = 'none';
+let changePasswordFailure: MockAuthChangePasswordFailure = 'none';
 let retryAfterSeconds = 60;
 
 export const authMeUrl = buildApiUrl(env.API_URL, '/auth/me');
 export const authLoginUrl = buildApiUrl(env.API_URL, '/auth/login');
 export const authLogoutUrl = buildApiUrl(env.API_URL, '/auth/logout');
+export const authChangePasswordUrl = buildApiUrl(
+  env.API_URL,
+  '/auth/change-password',
+);
 
 export function seedMockAccount(
   seed: Partial<MockAccountRecord> & { id: string; username: string },
@@ -161,6 +175,14 @@ export function updateMockAccountRecord(
   return { ...next };
 }
 
+export function deleteMockAccountRecord(id: string): boolean {
+  const deleted = accounts.delete(id);
+  if (deleted && sessionUser?.id === id) {
+    sessionUser = null;
+  }
+  return deleted;
+}
+
 function findAccountByUsername(
   username: string,
 ): MockAccountRecord | undefined {
@@ -210,6 +232,9 @@ export function configureMockAuth(config: MockAuthConfig = {}) {
   if (config.logoutFailure !== undefined) {
     logoutFailure = config.logoutFailure;
   }
+  if (config.changePasswordFailure !== undefined) {
+    changePasswordFailure = config.changePasswordFailure;
+  }
   if (config.retryAfterSeconds !== undefined) {
     retryAfterSeconds = config.retryAfterSeconds;
   }
@@ -236,6 +261,7 @@ export function resetMockAuth() {
   meFailure = 'none';
   loginFailure = 'none';
   logoutFailure = 'none';
+  changePasswordFailure = 'none';
   retryAfterSeconds = 60;
 }
 
@@ -372,5 +398,80 @@ export const authHandlers = [
       status: 204,
       headers: noStoreHeaders,
     });
+  }),
+
+  http.post(authChangePasswordUrl, async ({ request }) => {
+    if (changePasswordFailure === 'network') return HttpResponse.error();
+    if (changePasswordFailure === 'unauthorized') {
+      return notAuthenticatedResponse();
+    }
+    const authUser = getMockAuthUser();
+    if (authUser === null) return notAuthenticatedResponse();
+
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    const { current_password, new_password } = body as {
+      current_password?: unknown;
+      new_password?: unknown;
+    };
+    const currentLen =
+      typeof current_password === 'string' ? [...current_password].length : 0;
+    const newLen =
+      typeof new_password === 'string' ? [...new_password].length : 0;
+    if (
+      typeof current_password !== 'string' ||
+      typeof new_password !== 'string' ||
+      currentLen < 1 ||
+      currentLen > 256 ||
+      newLen < 8 ||
+      newLen > 128 ||
+      new_password.trim() === ''
+    ) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    if (changePasswordFailure === 'rate_limited') {
+      return errorEnvelope(
+        429,
+        'rate_limited',
+        'Too many password change attempts. Try again later.',
+        { 'Retry-After': String(retryAfterSeconds) },
+      );
+    }
+    if (changePasswordFailure === 'unavailable') {
+      return errorEnvelope(503, 'service_unavailable', 'Service unavailable.');
+    }
+    if (changePasswordFailure === 'internal') {
+      return errorEnvelope(500, 'internal_error', 'Internal server error.');
+    }
+    if (new_password === current_password) {
+      return errorEnvelope(
+        400,
+        'password_unchanged',
+        'New password must be different from your current password.',
+      );
+    }
+    const account = accounts.get(authUser.id);
+    if (!account?.is_active) return notAuthenticatedResponse();
+    if (current_password !== account.password) {
+      return errorEnvelope(
+        401,
+        'invalid_current_password',
+        'Current password is incorrect.',
+      );
+    }
+    const now = new Date().toISOString();
+    account.password = new_password;
+    account.updated_at = now;
+    return HttpResponse.json(
+      { user: { ...authUser } },
+      { headers: noStoreHeaders },
+    );
   }),
 ];

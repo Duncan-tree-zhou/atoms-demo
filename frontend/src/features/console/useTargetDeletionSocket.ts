@@ -3,6 +3,7 @@ import { authApi, isUnauthenticatedAuthError } from '@/features/auth/auth-api';
 import {
   currentAuthEpoch,
   notifyUnauthorized,
+  waitForAuthRotation,
 } from '@/features/auth/auth-session';
 import { env } from '@/shared/config/env';
 import { type ConsoleApi, consoleApi } from './api';
@@ -141,6 +142,10 @@ export function useTargetDeletionSocket({
       authCheckController?.abort();
       const controller = new AbortController();
       authCheckController = controller;
+      await waitForAuthRotation();
+      if (disposed || sessionGone || authExpired || controller.signal.aborted) {
+        return;
+      }
       const checkEpoch = currentAuthEpoch();
       try {
         await authApi.me(controller.signal);
@@ -155,6 +160,22 @@ export function useTargetDeletionSocket({
         }
         if (isAbortError(error)) return;
         if (isUnauthenticatedAuthError(error)) {
+          await waitForAuthRotation();
+          if (
+            disposed ||
+            sessionGone ||
+            authExpired ||
+            controller.signal.aborted
+          ) {
+            return;
+          }
+          if (checkEpoch !== currentAuthEpoch()) {
+            if (authCheckController === controller) {
+              authCheckController = null;
+            }
+            scheduleReconnect();
+            return;
+          }
           if (authCheckController === controller) {
             authCheckController = null;
           }

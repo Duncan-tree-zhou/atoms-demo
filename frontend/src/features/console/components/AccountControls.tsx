@@ -8,6 +8,7 @@ export interface AccountControlsProps {
   error: string | null;
   variant: 'sidebar' | 'header';
   onSignOut: () => void;
+  onChangePassword?: () => void;
 }
 
 export function AccountControls({
@@ -16,9 +17,22 @@ export function AccountControls({
   error,
   variant,
   onSignOut,
+  onChangePassword,
 }: AccountControlsProps) {
   const errorId = useId();
-  const button = (
+  const changePasswordButton = onChangePassword !== undefined && (
+    <Button
+      className="shrink-0"
+      disabled={pending}
+      onClick={onChangePassword}
+      size="sm"
+      type="button"
+      variant="outline"
+    >
+      Change password
+    </Button>
+  );
+  const signOutButton = (
     <Button
       aria-busy={pending}
       aria-describedby={error !== null ? errorId : undefined}
@@ -48,7 +62,7 @@ export function AccountControls({
   if (variant === 'sidebar') {
     return (
       <div className="border-t border-sidebar-border px-4 py-3">
-        <div className="flex min-w-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-col gap-2">
           <div className="min-w-0">
             <p className="text-xs text-muted-foreground">Signed in as</p>
             <p
@@ -59,7 +73,10 @@ export function AccountControls({
               {username}
             </p>
           </div>
-          {button}
+          <div className="flex flex-wrap items-center gap-2">
+            {changePasswordButton}
+            {signOutButton}
+          </div>
         </div>
         {errorMessage}
       </div>
@@ -67,7 +84,7 @@ export function AccountControls({
   }
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+    <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1.5">
       <span
         className="max-w-24 truncate text-xs text-muted-foreground"
         data-console-username="true"
@@ -75,7 +92,8 @@ export function AccountControls({
       >
         {username}
       </span>
-      {button}
+      {changePasswordButton}
+      {signOutButton}
       {errorMessage}
     </div>
   );
