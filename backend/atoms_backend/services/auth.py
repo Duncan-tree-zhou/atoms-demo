@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import time
 import uuid
@@ -36,6 +37,9 @@ AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
 AUTH_RATE_LIMIT_MAX_ATTEMPTS = 20
 AUTH_RATE_LIMIT_KEY_TTL_SECONDS = 2 * AUTH_RATE_LIMIT_WINDOW_SECONDS
 
+AUTH_CHANGE_PASSWORD_RATE_LIMIT_KEY_PREFIX = "ratelimit:auth:change_password:"  # noqa: S105
+AUTH_CHANGE_PASSWORD_RATE_LIMIT_MAX_ATTEMPTS = 10
+
 PBKDF2_SCHEME = "pbkdf2_sha256"
 DEFAULT_PBKDF2_ITERATIONS = 600_000
 MIN_PBKDF2_ITERATIONS = 600_000
@@ -45,6 +49,9 @@ MIN_SALT_BYTES = 16
 MIN_DERIVED_KEY_BYTES = 32
 MAX_USERNAME_LENGTH = 128
 MAX_PASSWORD_LENGTH = 256
+MIN_WEB_PASSWORD_LENGTH = 8
+MAX_WEB_PASSWORD_LENGTH = 128
+ADMIN_USERNAME_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9._-]{1,63}\Z", re.ASCII)
 # Fixed, non-secret dummy parameters used only to equalize unknown-user /
 # locked-sentinel login timing. Never accepted as credentials.
 DUMMY_PBKDF2_SALT = b"atoms-demo-dummy"
@@ -312,7 +319,35 @@ def encode_redis_auth_session(user: User | AuthenticatedUser) -> str:
     )
 
 
-def encode_user_state_cache(user: User) -> str:
+def normalize_admin_username(raw: object) -> str | None:
+    """Normalize and validate an admin-created username per API_CONTRACT.md."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or not trimmed.isascii():
+        return None
+    normalized = trimmed.lower()
+    if ADMIN_USERNAME_PATTERN.match(normalized) is None:
+        return None
+    return normalized
+
+
+def validate_web_password(raw: object) -> str | None:
+    """Validate a Web API password (8..128 UTF-8 code points, non-blank)."""
+    if not isinstance(raw, str):
+        return None
+    if not (MIN_WEB_PASSWORD_LENGTH <= len(raw) <= MAX_WEB_PASSWORD_LENGTH):
+        return None
+    if raw.strip() == "":
+        return None
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return raw
+
+
+def encode_user_state_cache(user: User | CachedUserState) -> str:
     """Encode the compact JSON Redis value for ``auth:user_state:<user_id>``."""
     return json.dumps(
         {
@@ -452,9 +487,9 @@ async def get_auth_session(
     return parse_redis_auth_session(value)
 
 
-async def delete_auth_session(pool: ConnectionPool, token: str) -> None:
-    """Delete one Redis session key; raise when the store is unavailable."""
-    key = session_redis_key(token)
+async def delete_auth_session_by_hash(pool: ConnectionPool, token_hash: str) -> None:
+    """Delete one Redis session key by SHA-256 token hash; raise if unavailable."""
+    key = f"{AUTH_SESSION_KEY_PREFIX}{token_hash}"
     try:
         async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
             async with Redis(connection_pool=pool) as redis:
@@ -463,6 +498,11 @@ async def delete_auth_session(pool: ConnectionPool, token: str) -> None:
         raise
     except Exception as exc:
         raise AuthStoreUnavailableError("Session store unavailable.") from exc
+
+
+async def delete_auth_session(pool: ConnectionPool, token: str) -> None:
+    """Delete one Redis session key; raise when the store is unavailable."""
+    await delete_auth_session_by_hash(pool, hash_session_token(token))
 
 
 _CONDITIONAL_SET_USER_STATE_LUA = """
@@ -491,40 +531,23 @@ return {1, new_payload}
 """
 
 
-async def write_user_state_cache(pool: ConnectionPool, user: User) -> None:
-    """Authoritatively write ``auth:user_state:<user_id>`` with short bounded TTL."""
-    key = user_state_redis_key(user.id)
-    payload = encode_user_state_cache(user)
-    try:
-        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
-            async with Redis(connection_pool=pool) as redis:
-                stored: Any = await cast(
-                    "Awaitable[Any]",
-                    redis.set(key, payload, ex=AUTH_USER_STATE_TTL_SECONDS),
-                )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        raise AuthStoreUnavailableError("User state store unavailable.") from exc
-    if not stored:
-        raise AuthStoreUnavailableError("User state store unavailable.")
-
-
 async def write_user_state_cache_if_fresh(
     pool: ConnectionPool,
-    user: User,
+    user: User | CachedUserState,
 ) -> tuple[bool, CachedUserState]:
     """Atomically write ``auth:user_state:<user_id>`` unless Redis has newer state.
 
-    Used by non-authoritative writers (``POST /api/auth/login`` priming and
-    ``get_live_user_state`` cache-miss fills) so a stale DB snapshot can never
-    overwrite a higher ``auth_version`` or flip ``is_active: false`` back to
-    ``true`` at an equal version.
+    Used by all Redis user-state and tombstone writers (cache-miss fills,
+    login priming, self-service password change, admin user lifecycle routes,
+    and out-of-process CLI) so a stale DB snapshot can never overwrite a
+    higher ``auth_version`` or flip ``is_active: false`` back to ``true`` at
+    an equal version.
 
     Returns ``(written, effective_state)``. When ``written`` is ``False``,
     ``effective_state`` is the newer/revoked state already stored in Redis.
     """
-    key = user_state_redis_key(user.id)
+    user_id = user.user_id if isinstance(user, CachedUserState) else user.id
+    key = user_state_redis_key(user_id)
     payload = encode_user_state_cache(user)
     new_av = str(int(user.auth_version))
     new_active = "1" if user.is_active else "0"
@@ -556,14 +579,14 @@ async def write_user_state_cache_if_fresh(
         return (
             True,
             CachedUserState(
-                user_id=user.id,
+                user_id=user_id,
                 username=user.username,
                 role=user.role,
                 is_active=bool(user.is_active),
                 auth_version=int(user.auth_version),
             ),
         )
-    existing_state = parse_user_state_cache(user.id, result[1])
+    existing_state = parse_user_state_cache(user_id, result[1])
     if existing_state is None:
         raise AuthStoreUnavailableError("User state store unavailable.")
     return False, existing_state
@@ -699,14 +722,27 @@ def auth_login_rate_limit_key(client_ip: str, window: int) -> str:
     return f"{AUTH_RATE_LIMIT_KEY_PREFIX}{client_ip or 'unknown'}:{window}"
 
 
-async def check_auth_login_rate_limit(
+def auth_change_password_rate_limit_key(
+    user_id: uuid.UUID | str,
+    client_ip: str,
+    window: int,
+) -> str:
+    """Return the contract-style per-(user, IP) change-password rate-limit key."""
+    return (
+        f"{AUTH_CHANGE_PASSWORD_RATE_LIMIT_KEY_PREFIX}"
+        f"{user_id}:{client_ip or 'unknown'}:{window}"
+    )
+
+
+async def _check_auth_rate_limit(
     pool: ConnectionPool,
     *,
-    client_ip: str,
+    key: str,
+    max_attempts: int,
+    retry_after: int,
+    label: str,
 ) -> LoginRateLimitDecision:
-    """Atomically increment the per-IP login fixed-window counter."""
-    window, retry_after = compute_auth_rate_window()
-    key = auth_login_rate_limit_key(client_ip, window)
+    """Atomically increment an auth fixed-window counter via Lua."""
     try:
         async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
             async with Redis(connection_pool=pool) as redis:
@@ -720,14 +756,49 @@ async def check_auth_login_rate_limit(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        raise AuthStoreUnavailableError("Login rate limiter unavailable.") from exc
+        raise AuthStoreUnavailableError(f"{label} rate limiter unavailable.") from exc
     try:
         count = int(result)
     except (TypeError, ValueError) as exc:
         raise AuthStoreUnavailableError(
-            "Login rate limiter returned invalid data.",
+            f"{label} rate limiter returned invalid data.",
         ) from exc
     return LoginRateLimitDecision(
-        allowed=count <= AUTH_RATE_LIMIT_MAX_ATTEMPTS,
+        allowed=count <= max_attempts,
         retry_after=retry_after,
+    )
+
+
+async def check_auth_login_rate_limit(
+    pool: ConnectionPool,
+    *,
+    client_ip: str,
+) -> LoginRateLimitDecision:
+    """Atomically increment the per-IP login fixed-window counter."""
+    window, retry_after = compute_auth_rate_window()
+    key = auth_login_rate_limit_key(client_ip, window)
+    return await _check_auth_rate_limit(
+        pool,
+        key=key,
+        max_attempts=AUTH_RATE_LIMIT_MAX_ATTEMPTS,
+        retry_after=retry_after,
+        label="Login",
+    )
+
+
+async def check_auth_change_password_rate_limit(
+    pool: ConnectionPool,
+    *,
+    user_id: uuid.UUID | str,
+    client_ip: str,
+) -> LoginRateLimitDecision:
+    """Atomically increment the per-(user_id, client_ip) change-password counter."""
+    window, retry_after = compute_auth_rate_window()
+    key = auth_change_password_rate_limit_key(user_id, client_ip, window)
+    return await _check_auth_rate_limit(
+        pool,
+        key=key,
+        max_attempts=AUTH_CHANGE_PASSWORD_RATE_LIMIT_MAX_ATTEMPTS,
+        retry_after=retry_after,
+        label="Change-password",
     )

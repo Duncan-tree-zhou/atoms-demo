@@ -1,4 +1,4 @@
-"""Admin Console Phase 1 endpoints (/api/admin/*).
+"""Admin Console endpoints (/api/admin/*).
 
 Every route enforces ``require_admin`` (401 not_authenticated -> 403 forbidden)
 before query/body parsing or resource lookup, and returns ``Cache-Control: no-store``
@@ -8,7 +8,6 @@ and ``X-Content-Type-Options: nosniff`` on all success and error responses.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import uuid
 from collections.abc import Callable
@@ -24,6 +23,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.constants import (
+    DEFAULT_MAX_RETAINED_SESSIONS,
     GLOBAL_MAX_RETAINED_SESSIONS,
     MAX_USER_MAX_RETAINED_SESSIONS,
     MIN_USER_MAX_RETAINED_SESSIONS,
@@ -50,8 +50,11 @@ from atoms_backend.db.models.session_model import (
 )
 from atoms_backend.db.models.user_model import User, UserRole
 from atoms_backend.errors import ApiError, ErrorCode
-from atoms_backend.services.activity_sanitize import has_unpaired_surrogate
-from atoms_backend.services.auth import AuthenticatedUser
+from atoms_backend.services.auth import (
+    AuthenticatedUser,
+    normalize_admin_username,
+    validate_web_password,
+)
 from atoms_backend.services.deletion import DeletionCoordinator
 from atoms_backend.services.media_storage import (
     BlobStoreUnavailableError,
@@ -71,8 +74,12 @@ from atoms_backend.services.session_data_storage import (
 )
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.user_admin import (
+    create_user_account,
+    delete_user_account,
     load_admin_user_summaries,
     patch_user_account,
+    reset_user_password,
+    revoke_user_sessions,
 )
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -89,7 +96,7 @@ from atoms_backend.web.api.usage import (
     build_usage_sessions_response,
     parse_optional_owner_id_query,
 )
-from atoms_backend.web.auth_deps import require_admin
+from atoms_backend.web.auth_deps import parse_strict_json_object, require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -170,90 +177,100 @@ def _db_factory_from_request(
     return _borrow
 
 
-def _is_json_content_type(content_type: str | None) -> bool:
-    if not content_type:
-        return False
-    return content_type.split(";", 1)[0].strip().lower() == "application/json"
-
-
-def _reject_json_constant(value: str) -> Any:
-    raise ValueError(value)
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def _has_surrogate_anywhere(obj: Any) -> bool:
-    if isinstance(obj, str):
-        return has_unpaired_surrogate(obj)
-    if isinstance(obj, list):
-        return any(_has_surrogate_anywhere(item) for item in obj)
-    if isinstance(obj, dict):
-        return any(
-            has_unpaired_surrogate(k) or _has_surrogate_anywhere(v)
-            for k, v in obj.items()
+def _parse_user_role(raw_role: object) -> UserRole:
+    if not isinstance(raw_role, str):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "role must be 'user' or 'admin'.",
+            headers=dict(_ADMIN_HEADERS),
         )
-    return False
+    try:
+        return UserRole(raw_role)
+    except ValueError as exc:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "role must be 'user' or 'admin'.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+
+
+def _parse_max_retained_sessions(raw_limit: object) -> int:
+    if (
+        isinstance(raw_limit, bool)
+        or not isinstance(raw_limit, int)
+        or raw_limit < MIN_USER_MAX_RETAINED_SESSIONS
+        or raw_limit > MAX_USER_MAX_RETAINED_SESSIONS
+    ):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"max_retained_sessions must be an integer between "
+            f"{MIN_USER_MAX_RETAINED_SESSIONS} and "
+            f"{MAX_USER_MAX_RETAINED_SESSIONS}.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    return raw_limit
+
+
+async def _parse_create_user_body(
+    request: Request,
+) -> tuple[str, str, UserRole, int, bool]:
+    """Parse strict JSON body for ``POST /api/admin/users``."""
+    payload = await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
+    username = normalize_admin_username(payload.get("username"))
+    if username is None:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Username must be 2-64 lowercase letters, digits, '.', '_', or '-', "
+            "starting with a letter or digit.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    password = validate_web_password(payload.get("password"))
+    if password is None:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Password must be 8-128 non-blank characters.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    role = _parse_user_role(payload["role"]) if "role" in payload else UserRole.USER
+    max_retained_sessions = (
+        _parse_max_retained_sessions(payload["max_retained_sessions"])
+        if "max_retained_sessions" in payload
+        else DEFAULT_MAX_RETAINED_SESSIONS
+    )
+    is_active = True
+    if "is_active" in payload:
+        raw_active = payload["is_active"]
+        if not isinstance(raw_active, bool):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "is_active must be a boolean.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        is_active = raw_active
+    return username, password, role, max_retained_sessions, is_active
 
 
 async def _parse_patch_user_body(
     request: Request,
-) -> tuple[bool | None, int | None]:
+) -> tuple[bool | None, UserRole | None, int | None]:
     """Parse strict JSON body for ``PATCH /api/admin/users/{user_id}``."""
-    if not _is_json_content_type(request.headers.get("content-type")):
-        raise ApiError(
-            400,
-            ErrorCode.INVALID_REQUEST,
-            "Content-Type must be application/json.",
-            headers=dict(_ADMIN_HEADERS),
-        )
-    raw_body = await request.body()
-    if not raw_body:
-        raise ApiError(
-            400,
-            ErrorCode.INVALID_REQUEST,
-            "Request body must be valid JSON.",
-            headers=dict(_ADMIN_HEADERS),
-        )
-    try:
-        payload: Any = json.loads(
-            raw_body.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_json_constant,
-        )
-    except (
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        RecursionError,
-    ) as exc:
-        raise ApiError(
-            400,
-            ErrorCode.INVALID_REQUEST,
-            "Request body must be valid JSON.",
-            headers=dict(_ADMIN_HEADERS),
-        ) from exc
-    if not isinstance(payload, dict) or _has_surrogate_anywhere(payload):
-        raise ApiError(
-            400,
-            ErrorCode.INVALID_REQUEST,
-            "Request body must be a valid JSON object.",
-            headers=dict(_ADMIN_HEADERS),
-        )
+    payload = await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
 
     has_is_active = "is_active" in payload
+    has_role = "role" in payload
     has_max_sessions = "max_retained_sessions" in payload
-    if not has_is_active and not has_max_sessions:
+    if not has_is_active and not has_role and not has_max_sessions:
         raise ApiError(
             400,
             ErrorCode.INVALID_REQUEST,
-            "At least one of is_active or max_retained_sessions must be provided.",
+            "At least one of is_active, role, or max_retained_sessions must be "
+            "provided.",
             headers=dict(_ADMIN_HEADERS),
         )
 
@@ -269,26 +286,31 @@ async def _parse_patch_user_body(
             )
         is_active = raw_active
 
+    role: UserRole | None = None
+    if has_role:
+        role = _parse_user_role(payload["role"])
+
     max_retained_sessions: int | None = None
     if has_max_sessions:
-        raw_limit = payload["max_retained_sessions"]
-        if (
-            isinstance(raw_limit, bool)
-            or not isinstance(raw_limit, int)
-            or raw_limit < MIN_USER_MAX_RETAINED_SESSIONS
-            or raw_limit > MAX_USER_MAX_RETAINED_SESSIONS
-        ):
-            raise ApiError(
-                400,
-                ErrorCode.INVALID_REQUEST,
-                f"max_retained_sessions must be an integer between "
-                f"{MIN_USER_MAX_RETAINED_SESSIONS} and "
-                f"{MAX_USER_MAX_RETAINED_SESSIONS}.",
-                headers=dict(_ADMIN_HEADERS),
-            )
-        max_retained_sessions = raw_limit
+        max_retained_sessions = _parse_max_retained_sessions(
+            payload["max_retained_sessions"],
+        )
 
-    return is_active, max_retained_sessions
+    return is_active, role, max_retained_sessions
+
+
+async def _parse_reset_password_body(request: Request) -> str:
+    """Parse strict JSON body for ``POST /api/admin/users/{user_id}/reset-password``."""
+    payload = await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
+    new_password = validate_web_password(payload.get("new_password"))
+    if new_password is None:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "New password must be 8-128 non-blank characters.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    return new_password
 
 
 async def _load_admin_session_summaries(
@@ -1053,6 +1075,40 @@ async def list_admin_users(
     )
 
 
+@router.post("/users", status_code=201)
+async def create_admin_user(
+    request: Request,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Create a new user account in PostgreSQL users (admin-only)."""
+    (
+        username,
+        password,
+        role,
+        max_retained_sessions,
+        is_active,
+    ) = await _parse_create_user_body(request)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    user_summary = await create_user_account(
+        username=username,
+        password=password,
+        role=role,
+        max_retained_sessions=max_retained_sessions,
+        is_active=is_active,
+        db_factory=db_factory,
+        redis_pool=redis_pool,
+    )
+    return JSONResponse(
+        status_code=201,
+        content={"user": user_summary},
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
 @router.patch("/users/{user_id}")
 async def patch_admin_user(
     user_id: str,
@@ -1061,7 +1117,7 @@ async def patch_admin_user(
     db_session: AsyncSession = Depends(get_db_session),
     redis_pool: ConnectionPool = Depends(get_redis_pool),
 ) -> JSONResponse:
-    """Enable/disable a user (with offline teardown) and/or update session quota."""
+    """Enable/disable a user, change role, and/or update session quota."""
     target_user_id = _parse_user_id_or_404(user_id)
     # Verify target exists BEFORE body validation (contract step 3 -> step 4).
     existing = await db_session.get(User, target_user_id)
@@ -1072,7 +1128,7 @@ async def patch_admin_user(
             "User not found.",
             headers=dict(_ADMIN_HEADERS),
         )
-    is_active, max_retained_sessions = await _parse_patch_user_body(request)
+    is_active, role, max_retained_sessions = await _parse_patch_user_body(request)
     # Release read snapshot before FOR UPDATE transaction when using a separate
     # DB session factory; never roll back a borrowed savepoint session in tests.
     if getattr(request.app.state, "db_session_factory", None) is not None:
@@ -1083,6 +1139,7 @@ async def patch_admin_user(
         target_user_id=target_user_id,
         actor_user_id=admin.id,
         is_active=is_active,
+        role=role,
         max_retained_sessions=max_retained_sessions,
         db_factory=db_factory,
         workspace_service=_get_workspace_service(request),
@@ -1101,3 +1158,96 @@ async def patch_admin_user(
         },
         headers=dict(_ADMIN_HEADERS),
     )
+
+
+@router.post("/users/{user_id}/reset-password")
+async def reset_admin_user_password(
+    user_id: str,
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Admin resets another user's password and revokes their active sessions."""
+    target_user_id = _parse_user_id_or_404(user_id)
+    existing = await db_session.get(User, target_user_id)
+    if existing is None:
+        raise ApiError(
+            404,
+            ErrorCode.USER_NOT_FOUND,
+            "User not found.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    new_password = await _parse_reset_password_body(request)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+
+    db_factory = _db_factory_from_request(request, db_session)
+    user_summary = await reset_user_password(
+        target_user_id=target_user_id,
+        actor_user_id=admin.id,
+        new_password=new_password,
+        db_factory=db_factory,
+        redis_pool=redis_pool,
+        session_hub=getattr(request.app.state, "session_hub", None),
+        fail_on_redis_error=True,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={"user": user_summary},
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.post("/users/{user_id}/revoke-sessions")
+async def revoke_admin_user_sessions(
+    user_id: str,
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Force sign-out for another user across all sessions and WebSockets."""
+    target_user_id = _parse_user_id_or_404(user_id)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+
+    db_factory = _db_factory_from_request(request, db_session)
+    user_summary = await revoke_user_sessions(
+        target_user_id=target_user_id,
+        actor_user_id=admin.id,
+        db_factory=db_factory,
+        redis_pool=redis_pool,
+        session_hub=getattr(request.app.state, "session_hub", None),
+        fail_on_redis_error=True,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={"user": user_summary},
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.delete("/users/{user_id}", status_code=204)
+async def delete_admin_user(
+    user_id: str,
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> Response:
+    """Permanently delete a user owning 0 retained sessions and 0 media assets."""
+    target_user_id = _parse_user_id_or_404(user_id)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+
+    db_factory = _db_factory_from_request(request, db_session)
+    await delete_user_account(
+        target_user_id=target_user_id,
+        actor_user_id=admin.id,
+        db_factory=db_factory,
+        redis_pool=redis_pool,
+        session_hub=getattr(request.app.state, "session_hub", None),
+        fail_on_redis_error=True,
+    )
+    return Response(status_code=204, headers=dict(_ADMIN_HEADERS))

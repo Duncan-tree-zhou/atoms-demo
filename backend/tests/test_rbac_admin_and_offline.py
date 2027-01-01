@@ -805,9 +805,9 @@ def test_disable_disconnects_ws_unconditionally_even_when_redis_fails() -> None:
     tok_a = mint_session_for_user(user_a)
     tok_admin = mint_session_for_user(current_admin_account())
 
-    original_write = user_admin_module.write_user_state_cache
+    original_write = user_admin_module.write_user_state_cache_if_fresh
 
-    async def _broken_write(*_args: Any, **_kwargs: Any) -> None:
+    async def _broken_write(*_args: Any, **_kwargs: Any) -> Any:
         raise AuthStoreUnavailableError("redis down")
 
     h_a = {"Cookie": session_cookie_header_value(tok_a)}
@@ -823,7 +823,7 @@ def test_disable_disconnects_ws_unconditionally_even_when_redis_fails() -> None:
         sid = created.json()["id"]
         with cli.websocket_connect(f"/api/sessions/{sid}/ws", headers=h_a) as ws:
             assert ws.receive_json()["type"] == "ready"
-            user_admin_module.write_user_state_cache = _broken_write  # type: ignore[assignment]
+            user_admin_module.write_user_state_cache_if_fresh = _broken_write  # type: ignore[assignment]
             try:
                 resp = cli.patch(
                     f"/api/admin/users/{user_a.id}",
@@ -831,7 +831,7 @@ def test_disable_disconnects_ws_unconditionally_even_when_redis_fails() -> None:
                     headers=h_admin,
                 )
             finally:
-                user_admin_module.write_user_state_cache = original_write
+                user_admin_module.write_user_state_cache_if_fresh = original_write
             assert resp.status_code == 503
             assert resp.json()["error"]["code"] == "service_unavailable"
             with pytest.raises(WebSocketDisconnect) as exc:

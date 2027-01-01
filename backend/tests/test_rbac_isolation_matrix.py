@@ -289,10 +289,26 @@ async def test_admin_rbac_401_and_403_matrix_across_all_admin_routes() -> None:
             ("DELETE", f"/api/admin/sessions/{invalid_uuid}", {}),
             ("GET", "/api/admin/users", {}),
             (
+                "POST",
+                "/api/admin/users",
+                {"content": b"{invalid", "headers": {"content-type": "text/plain"}},
+            ),
+            (
                 "PATCH",
                 f"/api/admin/users/{invalid_uuid}",
                 {"content": b"{invalid", "headers": {"content-type": "text/plain"}},
             ),
+            (
+                "POST",
+                f"/api/admin/users/{invalid_uuid}/reset-password",
+                {"content": b"{invalid", "headers": {"content-type": "text/plain"}},
+            ),
+            (
+                "POST",
+                f"/api/admin/users/{invalid_uuid}/revoke-sessions",
+                {"content": b"{invalid", "headers": {"content-type": "text/plain"}},
+            ),
+            ("DELETE", f"/api/admin/users/{invalid_uuid}", {}),
         ]
 
         async with (
