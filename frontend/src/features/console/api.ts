@@ -2,6 +2,7 @@ import {
   currentAuthEpoch,
   notifyForbidden,
   notifyUnauthorized,
+  waitForAuthRotation,
 } from '@/features/auth/auth-session';
 import {
   buildShareQrUrl,
@@ -13,16 +14,20 @@ import {
 import { env } from '@/shared/config/env';
 import {
   type AdminOverviewResponse,
+  type AdminResetPasswordBody,
   type AdminSessionSummary,
   type AdminSessionsResponse,
   type AdminSessionsSort,
+  type AdminUserCreateBody,
   type AdminUserPatchBody,
   type AdminUserPatchResponse,
+  type AdminUserSummary,
   type AdminUsersResponse,
   parseAdminOverviewResponse,
   parseAdminSessionSummary,
   parseAdminSessionsResponse,
   parseAdminUserPatchResponse,
+  parseAdminUserResponse,
   parseAdminUsersResponse,
   parseSessionRouteConfig,
   parseUsageSessionsResponse,
@@ -46,6 +51,7 @@ import {
   ConsoleApiError,
   errorFromEnvelope,
   isAbortError,
+  isUnauthorizedError,
   messageForErrorCode,
   networkError,
 } from './errors';
@@ -252,11 +258,25 @@ export interface ConsoleApi {
   ) => Promise<Session>;
   deleteAdminSession: (id: string, signal?: AbortSignal) => Promise<void>;
   listAdminUsers: (signal?: AbortSignal) => Promise<AdminUsersResponse>;
+  createAdminUser: (
+    body: AdminUserCreateBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminUserSummary>;
   updateAdminUser: (
     userId: string,
     body: AdminUserPatchBody,
     signal?: AbortSignal,
   ) => Promise<AdminUserPatchResponse>;
+  resetAdminUserPassword: (
+    userId: string,
+    body: AdminResetPasswordBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminUserSummary>;
+  revokeAdminUserSessions: (
+    userId: string,
+    signal?: AbortSignal,
+  ) => Promise<AdminUserSummary>;
+  deleteAdminUser: (userId: string, signal?: AbortSignal) => Promise<void>;
   getSessionConfig: (
     id: string,
     signal?: AbortSignal,
@@ -487,6 +507,15 @@ export function createConsoleApi(
 ): ConsoleApi {
   const url = (path: string) => buildApiUrl(apiBase, path);
 
+  async function notifyIfUnauthorized(
+    error: ConsoleApiError,
+    requestEpoch: number,
+  ): Promise<void> {
+    if (!isUnauthorizedError(error)) return;
+    await waitForAuthRotation();
+    notifyUnauthorized(requestEpoch);
+  }
+
   async function request(
     path: string,
     init: RequestInit = {},
@@ -523,7 +552,7 @@ export function createConsoleApi(
     if (!response.ok) {
       const error = errorFromEnvelope(payload, response.status);
       if (response.status === 401) {
-        notifyUnauthorized(requestEpoch);
+        await notifyIfUnauthorized(error, requestEpoch);
       } else if (response.status === 403 && isAdminApiPath(path)) {
         notifyForbidden(requestEpoch);
       }
@@ -572,7 +601,7 @@ export function createConsoleApi(
       }
       const error = errorFromEnvelope(payload, response.status);
       if (response.status === 401) {
-        notifyUnauthorized(requestEpoch);
+        await notifyIfUnauthorized(error, requestEpoch);
       } else if (response.status === 403 && isAdminApiPath(path)) {
         notifyForbidden(requestEpoch);
       }
@@ -748,7 +777,7 @@ export function createConsoleApi(
         }
         const error = errorFromEnvelope(payload, response.status);
         if (response.status === 401) {
-          notifyUnauthorized(requestEpoch);
+          await notifyIfUnauthorized(error, requestEpoch);
         }
         throw error;
       }
@@ -810,7 +839,7 @@ export function createConsoleApi(
         }
         const error = errorFromEnvelope(payload, response.status);
         if (response.status === 401) {
-          notifyUnauthorized(requestEpoch);
+          await notifyIfUnauthorized(error, requestEpoch);
         }
         throw error;
       }
@@ -1047,6 +1076,18 @@ export function createConsoleApi(
       return parsed;
     },
 
+    async createAdminUser(body, signal) {
+      const payload = await request('/admin/users', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminUserResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed.user;
+    },
+
     async updateAdminUser(userId, body, signal) {
       const payload = await request(
         `/admin/users/${encodeURIComponent(userId)}`,
@@ -1060,6 +1101,43 @@ export function createConsoleApi(
       const parsed = parseAdminUserPatchResponse(payload);
       if (!parsed) throw malformedResponseError();
       return parsed;
+    },
+
+    async resetAdminUserPassword(userId, body, signal) {
+      const payload = await request(
+        `/admin/users/${encodeURIComponent(userId)}/reset-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminUserResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed.user;
+    },
+
+    async revokeAdminUserSessions(userId, signal) {
+      const payload = await request(
+        `/admin/users/${encodeURIComponent(userId)}/revoke-sessions`,
+        {
+          method: 'POST',
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminUserResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed.user;
+    },
+
+    async deleteAdminUser(userId, signal) {
+      await request(`/admin/users/${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+        signal,
+        cache: 'no-store',
+      });
     },
 
     async getSessionConfig(id, signal) {
@@ -1148,7 +1226,7 @@ export function createConsoleApi(
         }
         const error = errorFromEnvelope(payload, response.status);
         if (response.status === 401) {
-          notifyUnauthorized(requestEpoch);
+          await notifyIfUnauthorized(error, requestEpoch);
         }
         throw error;
       }
@@ -1302,7 +1380,7 @@ export function createConsoleApi(
       if (!response.ok) {
         const error = errorFromEnvelope(payload, response.status);
         if (response.status === 401) {
-          notifyUnauthorized(requestEpoch);
+          await notifyIfUnauthorized(error, requestEpoch);
         }
         throw error;
       }

@@ -137,9 +137,26 @@ export interface AdminUsersResponse {
   total: number;
 }
 
+export interface AdminUserCreateBody {
+  username: string;
+  password: string;
+  role?: AuthRole;
+  max_retained_sessions?: number;
+  is_active?: boolean;
+}
+
 export interface AdminUserPatchBody {
   is_active?: boolean;
+  role?: AuthRole;
   max_retained_sessions?: number;
+}
+
+export interface AdminResetPasswordBody {
+  new_password: string;
+}
+
+export interface AdminUserResponse {
+  user: AdminUserSummary;
 }
 
 export interface AdminUserOfflineEnforcement {
@@ -545,6 +562,15 @@ export function parseAdminUsersResponse(
     users.push(parsed);
   }
   return { users, total: payload.total };
+}
+
+export function parseAdminUserResponse(
+  payload: unknown,
+): AdminUserResponse | null {
+  if (!isRecord(payload)) return null;
+  const user = parseAdminUserSummary(payload.user);
+  if (!user) return null;
+  return { user };
 }
 
 export function parseAdminUserPatchResponse(

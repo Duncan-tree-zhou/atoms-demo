@@ -14,8 +14,11 @@ import {
   isAuthApiError,
   LOGOUT_ERROR_MESSAGE,
 } from '@/features/auth/auth-api';
+import { ChangePasswordDialog } from '@/features/auth/components/ChangePasswordDialog';
 import { AccountControls } from '@/features/console/components/AccountControls';
 import { AtomsWordmark } from '@/features/console/components/AtomsLogo';
+import { CloseIcon } from '@/features/console/components/Icons';
+import { Button } from '@/UI/Base/button';
 
 export type AdminSectionTab = 'overview' | 'sessions' | 'users';
 
@@ -69,6 +72,8 @@ export function AdminShell({
   const username = auth.user?.username ?? '';
   const [signOutPending, setSignOutPending] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [passwordStatus, setPasswordStatus] = useState<string | null>(null);
   const signOutPendingRef = useRef(false);
   const mountedRef = useRef(true);
   const tabRefs = useRef<Record<AdminSectionTab, HTMLButtonElement | null>>({
@@ -104,6 +109,19 @@ export function AdminShell({
       );
     }
   }, [signOutSucceeded]);
+
+  const handleOpenChangePassword = useCallback(() => {
+    setPasswordStatus(null);
+    setChangePasswordOpen(true);
+  }, []);
+
+  const handleCloseChangePassword = useCallback(() => {
+    setChangePasswordOpen(false);
+  }, []);
+
+  const handlePasswordUpdated = useCallback((message: string) => {
+    setPasswordStatus(message);
+  }, []);
 
   const handleTabKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
@@ -146,6 +164,7 @@ export function AdminShell({
           <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
             <AccountControls
               error={signOutError}
+              onChangePassword={handleOpenChangePassword}
               onSignOut={() => {
                 void handleSignOut();
               }}
@@ -194,8 +213,33 @@ export function AdminShell({
         </div>
       </header>
       <main className="mx-auto flex min-h-0 w-full max-w-6xl min-w-0 flex-1 flex-col gap-5 px-4 py-5">
+        {passwordStatus !== null && (
+          <div
+            aria-live="polite"
+            className="flex items-center justify-between gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-foreground"
+            data-password-status="true"
+            role="status"
+          >
+            <span className="min-w-0 wrap-break-word">{passwordStatus}</span>
+            <Button
+              aria-label="Dismiss password update notice"
+              className="shrink-0"
+              onClick={() => setPasswordStatus(null)}
+              size="icon-sm"
+              type="button"
+              variant="ghost"
+            >
+              <CloseIcon className="size-3.5" />
+            </Button>
+          </div>
+        )}
         {children}
       </main>
+      <ChangePasswordDialog
+        onClose={handleCloseChangePassword}
+        onSuccess={handlePasswordUpdated}
+        open={changePasswordOpen}
+      />
     </div>
   );
 }

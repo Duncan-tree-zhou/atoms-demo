@@ -6,6 +6,7 @@ import {
   isAuthApiError,
   LOGOUT_ERROR_MESSAGE,
 } from '@/features/auth/auth-api';
+import { ChangePasswordDialog } from '@/features/auth/components/ChangePasswordDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { consoleApi } from '../api';
@@ -30,7 +31,7 @@ import { AccountControls } from './AccountControls';
 import { AtomsMark } from './AtomsLogo';
 import { ChatView } from './ChatView';
 import { type DeleteActionError, DeleteDialog } from './DeleteDialog';
-import { MenuIcon, RetryIcon } from './Icons';
+import { CloseIcon, MenuIcon, RetryIcon } from './Icons';
 import { SessionSidebar } from './SessionSidebar';
 import { SessionStatusBadge } from './StatusBadge';
 import { WelcomeScreen } from './WelcomeScreen';
@@ -96,6 +97,8 @@ function ConsolePage() {
   const isAdmin = auth.user?.role === 'admin';
   const [signOutPending, setSignOutPending] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [passwordStatus, setPasswordStatus] = useState<string | null>(null);
   const signOutPendingRef = useRef(false);
   const mountedRef = useRef(true);
   const {
@@ -185,6 +188,19 @@ function ConsolePage() {
   const handleSignOutClick = useCallback(() => {
     void handleSignOut();
   }, [handleSignOut]);
+
+  const handleOpenChangePassword = useCallback(() => {
+    setPasswordStatus(null);
+    setChangePasswordOpen(true);
+  }, []);
+
+  const handleCloseChangePassword = useCallback(() => {
+    setChangePasswordOpen(false);
+  }, []);
+
+  const handlePasswordUpdated = useCallback((message: string) => {
+    setPasswordStatus(message);
+  }, []);
 
   const getCachedChatState = useCallback(
     (sessionId: string): ChatState | null =>
@@ -665,6 +681,7 @@ function ConsolePage() {
           limitReached={limitReached}
           listError={listError}
           listState={listState}
+          onChangePassword={isDesktop ? handleOpenChangePassword : undefined}
           onDeleteSession={handleDeleteAction}
           onNewSession={() => {
             void handleNewSession('sidebar');
@@ -764,6 +781,7 @@ function ConsolePage() {
             {!isDesktop && (
               <AccountControls
                 error={signOutError}
+                onChangePassword={handleOpenChangePassword}
                 onSignOut={handleSignOutClick}
                 pending={signOutPending}
                 username={username}
@@ -778,6 +796,26 @@ function ConsolePage() {
           data-console-main="true"
           tabIndex={-1}
         >
+          {passwordStatus !== null && (
+            <div
+              aria-live="polite"
+              className="flex items-center justify-between gap-2 border-b border-success/40 bg-success/10 px-4 py-2 text-sm text-foreground"
+              data-password-status="true"
+              role="status"
+            >
+              <span className="min-w-0 wrap-break-word">{passwordStatus}</span>
+              <Button
+                aria-label="Dismiss password update notice"
+                className="shrink-0"
+                onClick={() => setPasswordStatus(null)}
+                size="icon-sm"
+                type="button"
+                variant="ghost"
+              >
+                <CloseIcon className="size-3.5" />
+              </Button>
+            </div>
+          )}
           {hasMobileErrors && (
             <div className="flex flex-col gap-2 border-b border-border bg-background px-4 py-3 md:hidden">
               {createError && (
@@ -864,6 +902,11 @@ function ConsolePage() {
           startPending={deleteStartPending}
         />
       )}
+      <ChangePasswordDialog
+        onClose={handleCloseChangePassword}
+        onSuccess={handlePasswordUpdated}
+        open={changePasswordOpen}
+      />
     </div>
   );
 }

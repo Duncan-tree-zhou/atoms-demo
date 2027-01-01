@@ -3,8 +3,13 @@ import {
   AUTH_CHECK_UNAVAILABLE_MESSAGE,
   AuthApiError,
   authErrorMessageFor,
+  CHANGE_PASSWORD_ERROR_MESSAGE,
+  CHANGE_PASSWORD_INVALID_REQUEST_MESSAGE,
+  CHANGE_PASSWORD_UNAVAILABLE_MESSAGE,
+  changePasswordRateLimitMessageFor,
   createAuthApi,
   INVALID_CREDENTIALS_MESSAGE,
+  INVALID_CURRENT_PASSWORD_MESSAGE,
   isUnauthenticatedAuthError,
   LOGIN_INVALID_REQUEST_MESSAGE,
   LOGIN_NETWORK_MESSAGE,
@@ -12,10 +17,17 @@ import {
   LOGOUT_ERROR_MESSAGE,
   LOGOUT_UNAVAILABLE_MESSAGE,
   NETWORK_MESSAGE,
+  PASSWORD_UNCHANGED_MESSAGE,
   parseAuthUser,
   rateLimitMessageFor,
   retryAfterSeconds,
 } from './auth-api';
+import {
+  currentAuthEpoch,
+  hasInFlightAuthRotation,
+  setUnauthorizedHandler,
+  waitForAuthRotation,
+} from './auth-session';
 
 const jsonResponse = (
   body: unknown,
@@ -374,5 +386,172 @@ describe('Auth REST client', () => {
     expect(
       authErrorMessageFor('me', 400, { code: null, message: null }, null),
     ).toEqual({ code: 'auth_check_failed', message: AUTH_CHECK_ERROR_MESSAGE });
+  });
+
+  test('Should exclude invalid_current_password from isUnauthenticatedAuthError and coordinate auth rotation on changePassword', async () => {
+    expect(
+      isUnauthenticatedAuthError(
+        new AuthApiError(
+          'invalid_current_password',
+          INVALID_CURRENT_PASSWORD_MESSAGE,
+          401,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isUnauthenticatedAuthError(
+        new AuthApiError('not_authenticated', 'Authentication required.', 401),
+      ),
+    ).toBe(true);
+
+    // Verify changePassword registers rotation and bumps authEpoch BEFORE resolving waiters.
+    let releaseResponse: (() => void) | undefined;
+    const { api, calls } = setupFetch(async () => {
+      await new Promise<void>((resolve) => {
+        releaseResponse = resolve;
+      });
+      return jsonResponse({ user: FIXTURE_USER });
+    });
+
+    const preEpoch = currentAuthEpoch();
+    const pending = api.changePassword({
+      current_password: 'old-password',
+      new_password: 'NewStrongPassword2027!',
+    });
+    expect(hasInFlightAuthRotation()).toBe(true);
+    let epochAfterWait = -1;
+    const waiter = waitForAuthRotation().then(() => {
+      epochAfterWait = currentAuthEpoch();
+    });
+
+    releaseResponse?.();
+    await expect(pending).resolves.toEqual(FIXTURE_USER);
+    await waiter;
+    expect(epochAfterWait).toBe(preEpoch + 1);
+    expect(calls[0]?.url).toBe('/api/auth/change-password');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(calls[0]?.init?.credentials).toBe('same-origin');
+    expect(calls[0]?.init?.cache).toBe('no-store');
+    expect(calls[0]?.init?.body).toBe(
+      JSON.stringify({
+        current_password: 'old-password',
+        new_password: 'NewStrongPassword2027!',
+      }),
+    );
+
+    // 401 invalid_current_password MUST NOT trigger unauthorized listeners.
+    const unauthorizedEvents: string[] = [];
+    const unregister = setUnauthorizedHandler(() =>
+      unauthorizedEvents.push('unauthorized'),
+    );
+    const wrongCurrent = setupFetch(() =>
+      jsonResponse(
+        errorBody('invalid_current_password', INVALID_CURRENT_PASSWORD_MESSAGE),
+        401,
+      ),
+    ).api;
+    await expect(
+      wrongCurrent.changePassword({
+        current_password: 'wrong',
+        new_password: 'NewStrongPassword2027!',
+      }),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: 'invalid_current_password',
+      message: INVALID_CURRENT_PASSWORD_MESSAGE,
+    });
+    expect(unauthorizedEvents).toEqual([]);
+
+    // 401 not_authenticated DOES trigger unauthorized listeners.
+    const revoked = setupFetch(() =>
+      jsonResponse(
+        errorBody('not_authenticated', 'Authentication required.'),
+        401,
+      ),
+    ).api;
+    await expect(
+      revoked.changePassword({
+        current_password: 'old-password',
+        new_password: 'NewStrongPassword2027!',
+      }),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: 'not_authenticated',
+    });
+    expect(unauthorizedEvents).toEqual(['unauthorized']);
+    unregister();
+
+    // Verify 400 password_unchanged, 400 invalid_request, 429 rate_limited, 503, network, malformed.
+    const unchanged = setupFetch(() =>
+      jsonResponse(
+        errorBody('password_unchanged', PASSWORD_UNCHANGED_MESSAGE),
+        400,
+      ),
+    ).api;
+    await expect(
+      unchanged.changePassword({
+        current_password: 'SamePassword123!',
+        new_password: 'SamePassword123!',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'password_unchanged',
+      message: PASSWORD_UNCHANGED_MESSAGE,
+    });
+
+    const invalidReq = setupFetch(() =>
+      jsonResponse(errorBody('invalid_request', ''), 400),
+    ).api;
+    await expect(
+      invalidReq.changePassword({
+        current_password: 'x',
+        new_password: 'short',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_request',
+      message: CHANGE_PASSWORD_INVALID_REQUEST_MESSAGE,
+    });
+
+    const rateLimited = setupFetch(() =>
+      jsonResponse(errorBody('rate_limited'), 429, { 'Retry-After': '30' }),
+    ).api;
+    await expect(
+      rateLimited.changePassword({
+        current_password: 'old-password',
+        new_password: 'NewStrongPassword2027!',
+      }),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+      retryAfterSeconds: 30,
+      message: changePasswordRateLimitMessageFor(30),
+    });
+
+    const unavailable = setupFetch(() =>
+      jsonResponse(errorBody('service_unavailable'), 503),
+    ).api;
+    await expect(
+      unavailable.changePassword({
+        current_password: 'old-password',
+        new_password: 'NewStrongPassword2027!',
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'service_unavailable',
+      message: CHANGE_PASSWORD_UNAVAILABLE_MESSAGE,
+    });
+
+    const malformed = setupFetch(() => jsonResponse({ user: null })).api;
+    await expect(
+      malformed.changePassword({
+        current_password: 'old-password',
+        new_password: 'NewStrongPassword2027!',
+      }),
+    ).rejects.toMatchObject({
+      status: 200,
+      code: 'change_password_failed',
+      message: CHANGE_PASSWORD_ERROR_MESSAGE,
+    });
   });
 });

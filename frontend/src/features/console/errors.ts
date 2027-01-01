@@ -13,8 +13,21 @@ export function sessionLimitReachedMessage(limit: number): string {
 const errorMessages: Record<string, string> = {
   forbidden: 'Admin access required.',
   user_not_found: 'This user account could not be found.',
+  invalid_current_password: 'Current password is incorrect.',
+  password_unchanged:
+    'New password must be different from your current password.',
+  username_already_exists: 'A user with this username already exists.',
   cannot_disable_self: 'You cannot disable your own account.',
   cannot_disable_last_admin: 'Cannot disable the last active admin account.',
+  cannot_demote_self: 'You cannot demote your own admin account.',
+  cannot_demote_last_admin: 'Cannot demote the last active admin account.',
+  cannot_reset_own_password:
+    'Use Change Password in account settings to update your own password.',
+  cannot_revoke_self: 'Use Sign out to end your own session.',
+  cannot_delete_self: 'You cannot delete your own account.',
+  cannot_delete_last_admin: 'Cannot delete the last active admin account.',
+  user_has_sessions:
+    'Cannot delete a user who still owns sessions or media assets. Delete their sessions first.',
   user_turn_limit_reached:
     'You already have 2 active turns in progress. Wait for one to finish before starting another.',
   turn_in_progress:
@@ -164,6 +177,7 @@ export function isSessionNotFoundError(error: unknown): boolean {
 export function isUnauthorizedError(error: unknown): boolean {
   return (
     error instanceof ConsoleApiError &&
+    error.code !== 'invalid_current_password' &&
     (error.status === 401 || error.code === 'not_authenticated')
   );
 }
