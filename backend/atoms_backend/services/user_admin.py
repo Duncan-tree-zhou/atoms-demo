@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import sqlalchemy as sa
 from redis.asyncio import ConnectionPool
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.constants import PUBLISH_METADATA_FILENAME
@@ -29,6 +30,7 @@ from atoms_backend.db.models.media_model import (
     AssetBinding,
     AssetBindingScope,
     AssetBindingStatus,
+    MediaAsset,
 )
 from atoms_backend.db.models.session_model import (
     Session,
@@ -40,7 +42,9 @@ from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services import deletion_storage
 from atoms_backend.services.auth import (
     AuthStoreUnavailableError,
-    write_user_state_cache,
+    CachedUserState,
+    hash_password,
+    write_user_state_cache_if_fresh,
 )
 from atoms_backend.services.route_config import load_route_names
 from atoms_backend.services.workspace import WorkspaceService
@@ -401,6 +405,125 @@ async def _enforce_user_sites_offline(
     )
 
 
+async def _sync_redis_then_disconnect_ws(
+    *,
+    user_id: uuid.UUID,
+    state: User | CachedUserState,
+    redis_pool: ConnectionPool | None,
+    session_hub: SessionHub | None,
+    disconnect_ws: bool,
+    fail_on_redis_error: bool,
+    log_context: str,
+) -> None:
+    """Write monotonic Redis user state FIRST, then unconditionally disconnect WS."""
+    try:
+        if redis_pool is not None:
+            try:
+                await write_user_state_cache_if_fresh(redis_pool, state)
+            except AuthStoreUnavailableError as exc:
+                logger.error(
+                    "Failed to update Redis user state during %s",
+                    log_context,
+                )
+                if fail_on_redis_error:
+                    raise ApiError(
+                        503,
+                        ErrorCode.SERVICE_UNAVAILABLE,
+                        "The service is temporarily unavailable.",
+                        headers=dict(_ADMIN_HEADERS),
+                    ) from exc
+    finally:
+        if disconnect_ws and session_hub is not None:
+            with contextlib.suppress(Exception):
+                await session_hub.disconnect_by_user(str(user_id), code=1008)
+
+
+async def create_user_account(
+    *,
+    username: str,
+    password: str,
+    role: UserRole,
+    max_retained_sessions: int,
+    is_active: bool,
+    db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    redis_pool: ConnectionPool | None = None,
+) -> dict[str, Any]:
+    """Create a new user account with case-insensitive uniqueness and off-loop hash."""
+    async with db_factory() as db:
+        duplicate_id = await db.scalar(
+            select(User.id).where(func.lower(User.username) == username).limit(1),
+        )
+        if duplicate_id is not None:
+            raise ApiError(
+                409,
+                ErrorCode.USERNAME_ALREADY_EXISTS,
+                "A user with this username already exists.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+
+    password_hash = await asyncio.to_thread(hash_password, password)
+
+    async with db_factory() as db:
+        duplicate_id = await db.scalar(
+            select(User.id).where(func.lower(User.username) == username).limit(1),
+        )
+        if duplicate_id is not None:
+            raise ApiError(
+                409,
+                ErrorCode.USERNAME_ALREADY_EXISTS,
+                "A user with this username already exists.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        now = utc_now()
+        user = User(
+            id=uuid.uuid4(),
+            username=username,
+            password_hash=password_hash,
+            role=role,
+            is_active=is_active,
+            max_retained_sessions=max_retained_sessions,
+            auth_version=1,
+            password_updated_at=now,
+            last_login_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(user)
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            with contextlib.suppress(Exception):
+                await db.rollback()
+            raise ApiError(
+                409,
+                ErrorCode.USERNAME_ALREADY_EXISTS,
+                "A user with this username already exists.",
+                headers=dict(_ADMIN_HEADERS),
+            ) from exc
+        created_state = CachedUserState(
+            user_id=user.id,
+            username=user.username,
+            role=user.role,
+            is_active=bool(user.is_active),
+            auth_version=int(user.auth_version),
+        )
+        summary = serialize_admin_user_summary(
+            user,
+            session_count=0,
+            total_tokens=0,
+        )
+
+    if redis_pool is not None:
+        try:
+            await write_user_state_cache_if_fresh(redis_pool, created_state)
+        except AuthStoreUnavailableError:
+            logger.warning(
+                "Best-effort Redis user-state prime skipped on user create",
+            )
+
+    return summary
+
+
 async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
     *,
     target_user_id: uuid.UUID,
@@ -409,6 +532,7 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
     max_retained_sessions: int | None,
     db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     workspace_service: WorkspaceService,
+    role: UserRole | None = None,
     redis_pool: ConnectionPool | None = None,
     session_hub: SessionHub | None = None,
     turn_coordinator: TurnCoordinator | None = None,
@@ -416,12 +540,13 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
     media_service: MediaAssetService | None = None,
     fail_on_redis_error: bool = True,
 ) -> tuple[dict[str, Any], OfflineEnforcementResult]:
-    """Apply user active/quota update with contract guardrails & offline teardown."""
+    """Apply user active/role/quota update with guardrails & offline teardown."""
     # Step 1: Authoritative DB lock-out under FOR UPDATE row locks.
-    # Lock target + active admins in deterministic User.id ASC order when
-    # disabling so concurrent admin disables can never deadlock.
+    # Lock target + active admins in deterministic User.id ASC order whenever
+    # disabling or demoting so concurrent disable/demote/delete never deadlock.
+    needs_admin_lock = (is_active is False) or (role == UserRole.USER)
     async with db_factory() as db:
-        if is_active is False:
+        if needs_admin_lock:
             locked_users = list(
                 (
                     await db.scalars(
@@ -437,6 +562,7 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
                         )
                         .order_by(User.id.asc())
                         .with_for_update(),
+                        execution_options={"populate_existing": True},
                     )
                 ).all(),
             )
@@ -452,6 +578,7 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
         else:
             target = await db.scalar(
                 select(User).where(User.id == target_user_id).with_for_update(),
+                execution_options={"populate_existing": True},
             )
             active_admins = []
         if target is None:
@@ -461,74 +588,100 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
                 "User not found.",
                 headers=dict(_ADMIN_HEADERS),
             )
-        if is_active is False:
-            if actor_user_id is not None and target.id == actor_user_id:
-                raise ApiError(
-                    409,
-                    ErrorCode.CANNOT_DISABLE_SELF,
-                    "You cannot disable your own account.",
-                    headers=dict(_ADMIN_HEADERS),
-                )
-            if (
-                target.role == UserRole.ADMIN
-                and target.is_active
-                and len(active_admins) <= 1
-            ):
-                raise ApiError(
-                    409,
-                    ErrorCode.CANNOT_DISABLE_LAST_ADMIN,
-                    "Cannot disable the last active admin account.",
-                    headers=dict(_ADMIN_HEADERS),
-                )
-            if target.is_active:
-                target.is_active = False
-                target.auth_version = int(target.auth_version) + 1
-        elif is_active is True:
-            target.is_active = True
+        # Guardrails in exact contract precedence order:
+        # self-disable -> self-demote -> last-admin disable -> last-admin demote.
+        if (
+            is_active is False
+            and actor_user_id is not None
+            and target.id == actor_user_id
+        ):
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_DISABLE_SELF,
+                "You cannot disable your own account.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if (
+            role == UserRole.USER
+            and actor_user_id is not None
+            and target.id == actor_user_id
+            and target.role == UserRole.ADMIN
+        ):
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_DEMOTE_SELF,
+                "You cannot demote your own admin account.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if (
+            is_active is False
+            and target.role == UserRole.ADMIN
+            and target.is_active
+            and len(active_admins) <= 1
+        ):
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_DISABLE_LAST_ADMIN,
+                "Cannot disable the last active admin account.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if (
+            role == UserRole.USER
+            and target.role == UserRole.ADMIN
+            and target.is_active
+            and len(active_admins) <= 1
+        ):
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_DEMOTE_LAST_ADMIN,
+                "Cannot demote the last active admin account.",
+                headers=dict(_ADMIN_HEADERS),
+            )
 
+        active_changed = is_active is not None and bool(is_active) != bool(
+            target.is_active,
+        )
+        role_changed = role is not None and role != target.role
+        if active_changed and is_active is not None:
+            target.is_active = is_active
+        if role_changed and role is not None:
+            target.role = role
+        if active_changed or role_changed:
+            target.auth_version = int(target.auth_version) + 1
         if max_retained_sessions is not None:
             target.max_retained_sessions = max_retained_sessions
 
         target.updated_at = next_after(target.updated_at, utc_now())
         await db.commit()
-        updated_user = target
+        updated_state = CachedUserState(
+            user_id=target.id,
+            username=target.username,
+            role=target.role,
+            is_active=bool(target.is_active),
+            auth_version=int(target.auth_version),
+        )
 
-    # Step 2: Immediate WebSocket & Redis revocation + in-flight cancellation.
+    # Step 2: Monotonic Redis state sync FIRST, followed by unconditional WS 1008
+    # disconnect in try/finally, plus in-flight turn/publish cancellation on disable.
+    needs_ws_disconnect = (is_active is False) or role_changed
+    needs_redis_sync = needs_ws_disconnect or active_changed
+    if needs_redis_sync:
+        await _sync_redis_then_disconnect_ws(
+            user_id=target_user_id,
+            state=updated_state,
+            redis_pool=redis_pool,
+            session_hub=session_hub,
+            disconnect_ws=needs_ws_disconnect,
+            fail_on_redis_error=fail_on_redis_error,
+            log_context="user patch",
+        )
     if is_active is False:
-        # Unconditional local WS disconnect even if Redis is unavailable!
-        if session_hub is not None:
-            with contextlib.suppress(Exception):
-                await session_hub.disconnect_by_user(str(target_user_id), code=1008)
-        if redis_pool is not None:
-            try:
-                await write_user_state_cache(redis_pool, updated_user)
-            except AuthStoreUnavailableError as exc:
-                logger.error("Failed to update Redis user state during disable")
-                if fail_on_redis_error:
-                    raise ApiError(
-                        503,
-                        ErrorCode.SERVICE_UNAVAILABLE,
-                        "The service is temporarily unavailable.",
-                        headers=dict(_ADMIN_HEADERS),
-                    ) from exc
         if turn_coordinator is not None:
             with contextlib.suppress(Exception):
                 await turn_coordinator.cancel_user_turns(target_user_id)
         if publish_coordinator is not None:
             with contextlib.suppress(Exception):
                 await publish_coordinator.cancel_user_publish(target_user_id)
-    elif is_active is True and redis_pool is not None:
-        try:
-            await write_user_state_cache(redis_pool, updated_user)
-        except AuthStoreUnavailableError as exc:
-            logger.error("Failed to update Redis user state during re-enable")
-            if fail_on_redis_error:
-                raise ApiError(
-                    503,
-                    ErrorCode.SERVICE_UNAVAILABLE,
-                    "The service is temporarily unavailable.",
-                    headers=dict(_ADMIN_HEADERS),
-                ) from exc
 
     # Step 3: Take all published sites & published media offline when disabling.
     if is_active is False:
@@ -557,3 +710,257 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
         user_summary = summaries[0]
 
     return user_summary, offline
+
+
+async def reset_user_password(
+    *,
+    target_user_id: uuid.UUID,
+    actor_user_id: uuid.UUID | None,
+    new_password: str,
+    db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    redis_pool: ConnectionPool | None = None,
+    session_hub: SessionHub | None = None,
+    fail_on_redis_error: bool = True,
+) -> dict[str, Any]:
+    """Admin password reset: off-loop PBKDF2, FOR UPDATE bump, Redis -> WS 1008."""
+    if actor_user_id is not None and target_user_id == actor_user_id:
+        raise ApiError(
+            409,
+            ErrorCode.CANNOT_RESET_OWN_PASSWORD,
+            "Use Change Password in account settings to update your own password.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+
+    new_password_hash = await asyncio.to_thread(hash_password, new_password)
+
+    async with db_factory() as db:
+        target = await db.scalar(
+            select(User).where(User.id == target_user_id).with_for_update(),
+            execution_options={"populate_existing": True},
+        )
+        if target is None:
+            raise ApiError(
+                404,
+                ErrorCode.USER_NOT_FOUND,
+                "User not found.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if actor_user_id is not None and target.id == actor_user_id:
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_RESET_OWN_PASSWORD,
+                "Use Change Password in account settings to update your own password.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        now = utc_now()
+        target.password_hash = new_password_hash
+        target.password_updated_at = now
+        target.auth_version = int(target.auth_version) + 1
+        target.updated_at = next_after(target.updated_at, now)
+        await db.commit()
+        updated_state = CachedUserState(
+            user_id=target.id,
+            username=target.username,
+            role=target.role,
+            is_active=bool(target.is_active),
+            auth_version=int(target.auth_version),
+        )
+
+    await _sync_redis_then_disconnect_ws(
+        user_id=target_user_id,
+        state=updated_state,
+        redis_pool=redis_pool,
+        session_hub=session_hub,
+        disconnect_ws=True,
+        fail_on_redis_error=fail_on_redis_error,
+        log_context="password reset",
+    )
+
+    async with db_factory() as db:
+        summaries = await load_admin_user_summaries(db, user_ids=[target_user_id])
+        if not summaries:
+            raise ApiError(
+                404,
+                ErrorCode.USER_NOT_FOUND,
+                "User not found.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        return summaries[0]
+
+
+async def revoke_user_sessions(
+    *,
+    target_user_id: uuid.UUID,
+    actor_user_id: uuid.UUID | None,
+    db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    redis_pool: ConnectionPool | None = None,
+    session_hub: SessionHub | None = None,
+    fail_on_redis_error: bool = True,
+) -> dict[str, Any]:
+    """Force sign-out for another user by bumping auth_version, Redis -> WS 1008."""
+    async with db_factory() as db:
+        target = await db.scalar(
+            select(User).where(User.id == target_user_id).with_for_update(),
+            execution_options={"populate_existing": True},
+        )
+        if target is None:
+            raise ApiError(
+                404,
+                ErrorCode.USER_NOT_FOUND,
+                "User not found.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if actor_user_id is not None and target.id == actor_user_id:
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_REVOKE_SELF,
+                "Use Sign out to end your own session.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        target.auth_version = int(target.auth_version) + 1
+        target.updated_at = next_after(target.updated_at, utc_now())
+        await db.commit()
+        updated_state = CachedUserState(
+            user_id=target.id,
+            username=target.username,
+            role=target.role,
+            is_active=bool(target.is_active),
+            auth_version=int(target.auth_version),
+        )
+
+    await _sync_redis_then_disconnect_ws(
+        user_id=target_user_id,
+        state=updated_state,
+        redis_pool=redis_pool,
+        session_hub=session_hub,
+        disconnect_ws=True,
+        fail_on_redis_error=fail_on_redis_error,
+        log_context="session revoke",
+    )
+
+    async with db_factory() as db:
+        summaries = await load_admin_user_summaries(db, user_ids=[target_user_id])
+        if not summaries:
+            raise ApiError(
+                404,
+                ErrorCode.USER_NOT_FOUND,
+                "User not found.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        return summaries[0]
+
+
+async def delete_user_account(
+    *,
+    target_user_id: uuid.UUID,
+    actor_user_id: uuid.UUID | None,
+    db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    redis_pool: ConnectionPool | None = None,
+    session_hub: SessionHub | None = None,
+    fail_on_redis_error: bool = True,
+) -> None:
+    """Safely delete a user owning 0 sessions and 0 media assets, then tombstone."""
+    async with db_factory() as db:
+        locked_users = list(
+            (
+                await db.scalars(
+                    select(User)
+                    .where(
+                        sa.or_(
+                            User.id == target_user_id,
+                            sa.and_(
+                                User.role == UserRole.ADMIN,
+                                User.is_active.is_(True),
+                            ),
+                        ),
+                    )
+                    .order_by(User.id.asc())
+                    .with_for_update(),
+                    execution_options={"populate_existing": True},
+                )
+            ).all(),
+        )
+        target = next(
+            (row for row in locked_users if row.id == target_user_id),
+            None,
+        )
+        active_admins = [
+            row
+            for row in locked_users
+            if row.role == UserRole.ADMIN and bool(row.is_active)
+        ]
+        if target is None:
+            raise ApiError(
+                404,
+                ErrorCode.USER_NOT_FOUND,
+                "User not found.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if actor_user_id is not None and target.id == actor_user_id:
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_DELETE_SELF,
+                "You cannot delete your own account.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        if (
+            target.role == UserRole.ADMIN
+            and target.is_active
+            and len(active_admins) <= 1
+        ):
+            raise ApiError(
+                409,
+                ErrorCode.CANNOT_DELETE_LAST_ADMIN,
+                "Cannot delete the last active admin account.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+
+        has_sessions = await db.scalar(
+            select(Session.id).where(Session.owner_id == target.id).limit(1),
+        )
+        has_media = (
+            None
+            if has_sessions is not None
+            else await db.scalar(
+                select(MediaAsset.id).where(MediaAsset.owner_id == target.id).limit(1),
+            )
+        )
+        if has_sessions is not None or has_media is not None:
+            raise ApiError(
+                409,
+                ErrorCode.USER_HAS_SESSIONS,
+                "Cannot delete a user who still owns sessions or media assets. "
+                "Delete their sessions first.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+
+        tombstone = CachedUserState(
+            user_id=target.id,
+            username=target.username,
+            role=target.role,
+            is_active=False,
+            auth_version=int(target.auth_version) + 1,
+        )
+        try:
+            await db.delete(target)
+            await db.commit()
+        except IntegrityError as exc:
+            with contextlib.suppress(Exception):
+                await db.rollback()
+            raise ApiError(
+                409,
+                ErrorCode.USER_HAS_SESSIONS,
+                "Cannot delete a user who still owns sessions or media assets. "
+                "Delete their sessions first.",
+                headers=dict(_ADMIN_HEADERS),
+            ) from exc
+
+    await _sync_redis_then_disconnect_ws(
+        user_id=target_user_id,
+        state=tombstone,
+        redis_pool=redis_pool,
+        session_hub=session_hub,
+        disconnect_ws=True,
+        fail_on_redis_error=fail_on_redis_error,
+        log_context="user delete",
+    )

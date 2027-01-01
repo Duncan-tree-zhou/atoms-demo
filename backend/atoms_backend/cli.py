@@ -41,7 +41,7 @@ from atoms_backend.services.auth import (
     MAX_USERNAME_LENGTH,
     AuthStoreUnavailableError,
     hash_password,
-    write_user_state_cache,
+    write_user_state_cache_if_fresh,
 )
 from atoms_backend.services.media_service import MediaAssetService
 from atoms_backend.services.media_storage import BlobStoreRouter
@@ -98,7 +98,7 @@ def _read_password(args: argparse.Namespace, *, required: bool) -> str | None:
     return password
 
 
-async def _bootstrap_user_async(  # noqa: C901, PLR0912, PLR0915
+async def _bootstrap_user_async(  # noqa: C901, PLR0915
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     username = _validate_username(args.username)
@@ -165,8 +165,7 @@ async def _bootstrap_user_async(  # noqa: C901, PLR0912, PLR0915
                     user.role = desired_role
                     bump_version = True
                 if desired_active is not None and desired_active != user.is_active:
-                    if not desired_active:
-                        bump_version = True
+                    bump_version = True
                     user.is_active = desired_active
                 if max_sessions is not None:
                     user.max_retained_sessions = max_sessions
@@ -178,7 +177,7 @@ async def _bootstrap_user_async(  # noqa: C901, PLR0912, PLR0915
 
         redis_synced = False
         try:
-            await write_user_state_cache(redis_pool, user)
+            await write_user_state_cache_if_fresh(redis_pool, user)
             redis_synced = True
         except AuthStoreUnavailableError:
             redis_synced = False

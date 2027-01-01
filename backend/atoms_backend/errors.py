@@ -21,8 +21,10 @@ class ErrorCode(enum.StrEnum):
     """Stable API error codes from docs/API_CONTRACT.md."""
 
     INVALID_REQUEST = "invalid_request"
+    PASSWORD_UNCHANGED = "password_unchanged"  # noqa: S105
     NOT_AUTHENTICATED = "not_authenticated"
     INVALID_CREDENTIALS = "invalid_credentials"
+    INVALID_CURRENT_PASSWORD = "invalid_current_password"  # noqa: S105
     FORBIDDEN = "forbidden"
     SESSION_NOT_FOUND = "session_not_found"
     USER_NOT_FOUND = "user_not_found"
@@ -34,8 +36,16 @@ class ErrorCode(enum.StrEnum):
     PUBLISH_BUSY = "publish_busy"
     SESSION_LIMIT_REACHED = "session_limit_reached"
     SESSION_TOKEN_LIMIT_REACHED = "session_token_limit_reached"  # noqa: S105
+    USERNAME_ALREADY_EXISTS = "username_already_exists"
     CANNOT_DISABLE_SELF = "cannot_disable_self"
     CANNOT_DISABLE_LAST_ADMIN = "cannot_disable_last_admin"
+    CANNOT_DEMOTE_SELF = "cannot_demote_self"
+    CANNOT_DEMOTE_LAST_ADMIN = "cannot_demote_last_admin"
+    CANNOT_RESET_OWN_PASSWORD = "cannot_reset_own_password"  # noqa: S105
+    CANNOT_REVOKE_SELF = "cannot_revoke_self"
+    CANNOT_DELETE_SELF = "cannot_delete_self"
+    CANNOT_DELETE_LAST_ADMIN = "cannot_delete_last_admin"
+    USER_HAS_SESSIONS = "user_has_sessions"
     SESSION_DELETING = "session_deleting"
     ROUTE_NAME_CONFLICT = "route_name_conflict"
     NOTIFICATION_CHANNEL_UNAVAILABLE = "notification_channel_unavailable"
