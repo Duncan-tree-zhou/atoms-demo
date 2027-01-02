@@ -11,12 +11,14 @@ import {
   getVideoPosterUrl,
   MEDIA_MAX_IMAGE_BYTES,
   MEDIA_MAX_VIDEO_BYTES,
+  parseAssetChatMessage,
   parseMediaAsset,
   parseMediaAssetListResponse,
   parseMediaDeleteResult,
   parseMediaUploadInit,
   parseMediaUploadPartResult,
   resolveMediaVariantUrl,
+  serializeComposerMessage,
   validateAssetMetadataEdit,
   validateMediaFileForUpload,
 } from './media-assets';
@@ -279,5 +281,99 @@ describe('Media asset client validation and helpers', () => {
       asset_count: 2,
       max_assets: 100,
     });
+  });
+
+  test('Should serialize and parse Composer asset references cleanly with round-trip parity, special chars, deduplication, and ReDoS safety', () => {
+    const videoAsset: MediaAsset = {
+      ...sampleAsset,
+      id: '9b8c7d6e-5f4a-4b3c-8d2e-1f0a9b8c7d6e',
+      kind: 'video',
+      display_name: 'Chef "Special" (2026) <script>alert(1)</script>',
+      original_filename: 'promo.mp4',
+      mime_type: 'video/mp4',
+    };
+
+    // Chips-only serialization & round-trip (deduplicates repeated asset)
+    const chipsOnly = serializeComposerMessage('   ', [
+      sampleAsset,
+      videoAsset,
+      sampleAsset,
+    ]);
+    expect(chipsOnly).toBe(
+      `Use uploaded image "Hero Coffee Pour" (asset_id: ${sampleAsset.id})\nUse uploaded video "Chef "Special" (2026) <script>alert(1)</script>" (asset_id: ${videoAsset.id})`,
+    );
+    expect(parseAssetChatMessage(chipsOnly)).toEqual({
+      references: [
+        {
+          kind: 'image',
+          filename: 'Hero Coffee Pour',
+          assetId: sampleAsset.id,
+        },
+        {
+          kind: 'video',
+          filename: 'Chef "Special" (2026) <script>alert(1)</script>',
+          assetId: videoAsset.id,
+        },
+      ],
+      text: '',
+    });
+
+    // Chips + multiline prompt text serialization & round-trip
+    const withText = serializeComposerMessage(
+      '  Update the hero banner.\n\nKeep warm tones.  ',
+      [sampleAsset],
+    );
+    expect(withText).toBe(
+      `Update the hero banner.\n\nKeep warm tones.\nUse uploaded image "Hero Coffee Pour" (asset_id: ${sampleAsset.id})`,
+    );
+    expect(parseAssetChatMessage(withText)).toEqual({
+      references: [
+        {
+          kind: 'image',
+          filename: 'Hero Coffee Pour',
+          assetId: sampleAsset.id,
+        },
+      ],
+      text: 'Update the hero banner.\n\nKeep warm tones.',
+    });
+
+    // Inline reference inside prose + unclosed prefix before a real reference
+    const inline = `Please put Use uploaded image "Hero Coffee Pour" (asset_id: ${sampleAsset.id}) in the header.`;
+    expect(parseAssetChatMessage(inline)).toEqual({
+      references: [
+        {
+          kind: 'image',
+          filename: 'Hero Coffee Pour',
+          assetId: sampleAsset.id,
+        },
+      ],
+      text: 'Please put in the header.',
+    });
+
+    const nestedPrefix = `Note Use uploaded image "broken and Use uploaded image "Hero Coffee Pour" (asset_id: ${sampleAsset.id})`;
+    expect(parseAssetChatMessage(nestedPrefix)).toEqual({
+      references: [
+        {
+          kind: 'image',
+          filename: 'Hero Coffee Pour',
+          assetId: sampleAsset.id,
+        },
+      ],
+      text: 'Note Use uploaded image "broken and',
+    });
+
+    // Plain text message with no asset references stays verbatim untouched
+    const untouched = '  Keep spacing\n\n  and **markdown** verbatim.  ';
+    expect(parseAssetChatMessage(untouched)).toEqual({
+      references: [],
+      text: untouched,
+    });
+
+    // ReDoS safety: pathological repeated prefixes/quotes must finish in linear time
+    const malicious = `${'Use uploaded image "'.repeat(2000)}${'"'.repeat(50_000)} (asset_id: `;
+    const start = performance.now();
+    const parsedMalicious = parseAssetChatMessage(malicious);
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(parsedMalicious).toEqual({ references: [], text: malicious });
   });
 });

@@ -151,8 +151,13 @@ describe('Chat | Assets | Data | Site config top-level tabs', () => {
     expect(
       within(list)
         .getAllByRole('tab')
-        .map((tab) => tab.textContent?.trim()),
+        .map((tab) => tab.textContent?.replace(/\d+\+?$/, '').trim()),
     ).toEqual(['Chat', 'Assets', 'Data', 'Site config', 'Preview']);
+    await waitFor(() =>
+      expect(data.querySelector('[data-tab-count="data"]')?.textContent).toBe(
+        '2',
+      ),
+    );
     expect(chat).toHaveAttribute('aria-selected', 'true');
     expect(chat).toHaveAttribute('aria-controls', 'console-panel-chat');
     expect(chat).toHaveAttribute('tabindex', '0');

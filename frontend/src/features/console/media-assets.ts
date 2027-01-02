@@ -339,6 +339,243 @@ export function appendReferenceToDraft(
   return `${draft}${separator}${reference}`;
 }
 
+export interface ParsedAssetChatReference {
+  kind: MediaAssetKind;
+  filename: string;
+  assetId: string;
+}
+
+export interface ParsedAssetChatMessage {
+  references: ParsedAssetChatReference[];
+  text: string;
+}
+
+const IMAGE_REF_PREFIX = 'Use uploaded image "';
+const VIDEO_REF_PREFIX = 'Use uploaded video "';
+const ASSET_ID_MARKER = '" (asset_id: ';
+const ASSET_ID_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+function nextIndexFrom(
+  line: string,
+  needle: string,
+  current: number,
+  fromIndex: number,
+): number {
+  if (current === -1 || current >= fromIndex) return current;
+  return line.indexOf(needle, fromIndex);
+}
+
+function nextPrefixFrom(
+  imageIndex: number,
+  videoIndex: number,
+): { index: number; kind: MediaAssetKind; prefixLength: number } | null {
+  if (imageIndex === -1 && videoIndex === -1) return null;
+  if (imageIndex !== -1 && (videoIndex === -1 || imageIndex < videoIndex)) {
+    return {
+      index: imageIndex,
+      kind: 'image',
+      prefixLength: IMAGE_REF_PREFIX.length,
+    };
+  }
+  return {
+    index: videoIndex,
+    kind: 'video',
+    prefixLength: VIDEO_REF_PREFIX.length,
+  };
+}
+
+function joinRemainingLineSegments(parts: readonly string[]): string {
+  let acc = '';
+  for (const part of parts) {
+    if (part === '') continue;
+    if (acc === '') {
+      acc = part;
+      continue;
+    }
+    const left = acc.replace(/[ \t]+$/, '');
+    const right = part.replace(/^[ \t]+/, '');
+    if (left === '') {
+      acc = right;
+    } else if (right === '') {
+      acc = left;
+    } else {
+      acc = `${left} ${right}`;
+    }
+  }
+  return acc.trim();
+}
+
+/**
+ * Serializes Composer text + visual attached asset chips into the exact
+ * backend/agent-compatible prompt string (`buildAssetChatReference` per asset,
+ * newline-separated) with deduplication by `asset.id`.
+ */
+export function serializeComposerMessage(
+  draft: string,
+  attachedAssets: readonly MediaAsset[],
+): string {
+  const trimmedDraft = draft.trim();
+  const seenIds = new Set<string>();
+  const references: string[] = [];
+  for (const asset of attachedAssets) {
+    if (seenIds.has(asset.id)) continue;
+    seenIds.add(asset.id);
+    references.push(buildAssetChatReference(asset));
+  }
+  if (references.length === 0) return trimmedDraft;
+  let result = trimmedDraft;
+  for (const reference of references) {
+    result = appendReferenceToDraft(result, reference);
+  }
+  return result;
+}
+
+/**
+ * Linear-time, ReDoS-safe parser extracting structured uploaded asset
+ * references (`Use uploaded (image|video) "<label>" (asset_id: <id>)`) and
+ * remaining user prose from a chat message. Messages without valid asset
+ * references are returned completely untouched.
+ */
+export function parseAssetChatMessage(content: string): ParsedAssetChatMessage {
+  if (
+    !content.includes(IMAGE_REF_PREFIX) &&
+    !content.includes(VIDEO_REF_PREFIX)
+  ) {
+    return { references: [], text: content };
+  }
+
+  const lines = content.split(/\r?\n/);
+  const references: ParsedAssetChatReference[] = [];
+  const seenAssetIds = new Set<string>();
+  const keptLines: string[] = [];
+  let droppedRefLineSinceLastText = false;
+
+  for (const line of lines) {
+    if (!line.includes(IMAGE_REF_PREFIX) && !line.includes(VIDEO_REF_PREFIX)) {
+      if (
+        line.trim() === '' &&
+        droppedRefLineSinceLastText &&
+        keptLines.length > 0 &&
+        keptLines[keptLines.length - 1]?.trim() === ''
+      ) {
+        droppedRefLineSinceLastText = false;
+        continue;
+      }
+      droppedRefLineSinceLastText = false;
+      keptLines.push(line);
+      continue;
+    }
+
+    let pos = 0;
+    const textParts: string[] = [];
+    let lineHadRef = false;
+    let nextImageIdx = line.indexOf(IMAGE_REF_PREFIX, 0);
+    let nextVideoIdx = line.indexOf(VIDEO_REF_PREFIX, 0);
+    let nextMarkerIdx = line.indexOf(ASSET_ID_MARKER, 0);
+
+    while (pos < line.length) {
+      nextImageIdx = nextIndexFrom(line, IMAGE_REF_PREFIX, nextImageIdx, pos);
+      nextVideoIdx = nextIndexFrom(line, VIDEO_REF_PREFIX, nextVideoIdx, pos);
+      const prefix = nextPrefixFrom(nextImageIdx, nextVideoIdx);
+      if (!prefix) {
+        textParts.push(line.slice(pos));
+        break;
+      }
+
+      const labelStart = prefix.index + prefix.prefixLength;
+      nextMarkerIdx = nextIndexFrom(
+        line,
+        ASSET_ID_MARKER,
+        nextMarkerIdx,
+        labelStart,
+      );
+      if (nextMarkerIdx === -1) {
+        textParts.push(line.slice(pos));
+        break;
+      }
+
+      nextImageIdx = nextIndexFrom(
+        line,
+        IMAGE_REF_PREFIX,
+        nextImageIdx,
+        labelStart,
+      );
+      nextVideoIdx = nextIndexFrom(
+        line,
+        VIDEO_REF_PREFIX,
+        nextVideoIdx,
+        labelStart,
+      );
+      const nestedPrefix = nextPrefixFrom(nextImageIdx, nextVideoIdx);
+      if (nestedPrefix !== null && nestedPrefix.index < nextMarkerIdx) {
+        textParts.push(line.slice(pos, nestedPrefix.index));
+        pos = nestedPrefix.index;
+        continue;
+      }
+
+      const idStart = nextMarkerIdx + ASSET_ID_MARKER.length;
+      const closeParenIndex = line.indexOf(')', idStart);
+      if (closeParenIndex === -1) {
+        textParts.push(line.slice(pos));
+        break;
+      }
+
+      const filename = line.slice(labelStart, nextMarkerIdx);
+      const assetId = line.slice(idStart, closeParenIndex);
+      if (filename.trim() !== '' && ASSET_ID_TOKEN_PATTERN.test(assetId)) {
+        if (prefix.index > pos) {
+          textParts.push(line.slice(pos, prefix.index));
+        }
+        if (!seenAssetIds.has(assetId)) {
+          seenAssetIds.add(assetId);
+          references.push({
+            kind: prefix.kind,
+            filename,
+            assetId,
+          });
+        }
+        lineHadRef = true;
+        pos = closeParenIndex + 1;
+      } else {
+        textParts.push(line.slice(pos, labelStart));
+        pos = labelStart;
+      }
+    }
+
+    if (!lineHadRef) {
+      droppedRefLineSinceLastText = false;
+      keptLines.push(line);
+    } else {
+      const remaining = joinRemainingLineSegments(textParts);
+      if (remaining !== '') {
+        droppedRefLineSinceLastText = false;
+        keptLines.push(remaining);
+      } else {
+        droppedRefLineSinceLastText = true;
+      }
+    }
+  }
+
+  if (references.length === 0) {
+    return { references: [], text: content };
+  }
+
+  while (keptLines.length > 0 && keptLines[0]?.trim() === '') {
+    keptLines.shift();
+  }
+  while (
+    keptLines.length > 0 &&
+    keptLines[keptLines.length - 1]?.trim() === ''
+  ) {
+    keptLines.pop();
+  }
+
+  return {
+    references,
+    text: keptLines.join('\n'),
+  };
+}
+
 export interface NormalizedAssetMetadata {
   display_name: string;
   alt_text: string | null;

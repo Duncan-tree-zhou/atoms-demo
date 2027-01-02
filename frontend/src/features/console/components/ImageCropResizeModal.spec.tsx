@@ -308,13 +308,11 @@ describe('Unified Image Crop & 2560px Resize Modal + Batch Queue', () => {
     );
 
     const composer = screen.getByRole('textbox', { name: 'Message' });
-    await waitFor(() =>
-      expect(composer).toHaveValue(
-        expect.stringMatching(
-          /^Use uploaded image "latte-hero" \(asset_id: .+\)$/,
-        ),
-      ),
-    );
+    await waitFor(() => {
+      const attached = screen.getByRole('list', { name: 'Attached assets' });
+      expect(attached.textContent).toContain('latte-hero');
+    });
+    expect(composer).toHaveValue('');
 
     // 2. Clipboard paste of a static image opens modal -> Esc cancels without changing composer
     const pastedImg = await createRealImageFile('pasted-shot.png', 1200, 800);
@@ -351,11 +349,11 @@ describe('Unified Image Crop & 2560px Resize Modal + Batch Queue', () => {
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
-    await waitFor(() =>
-      expect((composer as HTMLTextAreaElement).value).toContain(
-        'Use uploaded image "pasted-shot"',
-      ),
-    );
+    await waitFor(() => {
+      const attached = screen.getByRole('list', { name: 'Attached assets' });
+      expect(attached.textContent).toContain('pasted-shot');
+    });
+    expect(composer).toHaveValue('');
   });
 
   test('Should open compact batch optimization queue for multiple static images (never sequential modals), allow per-image crop refinement, and upload all cleanly', async () => {

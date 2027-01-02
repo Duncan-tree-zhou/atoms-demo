@@ -436,7 +436,7 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
       within(assetsRegion).getByText('Close-up latte pour'),
     ).toBeInTheDocument();
 
-    // Use in chat switches to Chat tab, appends reference, and focuses composer
+    // Use in chat switches to Chat tab, attaches visual chip (no raw UUID in textarea), and focuses composer
     const imageCard = within(assetsRegion).getByRole('article', {
       name: 'Media asset Latte Art Banner',
     });
@@ -449,9 +449,14 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     );
     const focusedComposer = screen.getByRole('textbox', { name: 'Message' });
     await waitFor(() => expect(document.activeElement).toBe(focusedComposer));
-    expect(focusedComposer).toHaveValue(
-      `Update the hero section.\nUse uploaded image "Latte Art Banner" (asset_id: ${ASSET_ID})`,
+    expect(focusedComposer).toHaveValue('Update the hero section.');
+    const attachedList = screen.getByRole('list', { name: 'Attached assets' });
+    const chip = attachedList.querySelector<HTMLElement>(
+      `[data-composer-asset-chip="${ASSET_ID}"]`,
     );
+    expect(chip).not.toBeNull();
+    expect(chip?.textContent).toContain('Latte Art Banner');
+    expect(chip?.textContent).not.toContain(ASSET_ID);
   });
 
   test('Should support Composer quick attach, drag-drop, paste and async processing -> WS ready auto-insert', async () => {
@@ -491,11 +496,14 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     await emitFrame(socket, makeAssetUpdatedFrame(readyAsset));
 
     const composer = screen.getByRole('textbox', { name: 'Message' });
-    await waitFor(() =>
-      expect(composer).toHaveValue(
-        `Use uploaded image "hero" (asset_id: ${readyAsset.id})`,
-      ),
-    );
+    await waitFor(() => {
+      const chip = document.querySelector<HTMLElement>(
+        `[data-composer-asset-chip="${readyAsset.id}"]`,
+      );
+      expect(chip).not.toBeNull();
+      expect(chip?.textContent).toContain('hero');
+    });
+    expect(composer).toHaveValue('');
 
     // Paste SVG rejected cleanly inline in Composer (real DataTransfer in Chromium)
     const svgFile = makeFile('bad.svg', 24, 'image/svg+xml');
@@ -563,11 +571,18 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
       Object.defineProperty(dropEvent, 'dataTransfer', { value: dropTransfer });
       fireEvent(dropzone, dropEvent);
     }
-    await waitFor(() =>
-      expect(composer).toHaveValue(
-        `Use uploaded image "hero" (asset_id: ${readyAsset.id})\nUse uploaded video "Clip Drop" (asset_id: asset-drop-1)`,
-      ),
-    );
+    await waitFor(() => {
+      const heroChip = document.querySelector<HTMLElement>(
+        `[data-composer-asset-chip="${readyAsset.id}"]`,
+      );
+      const dropChip = document.querySelector<HTMLElement>(
+        '[data-composer-asset-chip="asset-drop-1"]',
+      );
+      expect(heroChip).not.toBeNull();
+      expect(dropChip).not.toBeNull();
+      expect(dropChip?.textContent).toContain('Clip Drop');
+    });
+    expect(composer).toHaveValue('');
   });
 
   test('Should confirm Delete, show published-site notice when still_used_by_published is true, sync WS frames & reconnect hydrate', async () => {
@@ -718,6 +733,7 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
       expect(
         screen.getByRole('button', { name: 'Attach media' }),
       ).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Library' })).toBeDisabled();
 
       await user.click(screen.getByRole('tab', { name: 'Assets' }));
       const assetsRegion = await screen.findByRole('region', {
@@ -1208,11 +1224,14 @@ describe('Session Media Assets tab, chunked upload, Composer attach & WS sync', 
     await emitFrame(socket, makeAssetUpdatedFrame(readyAsset));
 
     const composer = screen.getByRole('textbox', { name: 'Message' });
-    await waitFor(() =>
-      expect(composer).toHaveValue(
-        `Use uploaded image "Fast Worker Shot" (asset_id: ${raceAssetId})`,
-      ),
-    );
+    await waitFor(() => {
+      const chip = document.querySelector<HTMLElement>(
+        `[data-composer-asset-chip="${raceAssetId}"]`,
+      );
+      expect(chip).not.toBeNull();
+      expect(chip?.textContent).toContain('Fast Worker Shot');
+    });
+    expect(composer).toHaveValue('');
 
     // Now HTTP 202 processing settles — must NOT regress card or add Processing chip!
     await act(async () => {
