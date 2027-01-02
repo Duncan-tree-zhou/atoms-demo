@@ -227,7 +227,7 @@ Run this retention procedure after a new release has been verified healthy (or w
 - **Retain**:
   - The active release resolved by `/opt/atoms-demo/current` and all 4 of its SHA-tagged images (`atoms-demo-backend`, `atoms-demo-frontend`, `atoms-demo-proxy`, `atoms-demo-internal-gateway`);
   - The previous **1–2** known-good rollback release directories under `/opt/atoms-demo/releases/` and all 4 SHA-tagged images for each retained rollback SHA;
-  - Active/base images (`postgres:16-alpine`, `redis:7-alpine`, `caddy:2.10-alpine`, `nginx:alpine`, `node:26-trixie-slim`, `python:3.12-slim-trixie`);
+  - Active/base images (`postgres:16-alpine`, `redis:7-alpine`, `caddy:2.10-alpine`, `node:26-trixie-slim`, `python:3.12-slim-trixie`);
   - All 4 active named Docker volumes (`atoms-demo_postgres_data`, `atoms-demo_redis_data`, `atoms-demo_caddy_data`, `atoms-demo_caddy_config`);
   - `/opt/atoms-demo/.env`, `/opt/atoms-demo/data/` (all workspaces, staging, published sites, session-storage, and media directories), and `/opt/atoms-demo/backups/` (especially pre-migration SQL dumps).
 - **NEVER run blind prune commands**:
@@ -252,21 +252,31 @@ docker volume ls
 '
 ```
 
-Identify the exact full 40/64-char SHA of `KEEP_CUR` (from `readlink -f /opt/atoms-demo/current`) and `KEEP_PREV` (the immediate rollback release; optionally also set `KEEP_PREV2` to retain 2 rollback releases).
+Identify the exact full 64-char SHA of `KEEP_CUR` (from `readlink -f /opt/atoms-demo/current`) and `KEEP_PREV` (the immediate rollback release; optionally also set `KEEP_PREV2` to retain 2 rollback releases).
 
 ### Step 2: Prune old releases, old `atoms-demo-*` image tags, and BuildKit cache
 
-Pass explicit retained SHAs — never rely on wildcards without a guard check:
+Pass explicit retained 64-char hex SHAs inside a subshell (so a validation abort never closes an interactive terminal) — never rely on wildcards without a guard check:
 
 ```bash
+(
+set -euo pipefail
+
 KEEP_CUR="<current-release-sha>"
 KEEP_PREV="<previous-rollback-sha>"
 KEEP_PREV2=""   # optional second rollback SHA; leave empty to keep current + 1 rollback
 
-# Validate SHAs locally before interpolating into the remote command.
-case "$KEEP_CUR" in ''|*[!0-9a-f]*) echo "Invalid KEEP_CUR" >&2; exit 1 ;; esac
-case "$KEEP_PREV" in ''|*[!0-9a-f]*) echo "Invalid KEEP_PREV" >&2; exit 1 ;; esac
-case "$KEEP_PREV2" in *[!0-9a-f]*) echo "Invalid KEEP_PREV2" >&2; exit 1 ;; esac
+# Validate strict 64-hex SHAs and distinctness locally before interpolating into the remote command.
+is_sha64() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{64}$'; }
+is_sha64 "$KEEP_CUR" || { echo "ABORT: invalid 64-hex KEEP_CUR" >&2; exit 1; }
+is_sha64 "$KEEP_PREV" || { echo "ABORT: invalid 64-hex KEEP_PREV" >&2; exit 1; }
+if [ -n "$KEEP_PREV2" ]; then
+  is_sha64 "$KEEP_PREV2" || { echo "ABORT: invalid 64-hex KEEP_PREV2" >&2; exit 1; }
+fi
+if [ "$KEEP_PREV" = "$KEEP_CUR" ] || { [ -n "$KEEP_PREV2" ] && { [ "$KEEP_PREV2" = "$KEEP_CUR" ] || [ "$KEEP_PREV2" = "$KEEP_PREV" ]; }; }; then
+  echo "ABORT: KEEP_CUR, KEEP_PREV, and KEEP_PREV2 must be distinct SHAs" >&2
+  exit 1
+fi
 
 workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 600 -c "
 set -euo pipefail
@@ -275,13 +285,25 @@ KEEP_CUR='${KEEP_CUR}'
 KEEP_PREV='${KEEP_PREV}'
 KEEP_PREV2='${KEEP_PREV2}'
 
+# Re-validate strict 64-hex SHAs, distinctness, and release directories remotely before any deletion.
+is_sha64() { printf '%s\n' \"\$1\" | grep -Eq '^[0-9a-f]{64}\$'; }
+is_sha64 \"\$KEEP_CUR\" || { echo 'ABORT: invalid 64-hex KEEP_CUR' >&2; exit 1; }
+is_sha64 \"\$KEEP_PREV\" || { echo 'ABORT: invalid 64-hex KEEP_PREV' >&2; exit 1; }
+if [ -n \"\$KEEP_PREV2\" ]; then
+  is_sha64 \"\$KEEP_PREV2\" || { echo 'ABORT: invalid 64-hex KEEP_PREV2' >&2; exit 1; }
+fi
+if [ \"\$KEEP_PREV\" = \"\$KEEP_CUR\" ] || { [ -n \"\$KEEP_PREV2\" ] && { [ \"\$KEEP_PREV2\" = \"\$KEEP_CUR\" ] || [ \"\$KEEP_PREV2\" = \"\$KEEP_PREV\" ]; }; }; then
+  echo 'ABORT: KEEP_CUR, KEEP_PREV, and KEEP_PREV2 must be distinct SHAs' >&2
+  exit 1
+fi
+
 REAL_CUR=\$(basename \"\$(readlink -f /opt/atoms-demo/current)\")
-if [ \"\$REAL_CUR\" != \"\$KEEP_CUR\" ] || [ ! -d \"/opt/atoms-demo/releases/\$KEEP_PREV\" ]; then
-  echo \"ABORT: verify KEEP_CUR (\$REAL_CUR) and KEEP_PREV dir exist before pruning\" >&2
+if [ \"\$REAL_CUR\" != \"\$KEEP_CUR\" ] || [ ! -d \"/opt/atoms-demo/releases/\$KEEP_CUR\" ] || [ ! -d \"/opt/atoms-demo/releases/\$KEEP_PREV\" ]; then
+  echo \"ABORT: verify KEEP_CUR (\$REAL_CUR) and KEEP_PREV dirs exist before pruning\" >&2
   exit 1
 fi
 if [ -n \"\$KEEP_PREV2\" ] && [ ! -d \"/opt/atoms-demo/releases/\$KEEP_PREV2\" ]; then
-  echo \"ABORT: KEEP_PREV2 dir does not exist\" >&2
+  echo 'ABORT: KEEP_PREV2 dir does not exist' >&2
   exit 1
 fi
 
@@ -298,18 +320,18 @@ done
 
 # 2. Remove old unused atoms-demo-* image tags (never touching retained SHAs or active container images).
 ACTIVE_IDS=\$(docker ps -a -q | xargs -r docker inspect --format '{{.Image}}')
-while IFS='|' read -r repo tag img_id; do
+docker images --no-trunc --format '{{.Repository}}|{{.Tag}}|{{.ID}}' | while IFS='|' read -r repo tag img_id; do
   case \"\$repo\" in atoms-demo-*) ;; *) continue ;; esac
   if [ \"\$tag\" = \"\$KEEP_CUR\" ] || [ \"\$tag\" = \"\$KEEP_PREV\" ] || { [ -n \"\$KEEP_PREV2\" ] && [ \"\$tag\" = \"\$KEEP_PREV2\" ]; }; then
     continue
   fi
   [ \"\$tag\" = '<none>' ] && continue
-  if echo \"\$ACTIVE_IDS\" | grep -Fxq \"\$img_id\"; then
+  if printf '%s\n' \"\$ACTIVE_IDS\" | grep -Fxq \"\$img_id\"; then
     echo \"PROTECT container image: \${repo}:\${tag}\"
     continue
   fi
-  docker rmi \"\${repo}:\${tag}\" >/dev/null || true
-done < <(docker images --no-trunc --format '{{.Repository}}|{{.Tag}}|{{.ID}}')
+  docker rmi \"\${repo}:\${tag}\" </dev/null >/dev/null || true
+done
 
 # 3. Remove dangling (<none>) untagged images ONLY (never pass -a here).
 docker image prune -f
@@ -317,6 +339,7 @@ docker image prune -f
 # 4. Cap BuildKit cache safely at 4GB.
 docker builder prune --keep-storage=4GB --force | tail -n 10
 "
+)
 ```
 
 - **Moby 29 + containerd snapshotter note (`SHARED=true` build cache)**: On Moby 29, historical multi-stage BuildKit cache entries marked `SHARED=true` can retain tens of GiB inside `/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs` even after old `atoms-demo-*` images are removed, and `docker builder prune --keep-storage=4GB --force` alone may not evict them. If `docker system df` still shows large `Build Cache` or `df -h /` remains below the `40%` free target, safely prune unused build cache older than 48 hours (preserving recent rebuild cache without touching running containers, tagged images, or volumes):
