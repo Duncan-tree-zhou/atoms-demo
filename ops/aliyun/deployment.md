@@ -88,7 +88,7 @@ Inputs: an owner/PO-approved task and merged commit SHA, repo code, and the serv
 
    Use `up -d` only. Never `docker compose down -v`; never remove volumes or data.
    Batch releases adding the pinned `api-proxy` network create that new internal network and recreate `proxy`/`backend` (existing `edge` network is unchanged); verify `docker network inspect atoms-demo_api-proxy` shows `172.30.0.0/24`, proxy `172.30.0.2`, backend `172.30.0.3`, and backend env `ATOMS_BACKEND_TRUSTED_PROXY_CIDRS` is `172.30.0.2/32`. Do not edit the IPAM of the existing `edge` network in place (Compose cannot update an attached network safely).
-7. **Do not clean up previous releases immediately.** Keep at least the last known-good release and its images for rollback. Never delete the release `current` points to.
+7. **Do not clean up previous releases immediately.** Keep at least the last known-good release and its images for rollback. Never delete the release `current` points to. Once the new release is verified healthy, follow [Post-Deploy Disk Retention & Pruning](#post-deploy-disk-retention--pruning-213) to keep disk headroom above `40%` free.
 
 - The public edge must terminate HTTPS on 443 and redirect HTTP 80 to HTTPS. Only 80/443 (plus ICMP) are public. Keep PostgreSQL, Redis, backend, worker, and internal APIs private; `/internal/*` must return 404 publicly.
 - TLS certificates are obtained and renewed by Caddy via ACME (ports 80/443) and stored in the `caddy_data` volume. Do not change DNS or ICP records to do it.
@@ -215,3 +215,159 @@ workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 120 -c \
 
 - Confirm `backend` is running with `ATOMS_BACKEND_ENVIRONMENT=production` (restart `backend` with `docker compose --env-file /opt/atoms-demo/.env -f ops/compose.yaml restart backend` if you need to force-close any idle pre-rotation WebSockets).
 - Run the full post-deploy RBAC & security verification checklist in [Verification](verification.md#multi-account-rbac--production-hardening-201).
+
+## Post-Deploy Disk Retention & Pruning (#213)
+
+The ECS root volume (`/dev/vda3`, ~99 GiB) holds `/var/lib/containerd` (image layers and BuildKit overlayfs snapshots), `/var/lib/docker`, and `/opt/atoms-demo`. Because every release builds new SHA-tagged images (`atoms-demo-backend` is ~1.8 GiB) and BuildKit retains historical multi-stage build snapshots, unpruned deploys will steadily erode free space toward the `20%` media-upload cutoff (`ATOMS_MEDIA_DISK_MIN_FREE_PCT=20`, which returns `507 insufficient_storage`).
+
+Run this retention procedure after a new release has been verified healthy (or whenever free disk drops below **`40%`**).
+
+### Retention policy and non-negotiable guardrails
+
+- **Retain**:
+  - The active release resolved by `/opt/atoms-demo/current` and all 4 of its SHA-tagged images (`atoms-demo-backend`, `atoms-demo-frontend`, `atoms-demo-proxy`, `atoms-demo-internal-gateway`);
+  - The previous **1–2** known-good rollback release directories under `/opt/atoms-demo/releases/` and all 4 SHA-tagged images for each retained rollback SHA;
+  - Active/base images (`postgres:16-alpine`, `redis:7-alpine`, `caddy:2.10-alpine`, `nginx:alpine`, `node:26-trixie-slim`, `python:3.12-slim-trixie`);
+  - All 4 active named Docker volumes (`atoms-demo_postgres_data`, `atoms-demo_redis_data`, `atoms-demo_caddy_data`, `atoms-demo_caddy_config`);
+  - `/opt/atoms-demo/.env`, `/opt/atoms-demo/data/` (all workspaces, staging, published sites, session-storage, and media directories), and `/opt/atoms-demo/backups/` (especially pre-migration SQL dumps).
+- **NEVER run blind prune commands**:
+  - **NEVER** run `docker system prune -a --volumes`, `docker system prune --volumes`, `docker volume prune`, or `docker compose down -v`.
+  - If any service is temporarily stopped or recreated during maintenance, blind `--volumes` or `volume prune` can permanently destroy PostgreSQL data, Redis session/auth state, or Caddy ACME certificates; blind `image prune -a` can also delete rollback images needed for emergency recovery.
+
+### Step 1: Capture before-state & inspect active containers and volumes
+
+Always verify running containers, their exact image IDs, and mounted volumes before deleting anything:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 120 -c '
+set -eu
+df -h /
+docker system df
+readlink -f /opt/atoms-demo/current
+ls -lt /opt/atoms-demo/releases/
+docker ps -a --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+docker ps -a -q | xargs -r docker inspect \
+  --format "{{.Name}} | {{.Image}} | {{range .Mounts}}{{.Type}}:{{.Name}}->{{.Destination}} {{end}}"
+docker volume ls
+'
+```
+
+Identify the exact full 40/64-char SHA of `KEEP_CUR` (from `readlink -f /opt/atoms-demo/current`) and `KEEP_PREV` (the immediate rollback release; optionally also set `KEEP_PREV2` to retain 2 rollback releases).
+
+### Step 2: Prune old releases, old `atoms-demo-*` image tags, and BuildKit cache
+
+Pass explicit retained SHAs — never rely on wildcards without a guard check:
+
+```bash
+KEEP_CUR="<current-release-sha>"
+KEEP_PREV="<previous-rollback-sha>"
+KEEP_PREV2=""   # optional second rollback SHA; leave empty to keep current + 1 rollback
+
+# Validate SHAs locally before interpolating into the remote command.
+case "$KEEP_CUR" in ''|*[!0-9a-f]*) echo "Invalid KEEP_CUR" >&2; exit 1 ;; esac
+case "$KEEP_PREV" in ''|*[!0-9a-f]*) echo "Invalid KEEP_PREV" >&2; exit 1 ;; esac
+case "$KEEP_PREV2" in *[!0-9a-f]*) echo "Invalid KEEP_PREV2" >&2; exit 1 ;; esac
+
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 600 -c "
+set -euo pipefail
+
+KEEP_CUR='${KEEP_CUR}'
+KEEP_PREV='${KEEP_PREV}'
+KEEP_PREV2='${KEEP_PREV2}'
+
+REAL_CUR=\$(basename \"\$(readlink -f /opt/atoms-demo/current)\")
+if [ \"\$REAL_CUR\" != \"\$KEEP_CUR\" ] || [ ! -d \"/opt/atoms-demo/releases/\$KEEP_PREV\" ]; then
+  echo \"ABORT: verify KEEP_CUR (\$REAL_CUR) and KEEP_PREV dir exist before pruning\" >&2
+  exit 1
+fi
+if [ -n \"\$KEEP_PREV2\" ] && [ ! -d \"/opt/atoms-demo/releases/\$KEEP_PREV2\" ]; then
+  echo \"ABORT: KEEP_PREV2 dir does not exist\" >&2
+  exit 1
+fi
+
+# 1. Remove old release directories (strictly keeping current + 1-2 rollback releases).
+for d in /opt/atoms-demo/releases/*; do
+  [ -d \"\$d\" ] || continue
+  base=\$(basename \"\$d\")
+  if [ \"\$base\" = \"\$KEEP_CUR\" ] || [ \"\$base\" = \"\$KEEP_PREV\" ] || { [ -n \"\$KEEP_PREV2\" ] && [ \"\$base\" = \"\$KEEP_PREV2\" ]; }; then
+    echo \"KEEP release: \$base\"
+    continue
+  fi
+  rm -rf \"\$d\"
+done
+
+# 2. Remove old unused atoms-demo-* image tags (never touching retained SHAs or active container images).
+ACTIVE_IDS=\$(docker ps -a -q | xargs -r docker inspect --format '{{.Image}}')
+while IFS='|' read -r repo tag img_id; do
+  case \"\$repo\" in atoms-demo-*) ;; *) continue ;; esac
+  if [ \"\$tag\" = \"\$KEEP_CUR\" ] || [ \"\$tag\" = \"\$KEEP_PREV\" ] || { [ -n \"\$KEEP_PREV2\" ] && [ \"\$tag\" = \"\$KEEP_PREV2\" ]; }; then
+    continue
+  fi
+  [ \"\$tag\" = '<none>' ] && continue
+  if echo \"\$ACTIVE_IDS\" | grep -Fxq \"\$img_id\"; then
+    echo \"PROTECT container image: \${repo}:\${tag}\"
+    continue
+  fi
+  docker rmi \"\${repo}:\${tag}\" >/dev/null || true
+done < <(docker images --no-trunc --format '{{.Repository}}|{{.Tag}}|{{.ID}}')
+
+# 3. Remove dangling (<none>) untagged images ONLY (never pass -a here).
+docker image prune -f
+
+# 4. Cap BuildKit cache safely at 4GB.
+docker builder prune --keep-storage=4GB --force | tail -n 10
+"
+```
+
+- **Moby 29 + containerd snapshotter note (`SHARED=true` build cache)**: On Moby 29, historical multi-stage BuildKit cache entries marked `SHARED=true` can retain tens of GiB inside `/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs` even after old `atoms-demo-*` images are removed, and `docker builder prune --keep-storage=4GB --force` alone may not evict them. If `docker system df` still shows large `Build Cache` or `df -h /` remains below the `40%` free target, safely prune unused build cache older than 48 hours (preserving recent rebuild cache without touching running containers, tagged images, or volumes):
+
+  ```bash
+  workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 300 -c \
+    'docker builder prune --all --filter "until=48h" --force | tail -n 10'
+  ```
+
+### Step 3: Optional verified orphan anonymous volume cleanup
+
+Only if `docker volume ls` shows anonymous 64-hex volumes from past one-off containers (never run `docker volume prune`), inspect and remove **only** volumes that pass all four checks: (1) name does **not** match `postgres|redis|caddy|atoms-demo`, (2) name is strictly 64 lowercase hex chars, (3) not mounted by any container in `docker ps -a`, and (4) carries the `com.docker.volume.anonymous` label:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 120 -c '
+set -euo pipefail
+MOUNTED=$(docker ps -a -q | xargs -r docker inspect \
+  --format "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}}{{\"\\n\"}}{{end}}{{end}}" | sed "/^$/d" | sort -u)
+for v in $(docker volume ls -q); do
+  if echo "$v" | grep -iqE "postgres|redis|caddy|atoms-demo"; then continue; fi
+  if ! echo "$v" | grep -qE "^[0-9a-f]{64}$"; then continue; fi
+  if echo "$MOUNTED" | grep -Fxq "$v"; then continue; fi
+  lbls=$(docker volume inspect -f "{{.Labels}}" "$v" 2>/dev/null || echo "")
+  case "$lbls" in
+    *com.docker.volume.anonymous*) docker volume rm "$v" >/dev/null ;;
+  esac
+done
+docker volume ls
+'
+```
+
+### Step 4: Post-prune verification target
+
+Confirm free disk is **`>= 40%` free** (well above the `20%` `ATOMS_MEDIA_DISK_MIN_FREE_PCT` media-upload cutoff), rollback assets remain intact, and the live stack is unaffected:
+
+```bash
+workbench exec -i "$INSTANCE_ID" -r "$REGION_ID" --timeout 120 -c '
+set -eu
+df -h /
+docker system df
+du -sh /var/lib/containerd /var/lib/docker /opt/atoms-demo/*
+ls -la /opt/atoms-demo/releases/
+docker images --format "table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Size}}"
+docker volume ls
+docker ps -a --format "table {{.Names}}\t{{.Status}}"
+'
+curl -fsS https://aether.treezh.com/api/health
+```
+
+Expected checks:
+- Root filesystem `/` reports **`>= 40%` free** (and Admin Console `Overview & Usage -> Host free disk` shows no `Near 20% watermark` warning).
+- `/opt/atoms-demo/releases/` retains `current` plus 1–2 rollback releases, and all 4 `atoms-demo-*` images for each retained SHA remain present.
+- All 4 named volumes (`atoms-demo_postgres_data`, `atoms-demo_redis_data`, `atoms-demo_caddy_data`, `atoms-demo_caddy_config`), `/opt/atoms-demo/.env`, `/opt/atoms-demo/data/`, and `/opt/atoms-demo/backups/` remain untouched.
+- All 7 production containers stay `Up (healthy)` and `https://aether.treezh.com/api/health` returns `200 {"status":"ok"}`.
