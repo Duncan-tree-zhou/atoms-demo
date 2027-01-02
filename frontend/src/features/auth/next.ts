@@ -69,9 +69,13 @@ function normalizePathname(pathname: string): string {
   return pathname.replace(/\/+$/, '').toLowerCase();
 }
 
-function isLoginPath(pathname: string): boolean {
+function isAuthEntryPath(pathname: string): boolean {
   const normalized = normalizePathname(pathname);
-  return normalized === '/login' || normalized === '/admin/login';
+  return (
+    normalized === '/login' ||
+    normalized === '/admin/login' ||
+    normalized === '/register'
+  );
 }
 
 export function isAdminPath(pathname: string): boolean {
@@ -109,7 +113,10 @@ function parseSafeNextWithDecoded(
     return null;
   }
   if (hasDotSegment(parsed.pathname)) return null;
-  if (isLoginPath(parsed.pathname) || isLoginPath(pathnamePart(decoded))) {
+  if (
+    isAuthEntryPath(parsed.pathname) ||
+    isAuthEntryPath(pathnamePart(decoded))
+  ) {
     return null;
   }
   if (parsed.pathname + parsed.search + parsed.hash !== raw) {

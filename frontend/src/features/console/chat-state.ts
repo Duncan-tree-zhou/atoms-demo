@@ -8,6 +8,8 @@ import {
   messageForWsError,
   SESSION_TOKEN_LIMIT_REACHED_CODE,
   SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+  USER_TOKEN_LIMIT_REACHED_CODE,
+  USER_TOKEN_LIMIT_REACHED_MESSAGE,
 } from './errors';
 import { isOlderSessionSnapshot } from './sessions-state';
 import {
@@ -1597,10 +1599,12 @@ function applyTurnFinishedFrame(
     frame.error?.message.trim() ||
     (frame.error?.code === SESSION_TOKEN_LIMIT_REACHED_CODE
       ? SESSION_TOKEN_LIMIT_REACHED_MESSAGE
-      : messageForErrorCode(
-          frame.error?.code,
-          'The turn failed. Please try again.',
-        ));
+      : frame.error?.code === USER_TOKEN_LIMIT_REACHED_CODE
+        ? USER_TOKEN_LIMIT_REACHED_MESSAGE
+        : messageForErrorCode(
+            frame.error?.code,
+            'The turn failed. Please try again.',
+          ));
 
   return {
     ...base,

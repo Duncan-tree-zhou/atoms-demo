@@ -13,6 +13,10 @@ import {
 } from '@/features/share/share';
 import { env } from '@/shared/config/env';
 import {
+  type AdminInviteCreateBody,
+  type AdminInviteCreateResponse,
+  type AdminInviteSummary,
+  type AdminInvitesResponse,
   type AdminOverviewResponse,
   type AdminResetPasswordBody,
   type AdminSessionSummary,
@@ -23,6 +27,9 @@ import {
   type AdminUserPatchResponse,
   type AdminUserSummary,
   type AdminUsersResponse,
+  parseAdminInviteCreateResponse,
+  parseAdminInviteRevokeResponse,
+  parseAdminInvitesResponse,
   parseAdminOverviewResponse,
   parseAdminSessionSummary,
   parseAdminSessionsResponse,
@@ -277,6 +284,15 @@ export interface ConsoleApi {
     signal?: AbortSignal,
   ) => Promise<AdminUserSummary>;
   deleteAdminUser: (userId: string, signal?: AbortSignal) => Promise<void>;
+  listAdminInvites: (signal?: AbortSignal) => Promise<AdminInvitesResponse>;
+  createAdminInvite: (
+    body?: AdminInviteCreateBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminInviteCreateResponse>;
+  revokeAdminInvite: (
+    inviteId: string,
+    signal?: AbortSignal,
+  ) => Promise<AdminInviteSummary>;
   getSessionConfig: (
     id: string,
     signal?: AbortSignal,
@@ -1138,6 +1154,42 @@ export function createConsoleApi(
         signal,
         cache: 'no-store',
       });
+    },
+
+    async listAdminInvites(signal) {
+      const payload = await request('/admin/invites', {
+        signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminInvitesResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async createAdminInvite(body, signal) {
+      const payload = await request('/admin/invites', {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+        signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminInviteCreateResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async revokeAdminInvite(inviteId, signal) {
+      const payload = await request(
+        `/admin/invites/${encodeURIComponent(inviteId)}/revoke`,
+        {
+          method: 'POST',
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminInviteRevokeResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed.invite;
     },
 
     async getSessionConfig(id, signal) {

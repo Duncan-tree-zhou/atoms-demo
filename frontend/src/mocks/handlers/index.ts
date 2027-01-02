@@ -4,6 +4,7 @@ import { sessionsHandlers } from './sessions';
 
 export {
   adminHandlers,
+  adminInvitesUrl,
   adminOverviewUrl,
   adminSessionsUrl,
   adminUsageSessionsUrl,
@@ -18,11 +19,15 @@ export {
   authLoginUrl,
   authLogoutUrl,
   authMeUrl,
+  authRegisterUrl,
+  authRegistrationConfigUrl,
   configureMockAuth,
   deleteMockAccountRecord,
   getMockAccountById,
   getMockAccounts,
   getMockAuthUser,
+  getMockInviteById,
+  getMockInvites,
   MOCK_ADMIN_ID,
   MOCK_ADMIN_USER,
   MOCK_FIXTURE_PASSWORD,
@@ -34,10 +39,14 @@ export {
   type MockAuthLoginFailure,
   type MockAuthLogoutFailure,
   type MockAuthMeFailure,
+  type MockAuthRegisterFailure,
   type MockAuthUser,
+  type MockInviteRecord,
   resetMockAuth,
   seedMockAccount,
+  seedMockInvite,
   setMockAuthUser,
+  updateMockAccountRecord,
 } from './auth';
 export {
   configureMockAdmin,

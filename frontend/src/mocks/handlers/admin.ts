@@ -12,12 +12,18 @@ import { isSessionStatus } from '@/features/console/types';
 import { env } from '@/shared/config/env';
 import {
   deleteMockAccountRecord,
+  generateMockInviteCode,
   getMockAccountById,
   getMockAccounts,
   getMockAuthUser,
+  getMockInviteById,
+  getMockInvites,
   requireMockAdmin,
   seedMockAccount,
+  seedMockInvite,
+  toAdminInviteSummary,
   updateMockAccountRecord,
+  updateMockInviteRecord,
 } from './auth';
 import {
   buildMockSessionCsvResponse,
@@ -134,6 +140,9 @@ function toAdminUserSummary(
     max_retained_sessions: account.max_retained_sessions,
     session_count: owned.length,
     total_tokens: totalTokens,
+    lifetime_tokens_used: Math.max(account.lifetime_tokens_used, totalTokens),
+    max_total_tokens: account.max_total_tokens,
+    invited_by_code_prefix: account.invited_by_code_prefix,
     last_login_at: account.last_login_at,
     created_at: account.created_at,
     updated_at: account.updated_at,
@@ -192,6 +201,7 @@ export const adminOverviewUrl = `${env.API_URL}/admin/overview`;
 export const adminUsageSessionsUrl = `${env.API_URL}/admin/usage/sessions`;
 export const adminSessionsUrl = `${env.API_URL}/admin/sessions`;
 export const adminUsersUrl = `${env.API_URL}/admin/users`;
+export const adminInvitesUrl = `${env.API_URL}/admin/invites`;
 
 export const adminHandlers = [
   http.get(`${env.API_URL}/usage/sessions`, ({ request }) =>
@@ -516,6 +526,21 @@ export const adminHandlers = [
       }
       maxRetainedSessions = q;
     }
+    let maxTotalTokens: number | null = null;
+    if (Object.hasOwn(record, 'max_total_tokens')) {
+      const cap = record.max_total_tokens;
+      if (
+        cap !== null &&
+        (typeof cap !== 'number' || !Number.isSafeInteger(cap) || cap < 1)
+      ) {
+        return adminError(
+          400,
+          'invalid_request',
+          'max_total_tokens must be a positive integer or null.',
+        );
+      }
+      maxTotalTokens = cap;
+    }
     let isActive = true;
     if (Object.hasOwn(record, 'is_active')) {
       if (typeof record.is_active !== 'boolean') {
@@ -545,6 +570,9 @@ export const adminHandlers = [
       role,
       is_active: isActive,
       max_retained_sessions: maxRetainedSessions,
+      lifetime_tokens_used: 0,
+      max_total_tokens: maxTotalTokens,
+      invited_by_code_prefix: null,
       last_login_at: null,
       created_at: now,
       updated_at: now,
@@ -579,7 +607,8 @@ export const adminHandlers = [
     const hasIsActive = Object.hasOwn(record, 'is_active');
     const hasRole = Object.hasOwn(record, 'role');
     const hasQuota = Object.hasOwn(record, 'max_retained_sessions');
-    if (!hasIsActive && !hasRole && !hasQuota) {
+    const hasMaxTotalTokens = Object.hasOwn(record, 'max_total_tokens');
+    if (!hasIsActive && !hasRole && !hasQuota && !hasMaxTotalTokens) {
       return adminError(
         400,
         'invalid_request',
@@ -615,6 +644,21 @@ export const adminHandlers = [
         );
       }
       nextQuota = q;
+    }
+    let nextMaxTotalTokens = target.max_total_tokens;
+    if (hasMaxTotalTokens) {
+      const cap = record.max_total_tokens;
+      if (
+        cap !== null &&
+        (typeof cap !== 'number' || !Number.isSafeInteger(cap) || cap < 1)
+      ) {
+        return adminError(
+          400,
+          'invalid_request',
+          'max_total_tokens must be a positive integer or null.',
+        );
+      }
+      nextMaxTotalTokens = cap;
     }
 
     const currentUser = getMockAuthUser();
@@ -679,6 +723,7 @@ export const adminHandlers = [
       is_active: nextIsActive,
       role: nextRole,
       max_retained_sessions: nextQuota,
+      max_total_tokens: nextMaxTotalTokens,
       updated_at: now,
     }));
     if (!updated) {
@@ -848,5 +893,163 @@ export const adminHandlers = [
     }
     deleteMockAccountRecord(userId);
     return new HttpResponse(null, { status: 204, headers: adminHeaders });
+  }),
+
+  http.get(adminInvitesUrl, () => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const invites = getMockInvites().map(toAdminInviteSummary);
+    return HttpResponse.json(
+      { invites, total: invites.length },
+      { headers: adminHeaders },
+    );
+  }),
+
+  http.post(adminInvitesUrl, async ({ request }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const text = await request.text();
+    let record: Record<string, unknown> = {};
+    if (text.trim() !== '') {
+      let body: unknown;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return adminError(400, 'invalid_request', 'Malformed JSON body.');
+      }
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return adminError(
+          400,
+          'invalid_request',
+          'Body must be a JSON object.',
+        );
+      }
+      record = body as Record<string, unknown>;
+    }
+
+    let note = '';
+    if (Object.hasOwn(record, 'note')) {
+      if (typeof record.note !== 'string') {
+        return adminError(400, 'invalid_request', 'note must be a string.');
+      }
+      const trimmed = record.note.trim();
+      if ([...trimmed].length > 200 || hasControlChars(trimmed)) {
+        return adminError(400, 'invalid_request', 'Invalid note.');
+      }
+      note = trimmed;
+    }
+
+    let maxUses = 1;
+    if (Object.hasOwn(record, 'max_uses')) {
+      const m = record.max_uses;
+      if (typeof m !== 'number' || !Number.isInteger(m) || m < 1 || m > 1000) {
+        return adminError(
+          400,
+          'invalid_request',
+          'max_uses must be an integer between 1 and 1000.',
+        );
+      }
+      maxUses = m;
+    }
+
+    let expiresInHours: number | null = 168;
+    if (Object.hasOwn(record, 'expires_in_hours')) {
+      const h = record.expires_in_hours;
+      if (
+        h !== null &&
+        (typeof h !== 'number' || !Number.isInteger(h) || h < 1 || h > 8760)
+      ) {
+        return adminError(
+          400,
+          'invalid_request',
+          'expires_in_hours must be an integer between 1 and 8760 or null.',
+        );
+      }
+      expiresInHours = h;
+    }
+
+    let defaultMaxRetainedSessions = 3;
+    if (Object.hasOwn(record, 'default_max_retained_sessions')) {
+      const s = record.default_max_retained_sessions;
+      if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 100) {
+        return adminError(
+          400,
+          'invalid_request',
+          'default_max_retained_sessions must be an integer between 1 and 100.',
+        );
+      }
+      defaultMaxRetainedSessions = s;
+    }
+
+    let defaultMaxTotalTokens: number | null = 5_000_000;
+    if (Object.hasOwn(record, 'default_max_total_tokens')) {
+      const t = record.default_max_total_tokens;
+      if (
+        t !== null &&
+        (typeof t !== 'number' || !Number.isSafeInteger(t) || t < 1)
+      ) {
+        return adminError(
+          400,
+          'invalid_request',
+          'default_max_total_tokens must be a positive integer or null.',
+        );
+      }
+      defaultMaxTotalTokens = t;
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt =
+      expiresInHours === null
+        ? null
+        : new Date(nowMs + expiresInHours * 3600 * 1000).toISOString();
+    const currentUser = getMockAuthUser();
+    const code = generateMockInviteCode();
+    const created = seedMockInvite({
+      id: crypto.randomUUID(),
+      code,
+      code_prefix: code.slice(0, 10),
+      note,
+      max_uses: maxUses,
+      used_count: 0,
+      default_max_retained_sessions: defaultMaxRetainedSessions,
+      default_max_total_tokens: defaultMaxTotalTokens,
+      expires_at: expiresAt,
+      revoked_at: null,
+      created_by_username: currentUser?.username ?? null,
+      created_at: nowIso,
+    });
+    return HttpResponse.json(
+      {
+        invite: toAdminInviteSummary(created),
+        code: created.code,
+        invite_path: `/register?invite=${created.code}`,
+      },
+      { status: 201, headers: adminHeaders },
+    );
+  }),
+
+  http.post(`${adminInvitesUrl}/:inviteId/revoke`, ({ params }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const inviteId = String(params.inviteId);
+    if (!UUID_PATTERN.test(inviteId)) {
+      return adminError(404, 'invite_not_found', 'Invite code not found.');
+    }
+    const existing = getMockInviteById(inviteId);
+    if (!existing) {
+      return adminError(404, 'invite_not_found', 'Invite code not found.');
+    }
+    const updated = updateMockInviteRecord(inviteId, (current) => ({
+      ...current,
+      revoked_at: current.revoked_at ?? new Date().toISOString(),
+    }));
+    if (!updated) {
+      return adminError(404, 'invite_not_found', 'Invite code not found.');
+    }
+    return HttpResponse.json(
+      { invite: toAdminInviteSummary(updated) },
+      { headers: adminHeaders },
+    );
   }),
 ];

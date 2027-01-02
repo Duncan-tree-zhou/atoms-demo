@@ -5,6 +5,9 @@ const UNKNOWN_ERROR_MESSAGE = 'Something went wrong. Please try again.';
 export const SESSION_TOKEN_LIMIT_REACHED_CODE = 'session_token_limit_reached';
 export const SESSION_TOKEN_LIMIT_REACHED_MESSAGE =
   'This session has reached its 100M token limit. Start a new session to continue.';
+export const USER_TOKEN_LIMIT_REACHED_CODE = 'user_token_limit_reached';
+export const USER_TOKEN_LIMIT_REACHED_MESSAGE =
+  'Your account has reached its token limit. Please contact an administrator to increase your quota.';
 
 export function sessionLimitReachedMessage(limit: number): string {
   return `Session limit reached (${limit}). Delete a session before creating a new one.`;
@@ -13,6 +16,8 @@ export function sessionLimitReachedMessage(limit: number): string {
 const errorMessages: Record<string, string> = {
   forbidden: 'Admin access required.',
   user_not_found: 'This user account could not be found.',
+  invite_not_found: 'Invite code not found.',
+  user_token_limit_reached: USER_TOKEN_LIMIT_REACHED_MESSAGE,
   invalid_current_password: 'Current password is incorrect.',
   password_unchanged:
     'New password must be different from your current password.',
@@ -89,10 +94,13 @@ export function messageForErrorCode(
   fallback?: string | null,
 ): string {
   const serverMessage = fallback?.trim();
-  // The backend's token-limit message is authoritative for this code; keep
+  // The backend's token-limit message is authoritative for these codes; keep
   // it verbatim instead of replacing it with local copy.
   if (code === SESSION_TOKEN_LIMIT_REACHED_CODE) {
     return serverMessage ? serverMessage : SESSION_TOKEN_LIMIT_REACHED_MESSAGE;
+  }
+  if (code === USER_TOKEN_LIMIT_REACHED_CODE) {
+    return serverMessage ? serverMessage : USER_TOKEN_LIMIT_REACHED_MESSAGE;
   }
   const known = code ? errorMessages[code] : undefined;
   if (known !== undefined) return known;
@@ -199,6 +207,13 @@ export function isSessionTokenLimitReachedError(error: unknown): boolean {
   return (
     error instanceof ConsoleApiError &&
     error.code === SESSION_TOKEN_LIMIT_REACHED_CODE
+  );
+}
+
+export function isUserTokenLimitReachedError(error: unknown): boolean {
+  return (
+    error instanceof ConsoleApiError &&
+    error.code === USER_TOKEN_LIMIT_REACHED_CODE
   );
 }
 

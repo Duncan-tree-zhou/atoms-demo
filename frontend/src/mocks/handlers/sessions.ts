@@ -18,6 +18,8 @@ import {
   SESSION_TOKEN_LIMIT_REACHED_CODE,
   SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
   sessionLimitReachedMessage,
+  USER_TOKEN_LIMIT_REACHED_CODE,
+  USER_TOKEN_LIMIT_REACHED_MESSAGE,
 } from '@/features/console/errors';
 import { isAnimatedGifBytes } from '@/features/console/image-processing';
 import {
@@ -2037,6 +2039,18 @@ export const sessionsHandlers = [
         409,
         SESSION_TOKEN_LIMIT_REACHED_CODE,
         SESSION_TOKEN_LIMIT_REACHED_MESSAGE,
+      );
+    }
+    const ownerAccount = getMockAccountById(record.owner_id);
+    if (
+      ownerAccount &&
+      ownerAccount.max_total_tokens !== null &&
+      ownerAccount.lifetime_tokens_used >= ownerAccount.max_total_tokens
+    ) {
+      return errorResponse(
+        409,
+        USER_TOKEN_LIMIT_REACHED_CODE,
+        USER_TOKEN_LIMIT_REACHED_MESSAGE,
       );
     }
     const now = nextTimestamp(session.updated_at);

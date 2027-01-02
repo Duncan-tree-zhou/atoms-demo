@@ -15,7 +15,7 @@ import { useMediaQuery } from '@/shared/hooks/useMediaQuery';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { Skeleton } from '@/UI/Base/skeleton';
-import { formatLastUsed, formatNumber } from '../admin-utils';
+import { formatLastUsed, formatNumber, formatTokenCount } from '../admin-utils';
 import { AdminCreateUserDialog } from './AdminCreateUserDialog';
 import { AdminDeleteUserDialog } from './AdminDeleteUserDialog';
 import { AdminDisableUserDialog } from './AdminDisableUserDialog';
@@ -436,7 +436,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
           </h1>
           <p className="text-sm leading-relaxed text-muted-foreground">
             Create accounts, manage roles, reset passwords, revoke sessions, and
-            adjust per-user retained-session quotas.
+            adjust per-user session and lifetime token quotas.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -551,50 +551,50 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
           data-admin-users-scroll="true"
         >
           <table
-            className="w-max min-w-full border-collapse text-left text-sm"
+            className="w-full border-collapse text-left text-sm"
             data-admin-users-table="true"
           >
             <caption className="sr-only">Platform user accounts</caption>
             <thead className="bg-muted">
               <tr className="border-b border-border">
                 <th
-                  className="px-3 py-2 font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
                   Username
                 </th>
                 <th
-                  className="px-3 py-2 font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
                   Role
                 </th>
                 <th
-                  className="px-3 py-2 font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
                   Status
                 </th>
                 <th
-                  className="px-3 py-2 font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
                   Sessions / Quota
                 </th>
                 <th
-                  className="px-3 py-2 text-right font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 text-right font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
-                  Total tokens
+                  Tokens / Cap
                 </th>
                 <th
-                  className="px-3 py-2 font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
                   Last login
                 </th>
                 <th
-                  className="px-3 py-2 text-right font-medium whitespace-nowrap text-muted-foreground"
+                  className="px-2.5 py-2 text-right font-medium whitespace-nowrap text-muted-foreground"
                   scope="col"
                 >
                   Actions
@@ -614,36 +614,67 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                     key={user.id}
                   >
                     <th
-                      className="px-3 py-2 text-left align-middle font-medium whitespace-nowrap text-foreground"
+                      className="px-2.5 py-2 text-left align-middle font-medium whitespace-nowrap text-foreground"
                       scope="row"
                     >
-                      <div className="flex max-w-52 items-center gap-1.5">
-                        <span className="truncate" title={user.username}>
-                          {user.username}
-                        </span>
-                        {isSelf && (
-                          <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                            You
+                      <div className="flex max-w-48 flex-col gap-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate" title={user.username}>
+                            {user.username}
+                          </span>
+                          {isSelf && (
+                            <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                              You
+                            </span>
+                          )}
+                        </div>
+                        {user.invited_by_code_prefix !== null && (
+                          <span
+                            className="truncate font-mono text-[11px] font-normal text-muted-foreground"
+                            data-user-invite-prefix={
+                              user.invited_by_code_prefix
+                            }
+                            title={`Registered with invite ${user.invited_by_code_prefix}`}
+                          >
+                            {`Invite ${user.invited_by_code_prefix}`}
                           </span>
                         )}
                       </div>
                     </th>
-                    <td className="px-3 py-2 whitespace-nowrap">
+                    <td className="px-2.5 py-2 whitespace-nowrap">
                       <UserRoleBadge role={user.role} />
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
+                    <td className="px-2.5 py-2 whitespace-nowrap">
                       <UserStatusBadge isActive={user.is_active} />
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap tabular-nums">
+                    <td className="px-2.5 py-2 whitespace-nowrap tabular-nums">
                       {`${formatNumber(user.session_count)} / ${formatNumber(user.max_retained_sessions)}`}
                     </td>
-                    <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
-                      <TokenCountValue value={user.total_tokens} />
+                    <td className="px-2.5 py-2 text-right whitespace-nowrap tabular-nums">
+                      <span
+                        className="inline-flex items-center justify-end gap-1"
+                        data-user-token-budget="true"
+                      >
+                        <TokenCountValue value={user.lifetime_tokens_used} />
+                        <span
+                          aria-hidden="true"
+                          className="text-muted-foreground"
+                        >
+                          /
+                        </span>
+                        {user.max_total_tokens === null ? (
+                          <span className="text-xs text-muted-foreground">
+                            Unlimited
+                          </span>
+                        ) : (
+                          <TokenCountValue value={user.max_total_tokens} />
+                        )}
+                      </span>
                     </td>
-                    <td className="px-3 py-2 text-xs whitespace-nowrap text-muted-foreground">
+                    <td className="px-2.5 py-2 text-xs whitespace-nowrap text-muted-foreground">
                       {formatLastUsed(user.last_login_at)}
                     </td>
-                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                    <td className="px-2.5 py-2 text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1.5">
                         <Button
                           aria-label={`Edit ${user.username}`}
@@ -699,16 +730,26 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                   className="flex min-w-0 flex-col gap-3"
                 >
                   <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className="truncate text-sm font-semibold text-foreground"
-                        title={user.username}
-                      >
-                        {user.username}
-                      </span>
-                      {isSelf && (
-                        <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                          You
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="truncate text-sm font-semibold text-foreground"
+                          title={user.username}
+                        >
+                          {user.username}
+                        </span>
+                        {isSelf && (
+                          <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                            You
+                          </span>
+                        )}
+                      </div>
+                      {user.invited_by_code_prefix !== null && (
+                        <span
+                          className="truncate font-mono text-[11px] text-muted-foreground"
+                          data-user-invite-prefix={user.invited_by_code_prefix}
+                        >
+                          {`Invite ${user.invited_by_code_prefix}`}
                         </span>
                       )}
                     </div>
@@ -728,9 +769,27 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                       </dd>
                     </div>
                     <div className="min-w-0">
-                      <dt className="text-muted-foreground">Total tokens</dt>
-                      <dd className="mt-0.5 font-medium text-foreground tabular-nums">
-                        <TokenCountValue value={user.total_tokens} />
+                      <dt className="text-muted-foreground">Tokens / Cap</dt>
+                      <dd
+                        className="mt-0.5 font-medium text-foreground tabular-nums"
+                        data-user-token-budget="true"
+                      >
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          <TokenCountValue value={user.lifetime_tokens_used} />
+                          <span
+                            aria-hidden="true"
+                            className="text-muted-foreground"
+                          >
+                            /
+                          </span>
+                          {user.max_total_tokens === null ? (
+                            <span className="text-muted-foreground">
+                              Unlimited
+                            </span>
+                          ) : (
+                            <TokenCountValue value={user.max_total_tokens} />
+                          )}
+                        </span>
                       </dd>
                     </div>
                     <div className="col-span-2 min-w-0">
@@ -790,12 +849,24 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
         isLastActiveAdmin={editTargetIsLastActiveAdmin}
         isSelf={editTargetIsSelf}
         onClose={() => setEditTarget(null)}
-        onSaved={(updated, roleChanged) => {
+        onSaved={(updated, changes) => {
           applyUpdatedUser(updated);
           setEditTarget(null);
-          if (roleChanged) {
+          const tokenCapLabel =
+            updated.max_total_tokens === null
+              ? 'Unlimited'
+              : `${formatTokenCount(updated.max_total_tokens)} tokens`;
+          if (changes.roleChanged) {
             setStatusMessage(
               `Updated ${updated.username} (role: ${updated.role}, quota: ${formatNumber(updated.max_retained_sessions)}). Active sessions have been signed out.`,
+            );
+          } else if (changes.tokenCapChanged && !changes.quotaChanged) {
+            setStatusMessage(
+              `Updated token budget for ${updated.username} to ${tokenCapLabel}.`,
+            );
+          } else if (changes.tokenCapChanged && changes.quotaChanged) {
+            setStatusMessage(
+              `Updated quotas for ${updated.username} (sessions: ${formatNumber(updated.max_retained_sessions)}, token budget: ${tokenCapLabel}).`,
             );
           } else {
             setStatusMessage(

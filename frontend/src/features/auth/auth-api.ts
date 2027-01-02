@@ -12,9 +12,30 @@ export interface AuthUser {
   id: string;
   username: string;
   role: AuthRole;
+  lifetime_tokens_used?: number;
+  max_total_tokens?: number | null;
 }
 
-export type AuthOperation = 'me' | 'login' | 'logout' | 'change_password';
+export type RegistrationMode = 'invite_only' | 'disabled';
+
+export interface RegistrationConfig {
+  mode: RegistrationMode;
+  invite_required: boolean;
+}
+
+export interface RegisterPayload {
+  username: string;
+  password: string;
+  invite_code: string;
+}
+
+export type AuthOperation =
+  | 'me'
+  | 'login'
+  | 'logout'
+  | 'change_password'
+  | 'registration_config'
+  | 'register';
 
 export const INVALID_CREDENTIALS_MESSAGE = 'Invalid username or password.';
 export const LOGIN_UNAVAILABLE_MESSAGE =
@@ -25,6 +46,21 @@ export const LOGIN_INVALID_REQUEST_MESSAGE =
   'The sign-in request was not valid. Check your username and password and try again.';
 export const RATE_LIMIT_MESSAGE =
   'Too many sign-in attempts. Please wait a moment and try again.';
+export const INVALID_INVITE_CODE_MESSAGE = 'Invalid or expired invite code.';
+export const USERNAME_ALREADY_EXISTS_MESSAGE =
+  'A user with this username already exists.';
+export const REGISTRATION_DISABLED_MESSAGE =
+  'Registration is currently disabled.';
+export const REGISTRATION_CAPACITY_REACHED_MESSAGE =
+  'Registration is currently at capacity. Please contact an administrator.';
+export const REGISTER_INVALID_REQUEST_MESSAGE =
+  'Check your username, password, and invite code and try again.';
+export const REGISTER_RATE_LIMIT_MESSAGE =
+  'Too many registration attempts. Please try again later.';
+export const REGISTER_UNAVAILABLE_MESSAGE =
+  'Registration is temporarily unavailable. Please try again.';
+export const REGISTER_CONFIG_ERROR_MESSAGE =
+  'Could not load registration settings.';
 export const AUTH_CHECK_UNAVAILABLE_MESSAGE =
   'The Aether service is temporarily unavailable. Please try again.';
 export const AUTH_CHECK_ERROR_MESSAGE =
@@ -108,7 +144,8 @@ function extractErrorEnvelope(payload: unknown): {
 
 export function parseAuthUser(payload: unknown): AuthUser | null {
   if (!isRecord(payload) || !isRecord(payload.user)) return null;
-  const { id, username, role } = payload.user;
+  const { id, username, role, lifetime_tokens_used, max_total_tokens } =
+    payload.user;
   if (typeof id !== 'string' || typeof username !== 'string') return null;
   const trimmedId = id.trim();
   const trimmedUsername = username.trim();
@@ -121,7 +158,55 @@ export function parseAuthUser(payload: unknown): AuthUser | null {
     return null;
   }
   if (role !== 'user' && role !== 'admin') return null;
-  return { id: trimmedId, username: trimmedUsername, role };
+
+  let parsedLifetimeUsed: number | undefined;
+  if (lifetime_tokens_used !== undefined) {
+    if (
+      typeof lifetime_tokens_used !== 'number' ||
+      !Number.isSafeInteger(lifetime_tokens_used) ||
+      lifetime_tokens_used < 0
+    ) {
+      return null;
+    }
+    parsedLifetimeUsed = lifetime_tokens_used;
+  }
+
+  let parsedMaxTotalTokens: number | null | undefined;
+  if (max_total_tokens !== undefined) {
+    if (max_total_tokens === null) {
+      parsedMaxTotalTokens = null;
+    } else if (
+      typeof max_total_tokens === 'number' &&
+      Number.isSafeInteger(max_total_tokens) &&
+      max_total_tokens >= 1
+    ) {
+      parsedMaxTotalTokens = max_total_tokens;
+    } else {
+      return null;
+    }
+  }
+
+  return {
+    id: trimmedId,
+    username: trimmedUsername,
+    role,
+    ...(parsedLifetimeUsed !== undefined
+      ? { lifetime_tokens_used: parsedLifetimeUsed }
+      : {}),
+    ...(parsedMaxTotalTokens !== undefined
+      ? { max_total_tokens: parsedMaxTotalTokens }
+      : {}),
+  };
+}
+
+export function parseRegistrationConfig(
+  payload: unknown,
+): RegistrationConfig | null {
+  if (!isRecord(payload)) return null;
+  const { mode, invite_required } = payload;
+  if (mode !== 'invite_only' && mode !== 'disabled') return null;
+  if (typeof invite_required !== 'boolean') return null;
+  return { mode, invite_required };
 }
 
 export function retryAfterSeconds(
@@ -147,6 +232,12 @@ export function changePasswordRateLimitMessageFor(
   if (seconds === null) return CHANGE_PASSWORD_RATE_LIMIT_MESSAGE;
   const unit = seconds === 1 ? 'second' : 'seconds';
   return `Too many password change attempts. Please wait ${seconds} ${unit} and try again.`;
+}
+
+export function registerRateLimitMessageFor(seconds: number | null): string {
+  if (seconds === null) return REGISTER_RATE_LIMIT_MESSAGE;
+  const unit = seconds === 1 ? 'second' : 'seconds';
+  return `Too many registration attempts. Please wait ${seconds} ${unit} and try again.`;
 }
 
 export function authErrorMessageFor(
@@ -233,6 +324,75 @@ export function authErrorMessageFor(
       message: CHANGE_PASSWORD_ERROR_MESSAGE,
     };
   }
+  if (operation === 'register') {
+    if (status === 400) {
+      if (envelope.code === 'invalid_invite_code') {
+        return {
+          code: 'invalid_invite_code',
+          message: envelope.message?.trim() || INVALID_INVITE_CODE_MESSAGE,
+        };
+      }
+      return {
+        code: envelope.code ?? 'invalid_request',
+        message: envelope.message?.trim() || REGISTER_INVALID_REQUEST_MESSAGE,
+      };
+    }
+    if (status === 401) {
+      return {
+        code: envelope.code ?? 'not_authenticated',
+        message:
+          envelope.message?.trim() ||
+          'Account was created, but sign-in could not complete. Please sign in.',
+      };
+    }
+    if (status === 403) {
+      return {
+        code: envelope.code ?? 'registration_disabled',
+        message: envelope.message?.trim() || REGISTRATION_DISABLED_MESSAGE,
+      };
+    }
+    if (status === 409) {
+      if (envelope.code === 'username_already_exists') {
+        return {
+          code: 'username_already_exists',
+          message: envelope.message?.trim() || USERNAME_ALREADY_EXISTS_MESSAGE,
+        };
+      }
+      if (envelope.code === 'registration_capacity_reached') {
+        return {
+          code: 'registration_capacity_reached',
+          message:
+            envelope.message?.trim() || REGISTRATION_CAPACITY_REACHED_MESSAGE,
+        };
+      }
+      return {
+        code: envelope.code ?? 'register_failed',
+        message: envelope.message?.trim() || REGISTER_UNAVAILABLE_MESSAGE,
+      };
+    }
+    if (status === 429) {
+      return {
+        code: envelope.code ?? 'rate_limited',
+        message: registerRateLimitMessageFor(retryAfterSeconds(retryAfter)),
+      };
+    }
+    if (status >= 500) {
+      return {
+        code: envelope.code ?? 'service_unavailable',
+        message: REGISTER_UNAVAILABLE_MESSAGE,
+      };
+    }
+    return {
+      code: envelope.code ?? 'register_failed',
+      message: REGISTER_UNAVAILABLE_MESSAGE,
+    };
+  }
+  if (operation === 'registration_config') {
+    return {
+      code: envelope.code ?? 'registration_config_failed',
+      message: REGISTER_CONFIG_ERROR_MESSAGE,
+    };
+  }
   if (operation === 'logout') {
     if (status >= 500) {
       return {
@@ -275,6 +435,8 @@ export interface AuthApi {
     password: string;
   }) => Promise<AuthUser>;
   logout: () => Promise<void>;
+  getRegistrationConfig: (signal?: AbortSignal) => Promise<RegistrationConfig>;
+  register: (body: RegisterPayload, signal?: AbortSignal) => Promise<AuthUser>;
   changePassword: (
     body: ChangePasswordPayload,
     signal?: AbortSignal,
@@ -344,7 +506,9 @@ export function createAuthApi(
         mapped.code,
         mapped.message,
         response.status,
-        (operation === 'login' || operation === 'change_password') &&
+        (operation === 'login' ||
+          operation === 'change_password' ||
+          operation === 'register') &&
           response.status === 429
           ? retryAfterSeconds(retryAfter)
           : null,
@@ -386,6 +550,41 @@ export function createAuthApi(
         if (isAuthApiError(error) && error.status === 401) return;
         throw error;
       }
+    },
+
+    async getRegistrationConfig(signal) {
+      const { payload } = await send(
+        'registration_config',
+        '/auth/registration-config',
+        { signal, cache: 'no-store' },
+      );
+      const config = parseRegistrationConfig(payload);
+      if (!config) {
+        throw new AuthApiError(
+          'registration_config_failed',
+          REGISTER_CONFIG_ERROR_MESSAGE,
+          200,
+        );
+      }
+      return config;
+    },
+
+    async register({ username, password, invite_code }, signal) {
+      const { payload } = await send('register', '/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({ username, password, invite_code }),
+        signal,
+        cache: 'no-store',
+      });
+      const user = parseAuthUser(payload);
+      if (!user) {
+        throw new AuthApiError(
+          'register_failed',
+          REGISTER_UNAVAILABLE_MESSAGE,
+          201,
+        );
+      }
+      return user;
     },
 
     async changePassword({ current_password, new_password }, signal) {

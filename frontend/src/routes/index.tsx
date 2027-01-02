@@ -2,6 +2,7 @@ import { createBrowserRouter, type RouteObject } from 'react-router';
 import AdminPage from '@/features/admin/components/AdminPage';
 import { RequireAdmin, RequireAuth } from '@/features/auth/components/AuthGate';
 import { LoginPage } from '@/features/auth/components/LoginPage';
+import { RegisterPage } from '@/features/auth/components/RegisterPage';
 import ConsolePage from '@/features/console/components/ConsolePage';
 import { ErrorFallback } from '@/UI/Elements/ErrorFallback';
 import NotFoundPage from './NotFound/NotFoundPage';
@@ -16,6 +17,11 @@ export function createRoutes(): RouteObject[] {
     {
       path: '/admin/login',
       Component: LoginPage,
+      ErrorBoundary: ErrorFallback,
+    },
+    {
+      path: '/register',
+      Component: RegisterPage,
       ErrorBoundary: ErrorFallback,
     },
     {
@@ -45,6 +51,10 @@ export function createRoutes(): RouteObject[] {
             },
             {
               path: 'users',
+              Component: AdminPage,
+            },
+            {
+              path: 'invites',
               Component: AdminPage,
             },
             {

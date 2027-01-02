@@ -93,8 +93,10 @@ function ConsolePage() {
     parseConsoleDeepLink(location.search),
   );
   const auth = useAuth();
-  const { signOutSucceeded } = auth;
+  const { refreshUser, signOutSucceeded } = auth;
   const username = auth.user?.username ?? '';
+  const lifetimeTokensUsed = auth.user?.lifetime_tokens_used;
+  const maxTotalTokens = auth.user?.max_total_tokens;
   const isAdmin = auth.user?.role === 'admin';
   const [signOutPending, setSignOutPending] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
@@ -169,6 +171,29 @@ function ConsolePage() {
       mountedRef.current = false;
     };
   }, []);
+
+  // Silently refresh current user quota/role on focus or tab visibility return
+  // without transitioning AuthProvider back to 'checking'.
+  useEffect(() => {
+    const handleFocus = () => {
+      void refreshUser();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshUser();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [refreshUser]);
+
+  const handleTurnFinished = useCallback(() => {
+    void refreshUser();
+  }, [refreshUser]);
 
   const handleSignOut = useCallback(async () => {
     if (signOutPendingRef.current) return;
@@ -714,11 +739,13 @@ function ConsolePage() {
         <SessionSidebar
           createError={createError}
           creating={creating}
+          lifetimeTokensUsed={isDesktop ? lifetimeTokensUsed : undefined}
           limit={limit}
           limitMessage={desktopLimitMessage}
           limitReached={limitReached}
           listError={listError}
           listState={listState}
+          maxTotalTokens={isDesktop ? maxTotalTokens : undefined}
           onChangePassword={isDesktop ? handleOpenChangePassword : undefined}
           onDeleteSession={handleDeleteAction}
           onNewSession={() => {
@@ -906,6 +933,7 @@ function ConsolePage() {
               onStateChange={handleChatStateChange}
               onStatus={applyStatus}
               onTabChange={setActiveTab}
+              onTurnFinished={handleTurnFinished}
               sessionId={selectedId}
               titleFallback={selectedSession?.title}
             />

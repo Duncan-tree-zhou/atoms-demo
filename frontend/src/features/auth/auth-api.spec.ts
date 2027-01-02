@@ -10,6 +10,7 @@ import {
   createAuthApi,
   INVALID_CREDENTIALS_MESSAGE,
   INVALID_CURRENT_PASSWORD_MESSAGE,
+  INVALID_INVITE_CODE_MESSAGE,
   isUnauthenticatedAuthError,
   LOGIN_INVALID_REQUEST_MESSAGE,
   LOGIN_NETWORK_MESSAGE,
@@ -19,8 +20,13 @@ import {
   NETWORK_MESSAGE,
   PASSWORD_UNCHANGED_MESSAGE,
   parseAuthUser,
+  parseRegistrationConfig,
+  REGISTRATION_CAPACITY_REACHED_MESSAGE,
+  REGISTRATION_DISABLED_MESSAGE,
   rateLimitMessageFor,
+  registerRateLimitMessageFor,
   retryAfterSeconds,
+  USERNAME_ALREADY_EXISTS_MESSAGE,
 } from './auth-api';
 import {
   currentAuthEpoch,
@@ -552,6 +558,174 @@ describe('Auth REST client', () => {
       status: 200,
       code: 'change_password_failed',
       message: CHANGE_PASSWORD_ERROR_MESSAGE,
+    });
+  });
+
+  test('Should parse additive lifetime token fields on AuthUser and handle registration-config and register endpoints', async () => {
+    expect(
+      parseAuthUser({
+        user: {
+          ...FIXTURE_USER,
+          lifetime_tokens_used: 125_000,
+          max_total_tokens: 5_000_000,
+        },
+      }),
+    ).toEqual({
+      ...FIXTURE_USER,
+      lifetime_tokens_used: 125_000,
+      max_total_tokens: 5_000_000,
+    });
+    expect(
+      parseAuthUser({
+        user: {
+          ...FIXTURE_USER,
+          lifetime_tokens_used: 0,
+          max_total_tokens: null,
+        },
+      }),
+    ).toEqual({
+      ...FIXTURE_USER,
+      lifetime_tokens_used: 0,
+      max_total_tokens: null,
+    });
+    expect(
+      parseAuthUser({
+        user: { ...FIXTURE_USER, lifetime_tokens_used: -1 },
+      }),
+    ).toBeNull();
+    expect(
+      parseAuthUser({
+        user: { ...FIXTURE_USER, max_total_tokens: 0 },
+      }),
+    ).toBeNull();
+
+    expect(
+      parseRegistrationConfig({ mode: 'invite_only', invite_required: true }),
+    ).toEqual({ mode: 'invite_only', invite_required: true });
+    expect(
+      parseRegistrationConfig({ mode: 'disabled', invite_required: false }),
+    ).toEqual({ mode: 'disabled', invite_required: false });
+    expect(
+      parseRegistrationConfig({ mode: 'open', invite_required: false }),
+    ).toBeNull();
+
+    const configClient = setupFetch(() =>
+      jsonResponse({ mode: 'invite_only', invite_required: true }),
+    );
+    await expect(configClient.api.getRegistrationConfig()).resolves.toEqual({
+      mode: 'invite_only',
+      invite_required: true,
+    });
+    expect(configClient.calls[0]?.url).toBe('/api/auth/registration-config');
+
+    const registeredUser = {
+      ...FIXTURE_USER,
+      username: 'alice',
+      lifetime_tokens_used: 0,
+      max_total_tokens: 5_000_000,
+    };
+    const registerClient = setupFetch(() =>
+      jsonResponse({ user: registeredUser }, 201),
+    );
+    await expect(
+      registerClient.api.register({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        invite_code: 'AETH-9K2MP-4P7QR-8R3XT-6V5NW',
+      }),
+    ).resolves.toEqual(registeredUser);
+    expect(registerClient.calls[0]?.url).toBe('/api/auth/register');
+    expect(registerClient.calls[0]?.init?.method).toBe('POST');
+
+    const invalidInvite = setupFetch(() =>
+      jsonResponse(
+        errorBody('invalid_invite_code', INVALID_INVITE_CODE_MESSAGE),
+        400,
+      ),
+    ).api;
+    await expect(
+      invalidInvite.register({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        invite_code: 'BAD-CODE',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_invite_code',
+      message: INVALID_INVITE_CODE_MESSAGE,
+    });
+
+    const dupUser = setupFetch(() =>
+      jsonResponse(
+        errorBody('username_already_exists', USERNAME_ALREADY_EXISTS_MESSAGE),
+        409,
+      ),
+    ).api;
+    await expect(
+      dupUser.register({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        invite_code: 'AETH-12345',
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'username_already_exists',
+      message: USERNAME_ALREADY_EXISTS_MESSAGE,
+    });
+
+    const disabledReg = setupFetch(() =>
+      jsonResponse(
+        errorBody('registration_disabled', REGISTRATION_DISABLED_MESSAGE),
+        403,
+      ),
+    ).api;
+    await expect(
+      disabledReg.register({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        invite_code: 'AETH-12345',
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'registration_disabled',
+      message: REGISTRATION_DISABLED_MESSAGE,
+    });
+
+    const capReached = setupFetch(() =>
+      jsonResponse(
+        errorBody(
+          'registration_capacity_reached',
+          REGISTRATION_CAPACITY_REACHED_MESSAGE,
+        ),
+        409,
+      ),
+    ).api;
+    await expect(
+      capReached.register({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        invite_code: 'AETH-12345',
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'registration_capacity_reached',
+      message: REGISTRATION_CAPACITY_REACHED_MESSAGE,
+    });
+
+    const rateLimited = setupFetch(() =>
+      jsonResponse(errorBody('rate_limited'), 429, { 'Retry-After': '45' }),
+    ).api;
+    await expect(
+      rateLimited.register({
+        username: 'alice',
+        password: 'Example-NewUser-2027!',
+        invite_code: 'AETH-12345',
+      }),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+      retryAfterSeconds: 45,
+      message: registerRateLimitMessageFor(45),
     });
   });
 });

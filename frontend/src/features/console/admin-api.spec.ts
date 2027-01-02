@@ -6,11 +6,16 @@ import {
   setUnauthorizedHandler,
 } from '@/features/auth/auth-session';
 import {
+  type AdminInviteCreateResponse,
+  type AdminInviteSummary,
   type AdminOverviewResponse,
   type AdminSessionSummary,
   type AdminUserPatchResponse,
   type AdminUserSummary,
   type ProviderUsage,
+  parseAdminInviteCreateResponse,
+  parseAdminInviteRevokeResponse,
+  parseAdminInvitesResponse,
   parseAdminOverviewResponse,
   parseAdminSessionsResponse,
   parseAdminUserPatchResponse,
@@ -506,6 +511,9 @@ describe('Admin contract response parsers', () => {
       max_retained_sessions: 15,
       session_count: 1,
       total_tokens: 12_500,
+      lifetime_tokens_used: 18_500,
+      max_total_tokens: 5_000_000,
+      invited_by_code_prefix: 'AETH-9K2MP',
       last_login_at: '2026-12-31T10:15:00Z',
       created_at: '2026-12-31T08:00:00Z',
       updated_at: '2026-12-31T11:00:00Z',
@@ -595,6 +603,9 @@ describe('Admin contract response parsers', () => {
       max_retained_sessions: 10,
       session_count: 0,
       total_tokens: 0,
+      lifetime_tokens_used: 0,
+      max_total_tokens: null,
+      invited_by_code_prefix: null,
       last_login_at: null,
       created_at: '2027-01-01T09:00:00Z',
       updated_at: '2027-01-01T09:00:00Z',
@@ -713,5 +724,89 @@ describe('Admin contract response parsers', () => {
     });
     expect(unauthorizedEvents).toEqual(['logout']);
     unregister();
+  });
+
+  test('Should list, create, and revoke admin invite codes and parse lifetime token user fields', async () => {
+    const invite: AdminInviteSummary = {
+      id: '7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b',
+      code_prefix: 'AETH-9K2MP',
+      note: 'Beta cohort wave 1',
+      status: 'active',
+      max_uses: 5,
+      used_count: 2,
+      default_max_retained_sessions: 3,
+      default_max_total_tokens: 5_000_000,
+      expires_at: '2027-01-09T12:00:00Z',
+      revoked_at: null,
+      created_by_username: 'duncan',
+      created_at: '2027-01-02T12:00:00Z',
+    };
+    const createPayload: AdminInviteCreateResponse = {
+      invite,
+      code: 'AETH-9K2MP-4P7QR-8R3XT-6V5NW',
+      invite_path: '/register?invite=AETH-9K2MP-4P7QR-8R3XT-6V5NW',
+    };
+    const revokedInvite: AdminInviteSummary = {
+      ...invite,
+      status: 'revoked',
+      revoked_at: '2027-01-02T13:00:00Z',
+    };
+
+    expect(parseAdminInvitesResponse({ invites: [invite], total: 1 })).toEqual({
+      invites: [invite],
+      total: 1,
+    });
+    expect(parseAdminInvitesResponse({ invites: [{}], total: 1 })).toBeNull();
+    expect(parseAdminInviteCreateResponse(createPayload)).toEqual(
+      createPayload,
+    );
+    expect(
+      parseAdminInviteCreateResponse({ invite, code: '', invite_path: '/' }),
+    ).toBeNull();
+    expect(parseAdminInviteRevokeResponse({ invite: revokedInvite })).toEqual({
+      invite: revokedInvite,
+    });
+
+    const listClient = setupFetch(() =>
+      jsonResponse({ invites: [invite], total: 1 }),
+    );
+    await expect(listClient.api.listAdminInvites()).resolves.toEqual({
+      invites: [invite],
+      total: 1,
+    });
+    expect(listClient.calls[0]?.url).toBe('/api/admin/invites');
+
+    const createClient = setupFetch(() => jsonResponse(createPayload, 201));
+    await expect(
+      createClient.api.createAdminInvite({
+        note: 'Beta cohort wave 1',
+        max_uses: 5,
+        expires_in_hours: null,
+        default_max_retained_sessions: 3,
+        default_max_total_tokens: null,
+      }),
+    ).resolves.toEqual(createPayload);
+    expect(createClient.calls[0]?.url).toBe('/api/admin/invites');
+    expect(createClient.calls[0]?.init?.method).toBe('POST');
+    expect(createClient.calls[0]?.init?.body).toBe(
+      JSON.stringify({
+        note: 'Beta cohort wave 1',
+        max_uses: 5,
+        expires_in_hours: null,
+        default_max_retained_sessions: 3,
+        default_max_total_tokens: null,
+      }),
+    );
+
+    const revokeClient = setupFetch(() =>
+      jsonResponse({ invite: revokedInvite }),
+    );
+    await expect(
+      revokeClient.api.revokeAdminInvite(invite.id),
+    ).resolves.toEqual(revokedInvite);
+    expect(revokeClient.calls[0]?.url).toBe(
+      `/api/admin/invites/${invite.id}/revoke`,
+    );
+    expect(revokeClient.calls[0]?.init?.method).toBe('POST');
   });
 });
