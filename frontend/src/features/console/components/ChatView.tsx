@@ -41,6 +41,7 @@ import {
 import { classifyMediaFileForIntake } from '../image-processing';
 import { hasUnpublishedSiteChanges } from '../published-url';
 import { limitRouteConfig } from '../route-config';
+import type { StarterTemplate } from '../starter-templates';
 import {
   readTechnicalDetailsPreference,
   writeTechnicalDetailsPreference,
@@ -84,6 +85,7 @@ import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
 import { SiteConfigPanel } from './SiteConfigPanel';
 import { SitePreviewPane } from './SitePreviewPane';
+import { StarterTemplateGrid } from './StarterTemplateGrid';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
 import { TechnicalDetailsSwitch } from './TechnicalDetailsSwitch';
 
@@ -108,6 +110,8 @@ type ChatViewProps = {
   onSessionDeleted?: (sessionId: string) => void;
   onDeleteSession: (session: Session) => void;
   onNewSession?: () => void;
+  initialPrompt?: string | null;
+  onInitialPromptConsumed?: (sessionId: string) => void;
   activeTab: ConsoleTab;
   onTabChange: (tab: ConsoleTab) => void;
 };
@@ -294,6 +298,8 @@ export function ChatView({
   onSessionDeleted,
   onDeleteSession,
   onNewSession,
+  initialPrompt = null,
+  onInitialPromptConsumed,
   activeTab,
   onTabChange,
 }: ChatViewProps) {
@@ -807,10 +813,41 @@ export function ChatView({
   }, [status]);
 
   useEffect(() => {
+    if (
+      initialPrompt === null ||
+      initialPrompt === undefined ||
+      initialPrompt.trim() === ''
+    ) {
+      return;
+    }
+    if (
+      isTurnActive ||
+      state.pendingSend ||
+      isDeletionStatus(status) ||
+      state.messages.length > 0
+    ) {
+      onInitialPromptConsumed?.(sessionId);
+      return;
+    }
+    setComposerDraft(initialPrompt);
+    setPendingFocusComposer(true);
+    onInitialPromptConsumed?.(sessionId);
+  }, [
+    initialPrompt,
+    isTurnActive,
+    onInitialPromptConsumed,
+    sessionId,
+    state.messages.length,
+    state.pendingSend,
+    status,
+  ]);
+
+  useEffect(() => {
     if (!pendingFocusComposer || activeTab !== 'chat') return;
-    setPendingFocusComposer(false);
+    if (!session || composerDisabled) return;
     const element = composerTextareaRef.current;
-    if (!element) return;
+    if (!element || element.disabled) return;
+    setPendingFocusComposer(false);
     element.focus();
     const end = element.value.length;
     try {
@@ -819,7 +856,7 @@ export function ChatView({
     } catch {
       // Minimal environments may omit selection/scroll APIs.
     }
-  }, [activeTab, pendingFocusComposer]);
+  }, [activeTab, composerDisabled, pendingFocusComposer, session]);
 
   useEffect(() => {
     if (composerProcessingIds.length === 0) return;
@@ -1096,6 +1133,22 @@ export function ChatView({
       // scrollIntoView may be unavailable in minimal environments
     }
   }, []);
+
+  const handleSelectStarterTemplate = useCallback(
+    (template: StarterTemplate) => {
+      if (
+        composerDisabled ||
+        isTurnActive ||
+        state.pendingSend ||
+        isDeletionStatus(sessionStatusRef.current)
+      ) {
+        return;
+      }
+      setComposerDraft(template.prompt);
+      setPendingFocusComposer(true);
+    },
+    [composerDisabled, isTurnActive, state.pendingSend],
+  );
 
   const handleSend = useCallback(
     (text: string): boolean => {
@@ -1935,19 +1988,29 @@ export function ChatView({
               ref={scrollRef}
             >
               {!hasChatContent ? (
-                <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
-                  <Empty className="border-0 p-0">
+                <div className="mx-auto flex min-h-full w-full max-w-2xl min-w-0 flex-col items-center justify-center gap-6 py-4">
+                  <Empty className="flex-none border-0 p-0">
                     <EmptyHeader className="gap-2">
                       <EmptyMedia className="mb-0" variant="icon">
                         <SparkleIcon className="size-5" />
                       </EmptyMedia>
                       <EmptyTitle>Start building with Aether</EmptyTitle>
                       <EmptyDescription>
-                        Describe the site you want to build below. Aether writes
-                        the code in this session; publish when you are ready.
+                        Describe the site you want to build below, or pick a
+                        starter template to pre-fill the composer.
                       </EmptyDescription>
                     </EmptyHeader>
                   </Empty>
+                  <StarterTemplateGrid
+                    disabled={
+                      composerDisabled ||
+                      isTurnActive ||
+                      state.pendingSend ||
+                      isDeletionStatus(currentStatus)
+                    }
+                    onSelect={handleSelectStarterTemplate}
+                    variant="chat"
+                  />
                 </div>
               ) : (
                 <div className="mx-auto flex max-w-3xl flex-col gap-4">

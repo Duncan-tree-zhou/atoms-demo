@@ -122,9 +122,23 @@ function renderPanel(props: Partial<DataPanelProps> = {}) {
 async function openPanel(user: ReturnType<typeof userEvent.setup>) {
   const trigger = screen.getByRole('button', { name: 'Notifications' });
   expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
   await user.click(trigger);
   expect(trigger).toHaveAttribute('aria-expanded', 'true');
-  return screen.getByRole('region', { name: 'Notifications' });
+  const dialog = screen.getByRole('dialog', { name: 'Notifications' });
+  expect(dialog).toHaveAttribute('aria-modal', 'true');
+  return dialog;
+}
+
+async function closePanel(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(
+    screen.getByRole('button', { name: 'Close notifications dialog' }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('dialog', { name: 'Notifications' }),
+    ).not.toBeInTheDocument(),
+  );
 }
 
 async function waitForForm(panel: HTMLElement) {
@@ -178,8 +192,8 @@ afterAll(async () => {
   await page.viewport(1280, 800);
 });
 
-describe('Notification settings panel', () => {
-  test('Should load on first open, show saved values, preserve edits across close/reopen and data refresh', async () => {
+describe('Notification settings modal', () => {
+  test('Should load initial status on mount, show saved values in modal, preserve edits across close/reopen and data refresh', async () => {
     const user = userEvent.setup();
     const request = deferred<SessionNotifications>();
     const getSessionNotifications = vi.fn<
@@ -199,23 +213,24 @@ describe('Notification settings panel', () => {
       }),
     });
     await screen.findByText('Ada');
-    expect(getSessionNotifications).not.toHaveBeenCalled();
-
-    const trigger = screen.getByRole('button', { name: 'Notifications' });
-    expect(trigger).toHaveAttribute('aria-controls');
-    expect(trigger.className).toContain('focus-visible:ring');
-    const panel = await openPanel(user);
-    expect(trigger.getAttribute('aria-controls')).toBe(panel.id);
-    expect(panel).toBeVisible();
-    expect(panel.querySelector('h3')?.textContent).toBe('Notifications');
-    expect(
-      within(panel).getByText('Loading notification settings…'),
-    ).toBeInTheDocument();
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
     expect(getSessionNotifications.mock.calls[0]?.[0]).toBe(SESSION_ID);
     expect(getSessionNotifications.mock.calls[0]?.[1]).toBeInstanceOf(
       AbortSignal,
     );
+
+    const trigger = screen.getByRole('button', { name: 'Notifications' });
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+    expect(trigger.className).toContain('focus-visible:ring');
+    const panel = await openPanel(user);
+    expect(trigger.getAttribute('aria-controls')).toBe(panel.id);
+    expect(panel).toBeVisible();
+    expect(panel.querySelector('h2')?.textContent).toBe('Notifications');
+    expect(
+      within(panel).getByText('Loading notification settings…'),
+    ).toBeInTheDocument();
+    expect(getSessionNotifications).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       request.resolve(
@@ -234,6 +249,9 @@ describe('Notification settings panel', () => {
       );
     });
     await waitForForm(panel);
+    expect(
+      trigger.querySelector('[data-notifications-active-indicator="true"]'),
+    ).not.toBeNull();
 
     const webhookInput = within(panel).getByLabelText('Webhook URL 1');
     expect(webhookInput).toHaveValue('https://hooks.example.com/aether');
@@ -275,22 +293,18 @@ describe('Notification settings panel', () => {
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeEnabled();
     expect(within(panel).getByRole('button', { name: 'Cancel' })).toBeEnabled();
 
-    await user.click(trigger);
+    await closePanel(user);
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    expect(panel).not.toBeVisible();
-    expect(getSessionNotifications).toHaveBeenCalledTimes(1);
-
-    await user.click(trigger);
-    expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    expect(within(panel).getByLabelText('Webhook URL 1')).toHaveValue(
-      'https://hooks.example.com/edited',
-    );
+    expect(trigger).toHaveFocus();
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(getSessionData).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(getSessionDataStats).toHaveBeenCalledTimes(2));
-    expect(within(panel).getByLabelText('Webhook URL 1')).toHaveValue(
+    expect(getSessionNotifications).toHaveBeenCalledTimes(1);
+
+    const reopened = await openPanel(user);
+    expect(within(reopened).getByLabelText('Webhook URL 1')).toHaveValue(
       'https://hooks.example.com/edited',
     );
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
@@ -403,6 +417,11 @@ describe('Notification settings panel', () => {
       </div>,
     );
     expect(pending[0]?.signal?.aborted).toBe(true);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Notifications' }),
+      ).not.toBeInTheDocument(),
+    );
     await waitFor(() => expect(pending).toHaveLength(2));
     expect(pending[1]?.id).toBe(OTHER_SESSION_ID);
     expect(pending[1]?.signal?.aborted).toBe(false);
@@ -420,9 +439,14 @@ describe('Notification settings panel', () => {
         }),
       );
     });
+    const triggerAfterSwitch = screen.getByRole('button', {
+      name: 'Notifications',
+    });
     expect(
-      screen.queryByDisplayValue('https://stale.example.com/hook'),
-    ).not.toBeInTheDocument();
+      triggerAfterSwitch.querySelector(
+        '[data-notifications-active-indicator="true"]',
+      ),
+    ).toBeNull();
 
     await act(async () => {
       pending[1]?.request.resolve(
@@ -439,9 +463,21 @@ describe('Notification settings panel', () => {
     });
     await waitFor(() =>
       expect(
-        screen.getByDisplayValue('https://fresh.example.com/hook'),
+        triggerAfterSwitch.querySelector(
+          '[data-notifications-active-indicator="true"]',
+        ),
+      ).not.toBeNull(),
+    );
+
+    const otherDialog = await openPanel(user);
+    await waitFor(() =>
+      expect(
+        within(otherDialog).getByDisplayValue('https://fresh.example.com/hook'),
       ).toBeInTheDocument(),
     );
+    expect(
+      within(otherDialog).queryByDisplayValue('https://stale.example.com/hook'),
+    ).not.toBeInTheDocument();
 
     rerender(
       <div style={{ display: 'flex', height: '800px', width: '1000px' }}>
@@ -539,12 +575,18 @@ describe('Notification settings panel', () => {
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
     expect(webhookInput).toHaveValue('https://hooks.example.com/unsaved');
 
+    await closePanel(user);
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(dataCalls).toBe(4));
     expect(statsCalls).toBe(4);
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
-    expect(webhookInput).toHaveValue('https://hooks.example.com/unsaved');
-    expect(recipientInput).toHaveValue('new@example.com');
+    const reopened = await openPanel(user);
+    expect(within(reopened).getByLabelText('Webhook URL 1')).toHaveValue(
+      'https://hooks.example.com/unsaved',
+    );
+    expect(within(reopened).getByLabelText('Recipient 1')).toHaveValue(
+      'new@example.com',
+    );
     await act(async () => {
       setDocumentVisibility('hidden');
     });
@@ -553,7 +595,9 @@ describe('Notification settings panel', () => {
     });
     expect(dataCalls).toBe(4);
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
-    expect(webhookInput).toHaveValue('https://hooks.example.com/unsaved');
+    expect(within(reopened).getByLabelText('Webhook URL 1')).toHaveValue(
+      'https://hooks.example.com/unsaved',
+    );
   });
 
   test('Should show unavailable hints, disable unavailable toggles and still display saved disabled-channel values', async () => {
@@ -1210,11 +1254,12 @@ describe('Notification settings panel', () => {
     const panel = await openPanel(user);
     await waitForForm(panel);
     expect(getSessionNotifications).toHaveBeenCalledTimes(1);
+    await closePanel(user);
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(await screen.findByText('Session deleted')).toBeInTheDocument();
     expect(onSessionDeleted).toHaveBeenCalledWith(SESSION_ID);
     expect(
-      screen.queryByRole('region', { name: 'Notifications' }),
+      screen.queryByRole('dialog', { name: 'Notifications' }),
     ).not.toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Notifications' }),
@@ -1329,7 +1374,7 @@ describe('Notification settings panel', () => {
     expect(trigger).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    const panel = screen.getByRole('region', { name: 'Notifications' });
+    const panel = screen.getByRole('dialog', { name: 'Notifications' });
     await waitForForm(panel);
 
     const addWebhook = within(panel).getByRole('button', {
@@ -1369,14 +1414,18 @@ describe('Notification settings panel', () => {
       within(panel).queryByRole('button', { name: /chat/i }),
     ).not.toBeInTheDocument();
 
-    await page.viewport(390, 844);
-    await user.click(trigger);
-    await user.click(trigger);
-    expect(panel).toBeVisible();
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-      document.documentElement.clientWidth + 1,
-    );
-    expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
+    for (const [width, height] of [
+      [1280, 900],
+      [1440, 900],
+      [390, 844],
+    ] as const) {
+      await page.viewport(width, height);
+      expect(panel).toBeVisible();
+      expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+        document.documentElement.clientWidth + 1,
+      );
+      expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
+    }
   });
 
   test('Should keep the notifications panel usable when records and stats fail to load', async () => {
@@ -1630,5 +1679,173 @@ describe('Notification settings panel', () => {
     expect(
       await within(panel).findByText(NOTIFICATION_SAVED_MESSAGE),
     ).toBeInTheDocument();
+  });
+
+  test('Should open Notifications modal immediately visible in viewport with many submission rows, update live active status badge on save, and restore focus on Escape/backdrop/close', async () => {
+    await page.viewport(1280, 900);
+    const user = userEvent.setup();
+    const manyRecords = Array.from({ length: 24 }, (_, index) =>
+      makeSiteDataRecord({
+        id: `row-${index + 1}`,
+        line: index + 1,
+        submitted_at: `2026-12-19T08:${String(index).padStart(2, '0')}:00Z`,
+        data: {
+          name: `Visitor ${index + 1}`,
+          email: `v${index + 1}@example.com`,
+        },
+      }),
+    );
+    const manyData = makeSiteDataResponse({
+      collections: [
+        makeSiteDataCollection({
+          name: 'submissions',
+          record_count: manyRecords.length,
+          size_bytes: 4096,
+        }),
+      ],
+      records: manyRecords,
+      total_records: manyRecords.length,
+      truncated: false,
+    });
+    let currentSettings = savedNotifications({
+      webhooks: [],
+      email: makeNotificationEmail({ enabled: false, recipients: [] }),
+    });
+    const pendingSave = deferred<SessionNotifications>();
+    let useDeferredSave = false;
+    const updateSessionNotifications = vi.fn<
+      ConsoleApi['updateSessionNotifications']
+    >(async (id, body) => {
+      const next = makeSessionNotifications({
+        session_id: id,
+        webhooks: body.webhooks,
+        email: body.email,
+        available: allAvailable,
+      });
+      if (useDeferredSave) {
+        return pendingSave.promise.then((resolved) => {
+          currentSettings = resolved;
+          return resolved;
+        });
+      }
+      currentSettings = next;
+      return next;
+    });
+
+    renderPanel({
+      api: mockApi({
+        getSessionData: vi.fn(async () => manyData),
+        getSessionNotifications: vi.fn(async () => currentSettings),
+        updateSessionNotifications,
+      }),
+    });
+    expect(await screen.findByText('Visitor 1')).toBeInTheDocument();
+
+    const trigger = screen.getByRole('button', { name: 'Notifications' });
+    expect(
+      trigger.querySelector('[data-notifications-active-indicator="true"]'),
+    ).toBeNull();
+
+    // Open modal without scrolling down the long submission table.
+    const dialog = await openPanel(user);
+    await waitForForm(dialog);
+    const rect = dialog.getBoundingClientRect();
+    expect(rect.width).toBeGreaterThan(200);
+    expect(rect.height).toBeGreaterThan(150);
+    expect(rect.top).toBeGreaterThanOrEqual(0);
+    expect(rect.left).toBeGreaterThanOrEqual(0);
+    expect(rect.bottom).toBeLessThanOrEqual(window.innerHeight);
+    expect(rect.right).toBeLessThanOrEqual(window.innerWidth);
+
+    // Enable a webhook and save (deferred first to test saving close-guard).
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Add webhook' }),
+    );
+    await user.type(
+      within(dialog).getByLabelText('Webhook URL 1'),
+      'https://hooks.example.com/live',
+    );
+    useDeferredSave = true;
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect(
+      within(dialog).getByRole('button', { name: 'Saving…' }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Close notifications dialog',
+      }),
+    ).toBeDisabled();
+
+    // Escape and backdrop must not close while saving is in progress.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.getByRole('dialog', { name: 'Notifications' }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      pendingSave.resolve(
+        makeSessionNotifications({
+          session_id: SESSION_ID,
+          webhooks: [
+            makeNotificationWebhook({
+              url: 'https://hooks.example.com/live',
+              enabled: true,
+            }),
+          ],
+          email: makeNotificationEmail({ enabled: false, recipients: [] }),
+          available: allAvailable,
+        }),
+      );
+    });
+    useDeferredSave = false;
+
+    expect(
+      await within(dialog).findByText(NOTIFICATION_SAVED_MESSAGE),
+    ).toBeInTheDocument();
+    // Active status indicator updates live on the trigger button.
+    const indicator = trigger.querySelector(
+      '[data-notifications-active-indicator="true"]',
+    );
+    expect(indicator).not.toBeNull();
+    expect(indicator?.textContent).toContain('On');
+    expect(trigger).toHaveAttribute(
+      'aria-description',
+      'Active: 1 webhook enabled',
+    );
+
+    // Escape closes modal and returns focus to the trigger button.
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Notifications' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(trigger).toHaveFocus();
+
+    // Reopen, disable the webhook, save -> active indicator clears live.
+    const dialog2 = await openPanel(user);
+    await user.click(
+      within(dialog2).getByRole('checkbox', { name: 'Enable webhook 1' }),
+    );
+    await user.click(within(dialog2).getByRole('button', { name: 'Save' }));
+    expect(
+      await within(dialog2).findByText(NOTIFICATION_SAVED_MESSAGE),
+    ).toBeInTheDocument();
+    expect(
+      trigger.querySelector('[data-notifications-active-indicator="true"]'),
+    ).toBeNull();
+
+    // Backdrop click closes modal and returns focus to trigger button.
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Close notifications dialog overlay',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Notifications' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(trigger).toHaveFocus();
   });
 });

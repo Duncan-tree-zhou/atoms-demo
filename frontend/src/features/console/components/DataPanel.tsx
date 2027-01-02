@@ -1,5 +1,14 @@
 import { cn } from 'cn';
-import { Fragment, type ReactNode, useEffect, useId, useState } from 'react';
+import {
+  Fragment,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Alert,
   AlertAction,
@@ -30,11 +39,16 @@ import {
   isStructuredValue,
   prettyDataJson,
 } from '../data';
+import {
+  describeActiveNotifications,
+  summarizeActiveNotifications,
+} from '../notifications';
 import type { JsonValue, SessionStatus, SiteDataRecord } from '../types';
 import { useDataExport } from '../useDataExport';
 import { useSessionData } from '../useSessionData';
+import { useSessionNotifications } from '../useSessionNotifications';
 import { DataStatsSummary } from './DataStatsSummary';
-import { DatabaseIcon, RetryIcon } from './Icons';
+import { BellIcon, DatabaseIcon, RetryIcon } from './Icons';
 import { NotificationsSection } from './NotificationsSection';
 
 export interface DataPanelProps {
@@ -484,11 +498,46 @@ export function DataPanel({
   const selectId = useId();
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, '');
-  const notificationsPanelId = `${idPrefix}-notifications-panel`;
+  const notificationsDialogId = `${idPrefix}-notifications-dialog`;
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const lastSessionIdRef = useRef(sessionId);
+  const notification = useSessionNotifications({
+    sessionId,
+    enabled: deletedMessage === null,
+    open: notificationsOpen && deletedMessage === null,
+    sessionStatus,
+    api,
+  });
+  const activeNotifications = useMemo(
+    () =>
+      deletedMessage === null
+        ? summarizeActiveNotifications(notification.notifications)
+        : summarizeActiveNotifications(null),
+    [deletedMessage, notification.notifications],
+  );
+  const notificationsDescription = useMemo(
+    () => describeActiveNotifications(activeNotifications),
+    [activeNotifications],
+  );
   const [expandedRecords, setExpandedRecords] = useState<Set<string>>(
     () => new Set(initialExpandedRecords ?? []),
   );
+
+  useEffect(() => {
+    if (lastSessionIdRef.current === sessionId) return;
+    lastSessionIdRef.current = sessionId;
+    setNotificationsOpen(false);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (deletedMessage !== null) {
+      setNotificationsOpen(false);
+    }
+  }, [deletedMessage]);
+
+  const handleCloseNotifications = useCallback(() => {
+    setNotificationsOpen(false);
+  }, []);
 
   const records = data?.records ?? [];
   const columns = collectDataColumns(records, DATA_VISIBLE_RECORD_COLUMNS);
@@ -700,16 +749,31 @@ export function DataPanel({
               </Button>
               <Button
                 aria-controls={
-                  deletedMessage === null ? notificationsPanelId : undefined
+                  deletedMessage === null && notificationsOpen
+                    ? notificationsDialogId
+                    : undefined
                 }
+                aria-description={notificationsDescription}
                 aria-expanded={deletedMessage === null && notificationsOpen}
+                aria-haspopup="dialog"
                 disabled={deletedMessage !== null}
-                onClick={() => setNotificationsOpen((current) => !current)}
+                onClick={() => setNotificationsOpen(true)}
                 size="sm"
                 type="button"
                 variant="outline"
               >
+                <BellIcon className="size-3.5" />
                 Notifications
+                {activeNotifications.active && (
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex items-center gap-1 rounded-full bg-success/15 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-success"
+                    data-notifications-active-indicator="true"
+                  >
+                    <span className="size-1.5 rounded-full bg-success" />
+                    On
+                  </span>
+                )}
               </Button>
             </div>
           </div>
@@ -769,18 +833,14 @@ export function DataPanel({
             />
           )}
           {body}
-          {deletedMessage === null && (
-            <NotificationsSection
-              api={api}
-              key={sessionId}
-              open={notificationsOpen}
-              panelId={notificationsPanelId}
-              sessionId={sessionId}
-              sessionStatus={sessionStatus}
-            />
-          )}
         </div>
       </div>
+      <NotificationsSection
+        dialogId={notificationsDialogId}
+        notification={notification}
+        onClose={handleCloseNotifications}
+        open={deletedMessage === null && notificationsOpen}
+      />
     </section>
   );
 }

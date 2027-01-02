@@ -178,9 +178,6 @@ describe('Runtime 401 handling', () => {
     const { router } = renderRoutes(createRoutes, { route: '/' });
     const socket = await openSession(user, session);
     await user.click(screen.getByRole('tab', { name: 'Data' }));
-    await user.click(
-      await screen.findByRole('button', { name: 'Notifications' }),
-    );
     expect(
       await screen.findByRole('heading', { name: '登录 Aether' }),
     ).toBeInTheDocument();

@@ -93,6 +93,64 @@ export interface NotificationSavedEnabledWhileUnavailable {
   email: boolean;
 }
 
+export interface ActiveNotificationsSummary {
+  active: boolean;
+  activeWebhookCount: number;
+  emailActive: boolean;
+  activeChannelCount: number;
+}
+
+/**
+ * Summarizes whether saved notifications currently have at least one active
+ * delivery channel (one or more enabled webhooks, or available + enabled email
+ * with at least one recipient).
+ */
+export function summarizeActiveNotifications(
+  notifications: SessionNotifications | null,
+): ActiveNotificationsSummary {
+  if (notifications === null) {
+    return {
+      active: false,
+      activeWebhookCount: 0,
+      emailActive: false,
+      activeChannelCount: 0,
+    };
+  }
+  const activeWebhookCount = notifications.webhooks.filter(
+    (webhook) => webhook.enabled && webhook.url.trim() !== '',
+  ).length;
+  const emailActive =
+    notifications.available.email &&
+    notifications.email.enabled &&
+    notifications.email.recipients.some((recipient) => recipient.trim() !== '');
+  const activeChannelCount =
+    (activeWebhookCount > 0 ? 1 : 0) + (emailActive ? 1 : 0);
+  return {
+    active: activeChannelCount > 0,
+    activeWebhookCount,
+    emailActive,
+    activeChannelCount,
+  };
+}
+
+export function describeActiveNotifications(
+  summary: ActiveNotificationsSummary,
+): string | undefined {
+  if (!summary.active) return undefined;
+  const parts: string[] = [];
+  if (summary.activeWebhookCount > 0) {
+    parts.push(
+      summary.activeWebhookCount === 1
+        ? '1 webhook'
+        : `${summary.activeWebhookCount} webhooks`,
+    );
+  }
+  if (summary.emailActive) {
+    parts.push('email');
+  }
+  return `Active: ${parts.join(' and ')} enabled`;
+}
+
 export interface NotificationDraft {
   webhooks: { url: string; enabled: boolean }[];
   email: { enabled: boolean; recipients: string[] };
