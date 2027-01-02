@@ -39,10 +39,6 @@ import {
   isUnauthorizedError,
 } from '../errors';
 import { classifyMediaFileForIntake } from '../image-processing';
-import {
-  appendReferenceToDraft,
-  buildAssetChatReference,
-} from '../media-assets';
 import { hasUnpublishedSiteChanges } from '../published-url';
 import { limitRouteConfig } from '../route-config';
 import {
@@ -63,6 +59,7 @@ import {
 import { useSessionAssets } from '../useSessionAssets';
 import { useSessionChat } from '../useSessionChat';
 import { ActivityPanel } from './ActivityPanel';
+import { AssetPreviewModal } from './AssetPreviewModal';
 import { AssetsPanel } from './AssetsPanel';
 import { ChatMessage, StreamingMessage } from './ChatMessage';
 import { Composer, type ComposerProcessingAttachment } from './Composer';
@@ -169,6 +166,10 @@ function useIsWideDesktop(): boolean {
   }, []);
 
   return isWideDesktop;
+}
+
+function formatTabCount(count: number): string {
+  return count > 999 ? '999+' : String(count);
 }
 
 const OBJECT_URL_REVOKE_DELAY_MS = 750;
@@ -376,6 +377,14 @@ export function ChatView({
 
   const [modifyHint, setModifyHint] = useState(false);
   const [composerDraft, setComposerDraft] = useState('');
+  const [attachedAssets, setAttachedAssets] = useState<MediaAsset[]>([]);
+  const [chatPreviewAssetId, setChatPreviewAssetId] = useState<string | null>(
+    null,
+  );
+  const [dataCountState, setDataCountState] = useState<{
+    sessionId: string;
+    count: number;
+  } | null>(null);
   const [pendingFocusComposer, setPendingFocusComposer] = useState(false);
   const [composerProcessingIds, setComposerProcessingIds] = useState<
     ComposerProcessingAttachment[]
@@ -565,6 +574,9 @@ export function ChatView({
     setExportError(null);
     setShouldFocusRename(false);
     setComposerDraft('');
+    setAttachedAssets([]);
+    setChatPreviewAssetId(null);
+    setDataCountState(null);
     setPendingFocusComposer(false);
     setComposerProcessingIds([]);
     mediaIntakeGenerationRef.current += 1;
@@ -595,6 +607,44 @@ export function ChatView({
 
   const publishedUrlValue = session?.published_url ?? null;
   const publishedAtValue = session?.published_at ?? null;
+
+  useEffect(() => {
+    if (!sessionReady || sessionInDeletion) return;
+    const targetSessionId = sessionId;
+    const controller = new AbortController();
+    void consoleApi
+      .getSessionDataStats(targetSessionId, controller.signal)
+      .then((stats) => {
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          lastSessionIdRef.current !== targetSessionId
+        ) {
+          return;
+        }
+        setDataCountState({
+          sessionId: targetSessionId,
+          count: stats.total_records,
+        });
+      })
+      .catch(() => {
+        // Best-effort badge count fetch; never blocks chat or shows error banners.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [sessionId, sessionInDeletion, sessionReady]);
+
+  const handleDataTotalRecordsChange = useCallback(
+    (count: number) => {
+      setDataCountState((current) =>
+        current?.sessionId === sessionId && current.count === count
+          ? current
+          : { sessionId, count },
+      );
+    },
+    [sessionId],
+  );
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-fetch route config whenever a publish finishes (publishedAtValue changes)
   useEffect(() => {
     if (!sessionReady || publishedUrlValue === null || sessionInDeletion) {
@@ -781,16 +831,130 @@ export function ChatView({
     );
   }, [composerProcessingIds.length, sessionAssets.assets]);
 
+  const currentSessionAssets = useMemo(
+    () =>
+      sessionAssets.assets.filter(
+        (asset) =>
+          asset.session_id === sessionId &&
+          asset.status !== 'deleted' &&
+          asset.status !== 'deleting',
+      ),
+    [sessionAssets.assets, sessionId],
+  );
+
+  const assetsById = useMemo(
+    () => new Map(currentSessionAssets.map((asset) => [asset.id, asset])),
+    [currentSessionAssets],
+  );
+
+  const resolvedAttachedAssets = useMemo(
+    () =>
+      attachedAssets
+        .filter((item) => item.session_id === sessionId)
+        .map((item) => assetsById.get(item.id) ?? item)
+        .filter((item) => item.status === 'ready'),
+    [assetsById, attachedAssets, sessionId],
+  );
+
+  const assetsCount = currentSessionAssets.length;
+  const dataCount =
+    dataCountState?.sessionId === sessionId ? dataCountState.count : 0;
+
+  const chatPreviewAsset = useMemo(() => {
+    if (chatPreviewAssetId === null) return null;
+    const found = assetsById.get(chatPreviewAssetId);
+    return found && found.status === 'ready' ? found : null;
+  }, [assetsById, chatPreviewAssetId]);
+
+  const handlePreviewChatAsset = useCallback((asset: MediaAsset) => {
+    if (asset.status !== 'ready') return;
+    setChatPreviewAssetId(asset.id);
+  }, []);
+
+  const handleCloseChatPreview = useCallback(() => {
+    setChatPreviewAssetId(null);
+  }, []);
+
+  const pruneDeletedAsset = useCallback((assetId: string) => {
+    setAttachedAssets((current) =>
+      current.filter((item) => item.id !== assetId),
+    );
+    setChatPreviewAssetId((current) => (current === assetId ? null : current));
+  }, []);
+
+  useEffect(() => {
+    if (attachedAssets.length === 0) return;
+    const activeIds = new Set(currentSessionAssets.map((asset) => asset.id));
+    if (sessionAssets.loading) return;
+    setAttachedAssets((current) => {
+      const next = current.filter((item) => {
+        if (item.session_id !== sessionId) return false;
+        const live = assetsById.get(item.id);
+        if (live) return live.status === 'ready';
+        return activeIds.has(item.id);
+      });
+      return next.length === current.length ? current : next;
+    });
+  }, [
+    assetsById,
+    attachedAssets.length,
+    currentSessionAssets,
+    sessionAssets.loading,
+    sessionId,
+  ]);
+
+  const attachAssetToComposer = useCallback((asset: MediaAsset) => {
+    if (
+      asset.status !== 'ready' ||
+      asset.session_id !== lastSessionIdRef.current
+    ) {
+      return;
+    }
+    setAttachedAssets((current) =>
+      current.some((item) => item.id === asset.id)
+        ? current
+        : [...current, asset],
+    );
+  }, []);
+
+  const handleToggleComposerAsset = useCallback((asset: MediaAsset) => {
+    if (
+      asset.status !== 'ready' ||
+      asset.session_id !== lastSessionIdRef.current
+    ) {
+      return;
+    }
+    setAttachedAssets((current) =>
+      current.some((item) => item.id === asset.id)
+        ? current.filter((item) => item.id !== asset.id)
+        : [...current, asset],
+    );
+  }, []);
+
+  const handleRemoveComposerAsset = useCallback((assetId: string) => {
+    setAttachedAssets((current) =>
+      current.filter((item) => item.id !== assetId),
+    );
+  }, []);
+
+  const handleDeleteAsset = useCallback(
+    async (assetId: string) => {
+      const result = await sessionAssets.deleteAsset(assetId);
+      pruneDeletedAsset(assetId);
+      return result;
+    },
+    [pruneDeletedAsset, sessionAssets],
+  );
+
   const handleUseAssetInChat = useCallback(
     (asset: MediaAsset) => {
-      const reference = buildAssetChatReference(asset);
-      setComposerDraft((current) => appendReferenceToDraft(current, reference));
+      attachAssetToComposer(asset);
       if (activeTab !== 'chat') {
         onTabChange('chat');
       }
       setPendingFocusComposer(true);
     },
-    [activeTab, onTabChange],
+    [activeTab, attachAssetToComposer, onTabChange],
   );
 
   const uploadPreparedFiles = useCallback(
@@ -809,10 +973,7 @@ export function ChatView({
             setComposerProcessingIds((current) =>
               current.filter((item) => item.assetId !== asset.id),
             );
-            const reference = buildAssetChatReference(asset);
-            setComposerDraft((current) =>
-              appendReferenceToDraft(current, reference),
-            );
+            attachAssetToComposer(asset);
             setPendingFocusComposer(true);
           },
         })
@@ -833,7 +994,7 @@ export function ChatView({
           }
         });
     },
-    [sessionAssets],
+    [attachAssetToComposer, sessionAssets],
   );
 
   const handleMediaFilesSelected = useCallback(
@@ -939,7 +1100,10 @@ export function ChatView({
   const handleSend = useCallback(
     (text: string): boolean => {
       const sent = sendMessage(text);
-      if (sent) setModifyHint(false);
+      if (sent) {
+        setModifyHint(false);
+        setAttachedAssets([]);
+      }
       return sent;
     },
     [sendMessage],
@@ -1306,7 +1470,13 @@ export function ChatView({
   const renderGroup = (group: TurnRenderGroup) => (
     <Fragment key={group.key}>
       {group.userMessages.map((message) => (
-        <ChatMessage key={message.id} message={message} />
+        <ChatMessage
+          assetsById={assetsById}
+          assetsLoaded={!sessionAssets.loading}
+          key={message.id}
+          message={message}
+          onPreviewAsset={handlePreviewChatAsset}
+        />
       ))}
       {group.progressCards.map((card) => (
         <ProgressCard
@@ -1541,11 +1711,16 @@ export function ChatView({
               tabIndex={activeTab === 'chat' ? 0 : -1}
               type="button"
             >
-              <ChatIcon className="size-3.5 sm:size-4" />
+              <ChatIcon className="hidden size-4 sm:block" />
               Chat
             </button>
             <button
               aria-controls="console-panel-assets"
+              aria-description={
+                assetsCount > 0
+                  ? `${assetsCount} ${assetsCount === 1 ? 'asset' : 'assets'}`
+                  : undefined
+              }
               aria-selected={activeTab === 'assets'}
               className={cn(
                 'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
@@ -1561,11 +1736,30 @@ export function ChatView({
               tabIndex={activeTab === 'assets' ? 0 : -1}
               type="button"
             >
-              <ImageIcon className="size-3.5 sm:size-4" />
+              <ImageIcon className="hidden size-4 sm:block" />
               Assets
+              {assetsCount > 0 && (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] leading-none font-semibold tabular-nums',
+                    activeTab === 'assets'
+                      ? 'bg-primary/15 text-primary'
+                      : 'bg-muted text-muted-foreground',
+                  )}
+                  data-tab-count="assets"
+                >
+                  {formatTabCount(assetsCount)}
+                </span>
+              )}
             </button>
             <button
               aria-controls="console-panel-data"
+              aria-description={
+                dataCount > 0
+                  ? `${dataCount} ${dataCount === 1 ? 'record' : 'records'}`
+                  : undefined
+              }
               aria-selected={activeTab === 'data'}
               className={cn(
                 'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
@@ -1581,8 +1775,22 @@ export function ChatView({
               tabIndex={activeTab === 'data' ? 0 : -1}
               type="button"
             >
-              <DatabaseIcon className="size-3.5 sm:size-4" />
+              <DatabaseIcon className="hidden size-4 sm:block" />
               Data
+              {dataCount > 0 && (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] leading-none font-semibold tabular-nums',
+                    activeTab === 'data'
+                      ? 'bg-primary/15 text-primary'
+                      : 'bg-muted text-muted-foreground',
+                  )}
+                  data-tab-count="data"
+                >
+                  {formatTabCount(dataCount)}
+                </span>
+              )}
             </button>
             <button
               aria-controls="console-panel-site-config"
@@ -1601,7 +1809,7 @@ export function ChatView({
               tabIndex={activeTab === 'site-config' ? 0 : -1}
               type="button"
             >
-              <GlobeIcon className="size-3.5 sm:size-4" />
+              <GlobeIcon className="hidden size-4 sm:block" />
               Site config
             </button>
             {!isWideDesktop && (
@@ -1622,7 +1830,7 @@ export function ChatView({
                 tabIndex={activeTab === 'preview' ? 0 : -1}
                 type="button"
               >
-                <EyeIcon className="size-3.5 sm:size-4" />
+                <EyeIcon className="hidden size-4 sm:block" />
                 Preview
               </button>
             )}
@@ -1747,7 +1955,12 @@ export function ChatView({
                     <Fragment key={message.id}>
                       {anchorGroups.get(index)?.map(renderGroup)}
                       {!consumed.has(message.id) && (
-                        <ChatMessage message={message} />
+                        <ChatMessage
+                          assetsById={assetsById}
+                          assetsLoaded={!sessionAssets.loading}
+                          message={message}
+                          onPreviewAsset={handlePreviewChatAsset}
+                        />
                       )}
                     </Fragment>
                   ))}
@@ -1760,6 +1973,8 @@ export function ChatView({
               activeUploads={sessionAssets.activeUploads.filter(
                 (upload) => upload.source === 'composer',
               )}
+              attachedAssets={resolvedAttachedAssets}
+              availableAssets={currentSessionAssets}
               cancelDisabled={cancelDisabled}
               cancelRequested={state.cancelRequested}
               disabled={composerDisabled}
@@ -1770,10 +1985,13 @@ export function ChatView({
               onCancel={cancelTurn}
               onCancelUpload={sessionAssets.cancelUpload}
               onDismissUploadError={sessionAssets.dismissUploadError}
+              onRemoveAttachedAsset={handleRemoveComposerAsset}
               onSend={handleSend}
+              onToggleAsset={handleToggleComposerAsset}
               onValueChange={setComposerDraft}
               placeholder={composerPlaceholder}
               processingAttachments={composerProcessingIds}
+              sessionId={sessionId}
               textareaRef={composerTextareaRef}
               uploadErrors={sessionAssets.uploadErrors.filter(
                 (item) => item.source === 'composer',
@@ -1802,7 +2020,7 @@ export function ChatView({
                 onClearPublishedDeleteNotice={
                   sessionAssets.clearPublishedDeleteNotice
                 }
-                onDeleteAsset={sessionAssets.deleteAsset}
+                onDeleteAsset={handleDeleteAsset}
                 onDismissUploadError={sessionAssets.dismissUploadError}
                 onRefresh={() => {
                   void sessionAssets.refresh();
@@ -1836,6 +2054,7 @@ export function ChatView({
                 onCollectionChange={setDataCollection}
                 onExpandedRecordsChange={setDataExpandedRecords}
                 onSessionDeleted={onSessionDeleted}
+                onTotalRecordsChange={handleDataTotalRecordsChange}
                 sessionId={sessionId}
                 sessionStatus={session.status}
               />
@@ -1939,6 +2158,15 @@ export function ChatView({
           </aside>
         )}
       </div>
+
+      {chatPreviewAsset && (
+        <AssetPreviewModal
+          asset={chatPreviewAsset}
+          disabled={isDeletionStatus(currentStatus)}
+          onClose={handleCloseChatPreview}
+          onUseInChat={handleUseAssetInChat}
+        />
+      )}
 
       {pendingMediaEditor &&
         pendingMediaEditor.sessionId === sessionId &&

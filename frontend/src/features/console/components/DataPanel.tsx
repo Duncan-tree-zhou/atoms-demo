@@ -46,6 +46,7 @@ export interface DataPanelProps {
   onCollectionChange?: (collection: string | null) => void;
   initialExpandedRecords?: Set<string>;
   onExpandedRecordsChange?: (expanded: Set<string>) => void;
+  onTotalRecordsChange?: (totalRecords: number) => void;
 }
 
 function pluralWord(count: number, singular: string): string {
@@ -449,6 +450,7 @@ export function DataPanel({
   onCollectionChange,
   initialExpandedRecords,
   onExpandedRecordsChange,
+  onTotalRecordsChange,
 }: DataPanelProps) {
   const {
     data,
@@ -497,6 +499,14 @@ export function DataPanel({
       (sum, collectionItem) => sum + collectionItem.record_count,
       0,
     ) ?? 0;
+  const reportedTotalRecords =
+    stats?.total_records ?? (data !== null ? allCollectionsTotal : null);
+
+  useEffect(() => {
+    if (reportedTotalRecords !== null) {
+      onTotalRecordsChange?.(reportedTotalRecords);
+    }
+  }, [onTotalRecordsChange, reportedTotalRecords]);
   const collectionCount = data?.collections.length ?? 0;
   const autoRefreshHint =
     deletedMessage !== null

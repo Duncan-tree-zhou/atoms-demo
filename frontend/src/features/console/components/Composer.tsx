@@ -7,17 +7,32 @@ import {
   type KeyboardEvent,
   type RefObject,
   useId,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { Button } from '@/UI/Base/button';
 import { Label } from '@/UI/Base/label';
-import { MEDIA_ACCEPT_ATTRIBUTE } from '../media-assets';
+import {
+  getAssetThumbnailUrl,
+  MEDIA_ACCEPT_ATTRIBUTE,
+  serializeComposerMessage,
+} from '../media-assets';
+import type { MediaAsset } from '../types';
 import type {
   ActiveMediaUpload,
   MediaUploadFeedbackError,
 } from '../useSessionAssets';
-import { CloseIcon, PaperclipIcon, SendIcon, StopIcon } from './Icons';
+import { ComposerAssetPicker } from './ComposerAssetPicker';
+import {
+  CloseIcon,
+  ImageIcon,
+  PaperclipIcon,
+  PlayIcon,
+  SendIcon,
+  StopIcon,
+  VideoIcon,
+} from './Icons';
 
 export interface ComposerProcessingAttachment {
   assetId: string;
@@ -25,6 +40,7 @@ export interface ComposerProcessingAttachment {
 }
 
 type ComposerProps = {
+  sessionId?: string;
   disabled: boolean;
   mediaDisabled?: boolean;
   isTurnActive: boolean;
@@ -35,10 +51,14 @@ type ComposerProps = {
   value?: string;
   onValueChange?: (value: string) => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  attachedAssets?: readonly MediaAsset[];
+  availableAssets?: readonly MediaAsset[];
   activeUploads?: ActiveMediaUpload[];
   processingAttachments?: ComposerProcessingAttachment[];
   uploadErrors?: MediaUploadFeedbackError[];
   onAttachFiles?: (files: readonly File[] | FileList) => void;
+  onToggleAsset?: (asset: MediaAsset) => void;
+  onRemoveAttachedAsset?: (assetId: string) => void;
   onCancelUpload?: (localId: string) => void;
   onDismissUploadError?: (errorId: string) => void;
   onSend: (text: string) => boolean;
@@ -67,6 +87,7 @@ function extractClipboardFiles(
 }
 
 export function Composer({
+  sessionId,
   disabled,
   mediaDisabled = false,
   isTurnActive,
@@ -77,10 +98,14 @@ export function Composer({
   value,
   onValueChange,
   textareaRef,
+  attachedAssets = [],
+  availableAssets = [],
   activeUploads = [],
   processingAttachments = [],
   uploadErrors = [],
   onAttachFiles,
+  onToggleAsset,
+  onRemoveAttachedAsset,
   onCancelUpload,
   onDismissUploadError,
   onSend,
@@ -101,14 +126,20 @@ export function Composer({
     }
   };
 
-  const canSend = !disabled && draft.trim() !== '';
+  const selectedAssetIds = useMemo(
+    () => new Set(attachedAssets.map((asset) => asset.id)),
+    [attachedAssets],
+  );
+
+  const canSend =
+    !disabled && (draft.trim() !== '' || attachedAssets.length > 0);
   const attachEnabled = onAttachFiles !== undefined && !mediaDisabled;
 
   const submit = () => {
     if (!canSend) return;
-    const trimmed = draft.trim();
-    if (trimmed === '') return;
-    if (onSend(trimmed)) setDraft('');
+    const payload = serializeComposerMessage(draft, attachedAssets);
+    if (payload === '') return;
+    if (onSend(payload)) setDraft('');
   };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -189,6 +220,70 @@ export function Composer({
           onDragOver={handleDragOver}
           onDrop={handleDrop}
         >
+          {attachedAssets.length > 0 && (
+            <ul
+              aria-label="Attached assets"
+              className="flex flex-wrap items-center gap-1.5 px-1"
+              data-composer-attached-assets="true"
+            >
+              {attachedAssets.map((asset) => {
+                const label =
+                  asset.display_name.trim() !== ''
+                    ? asset.display_name.trim()
+                    : asset.original_filename;
+                const thumbUrl = getAssetThumbnailUrl(asset);
+                const isVideo = asset.kind === 'video';
+                return (
+                  <li
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-muted/60 py-1 pr-1 pl-1 text-xs text-foreground"
+                    data-composer-asset-chip={asset.id}
+                    key={asset.id}
+                  >
+                    <span className="relative flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-md bg-background ring-1 ring-border/60">
+                      {thumbUrl ? (
+                        <img
+                          alt=""
+                          className="size-full object-cover"
+                          src={thumbUrl}
+                        />
+                      ) : isVideo ? (
+                        <VideoIcon className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <ImageIcon className="size-3.5 text-muted-foreground" />
+                      )}
+                      {isVideo && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute right-0.5 bottom-0.5 inline-flex size-3 items-center justify-center rounded-full bg-foreground/80 text-background"
+                        >
+                          <PlayIcon className="size-2" />
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className="max-w-36 truncate font-medium sm:max-w-44"
+                      title={label}
+                    >
+                      {label}
+                    </span>
+                    {onRemoveAttachedAsset && (
+                      <Button
+                        aria-label={`Remove ${label}`}
+                        disabled={disabled}
+                        onClick={() => onRemoveAttachedAsset(asset.id)}
+                        size="icon-xs"
+                        type="button"
+                        variant="ghost"
+                      >
+                        <CloseIcon className="size-3" />
+                      </Button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
           {(activeUploads.length > 0 || processingAttachments.length > 0) && (
             <div
               aria-label="Composer media uploads"
@@ -282,7 +377,7 @@ export function Composer({
             value={draft}
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               {onAttachFiles && (
                 <>
                   <input
@@ -297,6 +392,7 @@ export function Composer({
                   />
                   <Button
                     aria-label="Attach media"
+                    className="shrink-0"
                     disabled={mediaDisabled}
                     onClick={() => fileInputRef.current?.click()}
                     size="xs"
@@ -313,8 +409,17 @@ export function Composer({
                   </Button>
                 </>
               )}
+              {onToggleAsset && (
+                <ComposerAssetPicker
+                  assets={availableAssets}
+                  disabled={mediaDisabled}
+                  onToggleAsset={onToggleAsset}
+                  selectedAssetIds={selectedAssetIds}
+                  sessionId={sessionId}
+                />
+              )}
               <p
-                className="truncate px-1 text-xs text-muted-foreground"
+                className="min-w-0 truncate px-1 text-xs text-muted-foreground"
                 id={`${id}-hint`}
               >
                 {hint}
