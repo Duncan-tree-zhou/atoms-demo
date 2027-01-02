@@ -302,3 +302,30 @@ export function CropIcon({ className }: IconProps) {
     </Icon>
   );
 }
+
+export function EyeIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+      <circle cx="12" cy="12" r="3" />
+    </Icon>
+  );
+}
+
+export function MonitorIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <rect height="13" rx="2" width="20" x="2" y="3" />
+      <path d="M8 21h8M12 16v5" />
+    </Icon>
+  );
+}
+
+export function SmartphoneIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <rect height="18" rx="2.5" width="12" x="6" y="3" />
+      <path d="M11 18h2" />
+    </Icon>
+  );
+}

@@ -45,6 +45,8 @@ export interface UseRouteConfigOptions {
    * title/status stay in sync with the open session (e.g. deletion status).
    */
   session?: Session | null;
+  /** Called with the normalized route config whenever a save succeeds. */
+  onConfigSaved?: (config: SessionRouteConfig) => void;
 }
 
 export interface UseRouteConfigResult {
@@ -110,6 +112,10 @@ export function useRouteConfig(
   options: UseRouteConfigOptions = {},
 ): UseRouteConfigResult {
   const providedSession = options.session ?? null;
+  const onConfigSavedRef = useRef(options.onConfigSaved);
+  useEffect(() => {
+    onConfigSavedRef.current = options.onConfigSaved;
+  }, [options.onConfigSaved]);
   const [state, setState] = useState<RouteConfigLoadState>('loading');
   const [config, setConfig] = useState<SessionRouteConfig | null>(null);
   const [fetchedSession, setFetchedSession] = useState<Session | null>(null);
@@ -318,6 +324,7 @@ export function useRouteConfig(
       setSavedNotice(ROUTE_SAVED_MESSAGE);
       setSaving(false);
       savingRef.current = false;
+      onConfigSavedRef.current?.(limited.config);
     } catch (caught) {
       if (
         !mountedRef.current ||

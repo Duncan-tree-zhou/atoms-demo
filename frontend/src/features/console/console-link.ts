@@ -26,7 +26,9 @@ export function parseConsoleDeepLink(search: string): ConsoleDeepLink {
         ? 'data'
         : rawTab === 'assets'
           ? 'assets'
-          : 'chat';
+          : rawTab === 'preview'
+            ? 'preview'
+            : 'chat';
   return { sessionId, tab };
 }
 

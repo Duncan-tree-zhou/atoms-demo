@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { safeHttpUrl } from '@/features/admin/admin-utils';
+import type { SessionRouteConfig } from '@/features/console/admin-types';
 import type { ConsoleApi } from '@/features/console/api';
 import { ShareKitDialog } from '@/features/share/components/ShareKitDialog';
 import { Button } from '@/UI/Base/button';
+import { resolveCanonicalPublishedUrl } from '../published-url';
 import { timing } from '../timing';
 import { isDeletionStatus, type SessionStatus } from '../types';
 import { CheckIcon, CopyIcon, ExternalLinkIcon, ShareIcon } from './Icons';
@@ -24,6 +27,9 @@ export function PublishPanel({
   sessionId,
   sessionTitle = null,
   status = null,
+  routeConfig = null,
+  customRouteName = null,
+  publishedCustomUrl = null,
   api,
 }: {
   url: string;
@@ -31,44 +37,99 @@ export function PublishPanel({
   sessionId: string;
   sessionTitle?: string | null;
   status?: SessionStatus | null;
+  routeConfig?: SessionRouteConfig | null;
+  customRouteName?: string | null;
+  publishedCustomUrl?: string | null;
   api?: ConsoleApi;
 }) {
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const [shareOpen, setShareOpen] = useState(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
-      if (resetTimerRef.current !== null) {
-        clearTimeout(resetTimerRef.current);
-      }
-    },
-    [],
+  const pageOrigin =
+    typeof globalThis.location !== 'undefined'
+      ? globalThis.location.origin
+      : null;
+
+  const resolved = useMemo(
+    () =>
+      resolveCanonicalPublishedUrl({
+        publishedUrl: url,
+        sessionId,
+        routeConfig,
+        customRouteName,
+        publishedCustomUrl,
+        pageOrigin,
+      }),
+    [
+      customRouteName,
+      pageOrigin,
+      publishedCustomUrl,
+      routeConfig,
+      sessionId,
+      url,
+    ],
   );
 
-  const scheduleReset = useCallback(() => {
+  const displayUrl = resolved?.canonicalUrl ?? safeHttpUrl(url) ?? '';
+  const shareRefreshKey = useMemo(() => {
+    const routesKey =
+      routeConfig?.routes
+        .map((route) => `${route.name}:${route.url}`)
+        .join('|') ?? '';
+    return `${publishedAt ?? ''}|${routesKey}|${customRouteName ?? ''}`;
+  }, [customRouteName, publishedAt, routeConfig]);
+
+  const clearResetTimer = useCallback(() => {
     if (resetTimerRef.current !== null) {
       clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
     }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearResetTimer();
+    };
+  }, [clearResetTimer]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset transient copy feedback cleanly when session or URL changes
+  useEffect(() => {
+    clearResetTimer();
+    setCopyState('idle');
+  }, [clearResetTimer, sessionId, displayUrl]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: close Share & QR dialog only when switching sessions
+  useEffect(() => {
+    setShareOpen(false);
+  }, [sessionId]);
+
+  const scheduleReset = useCallback(() => {
+    clearResetTimer();
     resetTimerRef.current = setTimeout(() => {
       resetTimerRef.current = null;
-      setCopyState('idle');
+      if (mountedRef.current) setCopyState('idle');
     }, timing.copiedFeedbackMs);
-  }, []);
+  }, [clearResetTimer]);
 
   const handleCopy = useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(displayUrl);
+      if (!mountedRef.current) return;
       setCopyState('copied');
     } catch {
+      if (!mountedRef.current) return;
       setCopyState('failed');
     }
     scheduleReset();
-  }, [scheduleReset, url]);
+  }, [displayUrl, scheduleReset]);
 
   const closeShare = useCallback(() => setShareOpen(false), []);
   const showShareAction =
-    url.trim() !== '' && !isDeletionStatus(status ?? undefined);
+    displayUrl !== '' && !isDeletionStatus(status ?? undefined);
 
   return (
     <section
@@ -121,11 +182,11 @@ export function PublishPanel({
       </div>
       <a
         className="inline-flex min-w-0 items-start gap-1.5 rounded-sm text-sm font-medium break-all text-foreground underline underline-offset-4 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-        href={url}
+        href={displayUrl}
         rel="noopener noreferrer"
         target="_blank"
       >
-        <span className="break-all">{url}</span>
+        <span className="break-all">{displayUrl}</span>
         <ExternalLinkIcon className="mt-0.5 size-3.5 shrink-0" />
       </a>
       <p
@@ -143,6 +204,7 @@ export function PublishPanel({
         <ShareKitDialog
           api={api}
           onClose={closeShare}
+          refreshKey={shareRefreshKey}
           sessionId={sessionId}
           sessionStatus={status}
           sessionTitle={sessionTitle}
