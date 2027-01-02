@@ -25,30 +25,35 @@ export type AdminSectionTab = 'overview' | 'sessions' | 'users' | 'invites';
 const ADMIN_TABS: readonly {
   id: AdminSectionTab;
   label: string;
+  mobileLabel: string;
   to: string;
   panelId: string;
 }[] = [
   {
     id: 'overview',
     label: 'Overview & Usage',
+    mobileLabel: 'Overview',
     to: '/admin',
     panelId: 'admin-panel-overview',
   },
   {
     id: 'sessions',
     label: 'All Sessions',
+    mobileLabel: 'Sessions',
     to: '/admin/sessions',
     panelId: 'admin-panel-sessions',
   },
   {
     id: 'users',
     label: 'Users',
+    mobileLabel: 'Users',
     to: '/admin/users',
     panelId: 'admin-panel-users',
   },
   {
     id: 'invites',
     label: 'Invites',
+    mobileLabel: 'Invites',
     to: '/admin/invites',
     panelId: 'admin-panel-invites',
   },
@@ -181,10 +186,10 @@ export function AdminShell({
             />
           </div>
         </div>
-        <div className="mx-auto w-full max-w-6xl min-w-0 px-4">
+        <div className="mx-auto w-full max-w-6xl min-w-0 px-3 sm:px-4">
           <div
             aria-label="Admin console sections"
-            className="flex min-w-0 gap-1 overflow-x-auto overscroll-x-contain"
+            className="flex min-w-0 gap-0.5 overflow-x-auto overscroll-x-contain sm:gap-1"
             role="tablist"
           >
             {ADMIN_TABS.map((tab, index) => {
@@ -192,9 +197,10 @@ export function AdminShell({
               return (
                 <button
                   aria-controls={tab.panelId}
+                  aria-label={tab.label}
                   aria-selected={selected}
                   className={cn(
-                    'relative shrink-0 border-b-2 px-3 py-2 text-sm font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset',
+                    'relative shrink-0 border-b-2 px-2.5 py-2 text-[13px] font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset sm:px-3 sm:text-sm',
                     selected
                       ? 'border-primary text-foreground'
                       : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -212,7 +218,8 @@ export function AdminShell({
                   tabIndex={selected ? 0 : -1}
                   type="button"
                 >
-                  {tab.label}
+                  <span className="sm:hidden">{tab.mobileLabel}</span>
+                  <span className="hidden sm:inline">{tab.label}</span>
                 </button>
               );
             })}

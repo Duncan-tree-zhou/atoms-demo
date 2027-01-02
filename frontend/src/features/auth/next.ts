@@ -74,7 +74,8 @@ function isAuthEntryPath(pathname: string): boolean {
   return (
     normalized === '/login' ||
     normalized === '/admin/login' ||
-    normalized === '/register'
+    normalized === '/register' ||
+    normalized === '/request-invite'
   );
 }
 

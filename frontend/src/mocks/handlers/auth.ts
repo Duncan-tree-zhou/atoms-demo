@@ -4,8 +4,18 @@ import type {
   AuthUser,
   RegistrationMode,
 } from '@/features/auth/auth-api';
+import {
+  isValidInviteRequestEmail,
+  isValidInviteRequestName,
+  isValidInviteRequestReason,
+  normalizeInviteRequestEmail,
+  normalizeInviteRequestReason,
+} from '@/features/auth/invite-request-utils';
 import { ADMIN_USERNAME_PATTERN } from '@/features/auth/password-utils';
 import type {
+  AdminInviteEmailDeliveryStatus,
+  AdminInviteRequestStatus,
+  AdminInviteRequestSummary,
   AdminInviteStatus,
   AdminInviteSummary,
 } from '@/features/console/admin-types';
@@ -50,6 +60,23 @@ export interface MockInviteRecord {
   created_at: string;
 }
 
+export interface MockInviteRequestRecord {
+  id: string;
+  applicant_name: string;
+  email: string;
+  reason: string;
+  status: AdminInviteRequestStatus;
+  admin_note: string | null;
+  issued_invite_id: string | null;
+  email_delivery_status: AdminInviteEmailDeliveryStatus;
+  email_sent_at: string | null;
+  email_error: string | null;
+  reviewed_by_username: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export type MockAuthMeFailure =
   'none' | 'unauthorized' | 'unavailable' | 'internal' | 'network';
 
@@ -80,6 +107,14 @@ export type MockAuthRegisterFailure =
   | 'internal'
   | 'network';
 
+export type MockAuthInviteRequestFailure =
+  | 'none'
+  | 'rate_limited'
+  | 'queue_full'
+  | 'unavailable'
+  | 'internal'
+  | 'network';
+
 export const MOCK_FIXTURE_PASSWORD = 'fixture-pass-123';
 export const MOCK_USER_ID = '2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f';
 export const MOCK_ADMIN_ID = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
@@ -106,8 +141,10 @@ export interface MockAuthConfig {
   logoutFailure?: MockAuthLogoutFailure;
   changePasswordFailure?: MockAuthChangePasswordFailure;
   registerFailure?: MockAuthRegisterFailure;
+  inviteRequestFailure?: MockAuthInviteRequestFailure;
   registrationMode?: RegistrationMode;
   maxTotalUsers?: number;
+  maxPendingInviteRequests?: number;
   retryAfterSeconds?: number;
 }
 
@@ -151,14 +188,17 @@ function defaultAccounts(): Map<string, MockAccountRecord> {
 
 let accounts = defaultAccounts();
 let invites = new Map<string, MockInviteRecord>();
+let inviteRequests = new Map<string, MockInviteRequestRecord>();
 let sessionUser: AuthUser | null = { ...MOCK_FIXTURE_USER };
 let meFailure: MockAuthMeFailure = 'none';
 let loginFailure: MockAuthLoginFailure = 'none';
 let logoutFailure: MockAuthLogoutFailure = 'none';
 let changePasswordFailure: MockAuthChangePasswordFailure = 'none';
 let registerFailure: MockAuthRegisterFailure = 'none';
+let inviteRequestFailure: MockAuthInviteRequestFailure = 'none';
 let registrationMode: RegistrationMode = 'invite_only';
 let maxTotalUsers = 200;
+let maxPendingInviteRequests = 200;
 let retryAfterSeconds = 60;
 
 export const authMeUrl = buildApiUrl(env.API_URL, '/auth/me');
@@ -173,6 +213,10 @@ export const authRegistrationConfigUrl = buildApiUrl(
   '/auth/registration-config',
 );
 export const authRegisterUrl = buildApiUrl(env.API_URL, '/auth/register');
+export const authInviteRequestsUrl = buildApiUrl(
+  env.API_URL,
+  '/auth/invite-requests',
+);
 
 const INVITE_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
 let mockInviteCounter = 0;
@@ -287,6 +331,123 @@ export function updateMockInviteRecord(
   const next = updater({ ...current });
   invites.set(id, next);
   return { ...next };
+}
+
+export function toAdminInviteRequestSummary(
+  req: MockInviteRequestRecord,
+): AdminInviteRequestSummary {
+  const linked =
+    req.issued_invite_id !== null
+      ? invites.get(req.issued_invite_id)
+      : undefined;
+  return {
+    id: req.id,
+    applicant_name: req.applicant_name,
+    email: req.email,
+    reason: req.reason,
+    status: req.status,
+    admin_note: req.admin_note,
+    issued_invite_id: req.issued_invite_id,
+    issued_invite: linked
+      ? {
+          id: linked.id,
+          code_prefix: linked.code_prefix,
+          status: computeMockInviteStatus(linked),
+          used_count: linked.used_count,
+          max_uses: linked.max_uses,
+          default_max_retained_sessions: linked.default_max_retained_sessions,
+          default_max_total_tokens: linked.default_max_total_tokens,
+          expires_at: linked.expires_at,
+          revoked_at: linked.revoked_at,
+        }
+      : null,
+    email_delivery_status: req.email_delivery_status,
+    email_sent_at: req.email_sent_at,
+    email_error: req.email_error,
+    reviewed_by_username: req.reviewed_by_username,
+    reviewed_at: req.reviewed_at,
+    created_at: req.created_at,
+    updated_at: req.updated_at,
+  };
+}
+
+export function seedMockInviteRequest(
+  seed: Partial<MockInviteRequestRecord> & { id?: string } = {},
+): MockInviteRequestRecord {
+  const id = seed.id ?? crypto.randomUUID();
+  const existing = inviteRequests.get(id);
+  const now = '2027-01-02T11:30:00Z';
+  const record: MockInviteRequestRecord = {
+    id,
+    applicant_name:
+      seed.applicant_name ?? existing?.applicant_name ?? 'Ada Lovelace',
+    email: normalizeInviteRequestEmail(
+      seed.email ?? existing?.email ?? 'ada@example.com',
+    ),
+    reason:
+      seed.reason ??
+      existing?.reason ??
+      'Evaluating Aether for building our studio portfolio site.',
+    status: seed.status ?? existing?.status ?? 'pending',
+    admin_note:
+      seed.admin_note !== undefined
+        ? seed.admin_note
+        : (existing?.admin_note ?? null),
+    issued_invite_id:
+      seed.issued_invite_id !== undefined
+        ? seed.issued_invite_id
+        : (existing?.issued_invite_id ?? null),
+    email_delivery_status:
+      seed.email_delivery_status ??
+      existing?.email_delivery_status ??
+      'not_sent',
+    email_sent_at:
+      seed.email_sent_at !== undefined
+        ? seed.email_sent_at
+        : (existing?.email_sent_at ?? null),
+    email_error:
+      seed.email_error !== undefined
+        ? seed.email_error
+        : (existing?.email_error ?? null),
+    reviewed_by_username:
+      seed.reviewed_by_username !== undefined
+        ? seed.reviewed_by_username
+        : (existing?.reviewed_by_username ?? null),
+    reviewed_at:
+      seed.reviewed_at !== undefined
+        ? seed.reviewed_at
+        : (existing?.reviewed_at ?? null),
+    created_at: seed.created_at ?? existing?.created_at ?? now,
+    updated_at: seed.updated_at ?? existing?.updated_at ?? now,
+  };
+  inviteRequests.set(record.id, record);
+  return { ...record };
+}
+
+export function getMockInviteRequests(): MockInviteRequestRecord[] {
+  return [...inviteRequests.values()].map((item) => ({ ...item }));
+}
+
+export function getMockInviteRequestById(
+  id: string,
+): MockInviteRequestRecord | undefined {
+  const found = inviteRequests.get(id);
+  return found ? { ...found } : undefined;
+}
+
+export function updateMockInviteRequestRecord(
+  id: string,
+  updater: (current: MockInviteRequestRecord) => MockInviteRequestRecord,
+): MockInviteRequestRecord | undefined {
+  const current = inviteRequests.get(id);
+  if (!current) return undefined;
+  const next = updater({ ...current });
+  inviteRequests.set(id, next);
+  return { ...next };
+}
+
+export function deleteMockInviteRequestRecord(id: string): boolean {
+  return inviteRequests.delete(id);
 }
 
 function findActiveInviteByCode(code: string): MockInviteRecord | undefined {
@@ -443,11 +604,17 @@ export function configureMockAuth(config: MockAuthConfig = {}) {
   if (config.registerFailure !== undefined) {
     registerFailure = config.registerFailure;
   }
+  if (config.inviteRequestFailure !== undefined) {
+    inviteRequestFailure = config.inviteRequestFailure;
+  }
   if (config.registrationMode !== undefined) {
     registrationMode = config.registrationMode;
   }
   if (config.maxTotalUsers !== undefined) {
     maxTotalUsers = config.maxTotalUsers;
+  }
+  if (config.maxPendingInviteRequests !== undefined) {
+    maxPendingInviteRequests = config.maxPendingInviteRequests;
   }
   if (config.retryAfterSeconds !== undefined) {
     retryAfterSeconds = config.retryAfterSeconds;
@@ -468,6 +635,7 @@ export function getMockAuthUser(): AuthUser | null {
 export function resetMockAuth() {
   accounts = defaultAccounts();
   invites = new Map();
+  inviteRequests = new Map();
   mockInviteCounter = 0;
   sessionUser = { ...MOCK_FIXTURE_USER };
   meFailure = 'none';
@@ -475,8 +643,10 @@ export function resetMockAuth() {
   logoutFailure = 'none';
   changePasswordFailure = 'none';
   registerFailure = 'none';
+  inviteRequestFailure = 'none';
   registrationMode = 'invite_only';
   maxTotalUsers = 200;
+  maxPendingInviteRequests = 200;
   retryAfterSeconds = 60;
 }
 
@@ -596,12 +766,133 @@ export const authHandlers = [
   }),
 
   http.get(authRegistrationConfigUrl, () => {
+    const enabled = registrationMode === 'invite_only';
     return HttpResponse.json(
       {
         mode: registrationMode,
-        invite_required: registrationMode === 'invite_only',
+        invite_required: enabled,
+        invite_requests_enabled: enabled,
       },
       { headers: noStoreHeaders },
+    );
+  }),
+
+  http.post(authInviteRequestsUrl, async ({ request }) => {
+    if (registrationMode !== 'invite_only') {
+      return errorEnvelope(
+        403,
+        'registration_disabled',
+        'Registration is currently disabled.',
+      );
+    }
+    if (inviteRequestFailure === 'network') return HttpResponse.error();
+    if (inviteRequestFailure === 'rate_limited') {
+      return errorEnvelope(
+        429,
+        'rate_limited',
+        'Too many invite requests. Please try again later.',
+        { 'Retry-After': String(retryAfterSeconds) },
+      );
+    }
+    if (inviteRequestFailure === 'unavailable') {
+      return errorEnvelope(503, 'service_unavailable', 'Service unavailable.');
+    }
+    if (inviteRequestFailure === 'internal') {
+      return errorEnvelope(500, 'internal_error', 'Internal server error.');
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    const { applicant_name, email, reason, website } = body as {
+      applicant_name?: unknown;
+      email?: unknown;
+      reason?: unknown;
+      website?: unknown;
+    };
+    if (
+      typeof applicant_name !== 'string' ||
+      typeof email !== 'string' ||
+      typeof reason !== 'string'
+    ) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    if (
+      website !== undefined &&
+      website !== null &&
+      typeof website !== 'string'
+    ) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid website field.');
+    }
+    if (
+      !isValidInviteRequestName(applicant_name) ||
+      !isValidInviteRequestEmail(email) ||
+      !isValidInviteRequestReason(reason)
+    ) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request fields.');
+    }
+
+    // Honeypot drop: synthetic 201 with zero DB writes.
+    if (typeof website === 'string' && website.trim() !== '') {
+      return HttpResponse.json(
+        { status: 'submitted' },
+        { status: 201, headers: noStoreHeaders },
+      );
+    }
+
+    const pendingCount = [...inviteRequests.values()].filter(
+      (item) => item.status === 'pending',
+    ).length;
+    if (
+      inviteRequestFailure === 'queue_full' ||
+      pendingCount >= maxPendingInviteRequests
+    ) {
+      return errorEnvelope(
+        503,
+        'invite_request_queue_full',
+        'Invite request queue is temporarily full. Please try again later.',
+      );
+    }
+
+    const normalizedEmail = normalizeInviteRequestEmail(email);
+    const alreadyPending = [...inviteRequests.values()].some(
+      (item) =>
+        item.status === 'pending' &&
+        item.email.toLowerCase() === normalizedEmail,
+    );
+    if (alreadyPending) {
+      return HttpResponse.json(
+        { status: 'submitted' },
+        { status: 201, headers: noStoreHeaders },
+      );
+    }
+
+    const now = new Date().toISOString();
+    seedMockInviteRequest({
+      id: crypto.randomUUID(),
+      applicant_name: applicant_name.trim(),
+      email: normalizedEmail,
+      reason: normalizeInviteRequestReason(reason),
+      status: 'pending',
+      admin_note: null,
+      issued_invite_id: null,
+      email_delivery_status: 'not_sent',
+      email_sent_at: null,
+      email_error: null,
+      reviewed_by_username: null,
+      reviewed_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    return HttpResponse.json(
+      { status: 'submitted' },
+      { status: 201, headers: noStoreHeaders },
     );
   }),
 

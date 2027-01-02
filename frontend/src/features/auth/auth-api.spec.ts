@@ -11,6 +11,10 @@ import {
   INVALID_CREDENTIALS_MESSAGE,
   INVALID_CURRENT_PASSWORD_MESSAGE,
   INVALID_INVITE_CODE_MESSAGE,
+  INVITE_REQUEST_INVALID_REQUEST_MESSAGE,
+  INVITE_REQUEST_QUEUE_FULL_MESSAGE,
+  INVITE_REQUEST_UNAVAILABLE_MESSAGE,
+  inviteRequestRateLimitMessageFor,
   isUnauthenticatedAuthError,
   LOGIN_INVALID_REQUEST_MESSAGE,
   LOGIN_NETWORK_MESSAGE,
@@ -20,6 +24,7 @@ import {
   NETWORK_MESSAGE,
   PASSWORD_UNCHANGED_MESSAGE,
   parseAuthUser,
+  parseInviteRequestResponse,
   parseRegistrationConfig,
   REGISTRATION_CAPACITY_REACHED_MESSAGE,
   REGISTRATION_DISABLED_MESSAGE,
@@ -726,6 +731,138 @@ describe('Auth REST client', () => {
       code: 'rate_limited',
       retryAfterSeconds: 45,
       message: registerRateLimitMessageFor(45),
+    });
+  });
+
+  test('Should parse invite_requests_enabled and submit public invite requests with contract error mapping', async () => {
+    expect(
+      parseRegistrationConfig({
+        mode: 'invite_only',
+        invite_required: true,
+        invite_requests_enabled: true,
+      }),
+    ).toEqual({
+      mode: 'invite_only',
+      invite_required: true,
+      invite_requests_enabled: true,
+    });
+    expect(
+      parseRegistrationConfig({
+        mode: 'invite_only',
+        invite_required: true,
+        invite_requests_enabled: 'yes',
+      }),
+    ).toBeNull();
+    expect(parseInviteRequestResponse({ status: 'submitted' })).toEqual({
+      status: 'submitted',
+    });
+    expect(parseInviteRequestResponse({ status: 'ok' })).toBeNull();
+
+    const okClient = setupFetch(() =>
+      jsonResponse({ status: 'submitted' }, 201),
+    );
+    await expect(
+      okClient.api.submitInviteRequest({
+        applicant_name: 'Ada Lovelace',
+        email: 'ada@example.com',
+        reason: 'Building a portfolio site.',
+        website: '',
+      }),
+    ).resolves.toEqual({ status: 'submitted' });
+    expect(okClient.calls[0]?.url).toBe('/api/auth/invite-requests');
+    expect(okClient.calls[0]?.init?.method).toBe('POST');
+    expect(okClient.calls[0]?.init?.body).toBe(
+      JSON.stringify({
+        applicant_name: 'Ada Lovelace',
+        email: 'ada@example.com',
+        reason: 'Building a portfolio site.',
+        website: '',
+      }),
+    );
+
+    const badClient = setupFetch(() =>
+      jsonResponse(errorBody('invalid_request', ''), 400),
+    ).api;
+    await expect(
+      badClient.submitInviteRequest({
+        applicant_name: '',
+        email: 'bad',
+        reason: '',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_request',
+      message: INVITE_REQUEST_INVALID_REQUEST_MESSAGE,
+    });
+
+    const disabledClient = setupFetch(() =>
+      jsonResponse(
+        errorBody('registration_disabled', REGISTRATION_DISABLED_MESSAGE),
+        403,
+      ),
+    ).api;
+    await expect(
+      disabledClient.submitInviteRequest({
+        applicant_name: 'Ada',
+        email: 'ada@example.com',
+        reason: 'Portfolio',
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'registration_disabled',
+      message: REGISTRATION_DISABLED_MESSAGE,
+    });
+
+    const rateLimitedClient = setupFetch(() =>
+      jsonResponse(errorBody('rate_limited'), 429, { 'Retry-After': '120' }),
+    ).api;
+    await expect(
+      rateLimitedClient.submitInviteRequest({
+        applicant_name: 'Ada',
+        email: 'ada@example.com',
+        reason: 'Portfolio',
+      }),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+      retryAfterSeconds: 120,
+      message: inviteRequestRateLimitMessageFor(120),
+    });
+
+    const queueFullClient = setupFetch(() =>
+      jsonResponse(
+        errorBody(
+          'invite_request_queue_full',
+          INVITE_REQUEST_QUEUE_FULL_MESSAGE,
+        ),
+        503,
+      ),
+    ).api;
+    await expect(
+      queueFullClient.submitInviteRequest({
+        applicant_name: 'Ada',
+        email: 'ada@example.com',
+        reason: 'Portfolio',
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'invite_request_queue_full',
+      message: INVITE_REQUEST_QUEUE_FULL_MESSAGE,
+    });
+
+    const unavailableClient = setupFetch(() =>
+      jsonResponse(errorBody('service_unavailable'), 503),
+    ).api;
+    await expect(
+      unavailableClient.submitInviteRequest({
+        applicant_name: 'Ada',
+        email: 'ada@example.com',
+        reason: 'Portfolio',
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'service_unavailable',
+      message: INVITE_REQUEST_UNAVAILABLE_MESSAGE,
     });
   });
 });

@@ -22,6 +22,7 @@ import {
   useAuthDocumentMetadata,
 } from './AuthPageLayout';
 import { AuthSpinner } from './AuthSpinner';
+import { PasswordInput } from './PasswordInput';
 
 function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
   const id = useId();
@@ -34,10 +35,12 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
   );
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<LoginError | null>(null);
   const [inviteRegistrationEnabled, setInviteRegistrationEnabled] =
     useState(false);
+  const [inviteRequestsEnabled, setInviteRequestsEnabled] = useState(false);
   const pendingRef = useRef(false);
   const mountedRef = useRef(true);
   const copy = LOGIN_COPY[locale];
@@ -57,11 +60,14 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
     void authApi.getRegistrationConfig(controller.signal).then(
       (config) => {
         if (!mountedRef.current || controller.signal.aborted) return;
-        setInviteRegistrationEnabled(config.mode === 'invite_only');
+        const inviteOnly = config.mode === 'invite_only';
+        setInviteRegistrationEnabled(inviteOnly);
+        setInviteRequestsEnabled(config.invite_requests_enabled ?? inviteOnly);
       },
       () => {
         if (!mountedRef.current || controller.signal.aborted) return;
         setInviteRegistrationEnabled(false);
+        setInviteRequestsEnabled(false);
       },
     );
     return () => {
@@ -87,6 +93,8 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
     try {
       const user = await authApi.login({ username, password });
       if (!mountedRef.current) return;
+      setPassword('');
+      setShowPassword(false);
       onSignedIn(user);
     } catch (caught) {
       if (!mountedRef.current) return;
@@ -154,20 +162,23 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
 
             <div className="flex min-w-0 flex-col gap-1.5">
               <Label htmlFor={passwordId}>{copy.passwordLabel}</Label>
-              <input
+              <PasswordInput
                 aria-invalid={error !== null ? true : undefined}
                 autoComplete="current-password"
                 className={authInputClassName}
                 disabled={pending}
+                hideLabel={copy.hidePasswordLabel}
                 id={passwordId}
                 name="password"
                 onChange={(event) => {
                   setPassword(event.target.value);
                   clearError();
                 }}
+                onVisibleChange={setShowPassword}
                 required
-                type="password"
+                showLabel={copy.showPasswordLabel}
                 value={password}
+                visible={showPassword}
               />
             </div>
 
@@ -198,19 +209,34 @@ function LoginForm({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
             </Button>
           </form>
 
-          {inviteRegistrationEnabled && (
-            <p
-              className="border-t border-border/70 pt-4 text-center text-sm text-muted-foreground"
+          {(inviteRegistrationEnabled || inviteRequestsEnabled) && (
+            <div
+              className="flex flex-col gap-2 border-t border-border/70 pt-4 text-center text-sm text-muted-foreground"
               data-login-register-cta="true"
             >
-              {`${copy.registerPrompt} `}
-              <Link
-                className="font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:rounded-xs focus-visible:ring-2 focus-visible:ring-ring"
-                to="/register"
-              >
-                {copy.registerLinkText}
-              </Link>
-            </p>
+              {inviteRegistrationEnabled && (
+                <p>
+                  {`${copy.registerPrompt} `}
+                  <Link
+                    className="font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:rounded-xs focus-visible:ring-2 focus-visible:ring-ring"
+                    to="/register"
+                  >
+                    {copy.registerLinkText}
+                  </Link>
+                </p>
+              )}
+              {inviteRequestsEnabled && (
+                <p className="text-xs text-muted-foreground">
+                  {`${copy.requestInvitePrompt} `}
+                  <Link
+                    className="font-medium text-foreground/80 underline-offset-4 outline-none hover:text-foreground hover:underline focus-visible:rounded-xs focus-visible:ring-2 focus-visible:ring-ring"
+                    to="/request-invite"
+                  >
+                    {copy.requestInviteLinkText}
+                  </Link>
+                </p>
+              )}
+            </div>
           )}
         </Card>
       </section>

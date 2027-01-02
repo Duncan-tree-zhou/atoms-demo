@@ -596,6 +596,10 @@ describe('Login page', () => {
     expect(password).toHaveFocus();
     expect(password.className).toContain('focus-visible:ring-3');
     await user.tab();
+    const passwordToggle = screen.getByRole('button', { name: '显示密码' });
+    expect(passwordToggle).toHaveFocus();
+    expect(passwordToggle.className).toContain('focus-visible:ring-2');
+    await user.tab();
     expect(submit).toHaveFocus();
     expect(submit.className).toContain('focus-visible:ring');
 

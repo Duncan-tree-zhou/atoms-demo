@@ -15,6 +15,13 @@ import { env } from '@/shared/config/env';
 import {
   type AdminInviteCreateBody,
   type AdminInviteCreateResponse,
+  type AdminInviteRequestActionResponse,
+  type AdminInviteRequestApproveBody,
+  type AdminInviteRequestRejectBody,
+  type AdminInviteRequestResendBody,
+  type AdminInviteRequestStatusFilter,
+  type AdminInviteRequestSummary,
+  type AdminInviteRequestsResponse,
   type AdminInviteSummary,
   type AdminInvitesResponse,
   type AdminOverviewResponse,
@@ -28,6 +35,9 @@ import {
   type AdminUserSummary,
   type AdminUsersResponse,
   parseAdminInviteCreateResponse,
+  parseAdminInviteRequestActionResponse,
+  parseAdminInviteRequestRejectResponse,
+  parseAdminInviteRequestsResponse,
   parseAdminInviteRevokeResponse,
   parseAdminInvitesResponse,
   parseAdminOverviewResponse,
@@ -192,6 +202,11 @@ export interface ListAdminSessionsOptions {
   signal?: AbortSignal;
 }
 
+export interface ListAdminInviteRequestsOptions {
+  status?: AdminInviteRequestStatusFilter;
+  signal?: AbortSignal;
+}
+
 export interface ConsoleApi {
   listSessions: (signal?: AbortSignal) => Promise<SessionListResponse>;
   createSession: (signal?: AbortSignal) => Promise<Session>;
@@ -293,6 +308,28 @@ export interface ConsoleApi {
     inviteId: string,
     signal?: AbortSignal,
   ) => Promise<AdminInviteSummary>;
+  listAdminInviteRequests: (
+    options?: ListAdminInviteRequestsOptions,
+  ) => Promise<AdminInviteRequestsResponse>;
+  approveAdminInviteRequest: (
+    requestId: string,
+    body?: AdminInviteRequestApproveBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminInviteRequestActionResponse>;
+  resendAdminInviteRequest: (
+    requestId: string,
+    body?: AdminInviteRequestResendBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminInviteRequestActionResponse>;
+  rejectAdminInviteRequest: (
+    requestId: string,
+    body?: AdminInviteRequestRejectBody,
+    signal?: AbortSignal,
+  ) => Promise<AdminInviteRequestSummary>;
+  deleteAdminInviteRequest: (
+    requestId: string,
+    signal?: AbortSignal,
+  ) => Promise<void>;
   getSessionConfig: (
     id: string,
     signal?: AbortSignal,
@@ -1190,6 +1227,75 @@ export function createConsoleApi(
       const parsed = parseAdminInviteRevokeResponse(payload);
       if (!parsed) throw malformedResponseError();
       return parsed.invite;
+    },
+
+    async listAdminInviteRequests(options = {}) {
+      const query = new URLSearchParams();
+      if (options.status !== undefined && options.status !== 'all') {
+        query.set('status', options.status);
+      }
+      const queryString = query.toString();
+      const path = `/admin/invite-requests${queryString === '' ? '' : `?${queryString}`}`;
+      const payload = await request(path, {
+        signal: options.signal,
+        cache: 'no-store',
+      });
+      const parsed = parseAdminInviteRequestsResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async approveAdminInviteRequest(requestId, body, signal) {
+      const payload = await request(
+        `/admin/invite-requests/${encodeURIComponent(requestId)}/approve`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminInviteRequestActionResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async resendAdminInviteRequest(requestId, body, signal) {
+      const payload = await request(
+        `/admin/invite-requests/${encodeURIComponent(requestId)}/resend`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminInviteRequestActionResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed;
+    },
+
+    async rejectAdminInviteRequest(requestId, body, signal) {
+      const payload = await request(
+        `/admin/invite-requests/${encodeURIComponent(requestId)}/reject`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseAdminInviteRequestRejectResponse(payload);
+      if (!parsed) throw malformedResponseError();
+      return parsed.request;
+    },
+
+    async deleteAdminInviteRequest(requestId, signal) {
+      await request(`/admin/invite-requests/${encodeURIComponent(requestId)}`, {
+        method: 'DELETE',
+        signal,
+        cache: 'no-store',
+      });
     },
 
     async getSessionConfig(id, signal) {

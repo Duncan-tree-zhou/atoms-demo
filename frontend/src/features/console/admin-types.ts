@@ -214,6 +214,79 @@ export interface AdminInviteRevokeResponse {
   invite: AdminInviteSummary;
 }
 
+export type AdminInviteRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export type AdminInviteRequestStatusFilter = 'all' | AdminInviteRequestStatus;
+
+export type AdminInviteEmailDeliveryStatus =
+  'not_sent' | 'sending' | 'sent' | 'failed';
+
+export interface AdminInviteRequestIssuedInvite {
+  id: string;
+  code_prefix: string;
+  status: AdminInviteStatus;
+  used_count: number;
+  max_uses: number;
+  default_max_retained_sessions: number;
+  default_max_total_tokens: number | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface AdminInviteRequestSummary {
+  id: string;
+  applicant_name: string;
+  email: string;
+  reason: string;
+  status: AdminInviteRequestStatus;
+  admin_note: string | null;
+  issued_invite_id: string | null;
+  issued_invite: AdminInviteRequestIssuedInvite | null;
+  email_delivery_status: AdminInviteEmailDeliveryStatus;
+  email_sent_at: string | null;
+  email_error: string | null;
+  reviewed_by_username: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminInviteRequestsResponse {
+  requests: AdminInviteRequestSummary[];
+  total: number;
+  pending_count: number;
+  smtp_configured: boolean;
+}
+
+export interface AdminInviteRequestApproveBody {
+  max_retained_sessions?: number;
+  max_total_tokens?: number | null;
+  expires_in_days?: number | null;
+  admin_note?: string | null;
+  send_email?: boolean;
+}
+
+export interface AdminInviteRequestResendBody {
+  expires_in_days?: number | null;
+}
+
+export interface AdminInviteRequestRejectBody {
+  admin_note?: string | null;
+}
+
+export interface AdminInviteRequestActionResponse {
+  request: AdminInviteRequestSummary;
+  invite: AdminInviteSummary;
+  code: string;
+  invite_url: string;
+  email_sent: boolean;
+  email_error: string | null;
+}
+
+export interface AdminInviteRequestRejectResponse {
+  request: AdminInviteRequestSummary;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -248,6 +321,23 @@ function isInviteStatus(value: unknown): value is AdminInviteStatus {
     value === 'exhausted' ||
     value === 'expired' ||
     value === 'revoked'
+  );
+}
+
+function isInviteRequestStatus(
+  value: unknown,
+): value is AdminInviteRequestStatus {
+  return value === 'pending' || value === 'approved' || value === 'rejected';
+}
+
+function isInviteEmailDeliveryStatus(
+  value: unknown,
+): value is AdminInviteEmailDeliveryStatus {
+  return (
+    value === 'not_sent' ||
+    value === 'sending' ||
+    value === 'sent' ||
+    value === 'failed'
   );
 }
 
@@ -761,4 +851,148 @@ export function parseAdminInviteRevokeResponse(
   const invite = parseAdminInviteSummary(payload.invite);
   if (!invite) return null;
   return { invite };
+}
+
+export function parseAdminInviteRequestIssuedInvite(
+  payload: unknown,
+): AdminInviteRequestIssuedInvite | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !isNonEmptyString(payload.id) ||
+    !isNonEmptyString(payload.code_prefix) ||
+    !isInviteStatus(payload.status) ||
+    !isNonNegativeSafeInteger(payload.used_count) ||
+    !isPositiveInteger(payload.max_uses) ||
+    !isPositiveInteger(payload.default_max_retained_sessions) ||
+    !isNullablePositiveSafeInteger(payload.default_max_total_tokens) ||
+    !isNullableTimestamp(payload.expires_at) ||
+    !isNullableTimestamp(payload.revoked_at)
+  ) {
+    return null;
+  }
+  return {
+    id: payload.id,
+    code_prefix: payload.code_prefix,
+    status: payload.status,
+    used_count: payload.used_count,
+    max_uses: payload.max_uses,
+    default_max_retained_sessions: payload.default_max_retained_sessions,
+    default_max_total_tokens: payload.default_max_total_tokens,
+    expires_at: payload.expires_at,
+    revoked_at: payload.revoked_at,
+  };
+}
+
+export function parseAdminInviteRequestSummary(
+  payload: unknown,
+): AdminInviteRequestSummary | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !isNonEmptyString(payload.id) ||
+    !isNonEmptyString(payload.applicant_name) ||
+    !isNonEmptyString(payload.email) ||
+    !isNonEmptyString(payload.reason) ||
+    !isInviteRequestStatus(payload.status) ||
+    !isNullableString(payload.admin_note) ||
+    (payload.issued_invite_id !== null &&
+      !isNonEmptyString(payload.issued_invite_id)) ||
+    !isInviteEmailDeliveryStatus(payload.email_delivery_status) ||
+    !isNullableTimestamp(payload.email_sent_at) ||
+    !isNullableString(payload.email_error) ||
+    (payload.reviewed_by_username !== null &&
+      !isNonEmptyString(payload.reviewed_by_username)) ||
+    !isNullableTimestamp(payload.reviewed_at) ||
+    !isNonEmptyString(payload.created_at) ||
+    !isNonEmptyString(payload.updated_at)
+  ) {
+    return null;
+  }
+
+  let issuedInvite: AdminInviteRequestIssuedInvite | null = null;
+  if (payload.issued_invite !== null) {
+    const parsedIssued = parseAdminInviteRequestIssuedInvite(
+      payload.issued_invite,
+    );
+    if (!parsedIssued) return null;
+    issuedInvite = parsedIssued;
+  }
+
+  return {
+    id: payload.id,
+    applicant_name: payload.applicant_name,
+    email: payload.email,
+    reason: payload.reason,
+    status: payload.status,
+    admin_note: payload.admin_note,
+    issued_invite_id: payload.issued_invite_id,
+    issued_invite: issuedInvite,
+    email_delivery_status: payload.email_delivery_status,
+    email_sent_at: payload.email_sent_at,
+    email_error: payload.email_error,
+    reviewed_by_username: payload.reviewed_by_username,
+    reviewed_at: payload.reviewed_at,
+    created_at: payload.created_at,
+    updated_at: payload.updated_at,
+  };
+}
+
+export function parseAdminInviteRequestsResponse(
+  payload: unknown,
+): AdminInviteRequestsResponse | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !Array.isArray(payload.requests) ||
+    !isNonNegativeInteger(payload.total) ||
+    !isNonNegativeInteger(payload.pending_count) ||
+    typeof payload.smtp_configured !== 'boolean'
+  ) {
+    return null;
+  }
+  const requests: AdminInviteRequestSummary[] = [];
+  for (const item of payload.requests) {
+    const parsed = parseAdminInviteRequestSummary(item);
+    if (!parsed) return null;
+    requests.push(parsed);
+  }
+  return {
+    requests,
+    total: payload.total,
+    pending_count: payload.pending_count,
+    smtp_configured: payload.smtp_configured,
+  };
+}
+
+export function parseAdminInviteRequestActionResponse(
+  payload: unknown,
+): AdminInviteRequestActionResponse | null {
+  if (!isRecord(payload)) return null;
+  const request = parseAdminInviteRequestSummary(payload.request);
+  const invite = parseAdminInviteSummary(payload.invite);
+  if (
+    !request ||
+    !invite ||
+    !isNonEmptyString(payload.code) ||
+    !isNonEmptyString(payload.invite_url) ||
+    typeof payload.email_sent !== 'boolean' ||
+    !isNullableString(payload.email_error)
+  ) {
+    return null;
+  }
+  return {
+    request,
+    invite,
+    code: payload.code,
+    invite_url: payload.invite_url,
+    email_sent: payload.email_sent,
+    email_error: payload.email_error,
+  };
+}
+
+export function parseAdminInviteRequestRejectResponse(
+  payload: unknown,
+): AdminInviteRequestRejectResponse | null {
+  if (!isRecord(payload)) return null;
+  const request = parseAdminInviteRequestSummary(payload.request);
+  if (!request) return null;
+  return { request };
 }
