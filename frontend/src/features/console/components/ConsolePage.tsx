@@ -19,6 +19,7 @@ import {
   isSessionNotFoundError,
   isUnauthorizedError,
 } from '../errors';
+import type { StarterTemplate } from '../starter-templates';
 import {
   type ConsoleTab,
   type DeleteProgress,
@@ -144,7 +145,12 @@ function ConsolePage() {
   );
   const [pendingStartId, setPendingStartId] = useState<string | null>(null);
   const [deleteResetKey, setDeleteResetKey] = useState(0);
+  const [pendingStarterPrompt, setPendingStarterPrompt] = useState<{
+    sessionId: string;
+    prompt: string;
+  } | null>(null);
 
+  const creatingSessionRef = useRef(false);
   const deleteTargetRef = useRef<string | null>(null);
   const startRequestRef = useRef(0);
   const finalRequestRef = useRef(0);
@@ -282,6 +288,9 @@ function ConsolePage() {
       const wasSelected = selectedIdRef.current === sessionId;
       removedCacheIdsRef.current.add(sessionId);
       delete sessionCacheRef.current[sessionId];
+      setPendingStarterPrompt((current) =>
+        current?.sessionId === sessionId ? null : current,
+      );
       removeSession(sessionId);
       setSelectedId((current) => {
         if (current !== sessionId) return current;
@@ -549,22 +558,51 @@ function ConsolePage() {
   }, [closeDeleteDialog, deleteTargetId, deleteTargetSession]);
 
   const handleSelect = useCallback((id: string) => {
+    setPendingStarterPrompt(null);
     setSelectedId(id);
     setSidebarOpen(false);
   }, []);
 
+  const handleInitialPromptConsumed = useCallback((sessionId: string) => {
+    setPendingStarterPrompt((current) =>
+      current?.sessionId === sessionId ? null : current,
+    );
+  }, []);
+
   const handleNewSession = useCallback(
-    async (source: 'sidebar' | 'welcome' = 'sidebar') => {
+    async (
+      source: 'sidebar' | 'welcome' = 'sidebar',
+      starterTemplate?: StarterTemplate,
+    ) => {
+      if (creatingSessionRef.current) return;
       setLimitMessageTarget(source);
-      const session = await createSession();
-      if (session) {
-        removedCacheIdsRef.current.delete(session.id);
-        setSelectedId(session.id);
-        setActiveTab('chat');
-        setSidebarOpen(false);
+      if (limitReached) {
+        setPendingStarterPrompt(null);
+        await createSession();
+        return;
+      }
+      creatingSessionRef.current = true;
+      try {
+        const session = await createSession();
+        if (!mountedRef.current) return;
+        if (session) {
+          removedCacheIdsRef.current.delete(session.id);
+          setPendingStarterPrompt(
+            starterTemplate
+              ? { sessionId: session.id, prompt: starterTemplate.prompt }
+              : null,
+          );
+          setSelectedId(session.id);
+          setActiveTab('chat');
+          setSidebarOpen(false);
+        } else {
+          setPendingStarterPrompt(null);
+        }
+      } finally {
+        creatingSessionRef.current = false;
       }
     },
-    [createSession],
+    [createSession, limitReached],
   );
 
   const handleRetry = useCallback(() => {
@@ -849,10 +887,16 @@ function ConsolePage() {
               activeTab={activeTab}
               creating={creating}
               deletionResetToken={deleteResetKey}
+              initialPrompt={
+                pendingStarterPrompt?.sessionId === selectedId
+                  ? pendingStarterPrompt.prompt
+                  : null
+              }
               initialState={getCachedChatState(selectedId)}
               key={selectedId}
               onDeleteProgress={handleDeleteProgress}
               onDeleteSession={handleDeleteAction}
+              onInitialPromptConsumed={handleInitialPromptConsumed}
               onNewSession={() => {
                 void handleNewSession('sidebar');
               }}
@@ -874,6 +918,9 @@ function ConsolePage() {
               limitReached={limitReached}
               onNewSession={() => {
                 void handleNewSession('welcome');
+              }}
+              onSelectTemplate={(template) => {
+                void handleNewSession('welcome', template);
               }}
             />
           )}

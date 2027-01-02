@@ -1,7 +1,9 @@
 import { useId } from 'react';
 import { Button } from '@/UI/Base/button';
+import type { StarterTemplate } from '../starter-templates';
 import { AtomsMark } from './AtomsLogo';
 import { PlusIcon, SparkleIcon } from './Icons';
+import { StarterTemplateGrid } from './StarterTemplateGrid';
 
 const steps = [
   'Describe the site you want to build in chat.',
@@ -16,6 +18,7 @@ export function WelcomeScreen({
   limitReached,
   limitMessage,
   onNewSession,
+  onSelectTemplate,
 }: {
   hasSessions: boolean;
   creating: boolean;
@@ -23,15 +26,16 @@ export function WelcomeScreen({
   limitReached: boolean;
   limitMessage: string | null;
   onNewSession: () => void;
+  onSelectTemplate?: (template: StarterTemplate) => void;
 }) {
   const limitHintId = useId();
   return (
-    <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-y-auto overscroll-y-contain px-6 py-10">
-      <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain px-4 py-8 sm:px-6 sm:py-10">
+      <div className="mx-auto my-auto flex w-full max-w-2xl min-w-0 flex-col items-center gap-6 text-center">
         <div className="flex size-14 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
           <AtomsMark className="size-8" />
         </div>
-        <div className="flex flex-col gap-2">
+        <div className="flex max-w-xl flex-col gap-2">
           <h1
             className="text-3xl font-semibold tracking-tight text-balance outline-none"
             data-welcome-heading="true"
@@ -82,21 +86,34 @@ export function WelcomeScreen({
             Or pick an existing session from the sessions list.
           </p>
         )}
-        <ul className="mt-2 grid w-full gap-2 text-left text-sm text-muted-foreground">
+        <StarterTemplateGrid
+          ariaDescribedBy={limitReached ? limitHintId : undefined}
+          ariaDisabled={limitReached}
+          disabled={creating}
+          onSelect={(template) => {
+            if (onSelectTemplate) {
+              onSelectTemplate(template);
+            } else {
+              onNewSession();
+            }
+          }}
+          variant="welcome"
+        />
+        <ul className="grid w-full grid-cols-1 gap-2 text-left text-xs text-muted-foreground sm:grid-cols-3">
           {steps.map((step, index) => (
             <li
-              className="flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-xs"
+              className="flex items-start gap-2.5 rounded-xl border border-border/80 bg-muted/20 px-3.5 py-2.5"
               key={step}
             >
-              <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-semibold text-foreground">
+              <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-semibold text-foreground">
                 {index + 1}
               </span>
-              <span>{step}</span>
+              <span className="min-w-0 leading-relaxed">{step}</span>
             </li>
           ))}
         </ul>
         <p className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-          <SparkleIcon className="size-3.5" />
+          <SparkleIcon className="size-3.5 shrink-0" />
           Publish is always manual — your live site updates only when you press
           Publish.
         </p>

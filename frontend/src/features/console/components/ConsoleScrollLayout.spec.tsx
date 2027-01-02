@@ -148,7 +148,7 @@ describe('Console scroll containment', () => {
     expectScrollContainer('#console-panel-chat .overflow-y-auto');
     expectNoOuterOverflow();
 
-    // Data: long records + opened Notifications panel, all inside the Data scroller.
+    // Data: long records + opened Notifications modal, zero outer overflow.
     await user.click(screen.getByRole('tab', { name: 'Data' }));
     await screen.findByRole('region', { name: 'Website data' });
     await user.click(screen.getByRole('button', { name: 'Notifications' }));
@@ -159,6 +159,12 @@ describe('Console scroll containment', () => {
     );
     expectScrollContainer('#console-panel-data .overflow-y-auto');
     expectNoOuterOverflow();
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Notifications' }),
+      ).not.toBeInTheDocument(),
+    );
 
     // Site config: route form + Share & QR section inside the config scroller.
     await user.click(screen.getByRole('tab', { name: 'Site config' }));

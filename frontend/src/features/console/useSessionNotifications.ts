@@ -44,7 +44,8 @@ const DEFAULT_AVAILABILITY: NotificationAvailability = {
 
 export interface UseSessionNotificationsParams {
   sessionId: string;
-  open: boolean;
+  open?: boolean;
+  enabled?: boolean;
   sessionStatus?: SessionStatus | null;
   api?: ConsoleApi;
 }
@@ -79,10 +80,12 @@ export interface UseSessionNotificationsResult {
 
 export function useSessionNotifications({
   sessionId,
-  open,
+  open = false,
+  enabled,
   sessionStatus = null,
   api = consoleApi,
 }: UseSessionNotificationsParams): UseSessionNotificationsResult {
+  const shouldLoad = enabled ?? open;
   const [state, setState] = useState<NotificationsLoadState>('idle');
   const [notifications, setNotifications] =
     useState<SessionNotifications | null>(null);
@@ -273,13 +276,29 @@ export function useSessionNotifications({
     resetForSession();
   }, [resetForSession, sessionId]);
 
-  // Load once when the panel is first opened, or after a session switch while
-  // the panel is open. Closing/reopening keeps state (and unsaved edits).
+  // Abort in-flight notification requests when disabled (e.g. session deleted).
   useEffect(() => {
-    if (open && state === 'idle') {
+    if (shouldLoad) return;
+    loadGenerationRef.current += 1;
+    saveGenerationRef.current += 1;
+    backgroundGenerationRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
+    backgroundAbortRef.current?.abort();
+    backgroundAbortRef.current = null;
+    savingRef.current = false;
+    setSaving(false);
+  }, [shouldLoad]);
+
+  // Load once when enabled (or when the panel is first opened), or after a
+  // session switch. Closing/reopening keeps state (and unsaved edits).
+  useEffect(() => {
+    if (shouldLoad && state === 'idle') {
       void load(sessionId);
     }
-  }, [load, open, sessionId, state]);
+  }, [load, sessionId, shouldLoad, state]);
 
   useEffect(() => {
     mountedRef.current = true;

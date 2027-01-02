@@ -1,6 +1,7 @@
 import { ConsoleApiError } from './errors';
 import {
   buildNotificationsPutBody,
+  describeActiveNotifications,
   draftToPutBody,
   EMAIL_ENABLED_REQUIRED_MESSAGE,
   EMAIL_RECIPIENT_PATTERN,
@@ -21,6 +22,7 @@ import {
   RECIPIENT_FORMAT_MESSAGE,
   RECIPIENT_MAX_LENGTH_MESSAGE,
   RECIPIENT_REQUIRED_MESSAGE,
+  summarizeActiveNotifications,
   validateNotificationForm,
   WEBHOOK_CREDENTIALS_MESSAGE,
   WEBHOOK_DUPLICATE_MESSAGE,
@@ -499,5 +501,81 @@ describe('Notification save error mapping', () => {
       code: null,
       message: NOTIFICATION_SAVE_GENERIC_MESSAGE,
     });
+  });
+});
+
+describe('Active notification summary', () => {
+  test('Should report inactive for null, disabled webhooks, or unavailable email', () => {
+    expect(summarizeActiveNotifications(null)).toEqual({
+      active: false,
+      activeWebhookCount: 0,
+      emailActive: false,
+      activeChannelCount: 0,
+    });
+    expect(
+      describeActiveNotifications(summarizeActiveNotifications(null)),
+    ).toBeUndefined();
+
+    const disabledOnly = summarizeActiveNotifications({
+      session_id: SESSION_ID,
+      webhooks: [{ url: 'https://hooks.example.com/a', enabled: false }],
+      email: { enabled: true, recipients: ['owner@example.com'] },
+      available: { webhook: true, email: false },
+    });
+    expect(disabledOnly).toEqual({
+      active: false,
+      activeWebhookCount: 0,
+      emailActive: false,
+      activeChannelCount: 0,
+    });
+    expect(describeActiveNotifications(disabledOnly)).toBeUndefined();
+
+    const emailNoRecipients = summarizeActiveNotifications({
+      session_id: SESSION_ID,
+      webhooks: [],
+      email: { enabled: true, recipients: [] },
+      available: { webhook: true, email: true },
+    });
+    expect(emailNoRecipients.active).toBe(false);
+  });
+
+  test('Should summarize enabled webhooks, available email, and combined channels', () => {
+    const webhookOnly = summarizeActiveNotifications({
+      session_id: SESSION_ID,
+      webhooks: [
+        { url: 'https://hooks.example.com/a', enabled: true },
+        { url: 'https://hooks.example.com/b', enabled: false },
+      ],
+      email: { enabled: false, recipients: [] },
+      available: { webhook: true, email: true },
+    });
+    expect(webhookOnly).toEqual({
+      active: true,
+      activeWebhookCount: 1,
+      emailActive: false,
+      activeChannelCount: 1,
+    });
+    expect(describeActiveNotifications(webhookOnly)).toBe(
+      'Active: 1 webhook enabled',
+    );
+
+    const bothActive = summarizeActiveNotifications({
+      session_id: SESSION_ID,
+      webhooks: [
+        { url: 'https://hooks.example.com/a', enabled: true },
+        { url: 'https://hooks.example.com/b', enabled: true },
+      ],
+      email: { enabled: true, recipients: ['owner@example.com'] },
+      available: { webhook: true, email: true },
+    });
+    expect(bothActive).toEqual({
+      active: true,
+      activeWebhookCount: 2,
+      emailActive: true,
+      activeChannelCount: 2,
+    });
+    expect(describeActiveNotifications(bothActive)).toBe(
+      'Active: 2 webhooks and email enabled',
+    );
   });
 });
