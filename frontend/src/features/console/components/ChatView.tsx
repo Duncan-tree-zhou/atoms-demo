@@ -24,6 +24,7 @@ import {
   EmptyTitle,
 } from '@/UI/Base/empty';
 import { Skeleton } from '@/UI/Base/skeleton';
+import type { SessionRouteConfig } from '../admin-types';
 import { consoleApi } from '../api';
 import {
   type ChatState,
@@ -42,6 +43,8 @@ import {
   appendReferenceToDraft,
   buildAssetChatReference,
 } from '../media-assets';
+import { hasUnpublishedSiteChanges } from '../published-url';
+import { limitRouteConfig } from '../route-config';
 import {
   readTechnicalDetailsPreference,
   writeTechnicalDetailsPreference,
@@ -69,6 +72,7 @@ import {
   CloseIcon,
   DatabaseIcon,
   DownloadIcon,
+  EyeIcon,
   GlobeIcon,
   ImageIcon,
   RetryIcon,
@@ -82,6 +86,7 @@ import { PlanCard } from './PlanCard';
 import { ProgressCard } from './ProgressCard';
 import { PublishPanel } from './PublishPanel';
 import { SiteConfigPanel } from './SiteConfigPanel';
+import { SitePreviewPane } from './SitePreviewPane';
 import { ConnectionBadge, SessionStatusBadge } from './StatusBadge';
 import { TechnicalDetailsSwitch } from './TechnicalDetailsSwitch';
 
@@ -110,12 +115,61 @@ type ChatViewProps = {
   onTabChange: (tab: ConsoleTab) => void;
 };
 
-const CONSOLE_TAB_ORDER: readonly ConsoleTab[] = [
+const DESKTOP_CONSOLE_TAB_ORDER: readonly ConsoleTab[] = [
   'chat',
   'assets',
   'data',
   'site-config',
 ];
+
+const MOBILE_CONSOLE_TAB_ORDER: readonly ConsoleTab[] = [
+  'chat',
+  'assets',
+  'data',
+  'site-config',
+  'preview',
+];
+
+const WIDE_DESKTOP_MEDIA_QUERY = '(min-width: 1024px)';
+
+function viewportMatchesWideDesktop(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia(WIDE_DESKTOP_MEDIA_QUERY).matches
+  );
+}
+
+function useIsWideDesktop(): boolean {
+  const [isWideDesktop, setIsWideDesktop] = useState(
+    viewportMatchesWideDesktop,
+  );
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia(WIDE_DESKTOP_MEDIA_QUERY);
+    const update = () =>
+      setIsWideDesktop((current) =>
+        current === media.matches ? current : media.matches,
+      );
+    update();
+    window.addEventListener('resize', update);
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', update);
+      return () => {
+        media.removeEventListener('change', update);
+        window.removeEventListener('resize', update);
+      };
+    }
+    media.addListener(update);
+    return () => {
+      media.removeListener(update);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  return isWideDesktop;
+}
 
 const OBJECT_URL_REVOKE_DELAY_MS = 750;
 
@@ -337,12 +391,21 @@ export function ChatView({
   const [dataExpandedRecords, setDataExpandedRecords] = useState<Set<string>>(
     () => new Set(),
   );
+  const isWideDesktop = useIsWideDesktop();
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewReloadNonce, setPreviewReloadNonce] = useState(1);
+  const [routeConfig, setRouteConfig] = useState<SessionRouteConfig | null>(
+    null,
+  );
+  const previewUserCollapsedRef = useRef(false);
+  const prevPublishSeqRef = useRef(state.publishSeq);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatTabRef = useRef<HTMLButtonElement | null>(null);
   const assetsTabRef = useRef<HTMLButtonElement | null>(null);
   const dataTabRef = useRef<HTMLButtonElement | null>(null);
   const siteConfigTabRef = useRef<HTMLButtonElement | null>(null);
+  const previewTabRef = useRef<HTMLButtonElement | null>(null);
 
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -418,6 +481,9 @@ export function ChatView({
 
   const handleTabKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>, current: ConsoleTab) => {
+      const tabOrder = isWideDesktop
+        ? DESKTOP_CONSOLE_TAB_ORDER
+        : MOBILE_CONSOLE_TAB_ORDER;
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         onTabChange(current);
@@ -425,16 +491,15 @@ export function ChatView({
       }
       let next: ConsoleTab | null = null;
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-        const currentIndex = CONSOLE_TAB_ORDER.indexOf(current);
+        const currentIndex = tabOrder.indexOf(current);
         const delta = event.key === 'ArrowRight' ? 1 : -1;
         const nextIndex =
-          (currentIndex + delta + CONSOLE_TAB_ORDER.length) %
-          CONSOLE_TAB_ORDER.length;
-        next = CONSOLE_TAB_ORDER[nextIndex] ?? null;
+          (currentIndex + delta + tabOrder.length) % tabOrder.length;
+        next = tabOrder[nextIndex] ?? null;
       } else if (event.key === 'Home') {
-        next = 'chat';
+        next = tabOrder[0] ?? 'chat';
       } else if (event.key === 'End') {
-        next = 'site-config';
+        next = tabOrder[tabOrder.length - 1] ?? 'site-config';
       }
       if (next === null) return;
       event.preventDefault();
@@ -446,10 +511,12 @@ export function ChatView({
             ? assetsTabRef.current
             : next === 'data'
               ? dataTabRef.current
-              : siteConfigTabRef.current;
+              : next === 'site-config'
+                ? siteConfigTabRef.current
+                : previewTabRef.current;
       target?.focus();
     },
-    [onTabChange],
+    [isWideDesktop, onTabChange],
   );
   const session = state.session;
   const status = session?.status;
@@ -502,8 +569,98 @@ export function ChatView({
     setComposerProcessingIds([]);
     mediaIntakeGenerationRef.current += 1;
     setPendingMediaEditor(null);
+    setRouteConfig(null);
+    setPreviewOpen(false);
+    setPreviewReloadNonce(1);
+    previewUserCollapsedRef.current = false;
+    prevPublishSeqRef.current = state.publishSeq;
     revokePendingUrls();
-  }, [sessionId, revokePendingUrls]);
+  }, [sessionId, revokePendingUrls, state.publishSeq]);
+
+  useEffect(() => {
+    if (isWideDesktop && activeTab === 'preview') {
+      onTabChange('chat');
+      setPreviewOpen(true);
+    }
+  }, [activeTab, isWideDesktop, onTabChange]);
+
+  useEffect(() => {
+    if (state.publishSeq <= prevPublishSeqRef.current) return;
+    prevPublishSeqRef.current = state.publishSeq;
+    setPreviewReloadNonce((nonce) => nonce + 1);
+    if (isWideDesktop && !previewUserCollapsedRef.current && !previewOpen) {
+      setPreviewOpen(true);
+    }
+  }, [isWideDesktop, previewOpen, state.publishSeq]);
+
+  const publishedUrlValue = session?.published_url ?? null;
+  const publishedAtValue = session?.published_at ?? null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-fetch route config whenever a publish finishes (publishedAtValue changes)
+  useEffect(() => {
+    if (!sessionReady || publishedUrlValue === null || sessionInDeletion) {
+      setRouteConfig(null);
+      return;
+    }
+    const controller = new AbortController();
+    void consoleApi
+      .getSessionConfig(sessionId, controller.signal)
+      .then((fetched) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setRouteConfig(limitRouteConfig(fetched).config);
+      })
+      .catch(() => {
+        // Best-effort custom slug resolution: fall back cleanly to session.published_url.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    publishedAtValue,
+    publishedUrlValue,
+    sessionId,
+    sessionInDeletion,
+    sessionReady,
+  ]);
+
+  const handleTogglePreview = useCallback(() => {
+    setPreviewOpen((open) => {
+      const next = !open;
+      previewUserCollapsedRef.current = !next;
+      return next;
+    });
+  }, []);
+
+  const handleClosePreview = useCallback(() => {
+    previewUserCollapsedRef.current = true;
+    setPreviewOpen(false);
+  }, []);
+
+  const handlePreviewPublish = useCallback(() => {
+    void publish();
+  }, [publish]);
+
+  const hasUnpublishedChanges = useMemo(
+    () =>
+      hasUnpublishedSiteChanges({
+        session: state.session,
+        messages: state.messages,
+        turnMeta: state.turnMeta,
+        completedTurnAfterPublish: state.completedTurnAfterPublish,
+      }),
+    [
+      state.completedTurnAfterPublish,
+      state.messages,
+      state.session,
+      state.turnMeta,
+    ],
+  );
+
+  const hasBuildableSite = useMemo(
+    () =>
+      state.session?.published_url !== null ||
+      state.messages.some((message) => message.role === 'assistant'),
+    [state.messages, state.session?.published_url],
+  );
 
   useEffect(() => {
     if (!renaming) return;
@@ -1283,6 +1440,19 @@ export function ChatView({
             checked={showTechnicalDetails}
             onToggle={toggleTechnicalDetails}
           />
+          {isWideDesktop && (
+            <Button
+              aria-controls={previewOpen ? 'console-preview-pane' : undefined}
+              aria-pressed={previewOpen}
+              onClick={handleTogglePreview}
+              size="sm"
+              type="button"
+              variant={previewOpen ? 'secondary' : 'outline'}
+            >
+              <EyeIcon className="size-3.5" />
+              Preview
+            </Button>
+          )}
           {showPublish && (
             <Button
               disabled={publishDisabled}
@@ -1330,339 +1500,443 @@ export function ChatView({
         </div>
       </header>
 
-      {(renameError || exportError) && (
-        <div className="flex flex-col gap-2 px-4 pt-3 sm:px-6">
-          {renameError && (
-            <Alert variant="destructive">
-              <AlertTitle>Could not rename session</AlertTitle>
-              <AlertDescription>{renameError}</AlertDescription>
-            </Alert>
-          )}
-          {exportError && (
-            <Alert variant="destructive">
-              <AlertTitle>Could not export transcript</AlertTitle>
-              <AlertDescription>{exportError}</AlertDescription>
-            </Alert>
-          )}
-        </div>
-      )}
-
-      <div
-        aria-label="Console views"
-        className="flex min-w-0 items-center gap-0.5 border-b border-border px-3 sm:gap-1 sm:px-6"
-        role="tablist"
-      >
-        <button
-          aria-controls="console-panel-chat"
-          aria-selected={activeTab === 'chat'}
-          className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
-            activeTab === 'chat'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground',
-          )}
-          id="console-tab-chat"
-          onClick={() => onTabChange('chat')}
-          onKeyDown={(event) => handleTabKeyDown(event, 'chat')}
-          ref={chatTabRef}
-          role="tab"
-          tabIndex={activeTab === 'chat' ? 0 : -1}
-          type="button"
-        >
-          <ChatIcon className="size-4" />
-          Chat
-        </button>
-        <button
-          aria-controls="console-panel-assets"
-          aria-selected={activeTab === 'assets'}
-          className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
-            activeTab === 'assets'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground',
-          )}
-          id="console-tab-assets"
-          onClick={() => onTabChange('assets')}
-          onKeyDown={(event) => handleTabKeyDown(event, 'assets')}
-          ref={assetsTabRef}
-          role="tab"
-          tabIndex={activeTab === 'assets' ? 0 : -1}
-          type="button"
-        >
-          <ImageIcon className="size-4" />
-          Assets
-        </button>
-        <button
-          aria-controls="console-panel-data"
-          aria-selected={activeTab === 'data'}
-          className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
-            activeTab === 'data'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground',
-          )}
-          id="console-tab-data"
-          onClick={() => onTabChange('data')}
-          onKeyDown={(event) => handleTabKeyDown(event, 'data')}
-          ref={dataTabRef}
-          role="tab"
-          tabIndex={activeTab === 'data' ? 0 : -1}
-          type="button"
-        >
-          <DatabaseIcon className="size-4" />
-          Data
-        </button>
-        <button
-          aria-controls="console-panel-site-config"
-          aria-selected={activeTab === 'site-config'}
-          className={cn(
-            'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3',
-            activeTab === 'site-config'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground',
-          )}
-          id="console-tab-site-config"
-          onClick={() => onTabChange('site-config')}
-          onKeyDown={(event) => handleTabKeyDown(event, 'site-config')}
-          ref={siteConfigTabRef}
-          role="tab"
-          tabIndex={activeTab === 'site-config' ? 0 : -1}
-          type="button"
-        >
-          <GlobeIcon className="size-4" />
-          Site config
-        </button>
-      </div>
-
-      <div
-        aria-labelledby="console-tab-chat"
-        className={cn(
-          'min-h-0 min-w-0 flex-1 flex-col outline-none',
-          activeTab === 'chat' ? 'flex' : 'hidden',
-        )}
-        hidden={activeTab !== 'chat'}
-        id="console-panel-chat"
-        role="tabpanel"
-      >
-        {currentStatus === 'failed' || currentStatus === 'delete_failed' ? (
-          <div className="px-4 pt-3 sm:px-6">
-            <Alert variant="destructive">
-              <AlertTitle>
-                {currentStatus === 'delete_failed'
-                  ? 'Deletion failed'
-                  : 'Last action failed'}
-              </AlertTitle>
-              <AlertDescription>
-                {currentStatus === 'delete_failed'
-                  ? (session.last_error ??
-                    'The deletion cleanup failed. Retry cleanup from the delete dialog.')
-                  : (session.last_error ??
-                    'The last turn or publish failed. You can send another message or publish again.')}
-              </AlertDescription>
-            </Alert>
-          </div>
-        ) : (
-          <div className="px-4 pt-3 sm:px-6">
-            <div
-              aria-live="polite"
-              className={cn(
-                'flex items-center gap-2 rounded-lg border px-3 py-2 text-sm',
-                statusBannerConfig[currentStatus].className,
+      <div className="flex min-h-0 min-w-0 flex-1 flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {(renameError || exportError) && (
+            <div className="flex flex-col gap-2 px-4 pt-3 sm:px-6">
+              {renameError && (
+                <Alert variant="destructive">
+                  <AlertTitle>Could not rename session</AlertTitle>
+                  <AlertDescription>{renameError}</AlertDescription>
+                </Alert>
               )}
-              role="status"
+              {exportError && (
+                <Alert variant="destructive">
+                  <AlertTitle>Could not export transcript</AlertTitle>
+                  <AlertDescription>{exportError}</AlertDescription>
+                </Alert>
+              )}
+            </div>
+          )}
+
+          <div
+            aria-label="Console views"
+            className="flex min-w-0 items-center gap-0.5 border-b border-border px-2 sm:gap-1 sm:px-6"
+            role="tablist"
+          >
+            <button
+              aria-controls="console-panel-chat"
+              aria-selected={activeTab === 'chat'}
+              className={cn(
+                'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
+                activeTab === 'chat'
+                  ? 'border-primary text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+              id="console-tab-chat"
+              onClick={() => onTabChange('chat')}
+              onKeyDown={(event) => handleTabKeyDown(event, 'chat')}
+              ref={chatTabRef}
+              role="tab"
+              tabIndex={activeTab === 'chat' ? 0 : -1}
+              type="button"
             >
-              <span
-                aria-hidden="true"
+              <ChatIcon className="size-3.5 sm:size-4" />
+              Chat
+            </button>
+            <button
+              aria-controls="console-panel-assets"
+              aria-selected={activeTab === 'assets'}
+              className={cn(
+                'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
+                activeTab === 'assets'
+                  ? 'border-primary text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+              id="console-tab-assets"
+              onClick={() => onTabChange('assets')}
+              onKeyDown={(event) => handleTabKeyDown(event, 'assets')}
+              ref={assetsTabRef}
+              role="tab"
+              tabIndex={activeTab === 'assets' ? 0 : -1}
+              type="button"
+            >
+              <ImageIcon className="size-3.5 sm:size-4" />
+              Assets
+            </button>
+            <button
+              aria-controls="console-panel-data"
+              aria-selected={activeTab === 'data'}
+              className={cn(
+                'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
+                activeTab === 'data'
+                  ? 'border-primary text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+              id="console-tab-data"
+              onClick={() => onTabChange('data')}
+              onKeyDown={(event) => handleTabKeyDown(event, 'data')}
+              ref={dataTabRef}
+              role="tab"
+              tabIndex={activeTab === 'data' ? 0 : -1}
+              type="button"
+            >
+              <DatabaseIcon className="size-3.5 sm:size-4" />
+              Data
+            </button>
+            <button
+              aria-controls="console-panel-site-config"
+              aria-selected={activeTab === 'site-config'}
+              className={cn(
+                'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
+                activeTab === 'site-config'
+                  ? 'border-primary text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+              id="console-tab-site-config"
+              onClick={() => onTabChange('site-config')}
+              onKeyDown={(event) => handleTabKeyDown(event, 'site-config')}
+              ref={siteConfigTabRef}
+              role="tab"
+              tabIndex={activeTab === 'site-config' ? 0 : -1}
+              type="button"
+            >
+              <GlobeIcon className="size-3.5 sm:size-4" />
+              Site config
+            </button>
+            {!isWideDesktop && (
+              <button
+                aria-controls="console-panel-preview"
+                aria-selected={activeTab === 'preview'}
                 className={cn(
-                  'size-1.5 shrink-0 rounded-full',
-                  statusBannerConfig[currentStatus].dotClass,
-                  (currentStatus === 'queued' ||
-                    currentStatus === 'generating' ||
-                    currentStatus === 'publishing' ||
-                    currentStatus === 'deleting') &&
-                    'motion-safe:animate-pulse',
+                  'inline-flex h-9 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:gap-1.5 sm:px-3 sm:text-sm',
+                  activeTab === 'preview'
+                    ? 'border-primary text-foreground'
+                    : 'border-transparent text-muted-foreground hover:text-foreground',
                 )}
-              />
-              {statusBannerConfig[currentStatus].text}
-            </div>
+                id="console-tab-preview"
+                onClick={() => onTabChange('preview')}
+                onKeyDown={(event) => handleTabKeyDown(event, 'preview')}
+                ref={previewTabRef}
+                role="tab"
+                tabIndex={activeTab === 'preview' ? 0 : -1}
+                type="button"
+              >
+                <EyeIcon className="size-3.5 sm:size-4" />
+                Preview
+              </button>
+            )}
           </div>
-        )}
 
-        {visibleActionError && (
-          <div className="px-4 pt-3 sm:px-6">
-            <Alert variant="destructive">
-              <AlertTitle>Something went wrong</AlertTitle>
-              <AlertDescription>{visibleActionError}</AlertDescription>
-              <AlertAction>
-                <Button
-                  aria-label="Dismiss error"
-                  onClick={clearActionError}
-                  size="icon-xs"
-                  type="button"
-                  variant="ghost"
-                >
-                  <CloseIcon className="size-3" />
-                </Button>
-              </AlertAction>
-            </Alert>
-          </div>
-        )}
-
-        {state.publishError && (
-          <div className="px-4 pt-3 sm:px-6">
-            <Alert variant="destructive">
-              <AlertTitle>Publish failed</AlertTitle>
-              <AlertDescription>{state.publishError}</AlertDescription>
-            </Alert>
-          </div>
-        )}
-
-        {session.published_url && (
-          <PublishPanel
-            publishedAt={session.published_at}
-            sessionId={session.id}
-            sessionTitle={sessionTitle}
-            status={session.status}
-            url={session.published_url}
-          />
-        )}
-
-        <div
-          className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-5 sm:px-6"
-          ref={scrollRef}
-        >
-          {!hasChatContent ? (
-            <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
-              <Empty className="border-0 p-0">
-                <EmptyHeader className="gap-2">
-                  <EmptyMedia className="mb-0" variant="icon">
-                    <SparkleIcon className="size-5" />
-                  </EmptyMedia>
-                  <EmptyTitle>Start building with Aether</EmptyTitle>
-                  <EmptyDescription>
-                    Describe the site you want to build below. Aether writes the
-                    code in this session; publish when you are ready.
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            </div>
-          ) : (
-            <div className="mx-auto flex max-w-3xl flex-col gap-4">
-              {messages.map((message, index) => (
-                <Fragment key={message.id}>
-                  {anchorGroups.get(index)?.map(renderGroup)}
-                  {!consumed.has(message.id) && (
-                    <ChatMessage message={message} />
+          <div
+            aria-labelledby="console-tab-chat"
+            className={cn(
+              'min-h-0 min-w-0 flex-1 flex-col outline-none',
+              activeTab === 'chat' ? 'flex' : 'hidden',
+            )}
+            hidden={activeTab !== 'chat'}
+            id="console-panel-chat"
+            role="tabpanel"
+          >
+            {currentStatus === 'failed' || currentStatus === 'delete_failed' ? (
+              <div className="px-4 pt-3 sm:px-6">
+                <Alert variant="destructive">
+                  <AlertTitle>
+                    {currentStatus === 'delete_failed'
+                      ? 'Deletion failed'
+                      : 'Last action failed'}
+                  </AlertTitle>
+                  <AlertDescription>
+                    {currentStatus === 'delete_failed'
+                      ? (session.last_error ??
+                        'The deletion cleanup failed. Retry cleanup from the delete dialog.')
+                      : (session.last_error ??
+                        'The last turn or publish failed. You can send another message or publish again.')}
+                  </AlertDescription>
+                </Alert>
+              </div>
+            ) : (
+              <div className="px-4 pt-3 sm:px-6">
+                <div
+                  aria-live="polite"
+                  className={cn(
+                    'flex items-center gap-2 rounded-lg border px-3 py-2 text-sm',
+                    statusBannerConfig[currentStatus].className,
                   )}
-                </Fragment>
-              ))}
-              {anchorGroups.get(messages.length)?.map(renderGroup)}
+                  role="status"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      'size-1.5 shrink-0 rounded-full',
+                      statusBannerConfig[currentStatus].dotClass,
+                      (currentStatus === 'queued' ||
+                        currentStatus === 'generating' ||
+                        currentStatus === 'publishing' ||
+                        currentStatus === 'deleting') &&
+                        'motion-safe:animate-pulse',
+                    )}
+                  />
+                  {statusBannerConfig[currentStatus].text}
+                </div>
+              </div>
+            )}
+
+            {visibleActionError && (
+              <div className="px-4 pt-3 sm:px-6">
+                <Alert variant="destructive">
+                  <AlertTitle>Something went wrong</AlertTitle>
+                  <AlertDescription>{visibleActionError}</AlertDescription>
+                  <AlertAction>
+                    <Button
+                      aria-label="Dismiss error"
+                      onClick={clearActionError}
+                      size="icon-xs"
+                      type="button"
+                      variant="ghost"
+                    >
+                      <CloseIcon className="size-3" />
+                    </Button>
+                  </AlertAction>
+                </Alert>
+              </div>
+            )}
+
+            {state.publishError && (
+              <div className="px-4 pt-3 sm:px-6">
+                <Alert variant="destructive">
+                  <AlertTitle>Publish failed</AlertTitle>
+                  <AlertDescription>{state.publishError}</AlertDescription>
+                </Alert>
+              </div>
+            )}
+
+            {session.published_url && (
+              <PublishPanel
+                publishedAt={session.published_at}
+                routeConfig={routeConfig}
+                sessionId={session.id}
+                sessionTitle={sessionTitle}
+                status={session.status}
+                url={session.published_url}
+              />
+            )}
+
+            <div
+              className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-5 sm:px-6"
+              ref={scrollRef}
+            >
+              {!hasChatContent ? (
+                <div className="mx-auto flex h-full max-w-xl items-center justify-center py-6">
+                  <Empty className="border-0 p-0">
+                    <EmptyHeader className="gap-2">
+                      <EmptyMedia className="mb-0" variant="icon">
+                        <SparkleIcon className="size-5" />
+                      </EmptyMedia>
+                      <EmptyTitle>Start building with Aether</EmptyTitle>
+                      <EmptyDescription>
+                        Describe the site you want to build below. Aether writes
+                        the code in this session; publish when you are ready.
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
+                </div>
+              ) : (
+                <div className="mx-auto flex max-w-3xl flex-col gap-4">
+                  {messages.map((message, index) => (
+                    <Fragment key={message.id}>
+                      {anchorGroups.get(index)?.map(renderGroup)}
+                      {!consumed.has(message.id) && (
+                        <ChatMessage message={message} />
+                      )}
+                    </Fragment>
+                  ))}
+                  {anchorGroups.get(messages.length)?.map(renderGroup)}
+                </div>
+              )}
+            </div>
+
+            <Composer
+              activeUploads={sessionAssets.activeUploads.filter(
+                (upload) => upload.source === 'composer',
+              )}
+              cancelDisabled={cancelDisabled}
+              cancelRequested={state.cancelRequested}
+              disabled={composerDisabled}
+              hint={composerHint}
+              isTurnActive={isTurnActive}
+              mediaDisabled={isDeletionStatus(currentStatus)}
+              onAttachFiles={handleComposerAttachFiles}
+              onCancel={cancelTurn}
+              onCancelUpload={sessionAssets.cancelUpload}
+              onDismissUploadError={sessionAssets.dismissUploadError}
+              onSend={handleSend}
+              onValueChange={setComposerDraft}
+              placeholder={composerPlaceholder}
+              processingAttachments={composerProcessingIds}
+              textareaRef={composerTextareaRef}
+              uploadErrors={sessionAssets.uploadErrors.filter(
+                (item) => item.source === 'composer',
+              )}
+              value={composerDraft}
+            />
+          </div>
+
+          <div
+            aria-labelledby="console-tab-assets"
+            className={cn(
+              'min-h-0 min-w-0 flex-1 flex-col outline-none',
+              activeTab === 'assets' ? 'flex' : 'hidden',
+            )}
+            hidden={activeTab !== 'assets'}
+            id="console-panel-assets"
+            role="tabpanel"
+          >
+            {activeTab === 'assets' && (
+              <AssetsPanel
+                activeUploads={sessionAssets.activeUploads}
+                assets={sessionAssets.assets}
+                error={sessionAssets.error}
+                loading={sessionAssets.loading}
+                onCancelUpload={sessionAssets.cancelUpload}
+                onClearPublishedDeleteNotice={
+                  sessionAssets.clearPublishedDeleteNotice
+                }
+                onDeleteAsset={sessionAssets.deleteAsset}
+                onDismissUploadError={sessionAssets.dismissUploadError}
+                onRefresh={() => {
+                  void sessionAssets.refresh();
+                }}
+                onUpdateAsset={sessionAssets.updateAsset}
+                onUploadFiles={handleAssetsUploadFiles}
+                onUseInChat={handleUseAssetInChat}
+                publishedDeleteNotice={sessionAssets.publishedDeleteNotice}
+                quota={sessionAssets.quota}
+                refreshing={sessionAssets.refreshing}
+                sessionStatus={session.status}
+                uploadErrors={sessionAssets.uploadErrors}
+              />
+            )}
+          </div>
+
+          <div
+            aria-labelledby="console-tab-data"
+            className={cn(
+              'min-h-0 min-w-0 flex-1 flex-col outline-none',
+              activeTab === 'data' ? 'flex' : 'hidden',
+            )}
+            hidden={activeTab !== 'data'}
+            id="console-panel-data"
+            role="tabpanel"
+          >
+            {activeTab === 'data' && (
+              <DataPanel
+                initialCollection={dataCollection}
+                initialExpandedRecords={dataExpandedRecords}
+                onCollectionChange={setDataCollection}
+                onExpandedRecordsChange={setDataExpandedRecords}
+                onSessionDeleted={onSessionDeleted}
+                sessionId={sessionId}
+                sessionStatus={session.status}
+              />
+            )}
+          </div>
+
+          <div
+            aria-labelledby="console-tab-site-config"
+            className={cn(
+              'min-h-0 min-w-0 flex-1 flex-col outline-none',
+              activeTab === 'site-config' ? 'flex' : 'hidden',
+            )}
+            hidden={activeTab !== 'site-config'}
+            id="console-panel-site-config"
+            role="tabpanel"
+          >
+            {activeTab === 'site-config' && (
+              <SiteConfigPanel
+                onBackToChat={() => onTabChange('chat')}
+                onConfigSaved={setRouteConfig}
+                session={session}
+                sessionId={sessionId}
+              />
+            )}
+          </div>
+
+          {!isWideDesktop && (
+            <div
+              aria-labelledby="console-tab-preview"
+              className={cn(
+                'min-h-0 min-w-0 flex-1 flex-col outline-none',
+                activeTab === 'preview' ? 'flex' : 'hidden',
+              )}
+              hidden={activeTab !== 'preview'}
+              id="console-panel-preview"
+              role="tabpanel"
+            >
+              {activeTab === 'preview' && (
+                <SitePreviewPane
+                  canPublish={showPublish}
+                  hasBuildableSite={hasBuildableSite}
+                  hasUnpublishedChanges={hasUnpublishedChanges}
+                  mode="tab"
+                  onPublish={handlePreviewPublish}
+                  publishDisabled={publishDisabled}
+                  publishDisabledReason={
+                    currentStatus === 'awaiting_plan'
+                      ? 'Approve the plan first before publishing.'
+                      : isTurnActive
+                        ? 'Wait for the active turn to finish before publishing.'
+                        : isDeletionStatus(currentStatus)
+                          ? 'Publishing is disabled while the session is being deleted.'
+                          : undefined
+                  }
+                  publishPending={state.publishPending}
+                  publishedAt={session.published_at}
+                  publishedUrl={session.published_url}
+                  reloadNonce={previewReloadNonce}
+                  routeConfig={routeConfig}
+                  sessionId={session.id}
+                  sessionTitle={sessionTitle}
+                  status={session.status}
+                />
+              )}
             </div>
           )}
         </div>
 
-        <Composer
-          activeUploads={sessionAssets.activeUploads.filter(
-            (upload) => upload.source === 'composer',
-          )}
-          cancelDisabled={cancelDisabled}
-          cancelRequested={state.cancelRequested}
-          disabled={composerDisabled}
-          hint={composerHint}
-          isTurnActive={isTurnActive}
-          mediaDisabled={isDeletionStatus(currentStatus)}
-          onAttachFiles={handleComposerAttachFiles}
-          onCancel={cancelTurn}
-          onCancelUpload={sessionAssets.cancelUpload}
-          onDismissUploadError={sessionAssets.dismissUploadError}
-          onSend={handleSend}
-          onValueChange={setComposerDraft}
-          placeholder={composerPlaceholder}
-          processingAttachments={composerProcessingIds}
-          textareaRef={composerTextareaRef}
-          uploadErrors={sessionAssets.uploadErrors.filter(
-            (item) => item.source === 'composer',
-          )}
-          value={composerDraft}
-        />
-      </div>
-
-      <div
-        aria-labelledby="console-tab-assets"
-        className={cn(
-          'min-h-0 min-w-0 flex-1 flex-col outline-none',
-          activeTab === 'assets' ? 'flex' : 'hidden',
-        )}
-        hidden={activeTab !== 'assets'}
-        id="console-panel-assets"
-        role="tabpanel"
-      >
-        {activeTab === 'assets' && (
-          <AssetsPanel
-            activeUploads={sessionAssets.activeUploads}
-            assets={sessionAssets.assets}
-            error={sessionAssets.error}
-            loading={sessionAssets.loading}
-            onCancelUpload={sessionAssets.cancelUpload}
-            onClearPublishedDeleteNotice={
-              sessionAssets.clearPublishedDeleteNotice
-            }
-            onDeleteAsset={sessionAssets.deleteAsset}
-            onDismissUploadError={sessionAssets.dismissUploadError}
-            onRefresh={() => {
-              void sessionAssets.refresh();
-            }}
-            onUpdateAsset={sessionAssets.updateAsset}
-            onUploadFiles={handleAssetsUploadFiles}
-            onUseInChat={handleUseAssetInChat}
-            publishedDeleteNotice={sessionAssets.publishedDeleteNotice}
-            quota={sessionAssets.quota}
-            refreshing={sessionAssets.refreshing}
-            sessionStatus={session.status}
-            uploadErrors={sessionAssets.uploadErrors}
-          />
-        )}
-      </div>
-
-      <div
-        aria-labelledby="console-tab-data"
-        className={cn(
-          'min-h-0 min-w-0 flex-1 flex-col outline-none',
-          activeTab === 'data' ? 'flex' : 'hidden',
-        )}
-        hidden={activeTab !== 'data'}
-        id="console-panel-data"
-        role="tabpanel"
-      >
-        {activeTab === 'data' && (
-          <DataPanel
-            initialCollection={dataCollection}
-            initialExpandedRecords={dataExpandedRecords}
-            onCollectionChange={setDataCollection}
-            onExpandedRecordsChange={setDataExpandedRecords}
-            onSessionDeleted={onSessionDeleted}
-            sessionId={sessionId}
-            sessionStatus={session.status}
-          />
-        )}
-      </div>
-
-      <div
-        aria-labelledby="console-tab-site-config"
-        className={cn(
-          'min-h-0 min-w-0 flex-1 flex-col outline-none',
-          activeTab === 'site-config' ? 'flex' : 'hidden',
-        )}
-        hidden={activeTab !== 'site-config'}
-        id="console-panel-site-config"
-        role="tabpanel"
-      >
-        {activeTab === 'site-config' && (
-          <SiteConfigPanel
-            onBackToChat={() => onTabChange('chat')}
-            session={session}
-            sessionId={sessionId}
-          />
+        {isWideDesktop && previewOpen && (
+          <aside
+            aria-label="Live site preview"
+            className="flex min-h-0 w-1/2 min-w-0 shrink-0 flex-col border-l border-border bg-background"
+            id="console-preview-pane"
+          >
+            <SitePreviewPane
+              canPublish={showPublish}
+              hasBuildableSite={hasBuildableSite}
+              hasUnpublishedChanges={hasUnpublishedChanges}
+              mode="split"
+              onClose={handleClosePreview}
+              onPublish={handlePreviewPublish}
+              publishDisabled={publishDisabled}
+              publishDisabledReason={
+                currentStatus === 'awaiting_plan'
+                  ? 'Approve the plan first before publishing.'
+                  : isTurnActive
+                    ? 'Wait for the active turn to finish before publishing.'
+                    : isDeletionStatus(currentStatus)
+                      ? 'Publishing is disabled while the session is being deleted.'
+                      : undefined
+              }
+              publishPending={state.publishPending}
+              publishedAt={session.published_at}
+              publishedUrl={session.published_url}
+              reloadNonce={previewReloadNonce}
+              routeConfig={routeConfig}
+              sessionId={session.id}
+              sessionTitle={sessionTitle}
+              status={session.status}
+            />
+          </aside>
         )}
       </div>
 

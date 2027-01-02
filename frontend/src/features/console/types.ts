@@ -82,7 +82,7 @@ export interface SessionListResponse {
   limit: number;
 }
 
-export type ConsoleTab = 'chat' | 'assets' | 'data' | 'site-config';
+export type ConsoleTab = 'chat' | 'assets' | 'data' | 'site-config' | 'preview';
 
 export const MediaAssetKinds = ['image', 'video'] as const;
 

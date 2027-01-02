@@ -157,6 +157,8 @@ export interface ChatState {
   actionError: string | null;
   publishError: string | null;
   publishPending: boolean;
+  publishSeq: number;
+  completedTurnAfterPublish: boolean;
   planApprovePending: string | null;
   pendingSend: boolean;
   cancelRequested: boolean;
@@ -428,6 +430,8 @@ export function createInitialChatState(): ChatState {
     actionError: null,
     publishError: null,
     publishPending: false,
+    publishSeq: 0,
+    completedTurnAfterPublish: false,
     planApprovePending: null,
     pendingSend: false,
     cancelRequested: false,
@@ -541,6 +545,16 @@ function applySessionSnapshot(state: ChatState, session: Session): ChatState {
 
   const status = session.status;
   const publishSettled = isPublishSettled(status);
+  const prevPublishedAt = state.session?.published_at ?? null;
+  const nextPublishedAt = session.published_at;
+  const publishUpdated =
+    state.session !== null &&
+    nextPublishedAt !== null &&
+    nextPublishedAt !== prevPublishedAt;
+  const completedTurnAfterPublish =
+    publishUpdated || nextPublishedAt === null || session.published_url === null
+      ? false
+      : state.completedTurnAfterPublish;
   const base: ChatState = {
     ...state,
     session,
@@ -551,6 +565,8 @@ function applySessionSnapshot(state: ChatState, session: Session): ChatState {
         : state.pendingSend,
     publishPending: publishSettled ? false : state.publishPending,
     publishError: publishSettled ? null : state.publishError,
+    publishSeq: publishUpdated ? state.publishSeq + 1 : state.publishSeq,
+    completedTurnAfterPublish,
   };
 
   if (!isTerminalForTurn(status)) return base;
@@ -629,6 +645,8 @@ function applySessionDeletedFrame(
     actionError: null,
     publishError: null,
     publishPending: false,
+    publishSeq: 0,
+    completedTurnAfterPublish: false,
     planApprovePending: null,
     pendingSend: false,
     cancelRequested: false,
@@ -1546,6 +1564,16 @@ function applyTurnFinishedFrame(
     activityEpoch: epoch,
   };
 
+  const effectiveKind = frame.turn_kind ?? existingMeta.kind;
+  const isPublishedSession =
+    state.session !== null &&
+    state.session.published_url !== null &&
+    state.session.published_at !== null;
+  const markUnpublishedChanges =
+    frame.finish_reason === 'completed' &&
+    effectiveKind !== 'planning' &&
+    isPublishedSession;
+
   const base: ChatState = {
     ...state,
     finishedTurnIds,
@@ -1557,6 +1585,8 @@ function applyTurnFinishedFrame(
     turnOrder: addTurnOrder(state.turnOrder, frame.turn_id),
     progressByTurn,
     progressReplayPending: false,
+    completedTurnAfterPublish:
+      markUnpublishedChanges || state.completedTurnAfterPublish,
     pendingSend: false,
     cancelRequested: false,
   };
@@ -1595,6 +1625,8 @@ function applyPublishedFrame(
     },
     publishPending: false,
     publishError: null,
+    publishSeq: state.publishSeq + 1,
+    completedTurnAfterPublish: false,
   };
 }
 
@@ -1641,6 +1673,18 @@ function applyReadyFrame(
     !state.activity.finished
       ? null
       : state.activity;
+  const prevPublishedAt = state.session?.published_at ?? null;
+  const nextPublishedAt = frame.session.published_at;
+  const publishUpdated =
+    state.session !== null &&
+    nextPublishedAt !== null &&
+    nextPublishedAt !== prevPublishedAt;
+  const completedTurnAfterPublish =
+    publishUpdated ||
+    nextPublishedAt === null ||
+    frame.session.published_url === null
+      ? false
+      : state.completedTurnAfterPublish;
   return {
     ...state,
     session: frame.session,
@@ -1658,6 +1702,8 @@ function applyReadyFrame(
       ? pruned.progressTurnOrder
       : state.progressTurnOrder,
     progressReplayPending: active,
+    publishSeq: publishUpdated ? state.publishSeq + 1 : state.publishSeq,
+    completedTurnAfterPublish,
     pendingSend: false,
     cancelRequested: false,
   };
@@ -2021,6 +2067,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         loadError: null,
         fatalError: null,
         progressReplayPending: false,
+        completedTurnAfterPublish: false,
       };
       const synced = syncMessageTurnMappings(loaded);
       return hydrateTurns(synced, action.turns ?? [], state.frameEpoch);

@@ -12,6 +12,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { Label } from '@/UI/Base/label';
 import { Skeleton } from '@/UI/Base/skeleton';
+import type { SessionRouteConfig } from '../admin-types';
 import { type ConsoleApi, consoleApi } from '../api';
 import {
   buildRoutePreview,
@@ -34,6 +35,7 @@ export interface SiteConfigPanelProps {
   session?: Session | null;
   api?: ConsoleApi;
   onBackToChat?: () => void;
+  onConfigSaved?: (config: SessionRouteConfig) => void;
 }
 
 const inputClassName =
@@ -69,8 +71,9 @@ export function SiteConfigPanel({
   session = null,
   api = consoleApi,
   onBackToChat,
+  onConfigSaved,
 }: SiteConfigPanelProps) {
-  const route = useRouteConfig(sessionId, api, { session });
+  const route = useRouteConfig(sessionId, api, { session, onConfigSaved });
   const metadata = session ?? route.session;
   const effectiveStatus = route.deletionStatus ?? metadata?.status ?? null;
   const formId = useId();
