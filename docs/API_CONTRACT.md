@@ -1,6 +1,6 @@
 # API Contract
 
-Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced by the PO and both Dev souls. Updated 2026-12-18 (issue #13) for the core Atoms website flow; extended 2026-12-30 (issue #179) for custom session image and MP4 media assets; extended 2026-12-31 (issue #190) for pre-upload image crop & 2560 px web-resolution resize (Option 1A shared WebP blob); extended 2026-12-31 (issue #197) for multi-account RBAC (PostgreSQL users), owner-scoped session APIs, Admin Console & disabled-account offline enforcement, and P0 route/OpenAPI hardening; extended 2027-01-01 (issue #206) for Phase 2 Admin User Lifecycle (create, role change, password reset, force sign-out, safe delete) and Self-Service Password Management (`POST /api/auth/change-password`) with zero DB migrations and zero Ops config changes; extended 2027-01-02 (issue #223) for Invite-Code User Registration (`/register`, `GET /api/auth/registration-config`, `POST /api/auth/register`, Admin Invite Management `/api/admin/invites*`) and Per-User Lifetime Token Budget Guardrail (`users.lifetime_tokens_used`, `users.max_total_tokens`, `user_token_limit_reached`) with one reversible Alembic migration chained after `e4a7c9d2f1b8` and zero Ops/Caddyfile changes.
+Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced by the PO and both Dev souls. Updated 2026-12-18 (issue #13) for the core Atoms website flow; extended 2026-12-30 (issue #179) for custom session image and MP4 media assets; extended 2026-12-31 (issue #190) for pre-upload image crop & 2560 px web-resolution resize (Option 1A shared WebP blob); extended 2026-12-31 (issue #197) for multi-account RBAC (PostgreSQL users), owner-scoped session APIs, Admin Console & disabled-account offline enforcement, and P0 route/OpenAPI hardening; extended 2027-01-01 (issue #206) for Phase 2 Admin User Lifecycle (create, role change, password reset, force sign-out, safe delete) and Self-Service Password Management (`POST /api/auth/change-password`) with zero DB migrations and zero Ops config changes; extended 2027-01-02 (issue #223) for Invite-Code User Registration (`/register`, `GET /api/auth/registration-config`, `POST /api/auth/register`, Admin Invite Management `/api/admin/invites*`) and Per-User Lifetime Token Budget Guardrail (`users.lifetime_tokens_used`, `users.max_total_tokens`, `user_token_limit_reached`) with one reversible Alembic migration chained after `e4a7c9d2f1b8` and zero Ops/Caddyfile changes; extended 2027-01-02 (issue #230) for Password Visibility Toggle (`PasswordInput` across `/login`, `/register`, Change Password modal, and Admin Create User / Reset Password dialogs), Public Invite-Code Request Flow (`/request-invite`, `POST /api/auth/invite-requests`), and Admin Invite Requests Management & Manual Official Email Delivery (`/api/admin/invite-requests*` reusing existing `ATOMS_SMTP_*` and `ATOMS_BACKEND_PUBLIC_ORIGIN`, plus 390 px Admin mobile tab polish) with one reversible Alembic migration chained after `f9c3b1e5a8d2` and zero Ops/Caddyfile changes.
 
 ## Rules
 
@@ -31,10 +31,11 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 401 | `invalid_credentials` | login username/password mismatch or disabled account (identical response and constant-time PBKDF2 for unknown user, wrong password, and `is_active: false`) |
   | 401 | `invalid_current_password` | `POST /api/auth/change-password` current password verification failed (distinct from `not_authenticated`; frontend MUST keep the modal open and MUST NOT clear auth state or redirect to `/login`) |
   | 403 | `forbidden` | authenticated caller lacks the required role (e.g. `role: "user"` accessing `/api/admin/*` or `/api/usage/sessions`) |
-  | 403 | `registration_disabled` | `POST /api/auth/register` rejected because `ATOMS_BACKEND_REGISTRATION_MODE` is `"disabled"` |
+  | 403 | `registration_disabled` | `POST /api/auth/register` or `POST /api/auth/invite-requests` rejected because `ATOMS_BACKEND_REGISTRATION_MODE` is `"disabled"` |
   | 404 | `session_not_found` | no session with that id, or the session is not owned by the authenticated caller on owner-scoped `/api/sessions/{id}/*` or `WS /api/sessions/{id}/ws` (strict anti-enumeration; never `403` on session UUIDs), or public data submit targeting a deleted/disabled-owner session |
   | 404 | `user_not_found` | no user with that id (admin user management endpoints) |
   | 404 | `invite_not_found` | no invite code with that id (`POST /api/admin/invites/{invite_id}/revoke`) |
+  | 404 | `invite_request_not_found` | no invite request with that id (`POST /api/admin/invite-requests/{request_id}/approve\|resend\|reject`, `DELETE /api/admin/invite-requests/{request_id}`) |
   | 404 | `not_found` | unknown route under `/api` (including removed scaffold routes `/api/redis/`, `/api/dummy/`, `/api/echo/`) |
   | 405 | `method_not_allowed` | unsupported method for a known route |
   | 409 | `turn_in_progress` | session has a `queued` or `generating` turn |
@@ -46,6 +47,10 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 409 | `user_token_limit_reached` | the caller's cumulative `users.lifetime_tokens_used` reached their configured `users.max_total_tokens` hard cap (turn admission/plan approval/turn-start/gateway gate; nothing persisted/started on admission; never reset by deleting sessions) |
   | 409 | `username_already_exists` | `POST /api/admin/users` or `POST /api/auth/register` attempted to create an account whose normalized lowercase username already exists |
   | 409 | `registration_capacity_reached` | `POST /api/auth/register` rejected because total platform users reached `ATOMS_BACKEND_MAX_TOTAL_USERS` (default 200) |
+  | 409 | `request_already_reviewed` | `POST /api/admin/invite-requests/{request_id}/approve` or `/reject` attempted on a request whose `status` is not `"pending"` |
+  | 409 | `request_not_approved` | `POST /api/admin/invite-requests/{request_id}/resend` attempted on a request whose `status` is not `"approved"` |
+  | 409 | `email_send_in_progress` | `POST /api/admin/invite-requests/{request_id}/resend` or `DELETE /api/admin/invite-requests/{request_id}` rejected while `email_delivery_status` is `"sending"` and still within the active-send window (`updated_at > now - 60s`) |
+  | 409 | `invite_already_used` | `POST /api/admin/invite-requests/{request_id}/resend` rejected because the linked `invite_codes` row already has `used_count > 0` |
   | 409 | `cannot_disable_self` | an admin attempted to set `is_active: false` on their own account via `PATCH /api/admin/users/{user_id}` |
   | 409 | `cannot_disable_last_admin` | disabling this account would leave zero active `admin` accounts |
   | 409 | `cannot_demote_self` | an admin attempted to change their own `role` to `"user"` via `PATCH /api/admin/users/{user_id}` |
@@ -75,8 +80,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 415 | `unsupported_media_type` | declared or inspected media MIME type, container, or codec is disallowed (including SVG in MVP, non-H.264/AAC MP4, or magic-byte mismatch) |
   | 416 | `range_not_satisfiable` | requested HTTP `Range` header cannot be satisfied for the media variant |
   | 422 | `media_validation_failed` | media file failed decode or safety validation (corrupt file, >40 MP image decompression guard, or MP4 duration >5 minutes) |
-  | 429 | `rate_limited` | request rate limit exceeded (public data submission, login, registration, self-service password change, or per-session/per-user media asset upload/preview; retry later) |
+  | 429 | `rate_limited` | request rate limit exceeded (public data submission, login, registration, public invite-code request, self-service password change, or per-session/per-user media asset upload/preview; retry later) |
   | 500 | `internal_error` | unexpected server error |
+  | 503 | `invite_request_queue_full` | `POST /api/auth/invite-requests` rejected because pending invite requests reached `ATOMS_BACKEND_MAX_PENDING_INVITE_REQUESTS` (default 200) |
   | 503 | `service_unavailable` | backend dependency unavailable (not used for `GET /api/health`, which uses `{"status":"error"}`) |
   | 507 | `insufficient_storage` | host media/data disk free space is below the 20% safety watermark; new uploads are rejected |
 
@@ -117,12 +123,14 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 ```json
 {
   "mode": "invite_only",
-  "invite_required": true
+  "invite_required": true,
+  "invite_requests_enabled": true
 }
 ```
 
 - `mode` (one of): `"invite_only"` | `"disabled"` (driven by `ATOMS_BACKEND_REGISTRATION_MODE`, default `"invite_only"`).
 - `invite_required`: boolean — `true` when `mode == "invite_only"`, `false` when `mode == "disabled"` (open uninvited registration is never permitted).
+- `invite_requests_enabled`: additive boolean (issue #230, backwards-compatible with existing clients that only read `mode` and `invite_required`) — `true` when `mode == "invite_only"`, `false` when `mode == "disabled"`. Controls visibility of `/request-invite` links and submission availability.
 
 ### AdminUserSummary
 
@@ -192,6 +200,73 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - `revoked_at`: ISO 8601 UTC timestamp (`Z` suffix) when revoked, or `null`.
 - `created_by_username`: username of the admin who created this invite code (left-joined via `invite_codes.created_by`), or `null` if the creator was later deleted (`ON DELETE SET NULL`).
 - `created_at`: ISO 8601 UTC timestamp (`Z` suffix).
+
+### AdminInviteRequestIssuedInvite
+
+```json
+{
+  "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+  "code_prefix": "AETH-9K2MP",
+  "status": "active",
+  "used_count": 0,
+  "max_uses": 1,
+  "default_max_retained_sessions": 3,
+  "default_max_total_tokens": 5000000,
+  "expires_at": "2027-01-09T12:00:00Z",
+  "revoked_at": null
+}
+```
+
+- Embedded read-only summary of the `invite_codes` row linked via `invite_requests.issued_invite_id` (or `null` when pending, rejected, or if the linked invite row was deleted).
+- `status` uses the exact `compute_invite_status` precedence (`"revoked"` > `"exhausted"` > `"expired"` > `"active"`).
+- **Never** exposes the raw plaintext invite code or `code_hash`.
+
+### AdminInviteRequestSummary
+
+```json
+{
+  "id": "9a1c3e5b-2d4f-4a6c-8e0b-1d3f5a7c9e2b",
+  "applicant_name": "Ada Lovelace",
+  "email": "ada@example.com",
+  "reason": "Evaluating Aether for building our studio portfolio site.",
+  "status": "approved",
+  "admin_note": "Approved for beta testing",
+  "issued_invite_id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+  "issued_invite": {
+    "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+    "code_prefix": "AETH-9K2MP",
+    "status": "active",
+    "used_count": 0,
+    "max_uses": 1,
+    "default_max_retained_sessions": 3,
+    "default_max_total_tokens": 5000000,
+    "expires_at": "2027-01-09T12:00:00Z",
+    "revoked_at": null
+  },
+  "email_delivery_status": "sent",
+  "email_sent_at": "2027-01-02T12:05:00Z",
+  "email_error": null,
+  "reviewed_by_username": "duncan",
+  "reviewed_at": "2027-01-02T12:04:58Z",
+  "created_at": "2027-01-02T11:30:00Z",
+  "updated_at": "2027-01-02T12:05:00Z"
+}
+```
+
+- `id`: server-generated UUIDv4 (`invite_requests.id`).
+- `applicant_name`: trimmed plain-text applicant name (`1 .. 80` Unicode code points, no ASCII control characters).
+- `email`: normalized lowercase email address (`<= 254` ASCII chars, validated against `EMAIL_PATTERN`, zero CR/LF/control chars).
+- `reason`: trimmed plain-text reason (`1 .. 500` Unicode code points).
+- `status` (one of): `"pending"` | `"approved"` | `"rejected"`.
+- `admin_note`: `null` or trimmed plain-text reviewer note (`0 .. 300` Unicode code points, no ASCII control characters).
+- `issued_invite_id`: UUIDv4 of the latest linked `invite_codes` row, or `null`.
+- `issued_invite`: `AdminInviteRequestIssuedInvite` object or `null` (left-joined via `issued_invite_id`; never contains raw plaintext code or `code_hash`).
+- `email_delivery_status` (one of): `"not_sent"` | `"sending"` | `"sent"` | `"failed"`.
+- `email_sent_at`: ISO 8601 UTC timestamp (`Z` suffix) of the last successful official SMTP send, or `null`.
+- `email_error`: `null` or strictly redacted short failure summary (`<= 300` chars; NEVER contains raw invite codes, SMTP passwords/usernames, or raw exception/protocol dumps).
+- `reviewed_by_username`: username of the admin who reviewed the request (left-joined via `invite_requests.reviewed_by`), or `null` if pending or reviewer was deleted (`ON DELETE SET NULL`).
+- `reviewed_at`: ISO 8601 UTC timestamp (`Z` suffix) when approved or rejected, or `null` while pending.
+- `created_at`, `updated_at`: ISO 8601 UTC timestamps (`Z` suffix).
 
 ### AdminSessionSummary
 
@@ -721,10 +796,10 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ## Authentication
 
-- **Invite-code self-registration & kill-switch (no open uninvited sign-up):**
-  - Controlled by `ATOMS_BACKEND_REGISTRATION_MODE` (`"invite_only"` default | `"disabled"`; any other value fails startup validation cleanly) and global safety cap `ATOMS_BACKEND_MAX_TOTAL_USERS` (integer `>= 1`, default **`200`**, bounding public self-registration only so admin creation/recovery via `POST /api/admin/users` and `bootstrap-user` CLI are never blocked).
-  - When `mode == "invite_only"`, visitors with a valid, unexpired, unrevoked, non-exhausted admin-issued invite code may self-register a `"user"` account via `POST /api/auth/register` (and inspect active mode via `GET /api/auth/registration-config`). Open registration without an invite code is never permitted.
-  - When `mode == "disabled"`, `POST /api/auth/register` immediately returns `403 registration_disabled` before Redis/DB/PBKDF2 work, and `GET /api/auth/registration-config` returns `{"mode": "disabled", "invite_required": false}` so the frontend hides registration links and disables `/register`.
+- **Invite-code self-registration, public invite requests & kill-switch (no open uninvited sign-up):**
+  - Controlled by `ATOMS_BACKEND_REGISTRATION_MODE` (`"invite_only"` default | `"disabled"`; any other value fails startup validation cleanly), global user safety cap `ATOMS_BACKEND_MAX_TOTAL_USERS` (integer `>= 1`, default **`200`**, bounding public self-registration only so admin creation/recovery via `POST /api/admin/users` and `bootstrap-user` CLI are never blocked), and pending invite-request queue cap `ATOMS_BACKEND_MAX_PENDING_INVITE_REQUESTS` (integer `>= 1`, default **`200`**).
+  - When `mode == "invite_only"`, visitors with a valid, unexpired, unrevoked, non-exhausted admin-issued invite code may self-register a `"user"` account via `POST /api/auth/register`, and prospective visitors may submit a public invite request via `POST /api/auth/invite-requests` for manual admin review (discoverable via `GET /api/auth/registration-config`). Open registration without an invite code is never permitted.
+  - When `mode == "disabled"`, both `POST /api/auth/register` and `POST /api/auth/invite-requests` immediately return `403 registration_disabled` before Redis/DB/PBKDF2 work, and `GET /api/auth/registration-config` returns `{"mode": "disabled", "invite_required": false, "invite_requests_enabled": false}` so the frontend hides registration and request-invite links and disables `/register` and `/request-invite`.
   - Admins can always create accounts directly via `POST /api/admin/users` or provision/recover accounts via the out-of-band server-side `bootstrap-user` CLI.
 - **Account store (PostgreSQL `users` table + `invite_codes` table + Admin API + server-side bootstrap CLI):** the console and every non-public `/api/*` endpoint require a logged-in account stored in PostgreSQL `users` (replacing the retired single-file `backend/auth_users.json` / `ATOMS_BACKEND_AUTH_USERS_FILE` store):
   - `users` columns: `id` (UUID PK), `username` (unique non-empty string, 1–128 chars, exact `uq_users_username` + DB-level case-insensitive unique index `uq_users_username_lower` on `lower(username)`, exact case-sensitive match on login for legacy compatibility), `password_hash` (TEXT, NOT NULL), `role` (`"user"` | `"admin"`), `is_active` (boolean, default `true`), `max_retained_sessions` (integer `1 .. 100`, default `10`; invite-registered users inherit `invite_codes.default_max_retained_sessions`, default `3`), `max_total_tokens` (nullable `BIGINT`, `CHECK (max_total_tokens IS NULL OR max_total_tokens > 0)`, default `NULL` = unlimited; invite-registered users inherit `invite_codes.default_max_total_tokens`, default `5000000`), `lifetime_tokens_used` (`BIGINT NOT NULL DEFAULT 0`, `CHECK (lifetime_tokens_used >= 0)`, monotonically incremented in the same transaction as `session_usage` and never decremented on session deletion), `invited_by_code_id` (nullable UUID FK → `invite_codes.id` `ON DELETE SET NULL`), `auth_version` (integer `>= 1`, default `1`), `password_updated_at` (TIMESTAMPTZ), `last_login_at` (nullable TIMESTAMPTZ), `created_at` (TIMESTAMPTZ), `updated_at` (TIMESTAMPTZ).
@@ -748,25 +823,27 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - **Public allowlist (no login — exact `_HTTP_ALLOWLIST` + public data regex):** exactly these routes stay unauthenticated:
   - `GET /api/health`
   - `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` (`/me` itself validates the cookie and returns `401 not_authenticated` when absent/invalid/revoked; note that `POST /api/auth/change-password` is **NOT** on the public allowlist and is gated by `AuthMiddleware`)
-  - `GET /api/auth/registration-config`, `POST /api/auth/register` (exact additions to `_HTTP_ALLOWLIST` in `auth_middleware.py`; both live in `/api/auth/*` so `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` apply automatically to every success and error response)
+  - `GET /api/auth/registration-config`, `POST /api/auth/register`, `POST /api/auth/invite-requests` (exact entries in `_HTTP_ALLOWLIST` in `auth_middleware.py`; all live in `/api/auth/*` so `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` apply automatically to every success and error response)
   - `POST /api/public/sessions/{id}/data/{collection}` (public published-site data submit; canonical path pattern `^/api/public/sessions/[^/]+/data/[^/]+$`, POST only; returns `404 session_not_found` when the session owner has `is_active == false`)
-  - Non-API routes: console static shell/assets (`/`, `/login`, `/register`, `/admin/login`, `/admin`, `/admin/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, published immutable media snapshots under `/m/<public_token>/<variant>.<ext>` (LocalFS/Caddy mode; or the configured public CDN origin — draft media under `/api/sessions/{id}/assets*` always requires `atoms_session` auth), and `/internal/*` (private, 404 at the public proxy).
+  - Non-API routes: console static shell/assets (`/`, `/login`, `/register`, `/request-invite`, `/admin/login`, `/admin`, `/admin/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, published immutable media snapshots under `/m/<public_token>/<variant>.<ext>` (LocalFS/Caddy mode; or the configured public CDN origin — draft media under `/api/sessions/{id}/assets*` always requires `atoms_session` auth), and `/internal/*` (private, 404 at the public proxy).
 - **Protected scope & RBAC enforcement (fail-closed):** every other `/api/*` HTTP request (any method) and every `/api/*` WebSocket upgrade requires a valid, active `atoms_session` cookie. `AuthMiddleware` validates the cookie, Redis JSON session, and live `auth:user_state:<user_id>` before route matching or any handler/DB/worker side effect, attaching the validated `AuthUser` (`id`, `username`, `role`), `token_hash`, and `auth_version` to the request/WebSocket state (`request.state.auth_user`). Unauthenticated/invalid/revoked HTTP requests return `401` with `{"error":{"code":"not_authenticated","message":"Authentication required."}}` and `Cache-Control: no-store` (never `404`/`405`/route data). Unauthenticated WebSocket upgrades are denied with HTTP `401` and the same JSON envelope before upgrade (`Close 1008` fallback). Admin-only routes (`/api/admin/*` and `/api/usage/sessions`) enforce `current_user.role == "admin"` after authentication and before any resource lookup, returning `403` with `{"error":{"code":"forbidden","message":"Admin access required."}}` and `Cache-Control: no-store` for `role: "user"`. Allowlist matching uses the canonical request path so non-canonical/encoded path tricks can never bypass authentication. Auth and admin responses carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Login, registration & password-change rate limits:**
+- **Login, registration, invite-request & password-change rate limits:**
   - `POST /api/auth/login` applies a Redis fixed-window per-client-IP limit (same trusted client-IP rule as public data: Caddy-overwritten `X-Real-IP` only from the trusted proxy, else direct peer), max **20 login attempts per IP per 60 s** (every body-valid attempt counts, successful or failed; key `ratelimit:auth:login:<ip>:<window>` with TTL ≈2 windows). Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no password check; Redis unavailable → `503 service_unavailable` (fail closed).
   - `POST /api/auth/register` applies a dual-window Redis Lua fixed-window per-client-IP limit (exact same trusted-proxy `X-Real-IP` rule, evaluated **after** the `disabled` mode check and **before** body parsing, DB lookup, or PBKDF2 hashing): max **5 attempts per IP per 60 s** (`ratelimit:auth:register:min:<ip>:<window_60s>`, TTL `120 s`) **AND** max **10 attempts per IP per 3600 s** (`ratelimit:auth:register:hr:<ip>:<window_3600s>`, TTL `7200 s`). Every attempt reaching this step counts; if either window exceeds budget → `429 rate_limited` with `Retry-After: <max seconds until window reset of exceeded window(s)>` and no DB/PBKDF2 work; Redis unavailable → `503 service_unavailable` (fail closed).
+  - `POST /api/auth/invite-requests` applies a dual-window Redis Lua fixed-window per-client-IP limit (exact same trusted-proxy `X-Real-IP` rule, evaluated **after** the `disabled` mode check and **before** body parsing or DB writes): max **3 requests per IP per 3600 s** (`ratelimit:auth:invite_request:hr:<ip>:<window_3600s>`, TTL `7200 s`) **AND** max **5 requests per IP per 86400 s** (`ratelimit:auth:invite_request:day:<ip>:<window_86400s>`, TTL `172800 s`). Every attempt reaching this step counts; if either window exceeds budget → `429 rate_limited` with `Retry-After: <max seconds until window reset of exceeded window(s)>` and zero DB writes; Redis unavailable → `503 service_unavailable` (fail closed).
   - `POST /api/auth/change-password` applies a Redis fixed-window limit per **`(client_ip, user_id)`**, max **10 attempts per 60 s** (every body-valid attempt counts, successful or failed; key `ratelimit:auth:change_password:<user_id>:<ip>:<window>` with TTL ≈2 windows), preventing online password guessing with a stolen session cookie. Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no PBKDF2 check; Redis unavailable → `503 service_unavailable` (fail closed).
-  - Auth endpoints (`login`, `logout`, `me`, `registration-config`, `register`, `change-password`) never log passwords, password hashes, raw invite codes, cookies, or session tokens.
+  - Auth endpoints (`login`, `logout`, `me`, `registration-config`, `register`, `invite-requests`, `change-password`) never log passwords, password hashes, raw invite codes, cookies, session tokens, or applicant PII (`applicant_name`, `email`, `reason`).
 - **Console UX rules (frontend — User UI vs Admin Console routing):**
-  - Public login route `/login` plus optional `/admin/login` alias rendering the same login page: centered login card with the Atoms branding, labeled username field (`autocomplete="username"`), labeled password field (`type="password"`, `autocomplete="current-password"`), and a **Sign in** button; Enter submits; button/inputs disabled or busy state while submitting; responsive (mobile + desktop, no horizontal overflow), accessible labels/focus/visible focus. Server/auth errors render inline in a `role="alert"` region: invalid credentials (including disabled accounts) show the generic message `Invalid username or password.` (no account/status enumeration); network/server/rate-limit errors show a clear retryable message. Never echo the password or store credentials/tokens in localStorage/sessionStorage.
-  - **Login & Registration bilingual (Chinese/English) behavior (frontend, issues #169 & #223):** the `/login`, `/admin/login`, and `/register` pages share a persistent Chinese/English toggle. Default language is Chinese (`zh`); English is `en`. The choice is persisted in `localStorage` and restored on later visits. Each page keeps `<html lang>` and the localized document `<title>` in sync with the selected language. All login/registration-page copy (headings, labels, buttons, hints, validation/help text) and known auth/registration error messages shown on those pages are localized to the selected language (backend API error codes/envelopes are unchanged; the auth endpoints still return the canonical English error messages documented below, and the auth pages map/translate known errors for display). The English and Chinese layouts must be verified on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow. Only `/login`, `/admin/login`, and `/register` are localized by this toggle; the console and `/admin` pages are not localized by this toggle.
-  - **Public `/register` route & dynamic link from `/login`:**
-    - `/login` (and `/admin/login`) calls `GET /api/auth/registration-config` non-blockingly and renders a clean link to `/register` **only when** `mode === "invite_only"` (hidden when `mode === "disabled"` or if the config check fails/is loading, never blocking sign-in).
-    - `/register` supports optional `?invite=<CODE>` URL prefill (trimmed, rendered as safe plain text in the Invite Code input; never stored in `localStorage`/`sessionStorage`), fetches `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), validates username (`^[a-z0-9][a-z0-9._-]{1,63}$`), password (`8..128` non-blank chars), confirm password match, and non-empty invite code client-side, submits `POST /api/auth/register`, renders localized `role="alert"` errors (`invalid_invite_code`, `username_already_exists`, `registration_disabled`, `registration_capacity_reached`, `rate_limited` with `Retry-After`, `invalid_request`, `503`/network), and on `201 Created` updates `AuthProvider` (`signInSucceeded(user)`) and navigates immediately to `/` (auto-signed in via `Set-Cookie`).
-  - **Role-aware post-login redirect & `next` sanitization:** validate `next` as a same-origin relative path starting with a single `/` and not `//`, containing no `\` or control chars, no scheme, and not targeting `/login`, `/admin/login`, or `/register`:
+  - Public login route `/login` plus optional `/admin/login` alias rendering the same login page: centered login card with the Atoms branding, labeled username field (`autocomplete="username"`), labeled password field rendered via the reusable `PasswordInput` visibility-toggle control (default `type="password"`, `autocomplete="current-password"`, accessible show/hide button), and a **Sign in** button; Enter submits; button/inputs disabled or busy state while submitting; responsive (mobile + desktop, no horizontal overflow), accessible labels/focus/visible focus. Server/auth errors render inline in a `role="alert"` region: invalid credentials (including disabled accounts) show the generic message `Invalid username or password.` (no account/status enumeration); network/server/rate-limit errors show a clear retryable message. Never echo the password or store credentials/tokens in localStorage/sessionStorage.
+  - **Login, Registration & Request-Invite bilingual (Chinese/English) behavior (frontend, issues #169, #223 & #230):** the `/login`, `/admin/login`, `/register`, and `/request-invite` pages share a persistent Chinese/English toggle (`atoms.login.locale.v1`). Default language is Chinese (`zh`); English is `en`. The choice is persisted in `localStorage` and restored on later visits. Each page keeps `<html lang>` and the localized document `<title>` in sync with the selected language. All copy (headings, labels, password show/hide aria-labels, buttons, hints, validation/help text, confirmation screens) and known error messages shown on those pages are localized to the selected language (backend API error codes/envelopes are unchanged; the auth endpoints still return the canonical English error messages documented below, and the auth pages map/translate known errors for display). The English and Chinese layouts must be verified on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow. Only `/login`, `/admin/login`, `/register`, and `/request-invite` are localized by this toggle; the console and `/admin` pages are not localized by this toggle.
+  - **Public `/register` & `/request-invite` routes and dynamic links from `/login`:**
+    - `/login` (and `/admin/login`) calls `GET /api/auth/registration-config` non-blockingly and renders a link to `/register` **plus** a subtle secondary link to `/request-invite` **only when** `invite_requests_enabled ?? (mode === "invite_only")` is `true` (both hidden when `mode === "disabled"` or if the config check fails/is loading, never blocking sign-in).
+    - `/register` supports optional `?invite=<CODE>` URL prefill (trimmed, rendered as safe plain text in the Invite Code input; never stored in `localStorage`/`sessionStorage`), fetches `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), renders `password` and `confirm_password` with **independent** `PasswordInput` visibility toggles, shows a subtle secondary link to `/request-invite` when `mode === "invite_only"` (hidden when `mode === "disabled"`), validates username (`^[a-z0-9][a-z0-9._-]{1,63}$`), password (`8..128` non-blank chars), confirm password match, and non-empty invite code client-side, submits `POST /api/auth/register`, renders localized `role="alert"` errors (`invalid_invite_code`, `username_already_exists`, `registration_disabled`, `registration_capacity_reached`, `rate_limited` with `Retry-After`, `invalid_request`, `503`/network), and on `201 Created` updates `AuthProvider` (`signInSucceeded(user)`) and navigates immediately to `/` (auto-signed in via `Set-Cookie`).
+    - `/request-invite` uses the matching `AuthPageShell` + `AuthLanguageToggle` bilingual card, checks `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), collects `applicant_name` (1–80 chars), `email` (valid email `<= 254` chars, `type="email"`, `autoComplete="email"`), `reason` (`<textarea>`, 1–500 chars with character counter), and an invisible honeypot field (`name="website"`, `aria-hidden="true"`, `tabIndex={-1}`, `autoComplete="off"`, positioned visually offscreen so human keyboard/screen-reader users never interact with it). Submits `POST /api/auth/invite-requests`, renders localized `role="alert"` errors (`registration_disabled`, `rate_limited` with `Retry-After`, `invite_request_queue_full`, `invalid_request`, `503`/network), and on `201 Created` clears form inputs and shows a clear confirmation state explaining that an admin will review the request and email an invite link if approved (with links to `/login` and `/register`).
+  - **Role-aware post-login redirect & `next` sanitization:** validate `next` as a same-origin relative path starting with a single `/` and not `//`, containing no `\` or control chars, no scheme, and not targeting `/login`, `/admin/login`, `/register`, or `/request-invite`:
     - When `user.role === "admin"`: navigate to safe `next` if supplied; otherwise default to **`/admin`**.
     - When `user.role === "user"`: if a safe `next` is supplied AND does **not** target `/admin` or `/admin/*`, navigate to `next`; otherwise (including when `next` targets `/admin*` or when logging in via `/admin/login`) downgrade safely to **`/`**.
-    - An already-authenticated user opening `/login`, `/admin/login`, or `/register` is redirected immediately using the exact same role-aware rule.
+    - An already-authenticated user opening `/login`, `/admin/login`, `/register`, or `/request-invite` is redirected immediately using the exact same role-aware rule.
   - **Auth & Role gates (`RequireAuth` + `RequireAdmin`):**
     - On app boot (before rendering the console or calling any `/api/sessions` or `/api/admin` API) call `GET /api/auth/me` (same-origin cookies). Show a lightweight loading/auth-checking state with zero console/admin content flash. `401` → redirect to `/login?next=<urlencoded current path+search>` (history replace).
     - **Builder User UI (`/`):** guarded by `RequireAuth`. Shows signed-in username + keyboard-accessible **Sign out** control. When `user.role !== "admin"`, **zero Admin Console links/buttons** are rendered. When `user.role === "admin"`, show a keyboard-accessible **"Admin console"** link/toggle to `/admin`.
@@ -805,7 +882,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ### GET /api/auth/registration-config
 
-- Purpose: public discovery of whether invite-code self-registration is enabled so `/login` and `/register` dynamically show or hide registration without hardcoding or leaking internal counts.
+- Purpose: public discovery of whether invite-code self-registration and public invite-code requests are enabled so `/login`, `/register`, and `/request-invite` dynamically show or hide registration and request flows without hardcoding or leaking internal counts.
 - Auth: none (public allowlist: `("GET", "/api/auth/registration-config")` in `_HTTP_ALLOWLIST`).
 - Request: none.
 - Success response:
@@ -815,15 +892,16 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     ```json
     {
       "mode": "invite_only",
-      "invite_required": true
+      "invite_required": true,
+      "invite_requests_enabled": true
     }
     ```
-    When `ATOMS_BACKEND_REGISTRATION_MODE=disabled`, returns `{"mode": "disabled", "invite_required": false}`.
-  - Never exposes `max_total_users`, user counts, invite counts, or secrets.
+    When `ATOMS_BACKEND_REGISTRATION_MODE=disabled`, returns `{"mode": "disabled", "invite_required": false, "invite_requests_enabled": false}`. Existing clients that only inspect `mode` and `invite_required` remain 100% compatible.
+  - Never exposes `max_total_users`, `max_pending_invite_requests`, user counts, invite counts, SMTP config, or secrets.
 - Error responses: `500 internal_error`.
 - Acceptance examples:
-  - Default `ATOMS_BACKEND_REGISTRATION_MODE=invite_only` → `200 {"mode":"invite_only","invite_required":true}` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-  - With `ATOMS_BACKEND_REGISTRATION_MODE=disabled` → `200 {"mode":"disabled","invite_required":false}`.
+  - Default `ATOMS_BACKEND_REGISTRATION_MODE=invite_only` → `200 {"mode":"invite_only","invite_required":true,"invite_requests_enabled":true}` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+  - With `ATOMS_BACKEND_REGISTRATION_MODE=disabled` → `200 {"mode":"disabled","invite_required":false,"invite_requests_enabled":false}`.
 
 ### POST /api/auth/register
 
@@ -906,6 +984,66 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - Nonexistent, expired, revoked, or exhausted invite → identical `400 invalid_invite_code` envelope without burning PBKDF2 or revealing username existence.
   - With `ATOMS_BACKEND_REGISTRATION_MODE=disabled` → `403 registration_disabled` before rate-limit/DB/PBKDF2.
   - 6th attempt from one IP within 60 s (or 11th within 1 hour) → `429 rate_limited` + `Retry-After`.
+
+### POST /api/auth/invite-requests
+
+- Purpose: allow prospective users to request an invite code publicly for manual admin review without sending any automated email or issuing any invite code on submission.
+- Auth: none (public allowlist: `("POST", "/api/auth/invite-requests")` in `AuthMiddleware._HTTP_ALLOWLIST`).
+- Request:
+  - Header: `Content-Type: application/json` (`charset` parameter allowed).
+  - Body: strict JSON object (`parse_strict_json_object` — rejects malformed JSON, non-object, duplicate keys, `NaN`/`Infinity`, unpaired UTF-16 surrogates with `400 invalid_request`; unknown extra fields ignored):
+    ```json
+    {
+      "applicant_name": "Ada Lovelace",
+      "email": "ada@example.com",
+      "reason": "Evaluating Aether for building our studio portfolio site.",
+      "website": ""
+    }
+    ```
+  - Field rules:
+    - `applicant_name` (required): valid UTF-8 string, trimmed, **`1 .. 80`** Unicode code points after trim; MUST NOT contain ASCII control characters (`< 0x20` or `0x7F`, including `\r`, `\n`, `\t`, `\0`).
+    - `email` (required): valid UTF-8 string, trimmed and ASCII-lowercased (`raw.strip().lower()`), **`<= 254`** characters after trim, local part `<= 64` chars, zero ASCII control characters (`< 0x20` or `0x7F`, including `\r`, `\n`), and MUST match the strict canonical ASCII `EMAIL_PATTERN` already defined in `notification_settings.py` (`^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`).
+    - `reason` (required): valid UTF-8 string; normalize `\r\n` and `\r` to `\n`, trim leading/trailing whitespace, **`1 .. 500`** Unicode code points after trim; reject NUL (`\0`) and any ASCII control characters other than `\n` and `\t` (`ord(ch) < 0x20 and ch not in "\n\t"`, or `ord(ch) == 0x7F`).
+    - `website` (optional honeypot field): when omitted or `null` or empty/whitespace-only string, treated as clean; non-string non-null values → `400 invalid_request`; non-empty string after trim → triggers honeypot drop (Step 3 below).
+- **Exact execution, anti-spam, anti-enumeration & queue-cap order (mandatory):**
+  1. **Mode kill-switch check (runs FIRST before Redis or DB):** if `settings.registration_mode != "invite_only"` (i.e. `"disabled"`) → immediately return **`403 registration_disabled`** (`{"error":{"code":"registration_disabled","message":"Registration is currently disabled."}}`).
+  2. **Dual-window Redis Lua per-IP rate limit (runs BEFORE body parsing or DB writes):**
+     - Derive client IP via canonical trusted-proxy `resolve_client_ip` (`X-Real-IP` only from trusted Caddy proxy, else direct peer).
+     - Atomically increment and check **BOTH** fixed-window counters via `_AUTH_DUAL_RATE_LIMIT_LUA`:
+       - Hourly limit: **3 requests / 3600 s** (`ratelimit:auth:invite_request:hr:<ip>:<window_3600s>`, TTL `7200 s`).
+       - Daily limit: **5 requests / 86400 s** (`ratelimit:auth:invite_request:day:<ip>:<window_86400s>`, TTL `172800 s`).
+     - If Redis is unavailable → fail closed **`503 service_unavailable`**.
+     - If either bucket exceeds its budget → return **`429 rate_limited`** (`{"error":{"code":"rate_limited","message":"Too many invite requests. Please try again later."}}`) with `Retry-After: <max seconds until window reset of exceeded window(s)>` (zero DB writes).
+  3. **Strict JSON & field validation + honeypot drop:**
+     - Validate `Content-Type`, parse strict JSON object, and validate `applicant_name`, `email`, `reason`, and optional `website` (`400 invalid_request` on any schema/bound/control-char error).
+     - **Honeypot check:** if `website` is a non-empty string after trim → immediately return synthetic neutral **`201 Created`** (`{"status": "submitted"}`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) with **NO DB insert and NO email** (silently drops automated spam without tipping off the bot).
+  4. **Global pending queue cap (`ATOMS_BACKEND_MAX_PENDING_INVITE_REQUESTS`, default `200`, `ge=1` — checked BEFORE per-email dedup to eliminate any queue-full email-enumeration oracle):**
+     - Inside the DB insert transaction, acquire transaction-scoped PostgreSQL advisory lock **`INVITE_REQUEST_ADVISORY_LOCK_KEY = 0x61746F6D73496E76`** (big-endian ASCII `"atomsInv"`, distinct from `USER_REGISTRATION_ADVISORY_LOCK_KEY` and `SESSION_CREATION_ADVISORY_LOCK_KEY`) and check `SELECT count(*) FROM invite_requests WHERE status = 'pending'`.
+     - If `pending_count >= settings.max_pending_invite_requests` → rollback and return **`503 invite_request_queue_full`** (`{"error":{"code":"invite_request_queue_full","message":"Invite request queue is temporarily full. Please try again later."}}`) uniformly for every caller regardless of whether their email already has a pending request.
+  5. **Per-email pending deduplication (anti-enumeration, race-free):**
+     - Under the same transaction (only when `pending_count < settings.max_pending_invite_requests`), check whether `invite_requests` already has a row with `lower(email) == normalized_email AND status == 'pending'`.
+     - If a pending row already exists (OR if PostgreSQL raises `IntegrityError` on partial unique index `uq_invite_requests_pending_email` under a concurrent race) → rollback any uncommitted insert and return the **exact same neutral `201 Created` `{"status": "submitted"}`** (no `id`, no `already_pending` flag, no DB insert, no email) so external callers can **never** enumerate which email addresses have pending requests.
+     - Note: if a prior request for the same email was already `"approved"` or `"rejected"`, the partial unique index (`WHERE status = 'pending'`) permits submitting a fresh pending request later.
+  6. **Insert pending row & respond (ZERO emails sent):**
+     - Insert row into `invite_requests` with `id = uuid4()`, `applicant_name`, `email = normalized_email`, `reason`, `status = 'pending'`, `admin_note = null`, `issued_invite_id = null`, `email_delivery_status = 'not_sent'`, `email_sent_at = null`, `email_error = null`, `reviewed_by = null`, `reviewed_at = null`, `created_at = now`, `updated_at = now`, and commit.
+     - **Hard invariant:** `POST /api/auth/invite-requests` **NEVER** sends any email (no auto-reply, no admin email), **NEVER** creates an `invite_codes` row, and **NEVER** logs applicant PII (`applicant_name`, `email`, `reason`).
+- Success response:
+  - Status: `201`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body (identical neutral envelope for new submissions, honeypot drops, and already-pending emails):
+    ```json
+    {
+      "status": "submitted"
+    }
+    ```
+- Error responses: `400 invalid_request`, `403 registration_disabled`, `429 rate_limited`, `500 internal_error`, `503 invite_request_queue_full`, `503 service_unavailable`.
+- Acceptance examples:
+  - Valid submission when `mode == "invite_only"` → `201 {"status":"submitted"}`, 1 new `status='pending'` row in `invite_requests`, `email_delivery_status='not_sent'`, 0 SMTP calls.
+  - Second submission for `"ADA@EXAMPLE.COM"` while still `pending` → `201 {"status":"submitted"}`, still only 1 pending row (zero duplicate rows, zero email enumeration).
+  - Submission with non-empty `website: "https://spam.example"` → `201 {"status":"submitted"}`, 0 DB rows inserted, 0 SMTP calls.
+  - 4th request from the same IP within 1 hour (or 6th within 24 hours) → `429 rate_limited` + `Retry-After`.
+  - When `ATOMS_BACKEND_REGISTRATION_MODE=disabled` → `403 registration_disabled` before Redis/DB.
+  - When pending queue reaches `ATOMS_BACKEND_MAX_PENDING_INVITE_REQUESTS` (default 200) → `503 invite_request_queue_full`.
 
 ### POST /api/auth/logout
 
@@ -2516,6 +2654,253 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - Revoking an active invite → `200 {"invite": {..., "status": "revoked", "revoked_at": "..."}}`; subsequent `POST /api/auth/register` with that code returns `400 invalid_invite_code`; calling revoke a second time returns `200` idempotently with the same `revoked_at`; already-registered users keep signing in and working normally.
   - Unknown UUID → `404 invite_not_found`; non-admin caller → `403 forbidden` before UUID lookup.
 
+### GET /api/admin/invite-requests
+
+- Purpose: list public invite-code requests for admin review with optional status filtering, live pending badge count, SMTP availability flag, reviewer username, and linked `issued_invite` summary.
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE query validation).
+- Request: optional query parameter `status` ∈ `{"pending", "approved", "rejected", "all"}` (default `"all"` when omitted; any other value → `400 invalid_request`).
+- Behavior:
+  - Queries `invite_requests` (filtered by `status` when not `"all"`), left-joining `invite_codes` on `invite_requests.issued_invite_id == invite_codes.id` (for `issued_invite`, computing `issued_invite.status` via `compute_invite_status(invite, now=now)` and NEVER exposing raw plaintext code or `code_hash`) and left-joining `users` on `invite_requests.reviewed_by == users.id` (for `reviewed_by_username`).
+  - Deterministic ordering: when `status == "all"`, **pending-first, then approved, then rejected, then newest-first** (`CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END ASC, created_at DESC, id DESC`); for a single status filter, `created_at DESC, id DESC`.
+  - Computes `pending_count` across **all** rows with `status == 'pending'` (independent of the active `status` filter so the UI badge `Requests (N)` stays accurate on every filter pill).
+  - Computes `smtp_configured` dynamically from current platform settings (`bool(settings.smtp_host.strip() and settings.smtp_from.strip())`, never exposing SMTP host/credentials).
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body:
+    ```json
+    {
+      "requests": [
+        {
+          "id": "9a1c3e5b-2d4f-4a6c-8e0b-1d3f5a7c9e2b",
+          "applicant_name": "Ada Lovelace",
+          "email": "ada@example.com",
+          "reason": "Evaluating Aether for building our studio portfolio site.",
+          "status": "pending",
+          "admin_note": null,
+          "issued_invite_id": null,
+          "issued_invite": null,
+          "email_delivery_status": "not_sent",
+          "email_sent_at": null,
+          "email_error": null,
+          "reviewed_by_username": null,
+          "reviewed_at": null,
+          "created_at": "2027-01-02T11:30:00Z",
+          "updated_at": "2027-01-02T11:30:00Z"
+        }
+      ],
+      "total": 1,
+      "pending_count": 1,
+      "smtp_configured": true
+    }
+    ```
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `500 internal_error`, `503 service_unavailable`.
+
+### POST /api/admin/invite-requests/{request_id}/approve
+
+- Purpose: manual admin approval of a `pending` invite request — atomically generates and records a single-use invite code (`max_uses = 1`, hash-only in PostgreSQL), links `invite_requests.issued_invite_id`, optionally sends the official invite email via `ATOMS_SMTP_*` (`services/email.py`) without holding any DB lock across SMTP I/O, records delivery status/redacted error, and returns the one-time raw `code` and absolute `invite_url`.
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE path UUID or body parsing).
+- Request:
+  - Path parameter: `request_id` (UUID; invalid UUID → `404 invite_request_not_found`).
+  - Optional strict JSON object body (empty body or `{}` uses defaults; non-empty body requires `Content-Type: application/json` with optional `charset`, strict JSON rules apply, unknown extra fields ignored):
+    ```json
+    {
+      "max_retained_sessions": 3,
+      "max_total_tokens": 5000000,
+      "expires_in_days": 7,
+      "admin_note": "Approved for beta testing",
+      "send_email": true
+    }
+    ```
+  - Field rules:
+    - `max_retained_sessions` (optional, default `3`): strict JSON integer in **`1 .. 100`** (`null`, bool, float, string, out of bounds → `400 invalid_request`).
+    - `max_total_tokens` (optional, default `5000000`): strict JSON positive integer in **`1 .. 9007199254740991`** (`Number.MAX_SAFE_INTEGER`) OR explicit **`null`** (unlimited).
+    - `expires_in_days` (optional, default `7`): strict JSON integer in **`1 .. 365`** OR explicit **`null`** (never expires).
+    - `admin_note` (optional, default `null`): `null` or valid UTF-8 string, trimmed, **`0 .. 300`** Unicode code points, no ASCII control characters (`< 0x20` or `0x7F`; empty after trim normalized to `null`).
+    - `send_email` (optional, default `true`): strict JSON boolean (`true` | `false`; any other type → `400 invalid_request`).
+- Error precedence (deterministic order):
+  1. Auth middleware → `401 not_authenticated` (or `503 service_unavailable`)
+  2. Admin role check (`require_admin`) → `403 forbidden`
+  3. Invalid `request_id` UUID → `404 invite_request_not_found`
+  4. Invalid `Content-Type` (on non-empty body), malformed/strict JSON, non-object, or invalid field type/bounds → `400 invalid_request`
+  5. Phase 1 `FOR UPDATE` row lookup: missing row → **`404 invite_request_not_found`**; `status != "pending"` → **`409 request_already_reviewed`** (`{"error":{"code":"request_already_reviewed","message":"This invite request has already been reviewed."}}`)
+  6. Unexpected server/DB failure → `500 internal_error`
+- **Concurrency-safe two-phase transaction (NO DB transaction or lock held across SMTP network I/O):**
+  - **Phase 1 (atomic DB commit BEFORE any network I/O):**
+    1. Acquire row lock `SELECT ... FROM invite_requests WHERE id = :request_id FOR UPDATE`.
+    2. Re-verify row exists (`404 invite_request_not_found`) and `status == 'pending'` (`409 request_already_reviewed`).
+    3. Generate a single-use CSPRNG invite code via `generate_invite_code()` (`raw_code`, `code_prefix`, `code_hash` — ≥98.1-bit CSPRNG format `AETH-XXXXX-XXXXX-XXXXX-XXXXX`).
+    4. Derive `invite_codes.note`: take `admin_note` if non-empty, else `f"Invite request: {applicant_name}"`, strip ASCII control characters, and **unconditionally truncate the resulting string to `<= 200` Unicode code points** (`MAX_INVITE_NOTE_LENGTH = 200`, matching `invite_codes.note` `VARCHAR(200)` even when `invite_requests.admin_note` is 201–300 chars; never contains raw code).
+    5. Insert `invite_codes` row using explicit Core `insert(...)` (so `default_max_total_tokens = None` writes SQL `NULL` rather than column `server_default`): `max_uses = 1`, `used_count = 0`, `default_max_retained_sessions = max_retained_sessions`, `default_max_total_tokens = max_total_tokens`, `expires_at = now + timedelta(days=expires_in_days)` (or `null`), `revoked_at = null`, `created_by = admin.id`, `created_at = now`.
+    6. Update `invite_requests`: `status = 'approved'`, `issued_invite_id = invite.id`, `reviewed_by = admin.id`, `reviewed_at = now`, `admin_note = admin_note`, `email_delivery_status = 'sending' if send_email else 'not_sent'`, `email_sent_at = null`, `email_error = null`, `updated_at = next_after(updated_at, now)`.
+    7. **COMMIT** Phase 1 transaction. Any concurrent second click on `approve` immediately sees `status == 'approved'` and fails with `409 request_already_reviewed` (zero double-invite creation, zero double-email send).
+  - **Phase 2 (outside DB transaction; only when `send_email == true`):**
+    1. Build `invite_url = f"{settings.public_origin_normalized}/register?invite={raw_code}"`.
+    2. If SMTP is not configured (`not is_smtp_configured()`): record `email_sent = false`, `delivery_status = "failed"`, `email_error = "Official email (SMTP) is not configured on this deployment."`.
+    3. Otherwise send the multipart (`text/plain` + escaped `text/html`) invite email via shared `services/email.py` (`asyncio.wait_for(asyncio.to_thread(smtp_send_blocking, ...), timeout=15.0)`). On success: `email_sent = true`, `delivery_status = "sent"`, `email_sent_at = utc_now()`, `email_error = null`. On timeout, refusal, auth failure, or transport error: `email_sent = false`, `delivery_status = "failed"`, `email_sent_at = null`, `email_error = redact_smtp_error(exc)` (short safe reason `<= 300` chars; never contains raw code or SMTP credentials). If the request coroutine is cancelled mid-SMTP (`asyncio.CancelledError`, e.g. client disconnect), set `delivery_status = "failed"`, `email_sent_at = null`, `email_error = "Email delivery was interrupted before completion."` before re-raising.
+    4. **Cancellation-safe CAS Phase 2 finalization:** execute the short Phase 2 status-update DB transaction in a cancellation-safe `try/finally` (e.g. shielded via `asyncio.shield(...)` / uncancellable cleanup task so client disconnect `CancelledError` never skips status persistence) using a **compare-and-set (CAS) predicate**:
+       ```sql
+       UPDATE invite_requests
+       SET email_delivery_status = :delivery_status,
+           email_sent_at = :email_sent_at,
+           email_error = :email_error,
+           updated_at = :next_updated_at
+       WHERE id = :request_id
+         AND issued_invite_id = :expected_invite_id
+         AND email_delivery_status = 'sending'
+       ```
+       so a late/zombie Phase 2 worker from an earlier attempt can **never** overwrite a newer `resend` attempt's status or fail on a deleted row. In addition, both runtime stale-`sending` recovery (`STALE_EMAIL_SENDING_SECONDS = 60` on `resend` and `DELETE`) and API startup reconciliation protect against transient Phase 2 DB blips or abrupt process crashes.
+  - When `send_email == false`: skip SMTP, return `email_sent: false`, `email_error: null`, `request.email_delivery_status: "not_sent"`, and `invite_url = f"{settings.public_origin_normalized}/register?invite={raw_code}"`.
+- **Resilient `200 OK` on SMTP failure:** even when `send_email == true` and SMTP fails or is unconfigured, the invite code has already been durably created in Phase 1, so the endpoint returns **`200 OK`** with `email_sent: false` and redacted `email_error`, allowing the admin to inspect the error, copy the one-time `code` & `invite_url` immediately, or retry later via `resend`.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body (raw `code` and `invite_url` returned **ONCE**; never persisted in DB or logs):
+    ```json
+    {
+      "request": {
+        "id": "9a1c3e5b-2d4f-4a6c-8e0b-1d3f5a7c9e2b",
+        "applicant_name": "Ada Lovelace",
+        "email": "ada@example.com",
+        "reason": "Evaluating Aether for building our studio portfolio site.",
+        "status": "approved",
+        "admin_note": "Approved for beta testing",
+        "issued_invite_id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+        "issued_invite": {
+          "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+          "code_prefix": "AETH-9K2MP",
+          "status": "active",
+          "used_count": 0,
+          "max_uses": 1,
+          "default_max_retained_sessions": 3,
+          "default_max_total_tokens": 5000000,
+          "expires_at": "2027-01-09T12:00:00Z",
+          "revoked_at": null
+        },
+        "email_delivery_status": "sent",
+        "email_sent_at": "2027-01-02T12:05:00Z",
+        "email_error": null,
+        "reviewed_by_username": "duncan",
+        "reviewed_at": "2027-01-02T12:04:58Z",
+        "created_at": "2027-01-02T11:30:00Z",
+        "updated_at": "2027-01-02T12:05:00Z"
+      },
+      "invite": {
+        "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+        "code_prefix": "AETH-9K2MP",
+        "note": "Approved for beta testing",
+        "status": "active",
+        "max_uses": 1,
+        "used_count": 0,
+        "default_max_retained_sessions": 3,
+        "default_max_total_tokens": 5000000,
+        "expires_at": "2027-01-09T12:00:00Z",
+        "revoked_at": null,
+        "created_by_username": "duncan",
+        "created_at": "2027-01-02T12:04:58Z"
+      },
+      "code": "AETH-9K2MP-4P7QR-8R3XT-6V5NW",
+      "invite_url": "https://aether.treezh.com/register?invite=AETH-9K2MP-4P7QR-8R3XT-6V5NW",
+      "email_sent": true,
+      "email_error": null
+    }
+    ```
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 request_already_reviewed`, `500 internal_error`, `503 service_unavailable`.
+- Acceptance examples:
+  - Approving a pending request with default options when SMTP succeeds → `200` with `request.status == "approved"`, `request.email_delivery_status == "sent"`, `email_sent: true`, `invite.max_uses == 1`, `invite_url == "https://aether.treezh.com/register?invite=" + code`.
+  - Two concurrent `approve` requests for the same pending `request_id` → exactly one returns `200` (1 invite code created, 1 email sent) and the second returns `409 request_already_reviewed`.
+  - Approving when SMTP fails transiently → `200` with `request.status == "approved"`, `request.email_delivery_status == "failed"`, `email_sent: false`, redacted `email_error`, and valid one-time `code` & `invite_url`.
+
+### POST /api/admin/invite-requests/{request_id}/resend
+
+- Purpose: manual admin trigger to reissue a fresh single-use invite code (atomically revoking the prior unused invite code) and send the official invite email for an `approved` request — e.g. after transient SMTP failure, initial `send_email: false`, expired unused invite, or lost email — **without ever storing plaintext invite codes in PostgreSQL**.
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE path UUID or body parsing).
+- Request:
+  - Path parameter: `request_id` (UUID; invalid UUID → `404 invite_request_not_found`).
+  - Optional strict JSON object body (empty body or `{}` allowed; unknown extra fields ignored):
+    ```json
+    {
+      "expires_in_days": 7
+    }
+    ```
+    - `expires_in_days` (optional): strict JSON integer in **`1 .. 365`** OR explicit **`null`** (never expires). When omitted: inherits `null` if the previously linked invite had `expires_at IS NULL`, otherwise defaults to `7` days from `now`.
+- Error precedence (deterministic order):
+  1. Auth middleware → `401 not_authenticated` (or `503 service_unavailable`)
+  2. Admin role check (`require_admin`) → `403 forbidden`
+  3. Invalid `request_id` UUID → `404 invite_request_not_found`
+  4. Invalid `Content-Type` (on non-empty body), malformed/strict JSON, non-object, or invalid `expires_in_days` → `400 invalid_request`
+  5. Phase 1 `FOR UPDATE` checks (fixed deadlock-free lock order: `invite_requests` FIRST, then `invite_codes` if `issued_invite_id IS NOT NULL`):
+     - Missing row → **`404 invite_request_not_found`**
+     - `request.status != "approved"` → **`409 request_not_approved`** (`{"error":{"code":"request_not_approved","message":"Only approved invite requests can be resent."}}`)
+     - `request.email_delivery_status == "sending"` AND `request.updated_at > now - timedelta(seconds=60)` (`STALE_EMAIL_SENDING_SECONDS = 60`, safely ≥ 4× the 15 s SMTP timeout) → **`409 email_send_in_progress`** (`{"error":{"code":"email_send_in_progress","message":"An email delivery is already in progress for this request."}}`). If `email_delivery_status == "sending"` AND `updated_at <= now - timedelta(seconds=60)`, treat the prior `'sending'` state as stale (e.g. after a transient Phase 2 DB blip) and allow `resend` to proceed cleanly.
+     - Linked `invite_codes` row has `used_count > 0` → **`409 invite_already_used`** (`{"error":{"code":"invite_already_used","message":"The issued invite code has already been used to register an account."}}`)
+  6. Unexpected server/DB failure → `500 internal_error`
+- **Concurrency-safe two-phase execution (deadlock-free lock order `invite_requests` → `invite_codes`, NO DB lock held across SMTP I/O):**
+  - **Phase 1 (DB tx):**
+    1. `SELECT ... FROM invite_requests WHERE id = :request_id FOR UPDATE`; verify exists, `status == 'approved'`, and NOT actively sending (`not (email_delivery_status == 'sending' and updated_at > now - timedelta(seconds=60))`).
+    2. If `issued_invite_id IS NOT NULL`, `SELECT ... FROM invite_codes WHERE id = :issued_invite_id FOR UPDATE`:
+       - If `old_invite.used_count > 0` → rollback and return `409 invite_already_used`.
+       - If `old_invite.revoked_at IS NULL`, set `old_invite.revoked_at = now` (revoking the old unused code so at most one active code exists for this request).
+       - Inherit `default_max_retained_sessions = old_invite.default_max_retained_sessions`, `default_max_total_tokens = old_invite.default_max_total_tokens`, and `note = old_invite.note` (if the old invite row was externally deleted, fall back to `3`, `5000000`, and `admin_note` if non-empty else `f"Invite request: {applicant_name}"`, with ASCII control characters stripped and **unconditionally truncated to `<= 200` Unicode code points** matching `invite_codes.note` `VARCHAR(200)`).
+    3. Generate a fresh single-use CSPRNG invite code via `generate_invite_code()`, insert the new `invite_codes` row (`max_uses = 1`, `used_count = 0`, inherited quotas, fresh `expires_at`, `created_by = admin.id`, `created_at = now`), update `invite_requests.issued_invite_id = new_invite.id`, `email_delivery_status = 'sending'`, `email_error = null`, `updated_at = next_after(updated_at, now)`, and **COMMIT**.
+  - **Phase 2 (outside DB tx):**
+    1. Build `invite_url = f"{settings.public_origin_normalized}/register?invite={raw_code}"`.
+    2. If SMTP is not configured (`not is_smtp_configured()`): follow the exact same resilient fallback as `approve` — record `email_sent = false`, `delivery_status = "failed"`, `email_error = "Official email (SMTP) is not configured on this deployment."`, and return **`200 OK`** with the newly reissued one-time `code` & `invite_url`.
+    3. Otherwise send the official invite email via shared `services/email.py` (15 s timeout, `asyncio.to_thread`) with the fresh `invite_url` and `raw_code`. On success: `email_sent = true`, `delivery_status = "sent"`, `email_sent_at = utc_now()`, `email_error = null`. On error/timeout: `email_sent = false`, `delivery_status = "failed"`, `email_sent_at = null`, `email_error = redact_smtp_error(exc)`. On `asyncio.CancelledError`: record `delivery_status = "failed"`, `email_sent_at = null`, `email_error = "Email delivery was interrupted before completion."` before re-raising.
+    4. Execute **cancellation-safe CAS Phase 2 finalization** (e.g. shielded via `asyncio.shield(...)` / uncancellable cleanup task) updating `invite_requests` with `WHERE id = :request_id AND issued_invite_id = :expected_invite_id AND email_delivery_status = 'sending'`, so a late/zombie Phase 2 attempt can never overwrite a subsequent `resend` attempt's state or fail on a deleted row.
+- **Runtime stale-`sending` guard & startup crash recovery (covers both `approve` and `resend`):**
+  - **Runtime guard (`STALE_EMAIL_SENDING_SECONDS = 60`):** `resend` and `DELETE` reject with `409 email_send_in_progress` only while `email_delivery_status == 'sending'` and `updated_at > now - 60s`; older `'sending'` rows are treated as stale and recoverable without requiring a server restart, while the Phase 2 CAS `WHERE id = :request_id AND issued_invite_id = :expected_invite_id AND email_delivery_status = 'sending'` prevents any late thread from clobbering newer state.
+  - **Startup reconciliation:** on API startup (single-worker deployment), mark any orphaned `invite_requests` row left with `email_delivery_status = 'sending'` (from an abrupt process crash mid-SMTP in either `approve` or `resend`) as `email_delivery_status = 'failed'`, `email_error = 'Email delivery interrupted by server restart.'`, `updated_at = now()`.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: exact same one-time shape as `POST /api/admin/invite-requests/{request_id}/approve` (`{"request": AdminInviteRequestSummary, "invite": AdminInviteSummary, "code": "...", "invite_url": "...", "email_sent": true, "email_error": null}`).
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 request_not_approved`, `409 email_send_in_progress`, `409 invite_already_used`, `500 internal_error`, `503 service_unavailable`.
+
+### POST /api/admin/invite-requests/{request_id}/reject
+
+- Purpose: reject a `pending` invite request with an optional `admin_note`. Sends **ZERO emails** and creates **ZERO invite codes**.
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE path UUID or body parsing).
+- Request:
+  - Path parameter: `request_id` (UUID; invalid UUID → `404 invite_request_not_found`).
+  - Optional strict JSON object body (empty body or `{}` allowed; unknown extra fields ignored):
+    ```json
+    {
+      "admin_note": "Outside current beta scope"
+    }
+    ```
+    - `admin_note` (optional, default `null`): `null` or valid UTF-8 string, trimmed, **`0 .. 300`** Unicode code points, no ASCII control characters (`< 0x20` or `0x7F`; empty after trim normalized to `null`).
+- Error precedence: (1) `401 not_authenticated`; (2) `403 forbidden`; (3) invalid UUID → `404 invite_request_not_found`; (4) invalid body/`admin_note` → `400 invalid_request`; (5) `FOR UPDATE` check: missing → `404 invite_request_not_found`, `status != "pending"` → **`409 request_already_reviewed`**; (6) `500 internal_error`.
+- Behavior: under `SELECT ... FROM invite_requests WHERE id = :request_id FOR UPDATE`, set `status = 'rejected'`, `admin_note = admin_note`, `reviewed_by = admin.id`, `reviewed_at = now`, `updated_at = next_after(updated_at, now)`, and commit.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `{"request": <AdminInviteRequestSummary>}`.
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 request_already_reviewed`, `500 internal_error`, `503 service_unavailable`.
+
+### DELETE /api/admin/invite-requests/{request_id}
+
+- Purpose: permanently hard-delete an invite request record (e.g. spam or test cleanup). Leaves any previously linked `invite_codes` row intact (admins manage/revoke invite codes independently under Invites).
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE path UUID lookup).
+- Request: path parameter `request_id` (UUID); no body.
+- Error precedence: (1) `401 not_authenticated`; (2) `403 forbidden`; (3) invalid UUID → `404 invite_request_not_found`; (4) `FOR UPDATE` check: missing → `404 invite_request_not_found`, actively sending (`email_delivery_status == "sending"` AND `updated_at > now - timedelta(seconds=60)`, `STALE_EMAIL_SENDING_SECONDS = 60`) → **`409 email_send_in_progress`** (stale `'sending'` rows with `updated_at <= now - 60s` are allowed to be deleted cleanly); (5) `500 internal_error`.
+- Behavior: under `SELECT ... FROM invite_requests WHERE id = :request_id FOR UPDATE`, verify NOT actively sending (`not (email_delivery_status == 'sending' and updated_at > now - timedelta(seconds=60))`), delete the `invite_requests` row, and commit (any late Phase 2 CAS `UPDATE` matching `WHERE id = :request_id ...` affects 0 rows cleanly).
+- Success response:
+  - Status: `204` (no body)
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+- Error responses: `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 email_send_in_progress`, `500 internal_error`, `503 service_unavailable`.
+
+### Shared Official Email Service (`backend/atoms_backend/services/email.py`) & Security
+
+- **Zero new required ECS env vars:** reuses the exact existing platform SMTP settings in `backend/atoms_backend/settings.py` (`ATOMS_SMTP_HOST`, `ATOMS_SMTP_PORT`, `ATOMS_SMTP_USERNAME`, `ATOMS_SMTP_PASSWORD`, `ATOMS_SMTP_FROM`, `ATOMS_SMTP_STARTTLS`, configured on production ECS for Aliyun DirectMail `smtpdm.aliyun.com:80` STARTTLS / `mail.treezh.com`) and the existing canonical public origin **`settings.public_origin_normalized`** (`ATOMS_BACKEND_PUBLIC_ORIGIN`, configured as `https://aether.treezh.com` on production ECS) to build `<public_origin_normalized>/register?invite=<CODE>`.
+- **Shared SMTP transport (`services/email.py`):** centralizes `EmailSmtpConfig`, `SmtpDeliveryRefusedError`, `is_smtp_configured()`, `email_config_from_settings()`, `strip_header_controls()`, `smtp_send_blocking()`, and `redact_smtp_error()`, reused by both invite-request approval/resend emails (off-loop `asyncio.wait_for(asyncio.to_thread(...), timeout=15.0)`, single attempt with manual admin `resend` retry, injectable async sender seam for tests) and existing `notification_delivery.py` (preserving its 10 s timeout, 3-attempt backoff, and injectable test transport). **Backward-compatible test seam:** `notification_delivery.py` MUST continue re-exporting `EmailSmtpConfig` and `smtp_send_blocking` and calling its module-level `smtp_send_blocking` binding in `default_smtp_send` so existing unit/integration tests (`test_notification_delivery.py`, `test_notification_delivery_integration.py`) remain 100% compatible.
+- **Message format & injection hardening:**
+  - Built exclusively with stdlib `email.message.EmailMessage` as UTF-8 multipart/alternative (`text/plain` primary + `text/html` alternative).
+  - **Header-injection protection:** `To` is strictly validated against `EMAIL_PATTERN` (ASCII-only, zero `\r`/`\n`/control chars); `From` and `Subject` (`"[Aether] Your Aether Invite Code / 你的 Aether 邀请码"`) are sanitized via `strip_header_controls()` with zero untrusted applicant input in headers.
+  - **HTML escaping:** every dynamic value interpolated into the `text/html` part (`applicant_name`, `admin_note`, `invite_url`, `code`, expiry string, quota summary) MUST be escaped with `html.escape(..., quote=True)`.
+  - **Content:** greets `applicant_name`, provides the clickable registration URL (`<public_origin_normalized>/register?invite=<CODE>`), plaintext single-use code (`<CODE>`), expiry timestamp (`expires_at` UTC or `"Never"`), account quota summary (`max_retained_sessions` sessions, `max_total_tokens` or Unlimited), and optional `admin_note`.
+- **Redaction & non-logging:** `invite_requests.email_error` and API responses carry ONLY short redacted failure categories (`<= 300` chars: e.g. `"Official email (SMTP) is not configured on this deployment."`, `"Email delivery timed out."`, `"SMTP server refused the recipient."`, `"SMTP authentication failed."`, `"Email delivery failed due to an SMTP transport error."`). Raw invite codes, `ATOMS_SMTP_PASSWORD`, `ATOMS_SMTP_USERNAME`, and raw SMTP transcripts/exceptions MUST NEVER enter `email_error`, PostgreSQL, or logs. Server logs record only sanitized event summaries (`request_id`, `outcome`, `error_type`).
+
 ### Auth & Admin Route Inventory / RBAC Matrix
 
 | Method & Path | Auth Tier | Role Required | Success | Key Error Codes | Required Security Headers |
@@ -2525,6 +2910,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 | `GET /api/auth/me` | Public allowlist (self-validating) | Any active user | `200` (`{"user": AuthUser}`) | `401 not_authenticated`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `GET /api/auth/registration-config` | Public allowlist | None | `200` (`RegistrationConfig`) | `500 internal_error` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/auth/register` | Public allowlist | None (valid invite required) | `201` (`{"user": AuthUser}` + `Set-Cookie`) | `400 invalid_request \| invalid_invite_code`, `401 not_authenticated`, `403 registration_disabled`, `409 username_already_exists \| registration_capacity_reached`, `429 rate_limited`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/auth/invite-requests` | Public allowlist | None | `201` (`{"status": "submitted"}`) | `400 invalid_request`, `403 registration_disabled`, `429 rate_limited`, `503 invite_request_queue_full \| service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/auth/change-password` | Protected (`AuthMiddleware`) | Any active user (`user` \| `admin`) | `200` (`{"user": AuthUser}` + fresh `Set-Cookie`) | `400 invalid_request`, `400 password_unchanged`, `401 not_authenticated`, `401 invalid_current_password`, `429 rate_limited`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `GET /api/admin/overview` | Protected (`AuthMiddleware`) | `admin` | `200` | `401 not_authenticated`, `403 forbidden` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `GET /api/usage/sessions`, `GET /api/admin/usage/sessions` | Protected (`AuthMiddleware`) | `admin` | `200` | `400 invalid_request`, `401 not_authenticated`, `403 forbidden` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
@@ -2539,6 +2925,11 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 | `GET /api/admin/invites` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"invites": [...], "total": N}`) | `401 not_authenticated`, `403 forbidden` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/admin/invites` | Protected (`AuthMiddleware`) | `admin` | `201` (`{"invite": AdminInviteSummary, "code": "...", "invite_path": "..."}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/admin/invites/{invite_id}/revoke` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"invite": AdminInviteSummary}`) | `401 not_authenticated`, `403 forbidden`, `404 invite_not_found`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `GET /api/admin/invite-requests` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"requests": [...], "total": N, "pending_count": M, "smtp_configured": bool}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/admin/invite-requests/{request_id}/approve` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"request": ..., "invite": ..., "code": "...", "invite_url": "...", "email_sent": bool, "email_error": str\|null}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 request_already_reviewed`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/admin/invite-requests/{request_id}/resend` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"request": ..., "invite": ..., "code": "...", "invite_url": "...", "email_sent": bool, "email_error": str\|null}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 request_not_approved \| email_send_in_progress \| invite_already_used`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/admin/invite-requests/{request_id}/reject` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"request": AdminInviteRequestSummary}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 request_already_reviewed`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `DELETE /api/admin/invite-requests/{request_id}` | Protected (`AuthMiddleware`) | `admin` | `204` | `401 not_authenticated`, `403 forbidden`, `404 invite_request_not_found`, `409 email_send_in_progress`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 
 _Note: every `AuthMiddleware`-protected route also returns `503 service_unavailable` (with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) if Redis or PostgreSQL auth state stores are unavailable._
 
@@ -2547,13 +2938,23 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
 - **Removed template scaffold routes:** `GET/PUT /api/redis/`, `GET/PUT /api/dummy/`, and `POST /api/echo/` are removed from `atoms_backend.web.api.router` (and their unused route modules/views deleted or unmounted). Requests to these paths return `401 not_authenticated` when unauthenticated and `404 not_found` when authenticated.
 - **Production OpenAPI disabled:** in `atoms_backend.web.application.get_app()`, when `settings.is_production` (`ATOMS_BACKEND_ENVIRONMENT == "production"`) is `True`, FastAPI MUST be initialized with `docs_url=None`, `redoc_url=None`, and `openapi_url=None` so `/api/docs`, `/api/redoc`, and `/api/openapi.json` are unreachable in production (returning `401 not_authenticated` unauthenticated / `404 not_found` authenticated). In non-production (`dev`, `test`, `pytest`), `/api/docs`, `/api/redoc`, and `/api/openapi.json` remain available.
 
-## Admin console and User UI separation behavior (Phase 1, Phase 2 & Invite Registration)
+## Admin console and User UI separation behavior (Phase 1, Phase 2, Invite Registration & Invite Requests)
 
-- **Unified login (`/login`, `/admin/login` alias) & Invite-Code Registration (`/register`):**
-  - `/login`, `/admin/login`, and `/register` render the matching Aether-branded bilingual (`zh` default / `en`) auth card sharing the persisted `localStorage` locale toggle (`login-i18n.ts`), responsive on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow.
-  - `/login` (and `/admin/login`) fetches `GET /api/auth/registration-config` non-blockingly and shows a link to `/register` **only when** `mode === "invite_only"` (hidden when `mode === "disabled"` or if config loading fails).
-  - `/register` reads optional `?invite=<CODE>` from the URL search string (trimmed, pre-filled as safe plain text; never persisted in `localStorage`/`sessionStorage`), checks `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), validates username (`^[a-z0-9][a-z0-9._-]{1,63}$`), password (`8..128` non-blank chars), confirm password match, and non-empty invite code client-side, submits `POST /api/auth/register`, maps errors cleanly into `role="alert"` (`invalid_invite_code`, `username_already_exists`, `registration_disabled`, `registration_capacity_reached`, `rate_limited` with `Retry-After`, `invalid_request`, `503`/network), and on `201 Created` calls `signInSucceeded(user)` and navigates to `/` (auto-signed in via `Set-Cookie`).
-  - Post-login redirect is role-aware: `role === "admin"` lands on safe `next` or defaults to **`/admin`**; `role === "user"` lands on safe non-admin `next` or defaults to **`/`** (any `next` targeting `/admin` or `/admin/*` is downgraded safely to `/`; `next` never targets `/login`, `/admin/login`, or `/register`). Already-authenticated visits to `/login`, `/admin/login`, or `/register` apply the exact same redirect.
+- **Reusable Password Visibility Toggle (`PasswordInput` — issue #230):**
+  - Shared `PasswordInput` component wraps a standard `<input>` with an inline trailing eye show/hide toggle button (`type="button"`, never submits the enclosing form) carrying accessible `aria-label` (EN `"Show password"` / `"Hide password"`; bilingual ZH `"显示密码"` / `"隐藏密码"` on public auth pages) and `aria-pressed={visible}`, toggling `type="password"` ↔ `type="text"`, preserving `autoComplete`, `id`, `name`, `aria-invalid`, `aria-describedby`, `disabled`, and `ref`, with right padding so text never overlaps the icon button.
+  - Defaults to hidden (`type="password"`) on mount and resets to hidden whenever the form/modal resets, closes, or submits successfully. Supports optional controlled visibility (`visible` + `onVisibleChange`) so Admin password dialogs can reveal a freshly generated strong password while still providing the unified inline toggle button.
+  - **Mandatory coverage (each field toggles independently):**
+    1. `/login` (and `/admin/login` alias): password field (bilingual ZH/EN labels).
+    2. `/register`: `password` field AND `confirm_password` field (two independent toggles, bilingual ZH/EN labels).
+    3. Self-service Change Password modal (`ChangePasswordDialog`): `current_password`, `new_password`, and `confirm_password` (three independent toggles).
+    4. Admin Create User dialog (`AdminCreateUserDialog`): `password` field using `PasswordInput` alongside `Generate` and `Copy` (replaces the standalone text Show/Hide button; `Generate` reveals the generated password via controlled visibility).
+    5. Admin Reset Password dialog (`AdminResetPasswordDialog`): `new_password` field using `PasswordInput` alongside `Generate` and `Copy` (replaces the standalone text Show/Hide button; `Generate` reveals the generated password via controlled visibility).
+- **Unified login (`/login`, `/admin/login` alias), Invite-Code Registration (`/register`) & Public Invite Requests (`/request-invite`):**
+  - `/login`, `/admin/login`, `/register`, and `/request-invite` render the matching Aether-branded bilingual (`zh` default / `en`) auth card sharing the persisted `localStorage` locale toggle (`login-i18n.ts`), responsive on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow.
+  - `/login` (and `/admin/login`) fetches `GET /api/auth/registration-config` non-blockingly and shows a link to `/register` plus a subtle secondary link to `/request-invite` **only when** `invite_requests_enabled ?? (mode === "invite_only")` is `true` (both hidden when `mode === "disabled"` or if config loading fails).
+  - `/register` reads optional `?invite=<CODE>` from the URL search string (trimmed, pre-filled as safe plain text; never persisted in `localStorage`/`sessionStorage`), checks `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), shows a subtle secondary link to `/request-invite` when `mode === "invite_only"` (hidden when `"disabled"`), validates username (`^[a-z0-9][a-z0-9._-]{1,63}$`), password (`8..128` non-blank chars), confirm password match, and non-empty invite code client-side, submits `POST /api/auth/register`, maps errors cleanly into `role="alert"` (`invalid_invite_code`, `username_already_exists`, `registration_disabled`, `registration_capacity_reached`, `rate_limited` with `Retry-After`, `invalid_request`, `503`/network), and on `201 Created` calls `signInSucceeded(user)` and navigates to `/` (auto-signed in via `Set-Cookie`).
+  - `/request-invite` checks `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), renders labeled `applicant_name` (1–80 chars), `email` (valid email `<= 254` chars), `reason` (`<textarea>`, 1–500 chars), and an invisible honeypot field (`name="website"`, `aria-hidden="true"`, `tabIndex={-1}`, `autoComplete="off"`, visually offscreen), validates client-side, submits `POST /api/auth/invite-requests`, maps errors cleanly into `role="alert"` (`registration_disabled`, `rate_limited` with `Retry-After`, `invite_request_queue_full`, `invalid_request`, `503`/network), and on `201 Created` clears inputs and renders a calm localized confirmation state with links back to `/login` and `/register`.
+  - Post-login redirect is role-aware: `role === "admin"` lands on safe `next` or defaults to **`/admin`**; `role === "user"` lands on safe non-admin `next` or defaults to **`/`** (any `next` targeting `/admin` or `/admin/*` is downgraded safely to `/`; `next` never targets `/login`, `/admin/login`, `/register`, or `/request-invite`). Already-authenticated visits to `/login`, `/admin/login`, `/register`, or `/request-invite` apply the exact same redirect.
 - **User UI (`/` — Builder workspace):**
   - Guarded by `RequireAuth` (`GET /api/auth/me` before calling any session API; `401` redirects to `/login?next=<encoded path+search>`).
   - Strictly personal: loads only owner-scoped `/api/sessions/*` and `WS /api/sessions/{id}/ws` (including for `admin`). Displays the user's own session count against their own `limit` (`Sessions N/<limit>`).
@@ -2567,7 +2968,7 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
     - Authenticated `role !== "admin"` → renders a clean, accessible **403 Unauthorized** screen ("Admin access required") with a prominent **"Back to workspace"** button linking to `/`, **without firing any `/api/admin/*` or `/api/usage/*` requests and without flashing admin data**.
     - Runtime `403 forbidden` from an Admin API call re-checks `GET /api/auth/me` and transitions cleanly to the 403 Unauthorized screen (or `/login` on `401`).
   - Header chrome: signed-in admin username, keyboard-accessible **"Switch to Builder (`/`)"** header toggle, **Change password** control (opening the Change Password modal), and **Sign out** control (`AccountControls`), responsive on `1280×900` and `390×844` with zero horizontal overflow.
-  - **Four accessible tabs** (`role="tablist"`/`tab`/`tabpanel`, URL-synced or sub-routed under `/admin/*`, responsive on desktop & mobile with zero horizontal overflow):
+  - **Four accessible top-level tabs** (`role="tablist"`/`tab`/`tabpanel`, URL-synced or sub-routed under `/admin/*`, responsive on desktop & mobile with zero horizontal overflow — **390 px mobile nav polish (issue #230):** `AdminShell` uses tighter mobile tab padding/sizing and/or concise mobile labels such as `Overview`, `Sessions`, `Users`, `Invites` on `< 640px` while retaining full desktop labels `Overview & Usage`, `All Sessions`, `Users`, `Invites` on `>= 640px`, so all 4 tabs fit cleanly inside `390 px` width without clipping the right edge of `Invites`):
     1. **Overview & Usage (`/admin`):** loads `GET /api/admin/overview` and `GET /api/admin/usage/sessions` (or `GET /api/usage/sessions`), auto-refreshing every ~10 seconds while `document.visibilityState === 'visible'` plus manual **Refresh** button (pauses when hidden/unmounted; keeps last good data during refresh). Shows global capacity & health cards (users total/active/admins, sessions total/published/global cap, runtime generating/queued turns & publish busy indicator, ECS host free disk % with warning badge near the 20% watermark, media blob count + deduplicated physical vs. logical bytes) and the per-session provider-aware token usage table (displaying `session_title`, `owner_username`, provider breakdown e.g. `DeepSeek`, and read-only `100,000,000` per-session token cap display with zero edit controls, without needing to poll `GET /api/admin/sessions`).
     2. **All Sessions (`/admin/sessions`):** loads `GET /api/admin/sessions` with owner filter (`owner_id` selector populated from users), status filter, search input (`q`), and sort selector. Lists every retained session across all users with title, owner (`owner_username` + `Disabled` badge when `!owner_is_active`), status, published URL + custom route aliases, tokens, media count/bytes, submission count, and updated time. Each row provides:
        - **Inspect (read-only drawer/panel):** loads `GET /api/admin/sessions/{id}`, `GET /api/admin/sessions/{id}/messages` (read-only chat transcript + **Download `.md`** via `GET /api/admin/sessions/{id}/transcript.md`), and `GET /api/admin/sessions/{id}/data` + `GET /api/admin/sessions/{id}/data/stats` (read-only form submissions table/summary + **Export CSV** via `GET /api/admin/sessions/{id}/data/export.csv`). Clearly badged read-only (no chat composer, no publish/edit controls); reuses existing Message and Data display components safely as plain text.
@@ -2590,17 +2991,25 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
        - **Delete User** (`DELETE /api/admin/users/{user_id}`):
          - Enabled **only** when `user.session_count === 0` AND not self (`cannot_delete_self`) AND not the sole active admin (`cannot_delete_last_admin`). Disabled otherwise with explicit accessible tooltip/reason text (e.g. `"Delete user's sessions first"`, `"Cannot delete self"`, or `"Last active admin"`).
          - Opens an explicit destructive confirmation dialog naming the username; on `204 No Content`, removes the row and announces deletion politely; on `409 user_has_sessions` (e.g. concurrent session or media asset ownership), displays the actionable error banner instructing the admin to delete the user's sessions first.
-    4. **Invites (`/admin/invites`):** loads `GET /api/admin/invites` (with manual **Refresh** button), displaying a responsive desktop table (`>= 768px`, zero horizontal scroll at `1280×900`) and mobile stacked cards (`< 768px`, e.g. `390×844`) with: `Code Prefix` (monospace `code_prefix`), `Note` (safe plain text), `Status` pill (`Active` / `Exhausted` / `Expired` / `Revoked`), `Uses` (`used_count / max_uses`), `Defaults` (compact sessions + token cap summary e.g. `3 sessions · 5M tokens` or `3 sessions · Unlimited`), `Expires` (formatted timestamp or `"Never"`), `Created` (timestamp + `created_by_username`), and `Actions`. Provides:
-       - **`+ Create Invite` button & accessible modal** (`POST /api/admin/invites`):
-         - Inputs: `Note` (optional, 0–200 chars), `Max uses` (`1 .. 1000`, default `1`), `Expires in` (preset choices such as `24 hours`, `7 days` default, `30 days`, `Never`, or custom hours `1 .. 8760` sending `null` for Never), `Default session limit` (`1 .. 100`, default `3`), and `Default token budget` (numeric input default `5000000` + `Unlimited` checkbox sending `default_max_total_tokens: null`).
-         - **One-time post-create screen / banner:** on `201 Created`, presents the returned raw `code` and full shareable link (`${window.location.origin}${invite_path}`) with an explicit notice that the code is shown **once only**, plus one-click **`Copy Invite Link`** and **`Copy Code`** buttons (polite status confirmation), and prepends/refreshes the Invites table. Clears the raw `code` from component state on dismiss/close and never stores raw invite codes in `localStorage`/`sessionStorage`.
-       - **`Revoke` action (`POST /api/admin/invites/{invite_id}/revoke`):** enabled for `status === "active"` rows; opens an explicit confirmation dialog naming `code_prefix` (and `note` when present) explaining that future registrations with this code will be blocked immediately while already-registered users remain unaffected. On `200 OK`, updates the invite row to `Revoked` and announces politely.
+    4. **Invites (`/admin/invites` — segmented `Invites | Requests (N)` sub-views):** keeps the top-level admin nav at 4 tabs by hosting an accessible segmented sub-view switch inside `/admin/invites` (`Invites` default | `Requests` with live pending count badge `N` when `pending_count > 0`, e.g. `Requests (3)`, optionally URL-synced via `?view=requests`; loads `pending_count` on mount so the badge is immediately visible):
+       - **`Invites` sub-view:** loads `GET /api/admin/invites` (with manual **Refresh** button), displaying a responsive desktop table (`>= 768px`, zero horizontal scroll at `1280×900`) and mobile stacked cards (`< 768px`, e.g. `390×844`) with: `Code Prefix` (monospace `code_prefix`), `Note` (safe plain text), `Status` pill (`Active` / `Exhausted` / `Expired` / `Revoked`), `Uses` (`used_count / max_uses`), `Defaults` (compact sessions + token cap summary e.g. `3 sessions · 5M tokens` or `3 sessions · Unlimited`), `Expires` (formatted timestamp or `"Never"`), `Created` (timestamp + `created_by_username`), and `Actions`. Provides:
+         - **`+ Create Invite` button & accessible modal** (`POST /api/admin/invites`):
+           - Inputs: `Note` (optional, 0–200 chars), `Max uses` (`1 .. 1000`, default `1`), `Expires in` (preset choices such as `24 hours`, `7 days` default, `30 days`, `Never`, or custom hours `1 .. 8760` sending `null` for Never), `Default session limit` (`1 .. 100`, default `3`), and `Default token budget` (numeric input default `5000000` + `Unlimited` checkbox sending `default_max_total_tokens: null`).
+           - **One-time post-create screen / banner:** on `201 Created`, presents the returned raw `code` and full shareable link (`${window.location.origin}${invite_path}`) with an explicit notice that the code is shown **once only**, plus one-click **`Copy Invite Link`** and **`Copy Code`** buttons (polite status confirmation), and prepends/refreshes the Invites table. Clears the raw `code` from component state on dismiss/close and never stores raw invite codes in `localStorage`/`sessionStorage`.
+         - **`Revoke` action (`POST /api/admin/invites/{invite_id}/revoke`):** enabled for `status === "active"` rows; opens an explicit confirmation dialog naming `code_prefix` (and `note` when present) explaining that future registrations with this code will be blocked immediately while already-registered users remain unaffected. On `200 OK`, updates the invite row to `Revoked` and announces politely.
+       - **`Requests` sub-view (`GET /api/admin/invite-requests?status=...`):**
+         - Status filter pills (`All` default ordered pending-first, `Pending`, `Approved`, `Rejected`) + manual **Refresh** button.
+         - Responsive layout: **desktop table** (`>= 768px`, zero horizontal scroll at `1280×900`) and **mobile stacked cards** (`< 768px`, zero overflow at `390×844`) rendering `Applicant` (`applicant_name` + `email` as safe plain text), `Reason` (safe plain text, truncated with full text readable), `Status` pill (`Pending` / `Approved` / `Rejected`), `Invite & Email` (linked `issued_invite.code_prefix` + invite status badge + email delivery badge `Sent` / `Failed` / `Not sent` / `Sending` + redacted `email_error` hint when failed), `Submitted` timestamp, and `Actions`.
+         - **`Approve` modal (`POST /api/admin/invite-requests/{request_id}/approve`):** enabled on `status === "pending"` rows; shows applicant name, email, and reason; editable `Max retained sessions` (`1..100`, default `3`), `Lifetime token cap` (default `5000000` + `Unlimited` checkbox sending `null`), `Expires in` (`1..365` days, default `7`, + `Never` sending `null`), optional `Admin note` (0–300 chars), and checkbox **`Send invite via official email`** (checked by default when `smtp_configured === true`; shows clear notice when `smtp_configured === false`). On `200 OK`, displays a **one-time result modal** showing delivery status (`email_sent` success banner, redacted `email_error` warning banner on failure, or neutral copy-only banner when `send_email: false`) plus copyable one-time `code` and `invite_url` (`Copy Invite Link` / `Copy Code`), clears raw code on close (never persisted to storage), updates the request row & `pending_count` badge, and refreshes Invites.
+         - **`Reissue & Resend` action (`POST /api/admin/invite-requests/{request_id}/resend`):** enabled on `status === "approved"` rows when `email_delivery_status !== "sending"` AND (`issued_invite === null || issued_invite.used_count === 0`) — disabled with accessible explanation once the invite has been redeemed (`used_count > 0`). Opens a confirmation dialog explaining that the prior unused code will be revoked and a fresh single-use invite code will be emailed to the applicant; on `200 OK`, displays the same one-time result modal with delivery status + copyable new `code` & `invite_url` and updates the row.
+         - **`Reject` modal (`POST /api/admin/invite-requests/{request_id}/reject`):** enabled on `status === "pending"` rows; optional `admin_note` (0–300 chars) with clear note that no email is sent; updates row to `Rejected` and decrements `pending_count`.
+         - **`Delete` confirmation (`DELETE /api/admin/invite-requests/{request_id}`):** enabled on any row with `email_delivery_status !== "sending"`; opens a destructive confirmation dialog noting that any already-issued invite code remains intact under Invites; on `204`, removes the row and refreshes `pending_count`.
 - **Account / Change Password Modal (both User UI `/` and Admin Console `/admin/*`):**
   - Accessible from the header/account controls (`AccountControls`) in both User UI (`/`, desktop sidebar + mobile header) and Admin Console (`/admin/*`, header) on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow.
-  - Modal dialog (`role="dialog"`, `aria-modal="true"`, keyboard focus trap/restore, `Esc` closes when not submitting) containing:
-    - **Current password** (`type="password"`, `autocomplete="current-password"`, required non-empty, `1..256` chars so legacy/demo passwords work).
-    - **New password** (`type="password"`, `autocomplete="new-password"`, required `8..128` chars non-blank; client inline validation for length and differing from current password).
-    - **Confirm new password** (`type="password"`, `autocomplete="new-password"`, must match New password).
+  - Modal dialog (`role="dialog"`, `aria-modal="true"`, keyboard focus trap/restore, `Esc` closes when not submitting) containing three independent `PasswordInput` visibility-toggle fields (each defaulting to `type="password"` and resetting to hidden on close/success):
+    - **Current password** (`PasswordInput`, `autocomplete="current-password"`, required non-empty, `1..256` chars so legacy/demo passwords work).
+    - **New password** (`PasswordInput`, `autocomplete="new-password"`, required `8..128` chars non-blank; client inline validation for length and differing from current password).
+    - **Confirm new password** (`PasswordInput`, `autocomplete="new-password"`, must match New password).
   - **Distinct error handling (mandatory):**
     - `401 invalid_current_password`: `isUnauthenticatedAuthError` (`auth-api.ts`) and `isUnauthorizedError` (`errors.ts`) MUST explicitly exclude `code === "invalid_current_password"`. The UI stays inside the open modal, displays an inline field/alert error (`"Current password is incorrect."`), and **MUST NOT** clear client auth state, disconnect WebSockets, or redirect to `/login`.
     - `400 password_unchanged`, `400 invalid_request`, `429 rate_limited` (showing `Retry-After` guidance), `503`/`500`/network: stays inside modal with `role="alert"` error preserving retryability.
@@ -2819,13 +3228,42 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
   - **`ops/proxy/Caddyfile` requires ZERO changes:** the existing SPA fallback (`handle { reverse_proxy frontend:8080 }`) already serves `/register` and `/admin/invites`, and the existing `/api/*` reverse proxy block already forwards `/api/auth/registration-config`, `/api/auth/register`, and `/api/admin/invites*` with Caddy-overwritten trusted `X-Real-IP {remote_host}` and stripped client `X-Forwarded-For`/`Forwarded` headers.
   - Default environment settings (`ATOMS_BACKEND_REGISTRATION_MODE=invite_only`, `ATOMS_BACKEND_MAX_TOTAL_USERS=200`) work with zero mandatory `.env` changes; Ops can set `ATOMS_BACKEND_REGISTRATION_MODE=disabled` at any time as an instant registration kill-switch.
 
+### Public Invite-Code Requests & Manual Official Email Delivery: Schema, Migration & Zero-Ops Guarantee (Issue #230)
+
+- **Single reversible serialized Alembic migration (chained directly after head `f9c3b1e5a8d2`, `down_revision = "f9c3b1e5a8d2"`):**
+  - **Zero changes to existing `users` or `invite_codes` tables:** neither `users` nor `invite_codes` requires any new column, index, or constraint.
+  - **Creates table `invite_requests`:**
+    - `id`: `UUID` PK (`NOT NULL`)
+    - `applicant_name`: `VARCHAR(80)` `NOT NULL`, `CHECK (char_length(btrim(applicant_name)) >= 1 AND char_length(applicant_name) <= 80)` (`ck_invite_requests_applicant_name_nonempty`)
+    - `email`: `VARCHAR(254)` `NOT NULL` (stored trimmed & ASCII-lowercased), `CHECK (char_length(btrim(email)) >= 3 AND char_length(email) <= 254 AND email = lower(email))` (`ck_invite_requests_email_lower`)
+    - `reason`: `VARCHAR(500)` `NOT NULL`, `CHECK (char_length(btrim(reason)) >= 1 AND char_length(reason) <= 500)` (`ck_invite_requests_reason_nonempty`)
+    - `status`: `VARCHAR(16)` `NOT NULL`, `server_default='pending'`, `CHECK (status IN ('pending', 'approved', 'rejected'))` (`ck_invite_requests_status_valid`)
+    - `admin_note`: `VARCHAR(300)` `NULL`
+    - `issued_invite_id`: `UUID` `NULL`, FK `fk_invite_requests_issued_invite_id` → `invite_codes.id` `ON DELETE SET NULL`
+    - `email_delivery_status`: `VARCHAR(16)` `NOT NULL`, `server_default='not_sent'`, `CHECK (email_delivery_status IN ('not_sent', 'sending', 'sent', 'failed'))` (`ck_invite_requests_email_delivery_status_valid`)
+    - `email_sent_at`: `TIMESTAMPTZ` `NULL`
+    - `email_error`: `VARCHAR(300)` `NULL` (strictly redacted short reason; never raw invite codes or SMTP credentials)
+    - `reviewed_by`: `UUID` `NULL`, FK `fk_invite_requests_reviewed_by` → `users.id` `ON DELETE SET NULL`
+    - `reviewed_at`: `TIMESTAMPTZ` `NULL`
+    - `created_at`: `TIMESTAMPTZ` `NOT NULL`, `server_default=now()`
+    - `updated_at`: `TIMESTAMPTZ` `NOT NULL`, `server_default=now()`
+  - **Indexes on `invite_requests`:**
+    1. `ix_invite_requests_status_created_at`: `(status, created_at DESC, id DESC)` (filtered admin listing & fast pending count).
+    2. `ix_invite_requests_email_lower`: `(lower(email))` (case-insensitive email lookup).
+    3. `uq_invite_requests_pending_email`: partial unique index `CREATE UNIQUE INDEX uq_invite_requests_pending_email ON invite_requests (lower(email)) WHERE status = 'pending'` (prevents concurrent duplicate pending submissions for the same email while allowing re-application after approval/rejection).
+    4. `ix_invite_requests_issued_invite_id`: `(issued_invite_id)` (join & `ON DELETE SET NULL` support).
+  - **Clean reversible `downgrade()`:** drops `ix_invite_requests_issued_invite_id`, `uq_invite_requests_pending_email`, `ix_invite_requests_email_lower`, `ix_invite_requests_status_created_at`, and table `invite_requests`.
+- **Zero `ops/proxy/Caddyfile` & zero required ECS `.env` changes guarantee:**
+  - **`ops/proxy/Caddyfile` requires ZERO changes:** the existing SPA fallback already serves `/request-invite` and `/admin/invites`, and the existing `/api/*` reverse proxy block already forwards `/api/auth/invite-requests` and `/api/admin/invite-requests*` with Caddy-overwritten trusted `X-Real-IP {remote_host}` and stripped client `X-Forwarded-For`/`Forwarded`.
+  - **Zero new required ECS `.env` variables:** official email delivery directly reuses existing production `ATOMS_SMTP_HOST`, `ATOMS_SMTP_PORT`, `ATOMS_SMTP_USERNAME`, `ATOMS_SMTP_PASSWORD`, `ATOMS_SMTP_FROM`, `ATOMS_SMTP_STARTTLS` (`mail.treezh.com`) and `ATOMS_BACKEND_PUBLIC_ORIGIN` (`https://aether.treezh.com`). Optional queue-cap setting `ATOMS_BACKEND_MAX_PENDING_INVITE_REQUESTS` defaults to `200` (`ge=1`).
+
 ## Concurrency and limits
 
 - At most 3 concurrent generation turns across all sessions globally; at most **2 in-flight (`queued` + `generating`) turns per user** for `role == "user"` (`409 user_turn_limit_reached` / WS error frame; `role == "admin"` is exempt from the 2-turn per-user cap); one active turn per session.
 - **Retained session limits:** per-user `users.max_retained_sessions` (default **`10`** for admin/CLI accounts, default **`3`** for invite-registered accounts, admin-configurable `1 .. 100`) enforced under a per-owner transaction-scoped advisory lock, plus a global ECS safety cap of **`100` retained sessions** across all users combined enforced under the global advisory lock (fixed lock order per-owner → global, deadlock-free; `POST /api/sessions` returns `409 session_limit_reached`; a slot is freed only by a successful final `DELETE`).
 - At most 1 publish build at a time across all sessions (`409 publish_busy` for others). `PublishCoordinator` re-verifies `users.is_active == true` both before `replace_published_from_staging` and inside the final commit transaction (`SELECT is_active FROM users WHERE id = session.owner_id FOR SHARE`), never restoring cleared `published_url`/`published_at` when `owner.is_active == false`, and `PATCH /api/admin/users/{user_id}` Step 3 includes `status == "publishing"` sessions under `session_order_lock` after committing `is_active = false` so disabling a user mid-build has zero race window and never leaves a zombie site online.
 - Turns and publish never run together for the same session; overlapping requests get `409` as defined above. Staged deletion cleanup requires the session to be `idle`/`failed`/`awaiting_plan`/`delete_failed` (no active turn or publish) and is serialized per session; `delete_ready`/`deleting`/`delete_failed` sessions reject chat and publish with `session_deleting`; starting deletion from `awaiting_plan` supersedes the pending plan.
-- **Authentication, RBAC, Invite Registration & Isolation:** multi-account RBAC backed by PostgreSQL `users` + `invite_codes` and Redis JSON sessions (`auth:session:<sha256(token)>`) + live `auth:user_state:<user_id>` cache is required for the console and all non-public `/api/*` HTTP/WebSocket endpoints (see Authentication). Public self-registration is strictly **invite-code gated** (`GET /api/auth/registration-config`, `POST /api/auth/register` on `_HTTP_ALLOWLIST`; kill-switch `ATOMS_BACKEND_REGISTRATION_MODE=invite_only|disabled`; safety cap `ATOMS_BACKEND_MAX_TOTAL_USERS=200`; dual-window per-IP Redis Lua rate limit 5/min AND 10/hour fail-closed `503` before DB/PBKDF2; lightweight `code_hash` pre-check before off-loop PBKDF2; single atomic transaction under `pg_advisory_xact_lock(USER_REGISTRATION_ADVISORY_LOCK_KEY)` with conditional `UPDATE invite_codes SET used_count = used_count + 1 ... RETURNING` and `uq_users_username_lower` rollback on collision; raw invite codes hashed with SHA-256 and never stored/logged). Open uninvited registration is never permitted. All 29 HTTP routes + 1 WS under `/api/sessions` are strictly owner-scoped (`session.owner_id == current_user.id`, including for `admin`), returning **`404 session_not_found`** (never `403`) on non-owner access to prevent session UUID enumeration. Admin-only routes (`/api/admin/*`, `/api/usage/sessions`) enforce `role == "admin"` (`403 forbidden` for `user`), offering global overview/usage, cross-user read-only chat/data inspection, cross-user staged/final deletion, full user lifecycle management (`GET`/`POST /api/admin/users`, `PATCH` active/role/session-quota/token-cap with explicit omit-vs-`null`, `POST .../reset-password`, `POST .../revoke-sessions`, `DELETE /api/admin/users/{user_id}`), and invite-code lifecycle management (`GET`/`POST /api/admin/invites`, idempotent `POST /api/admin/invites/{invite_id}/revoke`) with deadlock-safe `ORDER BY User.id ASC FOR UPDATE` locking and atomic self-action / last-active-admin / owned-resource (`409 user_has_sessions`) guardrails. Disabling a user (`PATCH /api/admin/users/{user_id}` with `is_active: false`) increments `auth_version` on actual transition, writes Redis monotonically via `write_user_state_cache_if_fresh` before unconditionally disconnecting active WS (`Close 1008` in `try/finally`), takes all of that user's published sites, custom route aliases, and published `/m/...` media offline (preserving draft workspaces/DB rows, with partial-failure reporting and idempotent retry), and causes `POST /api/public/sessions/{id}/data/{collection}` to return `404`. Re-enabling (`is_active: false -> true`), role changes, password resets, session revocations, and self-service password changes (`POST /api/auth/change-password`, rate-limited 10/60 s per `(client_ip, user_id)`, verifying `current_password` off the event loop, re-checking `is_active && auth_version` under `FOR UPDATE`, writing Redis monotonically via `write_user_state_cache_if_fresh` and aborting without minting a cookie on `written == False`, rotating `atoms_session` cookie seamlessly before unconditional `Close 1008`, and returning distinct `401 invalid_current_password` excluded from `isUnauthenticatedAuthError`/`isUnauthorizedError`) all increment `auth_version` strictly monotonically (never unconditional `redis.set`) and write Redis before unconditional WS `Close 1008` (`try/finally`). Deleting a user writes a 60 s tombstoned inactive Redis state (`is_active: false`, `auth_version + 1`) via `write_user_state_cache_if_fresh` before unconditional `Close 1008` to block pre-DELETE snapshot resurrection. Legacy plain-string Redis sessions fail closed (`401`). Template scaffold routes (`/api/redis/`, `/api/dummy/`, `/api/echo/`) are removed, and `/api/docs`, `/api/redoc`, `/api/openapi.json` are disabled in production.
+- **Authentication, RBAC, Invite Registration, Invite Requests & Isolation:** multi-account RBAC backed by PostgreSQL `users` + `invite_codes` + `invite_requests` and Redis JSON sessions (`auth:session:<sha256(token)>`) + live `auth:user_state:<user_id>` cache is required for the console and all non-public `/api/*` HTTP/WebSocket endpoints (see Authentication). Public self-registration is strictly **invite-code gated** (`GET /api/auth/registration-config`, `POST /api/auth/register`, `POST /api/auth/invite-requests` on `_HTTP_ALLOWLIST`; kill-switch `ATOMS_BACKEND_REGISTRATION_MODE=invite_only|disabled`; safety cap `ATOMS_BACKEND_MAX_TOTAL_USERS=200`; dual-window per-IP Redis Lua rate limit 5/min AND 10/hour fail-closed `503` before DB/PBKDF2; lightweight `code_hash` pre-check before off-loop PBKDF2; single atomic transaction under `pg_advisory_xact_lock(USER_REGISTRATION_ADVISORY_LOCK_KEY)` with conditional `UPDATE invite_codes SET used_count = used_count + 1 ... RETURNING` and `uq_users_username_lower` rollback on collision; raw invite codes hashed with SHA-256 and never stored/logged). Public invite-code requests (`POST /api/auth/invite-requests`) enforce the `disabled` kill-switch first, dual-window per-IP Redis Lua rate limit (3/hour AND 5/day, fail-closed `503`), honeypot `website` silent neutral `201` drop, global pending cap `ATOMS_BACKEND_MAX_PENDING_INVITE_REQUESTS=200` under `pg_advisory_xact_lock(INVITE_REQUEST_ADVISORY_LOCK_KEY)` checked BEFORE per-email dedup (`503 invite_request_queue_full`, zero queue-full enumeration oracle), per-email pending deduplication via `uq_invite_requests_pending_email` (neutral `201 {"status":"submitted"}` preventing email enumeration), and **zero automated emails on public submission**. Open uninvited registration is never permitted. All 29 HTTP routes + 1 WS under `/api/sessions` are strictly owner-scoped (`session.owner_id == current_user.id`, including for `admin`), returning **`404 session_not_found`** (never `403`) on non-owner access to prevent session UUID enumeration. Admin-only routes (`/api/admin/*`, `/api/usage/sessions`) enforce `role == "admin"` (`403 forbidden` for `user`), offering global overview/usage, cross-user read-only chat/data inspection, cross-user staged/final deletion, full user lifecycle management (`GET`/`POST /api/admin/users`, `PATCH` active/role/session-quota/token-cap with explicit omit-vs-`null`, `POST .../reset-password`, `POST .../revoke-sessions`, `DELETE /api/admin/users/{user_id}`), invite-code lifecycle management (`GET`/`POST /api/admin/invites`, idempotent `POST /api/admin/invites/{invite_id}/revoke`), and invite-request review & manual official email delivery (`GET /api/admin/invite-requests`, two-phase concurrency-safe `POST .../approve` & `POST .../resend` committing Phase 1 under `FOR UPDATE` — with fixed lock order `invite_requests` → `invite_codes` on `resend` — before off-loop 15 s SMTP send via shared `services/email.py` reusing `ATOMS_SMTP_*` + `settings.public_origin_normalized` with cancellation-safe Phase 2 CAS finalization `WHERE id = :id AND issued_invite_id = :invite_id AND email_delivery_status = 'sending'`, runtime `STALE_EMAIL_SENDING_SECONDS = 60` guard + startup stale-`sending` recovery, redacted `email_error`, and zero plaintext code persistence; `POST .../reject` sending zero emails; `DELETE /api/admin/invite-requests/{request_id}` rejecting `409 email_send_in_progress` only within the active 60 s window) with deadlock-safe `ORDER BY User.id ASC FOR UPDATE` locking and atomic self-action / last-active-admin / owned-resource (`409 user_has_sessions`) guardrails. Disabling a user (`PATCH /api/admin/users/{user_id}` with `is_active: false`) increments `auth_version` on actual transition, writes Redis monotonically via `write_user_state_cache_if_fresh` before unconditionally disconnecting active WS (`Close 1008` in `try/finally`), takes all of that user's published sites, custom route aliases, and published `/m/...` media offline (preserving draft workspaces/DB rows, with partial-failure reporting and idempotent retry), and causes `POST /api/public/sessions/{id}/data/{collection}` to return `404`. Re-enabling (`is_active: false -> true`), role changes, password resets, session revocations, and self-service password changes (`POST /api/auth/change-password`, rate-limited 10/60 s per `(client_ip, user_id)`, verifying `current_password` off the event loop, re-checking `is_active && auth_version` under `FOR UPDATE`, writing Redis monotonically via `write_user_state_cache_if_fresh` and aborting without minting a cookie on `written == False`, rotating `atoms_session` cookie seamlessly before unconditional `Close 1008`, and returning distinct `401 invalid_current_password` excluded from `isUnauthenticatedAuthError`/`isUnauthorizedError`) all increment `auth_version` strictly monotonically (never unconditional `redis.set`) and write Redis before unconditional WS `Close 1008` (`try/finally`). Deleting a user writes a 60 s tombstoned inactive Redis state (`is_active: false`, `auth_version + 1`) via `write_user_state_cache_if_fresh` before unconditional `Close 1008` to block pre-DELETE snapshot resurrection. Legacy plain-string Redis sessions fail closed (`401`). Template scaffold routes (`/api/redis/`, `/api/dummy/`, `/api/echo/`) are removed, and `/api/docs`, `/api/redoc`, `/api/openapi.json` are disabled in production.
 - Publishing is manual only; there is no auto-publish on turn end or on re-enabling a previously disabled user.
 - `POST /api/sessions/{id}/delete` (and `POST /api/admin/sessions/{id}/delete`) is allowed while another session's publish build is running (there is no global cleanup limit); conflict checks for turn/publish/delete are per-session status checks before any global `publish_busy` check. `cancel` on a `deleting`/`delete_ready`/`delete_failed` session is a no-op (no active turn). The `status` WS frame carries any Session status, including the deletion statuses.
 - `GET /api/sessions` lists only the caller's own retained sessions (including `deleting`/`delete_ready`/`delete_failed` until final `DELETE`) with their `status` and caller's own `limit`; `GET /api/sessions/{id}/messages` continues to return retained messages until final deletion (`404` afterwards); the sidebar shows these states (`Deleting`, `Ready to delete`, `Delete failed`).
