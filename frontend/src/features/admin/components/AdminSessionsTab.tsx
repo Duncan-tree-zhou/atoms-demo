@@ -1,3 +1,4 @@
+import { cn } from 'cn';
 import {
   type FormEvent,
   useCallback,
@@ -26,7 +27,9 @@ import {
   isForbiddenError,
   isUnauthorizedError,
 } from '@/features/console/errors';
+import { resolveCanonicalPublishedUrl } from '@/features/console/published-url';
 import type { SessionStatus } from '@/features/console/types';
+import { useMediaQuery } from '@/shared/hooks/useMediaQuery';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button, buttonVariants } from '@/UI/Base/button';
 import {
@@ -48,6 +51,12 @@ import { TokenCountValue } from './TokenCountValue';
 
 export interface AdminSessionsTabProps {
   api?: ConsoleApi;
+}
+
+interface ResolvedSessionLink {
+  href: string;
+  label: string;
+  isCustomRoute: boolean;
 }
 
 const SESSION_STATUS_OPTIONS: readonly {
@@ -76,7 +85,36 @@ const SORT_OPTIONS: readonly { value: AdminSessionsSort; label: string }[] = [
 const fieldClassName =
   'h-9 min-w-0 rounded-md border border-input bg-background px-2.5 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50';
 
+function resolveSessionPublishedLink(
+  session: AdminSessionSummary,
+): ResolvedSessionLink | null {
+  const customRouteName = session.route_names.find(
+    (name) => name.trim() !== '',
+  );
+  const resolved = resolveCanonicalPublishedUrl({
+    publishedUrl: session.published_url,
+    sessionId: session.id,
+    customRouteName: customRouteName ?? null,
+    pageOrigin: typeof window !== 'undefined' ? window.location.origin : null,
+  });
+  if (resolved) {
+    return {
+      href: resolved.canonicalUrl,
+      label: resolved.isCustomRoute ? `/p/${resolved.routeName}/` : 'Open site',
+      isCustomRoute: resolved.isCustomRoute,
+    };
+  }
+  const fallback = safeHttpUrl(session.published_url);
+  if (!fallback) return null;
+  return {
+    href: fallback,
+    label: 'Open site',
+    isCustomRoute: false,
+  };
+}
+
 export function AdminSessionsTab({ api = consoleApi }: AdminSessionsTabProps) {
+  const isDesktop = useMediaQuery('(min-width: 768px)');
   const ownerSelectId = useId();
   const statusSelectId = useId();
   const sortSelectId = useId();
@@ -400,7 +438,7 @@ export function AdminSessionsTab({ api = consoleApi }: AdminSessionsTabProps) {
         </Empty>
       )}
 
-      {!loading && sessions.length > 0 && (
+      {!loading && sessions.length > 0 && isDesktop && (
         <div
           className="relative max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border"
           data-admin-sessions-scroll="true"
@@ -470,7 +508,7 @@ export function AdminSessionsTab({ api = consoleApi }: AdminSessionsTabProps) {
             </thead>
             <tbody>
               {sessions.map((session) => {
-                const href = safeHttpUrl(session.published_url);
+                const publishedLink = resolveSessionPublishedLink(session);
                 return (
                   <tr
                     className="border-b border-border last:border-b-0 hover:bg-muted/30"
@@ -535,14 +573,14 @@ export function AdminSessionsTab({ api = consoleApi }: AdminSessionsTabProps) {
                       {formatNumber(session.submission_count)}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
-                      {href ? (
+                      {publishedLink ? (
                         <a
                           aria-label={`Open published site for ${session.title}`}
                           className="inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-2 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/60"
-                          href={href}
+                          href={publishedLink.href}
                           rel="noopener noreferrer"
                           target="_blank"
-                          title={href}
+                          title={publishedLink.href}
                         >
                           Open site
                           <ExternalLinkIcon className="size-3" />
@@ -587,6 +625,147 @@ export function AdminSessionsTab({ api = consoleApi }: AdminSessionsTabProps) {
             </tbody>
           </table>
         </div>
+      )}
+
+      {!loading && sessions.length > 0 && !isDesktop && (
+        <ul
+          aria-label="All retained sessions"
+          className="flex min-w-0 flex-col gap-3"
+          data-admin-sessions-cards="true"
+        >
+          {sessions.map((session) => {
+            const publishedLink = resolveSessionPublishedLink(session);
+            return (
+              <li
+                className="min-w-0 rounded-lg border border-border bg-card p-3.5 shadow-xs"
+                data-admin-session-card={session.id}
+                key={session.id}
+              >
+                <article
+                  aria-label={`Session ${session.title}`}
+                  className="flex min-w-0 flex-col gap-3"
+                >
+                  <div className="flex min-w-0 items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <h2
+                        className="text-sm font-semibold wrap-break-word text-foreground"
+                        title={session.title}
+                      >
+                        {session.title}
+                      </h2>
+                      <code
+                        className="font-mono text-xs text-muted-foreground"
+                        title={session.id}
+                      >
+                        {shortSessionId(session.id)}
+                      </code>
+                    </div>
+                    <div className="shrink-0">
+                      <SessionStatusBadge status={session.status} />
+                    </div>
+                  </div>
+
+                  <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-2 border-t border-border pt-2.5 text-xs">
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Owner</dt>
+                      <dd className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-foreground">
+                        <span className="truncate">
+                          {session.owner_username}
+                        </span>
+                        {!session.owner_is_active && (
+                          <span className="inline-flex shrink-0 items-center rounded-full border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-[11px] font-medium text-destructive">
+                            Disabled
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Tokens</dt>
+                      <dd className="mt-0.5 font-medium text-foreground tabular-nums">
+                        <TokenCountValue value={session.total_tokens} />
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Media</dt>
+                      <dd className="mt-0.5 font-medium text-foreground tabular-nums">
+                        {`${formatNumber(session.media_count)} (${formatBytes(session.media_bytes)})`}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Submissions</dt>
+                      <dd className="mt-0.5 font-medium text-foreground tabular-nums">
+                        {formatNumber(session.submission_count)}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Published</dt>
+                      <dd className="mt-0.5 min-w-0">
+                        {publishedLink ? (
+                          <a
+                            aria-label={`Open published site for ${session.title}`}
+                            className="inline-flex max-w-full items-center gap-1 font-medium text-primary underline underline-offset-2 outline-none hover:text-primary/80 focus-visible:ring-2 focus-visible:ring-ring/60"
+                            href={publishedLink.href}
+                            rel="noopener noreferrer"
+                            target="_blank"
+                            title={publishedLink.href}
+                          >
+                            <span
+                              className={cn(
+                                'min-w-0 truncate',
+                                publishedLink.isCustomRoute && 'font-mono',
+                              )}
+                            >
+                              {publishedLink.label}
+                            </span>
+                            <ExternalLinkIcon className="size-3 shrink-0" />
+                          </a>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Updated</dt>
+                      <dd className="mt-0.5 wrap-break-word text-foreground">
+                        {formatLastUsed(session.updated_at)}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div className="flex min-w-0 items-center gap-2 border-t border-border pt-2.5">
+                    <Link
+                      aria-label={`Inspect ${session.title}`}
+                      className={cn(
+                        buttonVariants({
+                          variant: 'outline',
+                          size: 'sm',
+                        }),
+                        'flex-1',
+                      )}
+                      to={`/admin/sessions/${encodeURIComponent(session.id)}`}
+                    >
+                      Inspect
+                    </Link>
+                    <Button
+                      aria-label={`Force delete ${session.title}`}
+                      className="flex-1"
+                      onClick={() => {
+                        setStatusFeedback(null);
+                        setDeleteTarget(session);
+                      }}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      <TrashIcon className="size-3.5 text-destructive" />
+                      Delete
+                    </Button>
+                  </div>
+                </article>
+              </li>
+            );
+          })}
+        </ul>
       )}
 
       <AdminSessionDeleteDialog

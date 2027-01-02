@@ -11,6 +11,7 @@ import {
   isForbiddenError,
   isUnauthorizedError,
 } from '@/features/console/errors';
+import { useMediaQuery } from '@/shared/hooks/useMediaQuery';
 import { Alert, AlertDescription, AlertTitle } from '@/UI/Base/alert';
 import { Button } from '@/UI/Base/button';
 import { Skeleton } from '@/UI/Base/skeleton';
@@ -21,14 +22,15 @@ import { AdminDisableUserDialog } from './AdminDisableUserDialog';
 import { AdminEditUserDialog } from './AdminEditUserDialog';
 import { AdminResetPasswordDialog } from './AdminResetPasswordDialog';
 import { AdminRevokeSessionsDialog } from './AdminRevokeSessionsDialog';
+import {
+  type AdminUserActionItem,
+  AdminUserActionsMenu,
+} from './AdminUserActionsMenu';
 import { TokenCountValue } from './TokenCountValue';
 
 export interface AdminUsersTabProps {
   api?: ConsoleApi;
 }
-
-const MIN_QUOTA = 1;
-const MAX_QUOTA = 100;
 
 interface PartialOfflineFailure {
   userId: string;
@@ -44,9 +46,48 @@ function sortAdminUsers(list: AdminUserSummary[]): AdminUserSummary[] {
   });
 }
 
+function UserRoleBadge({ role }: { role: AdminUserSummary['role'] }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium capitalize',
+        role === 'admin'
+          ? 'bg-primary/15 text-primary'
+          : 'bg-muted text-muted-foreground',
+      )}
+    >
+      {role}
+    </span>
+  );
+}
+
+function UserStatusBadge({ isActive }: { isActive: boolean }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium',
+        isActive
+          ? 'bg-success/10 text-success'
+          : 'bg-destructive/10 text-destructive',
+      )}
+      data-user-active={String(isActive)}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          'size-1.5 rounded-full',
+          isActive ? 'bg-success' : 'bg-destructive',
+        )}
+      />
+      {isActive ? 'Active' : 'Disabled'}
+    </span>
+  );
+}
+
 export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   const auth = useAuth();
   const currentUserId = auth.user?.id ?? null;
+  const isDesktop = useMediaQuery('(min-width: 768px)');
 
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -57,6 +98,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   const [partialFailure, setPartialFailure] =
     useState<PartialOfflineFailure | null>(null);
 
+  const [openMenuUserId, setOpenMenuUserId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<AdminUserSummary | null>(null);
   const [resetPasswordTarget, setResetPasswordTarget] =
@@ -72,13 +114,6 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   );
 
   const [mutatingUserId, setMutatingUserId] = useState<string | null>(null);
-  const [editingQuotaUserId, setEditingQuotaUserId] = useState<string | null>(
-    null,
-  );
-  const [quotaDraft, setQuotaDraft] = useState('');
-  const [quotaValidationError, setQuotaValidationError] = useState<
-    string | null
-  >(null);
 
   const mountedRef = useRef(true);
   const mutatingRef = useRef(false);
@@ -95,6 +130,16 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
       mutationAbortRef.current = null;
     };
   }, []);
+
+  const prevIsDesktopRef = useRef(isDesktop);
+
+  // Close any open dropdown when switching between desktop table and mobile cards.
+  useEffect(() => {
+    if (prevIsDesktopRef.current !== isDesktop) {
+      prevIsDesktopRef.current = isDesktop;
+      setOpenMenuUserId(null);
+    }
+  }, [isDesktop]);
 
   const loadUsers = useCallback(async () => {
     listAbortRef.current?.abort();
@@ -145,6 +190,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
   const beginMutation = (userId: string): AbortController | null => {
     if (mutatingRef.current) return null;
     mutatingRef.current = true;
+    setOpenMenuUserId(null);
     setMutatingUserId(userId);
     mutationAbortRef.current?.abort();
     const controller = new AbortController();
@@ -277,59 +323,91 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
     }
   };
 
-  const beginEditQuota = (user: AdminUserSummary) => {
-    setEditingQuotaUserId(user.id);
-    setQuotaDraft(String(user.max_retained_sessions));
-    setQuotaValidationError(null);
-    setActionError(null);
-  };
+  const buildActionItems = (user: AdminUserSummary): AdminUserActionItem[] => {
+    const isSelf = currentUserId !== null && user.id === currentUserId;
+    const isLastActiveAdmin =
+      user.role === 'admin' && user.is_active && activeAdminCount <= 1;
+    const isMutating = mutatingUserId === user.id;
 
-  const cancelEditQuota = () => {
-    setEditingQuotaUserId(null);
-    setQuotaDraft('');
-    setQuotaValidationError(null);
-  };
+    const resetBlockedReason = isSelf
+      ? 'Use Change password for your own account'
+      : null;
+    const revokeBlockedReason = isSelf
+      ? 'Use Sign out in the header for your own session'
+      : null;
+    const disableBlockedReason = isSelf
+      ? 'Cannot disable your own account'
+      : isLastActiveAdmin
+        ? 'Cannot disable the last active admin'
+        : null;
+    const deleteBlockedReason = isSelf
+      ? 'Cannot delete your own account'
+      : isLastActiveAdmin
+        ? 'Cannot delete the last active admin'
+        : user.session_count > 0
+          ? user.session_count === 1
+            ? "Delete user's 1 session first"
+            : `Delete user's ${formatNumber(user.session_count)} sessions first`
+          : null;
 
-  const saveQuota = async (user: AdminUserSummary) => {
-    const trimmed = quotaDraft.trim();
-    if (!/^\d+$/.test(trimmed)) {
-      setQuotaValidationError(
-        `Enter a whole number between ${MIN_QUOTA} and ${MAX_QUOTA}.`,
-      );
-      return;
-    }
-    const parsed = Number.parseInt(trimmed, 10);
-    if (parsed < MIN_QUOTA || parsed > MAX_QUOTA) {
-      setQuotaValidationError(
-        `Quota must be between ${MIN_QUOTA} and ${MAX_QUOTA}.`,
-      );
-      return;
-    }
-    const controller = beginMutation(user.id);
-    if (!controller) return;
-    setQuotaValidationError(null);
-    setActionError(null);
-    setStatusMessage(null);
-    try {
-      const result = await api.updateAdminUser(
-        user.id,
-        { max_retained_sessions: parsed },
-        controller.signal,
-      );
-      if (!mountedRef.current) return;
-      applyUpdatedUser(result.user);
-      setEditingQuotaUserId(null);
-      setQuotaDraft('');
-      endMutation(controller);
-      setStatusMessage(
-        `Updated session quota for ${result.user.username} to ${formatNumber(result.user.max_retained_sessions)}.`,
-      );
-    } catch (caught) {
-      if (!mountedRef.current || isAbortError(caught)) return;
-      if (isUnauthorizedError(caught) || isForbiddenError(caught)) return;
-      endMutation(controller);
-      setActionError(describeConsoleError(caught));
-    }
+    return [
+      {
+        id: 'reset-password',
+        label: 'Reset password',
+        ariaLabel: `Reset password for ${user.username}`,
+        disabled: resetBlockedReason !== null || mutatingUserId !== null,
+        disabledReason: resetBlockedReason,
+        onSelect: () => {
+          setActionError(null);
+          setResetPasswordTarget(user);
+        },
+      },
+      {
+        id: 'sign-out',
+        label: 'Sign out',
+        ariaLabel: `Sign out ${user.username}`,
+        disabled: revokeBlockedReason !== null || mutatingUserId !== null,
+        disabledReason: revokeBlockedReason,
+        onSelect: () => {
+          setActionError(null);
+          setRevokeTarget(user);
+        },
+      },
+      user.is_active
+        ? {
+            id: 'disable',
+            label: 'Disable',
+            ariaLabel: `Disable ${user.username}`,
+            disabled: disableBlockedReason !== null || mutatingUserId !== null,
+            disabledReason: disableBlockedReason,
+            onSelect: () => {
+              setActionError(null);
+              setDisableTarget(user);
+            },
+          }
+        : {
+            id: 'enable',
+            label: isMutating ? 'Enabling…' : 'Enable',
+            ariaLabel: `Enable ${user.username}`,
+            disabled: mutatingUserId !== null,
+            onSelect: () => {
+              void handleEnableUser(user);
+            },
+          },
+      {
+        id: 'delete',
+        label: 'Delete',
+        ariaLabel: `Delete ${user.username}`,
+        disabled: deleteBlockedReason !== null || mutatingUserId !== null,
+        disabledReason: deleteBlockedReason,
+        destructive: true,
+        dividerBefore: true,
+        onSelect: () => {
+          setActionError(null);
+          setDeleteTarget(user);
+        },
+      },
+    ];
   };
 
   const editTargetIsSelf =
@@ -366,6 +444,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
             disabled={mutatingUserId !== null}
             onClick={() => {
               setActionError(null);
+              setOpenMenuUserId(null);
               setCreateOpen(true);
             }}
             size="sm"
@@ -466,7 +545,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
         </div>
       )}
 
-      {!loading && users.length > 0 && (
+      {!loading && users.length > 0 && isDesktop && (
         <div
           className="relative max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border"
           data-admin-users-scroll="true"
@@ -526,34 +605,7 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
               {users.map((user) => {
                 const isSelf =
                   currentUserId !== null && user.id === currentUserId;
-                const isLastActiveAdmin =
-                  user.role === 'admin' &&
-                  user.is_active &&
-                  activeAdminCount <= 1;
-                const disableBlockedReason = isSelf
-                  ? 'You cannot disable your own account.'
-                  : isLastActiveAdmin
-                    ? 'Cannot disable the last active admin account.'
-                    : null;
-                const deleteBlockedReason = isSelf
-                  ? 'You cannot delete your own account.'
-                  : isLastActiveAdmin
-                    ? 'Cannot delete the last active admin account.'
-                    : user.session_count > 0
-                      ? "Delete user's sessions first"
-                      : null;
-                const resetBlockedReason = isSelf
-                  ? 'Use Change password in account settings to update your own password.'
-                  : null;
-                const revokeBlockedReason = isSelf
-                  ? 'Use Sign out in the header to end your own session.'
-                  : null;
-                const isEditingQuota = editingQuotaUserId === user.id;
-                const isMutating = mutatingUserId === user.id;
-                const disableReasonId = `disable-reason-${user.id}`;
-                const deleteReasonId = `delete-reason-${user.id}`;
-                const resetReasonId = `reset-reason-${user.id}`;
-                const revokeReasonId = `revoke-reason-${user.id}`;
+                const actionItems = buildActionItems(user);
 
                 return (
                   <tr
@@ -565,114 +617,25 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                       className="px-3 py-2 text-left align-middle font-medium whitespace-nowrap text-foreground"
                       scope="row"
                     >
-                      <div className="flex items-center gap-1.5">
-                        <span>{user.username}</span>
+                      <div className="flex max-w-52 items-center gap-1.5">
+                        <span className="truncate" title={user.username}>
+                          {user.username}
+                        </span>
                         {isSelf && (
-                          <span className="rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
                             You
                           </span>
                         )}
                       </div>
                     </th>
                     <td className="px-3 py-2 whitespace-nowrap">
-                      <span
-                        className={cn(
-                          'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium capitalize',
-                          user.role === 'admin'
-                            ? 'bg-primary/15 text-primary'
-                            : 'bg-muted text-muted-foreground',
-                        )}
-                      >
-                        {user.role}
-                      </span>
+                      <UserRoleBadge role={user.role} />
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
-                      <span
-                        className={cn(
-                          'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium',
-                          user.is_active
-                            ? 'bg-success/10 text-success'
-                            : 'bg-destructive/10 text-destructive',
-                        )}
-                        data-user-active={String(user.is_active)}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            'size-1.5 rounded-full',
-                            user.is_active ? 'bg-success' : 'bg-destructive',
-                          )}
-                        />
-                        {user.is_active ? 'Active' : 'Disabled'}
-                      </span>
+                      <UserStatusBadge isActive={user.is_active} />
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      {isEditingQuota ? (
-                        <div className="flex flex-col gap-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                              {`${formatNumber(user.session_count)} /`}
-                            </span>
-                            <input
-                              aria-label={`Max retained sessions for ${user.username}`}
-                              className="h-8 w-20 rounded-md border border-input bg-background px-2 text-sm tabular-nums outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
-                              disabled={isMutating}
-                              max={MAX_QUOTA}
-                              min={MIN_QUOTA}
-                              onChange={(event) => {
-                                setQuotaDraft(event.target.value);
-                                setQuotaValidationError(null);
-                              }}
-                              type="number"
-                              value={quotaDraft}
-                            />
-                            <Button
-                              disabled={isMutating}
-                              onClick={() => {
-                                void saveQuota(user);
-                              }}
-                              size="sm"
-                              type="button"
-                              variant="default"
-                            >
-                              Save
-                            </Button>
-                            <Button
-                              disabled={isMutating}
-                              onClick={cancelEditQuota}
-                              size="sm"
-                              type="button"
-                              variant="ghost"
-                            >
-                              Cancel
-                            </Button>
-                          </div>
-                          {quotaValidationError !== null && (
-                            <p
-                              className="text-xs text-destructive"
-                              role="alert"
-                            >
-                              {quotaValidationError}
-                            </p>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2 tabular-nums">
-                          <span>
-                            {`${formatNumber(user.session_count)} / ${formatNumber(user.max_retained_sessions)}`}
-                          </span>
-                          <Button
-                            aria-label={`Edit session quota for ${user.username}`}
-                            disabled={mutatingUserId !== null}
-                            onClick={() => beginEditQuota(user)}
-                            size="sm"
-                            type="button"
-                            variant="ghost"
-                          >
-                            Edit quota
-                          </Button>
-                        </div>
-                      )}
+                    <td className="px-3 py-2 whitespace-nowrap tabular-nums">
+                      {`${formatNumber(user.session_count)} / ${formatNumber(user.max_retained_sessions)}`}
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
                       <TokenCountValue value={user.total_tokens} />
@@ -681,155 +644,30 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
                       {formatLastUsed(user.last_login_at)}
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
-                      <div className="inline-flex flex-col items-end gap-1">
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          <Button
-                            aria-label={`Edit ${user.username}`}
-                            disabled={mutatingUserId !== null}
-                            onClick={() => {
-                              setActionError(null);
-                              setEditTarget(user);
-                            }}
-                            size="sm"
-                            type="button"
-                            variant="outline"
-                          >
-                            Edit
-                          </Button>
-                          <Button
-                            aria-describedby={
-                              resetBlockedReason ? resetReasonId : undefined
-                            }
-                            aria-label={`Reset password for ${user.username}`}
-                            disabled={
-                              resetBlockedReason !== null ||
-                              mutatingUserId !== null
-                            }
-                            onClick={() => {
-                              setActionError(null);
-                              setResetPasswordTarget(user);
-                            }}
-                            size="sm"
-                            title={resetBlockedReason ?? undefined}
-                            type="button"
-                            variant="outline"
-                          >
-                            Reset password
-                          </Button>
-                          <Button
-                            aria-describedby={
-                              revokeBlockedReason ? revokeReasonId : undefined
-                            }
-                            aria-label={`Sign out ${user.username}`}
-                            disabled={
-                              revokeBlockedReason !== null ||
-                              mutatingUserId !== null
-                            }
-                            onClick={() => {
-                              setActionError(null);
-                              setRevokeTarget(user);
-                            }}
-                            size="sm"
-                            title={revokeBlockedReason ?? undefined}
-                            type="button"
-                            variant="outline"
-                          >
-                            Sign out
-                          </Button>
-                          {user.is_active ? (
-                            <Button
-                              aria-describedby={
-                                disableBlockedReason
-                                  ? disableReasonId
-                                  : undefined
-                              }
-                              aria-label={`Disable ${user.username}`}
-                              disabled={
-                                disableBlockedReason !== null ||
-                                mutatingUserId !== null
-                              }
-                              onClick={() => {
-                                setActionError(null);
-                                setDisableTarget(user);
-                              }}
-                              size="sm"
-                              title={disableBlockedReason ?? undefined}
-                              type="button"
-                              variant="outline"
-                            >
-                              Disable
-                            </Button>
-                          ) : (
-                            <Button
-                              aria-busy={isMutating}
-                              aria-label={`Enable ${user.username}`}
-                              disabled={mutatingUserId !== null}
-                              onClick={() => {
-                                void handleEnableUser(user);
-                              }}
-                              size="sm"
-                              type="button"
-                              variant="outline"
-                            >
-                              {isMutating ? 'Enabling…' : 'Enable'}
-                            </Button>
-                          )}
-                          <Button
-                            aria-describedby={
-                              deleteBlockedReason ? deleteReasonId : undefined
-                            }
-                            aria-label={`Delete ${user.username}`}
-                            disabled={
-                              deleteBlockedReason !== null ||
-                              mutatingUserId !== null
-                            }
-                            onClick={() => {
-                              setActionError(null);
-                              setDeleteTarget(user);
-                            }}
-                            size="sm"
-                            title={deleteBlockedReason ?? undefined}
-                            type="button"
-                            variant="outline"
-                          >
-                            Delete
-                          </Button>
-                        </div>
-                        {disableBlockedReason !== null && (
-                          <span
-                            className="text-[11px] text-muted-foreground"
-                            id={disableReasonId}
-                          >
-                            {isSelf
-                              ? 'Cannot disable self'
-                              : 'Last active admin'}
-                          </span>
-                        )}
-                        {resetBlockedReason !== null && (
-                          <span className="sr-only" id={resetReasonId}>
-                            {resetBlockedReason}
-                          </span>
-                        )}
-                        {revokeBlockedReason !== null && (
-                          <span className="sr-only" id={revokeReasonId}>
-                            {revokeBlockedReason}
-                          </span>
-                        )}
-                        {deleteBlockedReason !== null &&
-                          disableBlockedReason === null && (
-                            <span
-                              className="text-[11px] text-muted-foreground"
-                              id={deleteReasonId}
-                            >
-                              {deleteBlockedReason}
-                            </span>
-                          )}
-                        {deleteBlockedReason !== null &&
-                          disableBlockedReason !== null && (
-                            <span className="sr-only" id={deleteReasonId}>
-                              {deleteBlockedReason}
-                            </span>
-                          )}
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <Button
+                          aria-label={`Edit ${user.username}`}
+                          disabled={mutatingUserId !== null}
+                          onClick={() => {
+                            setActionError(null);
+                            setOpenMenuUserId(null);
+                            setEditTarget(user);
+                          }}
+                          size="sm"
+                          type="button"
+                          variant="outline"
+                        >
+                          Edit
+                        </Button>
+                        <AdminUserActionsMenu
+                          disabled={mutatingUserId !== null}
+                          items={actionItems}
+                          onOpenChange={(nextOpen) =>
+                            setOpenMenuUserId(nextOpen ? user.id : null)
+                          }
+                          open={openMenuUserId === user.id}
+                          username={user.username}
+                        />
                       </div>
                     </td>
                   </tr>
@@ -838,6 +676,102 @@ export function AdminUsersTab({ api = consoleApi }: AdminUsersTabProps) {
             </tbody>
           </table>
         </div>
+      )}
+
+      {!loading && users.length > 0 && !isDesktop && (
+        <ul
+          aria-label="Platform user accounts"
+          className="flex min-w-0 flex-col gap-3"
+          data-admin-users-cards="true"
+        >
+          {users.map((user) => {
+            const isSelf = currentUserId !== null && user.id === currentUserId;
+            const actionItems = buildActionItems(user);
+
+            return (
+              <li
+                className="min-w-0 rounded-lg border border-border bg-card p-3.5 shadow-xs"
+                data-admin-user-card={user.username}
+                key={user.id}
+              >
+                <article
+                  aria-label={`User ${user.username}`}
+                  className="flex min-w-0 flex-col gap-3"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="truncate text-sm font-semibold text-foreground"
+                        title={user.username}
+                      >
+                        {user.username}
+                      </span>
+                      {isSelf && (
+                        <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          You
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <UserRoleBadge role={user.role} />
+                      <UserStatusBadge isActive={user.is_active} />
+                    </div>
+                  </div>
+
+                  <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-2 border-t border-border pt-2.5 text-xs">
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">
+                        Sessions / Quota
+                      </dt>
+                      <dd className="mt-0.5 font-medium text-foreground tabular-nums">
+                        {`${formatNumber(user.session_count)} / ${formatNumber(user.max_retained_sessions)}`}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">Total tokens</dt>
+                      <dd className="mt-0.5 font-medium text-foreground tabular-nums">
+                        <TokenCountValue value={user.total_tokens} />
+                      </dd>
+                    </div>
+                    <div className="col-span-2 min-w-0">
+                      <dt className="text-muted-foreground">Last login</dt>
+                      <dd className="mt-0.5 wrap-break-word text-foreground">
+                        {formatLastUsed(user.last_login_at)}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div className="flex min-w-0 items-center justify-end gap-2 border-t border-border pt-2.5">
+                    <Button
+                      aria-label={`Edit ${user.username}`}
+                      className="flex-1"
+                      disabled={mutatingUserId !== null}
+                      onClick={() => {
+                        setActionError(null);
+                        setOpenMenuUserId(null);
+                        setEditTarget(user);
+                      }}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      Edit
+                    </Button>
+                    <AdminUserActionsMenu
+                      disabled={mutatingUserId !== null}
+                      items={actionItems}
+                      onOpenChange={(nextOpen) =>
+                        setOpenMenuUserId(nextOpen ? user.id : null)
+                      }
+                      open={openMenuUserId === user.id}
+                      username={user.username}
+                    />
+                  </div>
+                </article>
+              </li>
+            );
+          })}
+        </ul>
       )}
 
       <AdminCreateUserDialog

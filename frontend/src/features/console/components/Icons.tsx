@@ -329,3 +329,13 @@ export function SmartphoneIcon({ className }: IconProps) {
     </Icon>
   );
 }
+
+export function MoreHorizontalIcon({ className }: IconProps) {
+  return (
+    <Icon className={className}>
+      <circle cx="5" cy="12" fill="currentColor" r="1.5" stroke="none" />
+      <circle cx="12" cy="12" fill="currentColor" r="1.5" stroke="none" />
+      <circle cx="19" cy="12" fill="currentColor" r="1.5" stroke="none" />
+    </Icon>
+  );
+}

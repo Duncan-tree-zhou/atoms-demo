@@ -426,34 +426,61 @@ describe('Phase 1 RBAC User UI vs Admin Console separation', () => {
     expect(testerRow).not.toBeNull();
     if (!adminRow || !testerRow) throw new Error('Missing user rows');
 
-    // Self-disable guardrail
-    expect(
+    // Self-disable guardrail inside Actions menu
+    await user.click(
       within(adminRow).getByRole('button', {
+        name: `More actions for ${MOCK_ADMIN_USER.username}`,
+      }),
+    );
+    const adminActionsMenu = await screen.findByRole('menu', {
+      name: `Actions for ${MOCK_ADMIN_USER.username}`,
+    });
+    expect(
+      within(adminActionsMenu).getByRole('menuitem', {
         name: `Disable ${MOCK_ADMIN_USER.username}`,
       }),
     ).toBeDisabled();
-    expect(within(adminRow).getByText('Cannot disable self')).toBeVisible();
+    expect(
+      within(adminActionsMenu).getByText('Cannot disable your own account'),
+    ).toBeVisible();
+    await user.keyboard('{Escape}');
 
-    // Inline quota edit for tester (10 -> 15)
+    // Quota edit for tester (10 -> 15) via Edit modal (redundant inline Edit quota removed)
+    expect(
+      within(testerRow).queryByRole('button', { name: /edit quota/i }),
+    ).not.toBeInTheDocument();
     await user.click(
-      within(testerRow).getByRole('button', {
-        name: 'Edit session quota for tester',
-      }),
+      within(testerRow).getByRole('button', { name: 'Edit tester' }),
     );
-    const quotaInput = screen.getByLabelText(
-      'Max retained sessions for tester',
+    const editTesterDialog = await screen.findByRole('dialog', {
+      name: /Edit user “tester”/,
+    });
+    const quotaInput = within(editTesterDialog).getByLabelText(
+      'Max retained sessions',
     );
     await user.clear(quotaInput);
     await user.type(quotaInput, '15');
-    await user.click(within(testerRow).getByRole('button', { name: 'Save' }));
+    await user.click(
+      within(editTesterDialog).getByRole('button', { name: 'Save changes' }),
+    );
     expect(
       await screen.findByText('Updated session quota for tester to 15.'),
     ).toBeVisible();
     expect(within(testerRow).getByText('1 / 15')).toBeInTheDocument();
 
-    // Disable tester with explicit confirmation warning
+    // Disable tester via Actions menu with explicit confirmation warning
     await user.click(
-      within(testerRow).getByRole('button', { name: 'Disable tester' }),
+      within(testerRow).getByRole('button', {
+        name: 'More actions for tester',
+      }),
+    );
+    const testerMenuForDisable = await screen.findByRole('menu', {
+      name: 'Actions for tester',
+    });
+    await user.click(
+      within(testerMenuForDisable).getByRole('menuitem', {
+        name: 'Disable tester',
+      }),
     );
     const disableDialog = await screen.findByRole('dialog', {
       name: /Disable account “tester”/,
@@ -473,9 +500,19 @@ describe('Phase 1 RBAC User UI vs Admin Console separation', () => {
     ).toBeVisible();
     expect(within(testerRow).getByText('Disabled')).toBeVisible();
 
-    // Re-enable tester
+    // Re-enable tester via Actions menu
     await user.click(
-      within(testerRow).getByRole('button', { name: 'Enable tester' }),
+      within(testerRow).getByRole('button', {
+        name: 'More actions for tester',
+      }),
+    );
+    const testerMenuForEnable = await screen.findByRole('menu', {
+      name: 'Actions for tester',
+    });
+    await user.click(
+      within(testerMenuForEnable).getByRole('menuitem', {
+        name: 'Enable tester',
+      }),
     );
     expect(await screen.findByText(/Re-enabled tester\./)).toBeVisible();
     expect(within(testerRow).getByText('Active')).toBeVisible();
@@ -538,7 +575,15 @@ describe('Phase 1 RBAC User UI vs Admin Console separation', () => {
     if (!testerRow) throw new Error('Missing tester row');
 
     await user.click(
-      within(testerRow).getByRole('button', { name: 'Disable tester' }),
+      within(testerRow).getByRole('button', {
+        name: 'More actions for tester',
+      }),
+    );
+    const testerMenu = await screen.findByRole('menu', {
+      name: 'Actions for tester',
+    });
+    await user.click(
+      within(testerMenu).getByRole('menuitem', { name: 'Disable tester' }),
     );
     const dialog = await screen.findByRole('dialog');
     await user.click(
