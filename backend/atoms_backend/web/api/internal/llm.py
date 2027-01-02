@@ -18,6 +18,7 @@ from atoms_backend.constants import (
     MODEL_PROVIDER_DEEPSEEK,
     SESSION_TOKEN_LIMIT_MESSAGE,
     SESSION_TOKEN_LIMIT_TOKENS,
+    USER_TOKEN_LIMIT_MESSAGE,
 )
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.internal_auth import (
@@ -27,6 +28,7 @@ from atoms_backend.internal_auth import (
 from atoms_backend.services.session_limit import SessionGatewayLimiter
 from atoms_backend.services.usage import (
     TokenUsage,
+    get_session_owner_token_budget,
     get_session_total_tokens,
     merge_usage_fields,
     normalize_usage,
@@ -452,14 +454,13 @@ async def _enforce_session_token_limit(
     request: Request,
     session_id: str,
     limiter: SessionGatewayLimiter,
-) -> int:
-    """Check the fixed cap and return the usage base for this upstream call.
+) -> tuple[int, str | None, int | None]:
+    """Check fixed session cap + per-user lifetime cap and return accounting base.
 
-    The effective total is the higher of persisted provider-reported usage and
-    the process-local in-flight/completed-call usage floor. The session lock is
-    already held by the caller, so no other session-attributed upstream call
-    can be in flight while this check runs. A missing or failing database
-    connection fails closed without forwarding upstream.
+    Returns ``(effective_session_total, owner_id_str, pre_call_db_owner_lifetime)``.
+    When ``sessions.owner_id`` lookup returns ``None`` (no matching ``sessions``
+    row, preserving isolated unknown-UUID gateway tests), the per-user cap check
+    is skipped while DB connection/query failures still fail closed with 503.
     """
     factory = getattr(request.app.state, "db_session_factory", None)
     if factory is None:
@@ -469,11 +470,16 @@ async def _enforce_session_token_limit(
             ErrorCode.SERVICE_UNAVAILABLE,
             "The model gateway is unavailable.",
         )
+    parsed_session_id = uuid.UUID(session_id)
     try:
         async with factory() as db_session:
             recorded_total = await get_session_total_tokens(
                 db_session,
-                uuid.UUID(session_id),
+                parsed_session_id,
+            )
+            owner_budget = await get_session_owner_token_budget(
+                db_session,
+                parsed_session_id,
             )
     except Exception as exc:
         logger.error("Model gateway token-limit check failed")
@@ -495,7 +501,29 @@ async def _enforce_session_token_limit(
             SESSION_TOKEN_LIMIT_MESSAGE,
             headers={"Cache-Control": "no-store"},
         )
-    return effective_total
+    owner_id_str: str | None = None
+    db_owner_lifetime: int | None = None
+    if owner_budget is not None:
+        owner_id, db_owner_lifetime, max_total_tokens = owner_budget
+        owner_id_str = str(owner_id)
+        effective_owner_total = limiter.effective_owner_total(
+            owner_id_str,
+            db_owner_lifetime,
+        )
+        if max_total_tokens is not None and effective_owner_total >= max_total_tokens:
+            logger.warning(
+                "User lifetime token limit reached before model call: "
+                "event=user_token_limit_blocked session_id=%s owner_id=%s",
+                session_id,
+                owner_id_str,
+            )
+            raise ApiError(
+                409,
+                ErrorCode.USER_TOKEN_LIMIT_REACHED,
+                USER_TOKEN_LIMIT_MESSAGE,
+                headers={"Cache-Control": "no-store"},
+            )
+    return effective_total, owner_id_str, db_owner_lifetime
 
 
 class _ReleasingStreamingResponse(StreamingResponse):
@@ -548,6 +576,8 @@ async def _proxy(  # noqa: C901, PLR0915
     limiter: SessionGatewayLimiter | None = None
     lock: asyncio.Lock | None = None
     usage_base_total: int | None = None
+    owner_id_str: str | None = None
+    db_owner_lifetime: int | None = None
     released = False
 
     def release_lock() -> None:
@@ -562,7 +592,11 @@ async def _proxy(  # noqa: C901, PLR0915
         await lock.acquire()
     try:
         if session_id is not None and enforce_token_limit and limiter is not None:
-            usage_base_total = await _enforce_session_token_limit(
+            (
+                usage_base_total,
+                owner_id_str,
+                db_owner_lifetime,
+            ) = await _enforce_session_token_limit(
                 request,
                 session_id,
                 limiter,
@@ -621,11 +655,22 @@ async def _proxy(  # noqa: C901, PLR0915
                 try:
                     usage = capture.finish_completed() if completed_normally else None
                     if usage is not None and session_id is not None:
+                        call_tokens = usage.input_tokens + usage.output_tokens
                         if limiter is not None and usage_base_total is not None:
                             limiter.account_provider_usage(
                                 session_id,
                                 usage_base_total,
-                                usage.input_tokens + usage.output_tokens,
+                                call_tokens,
+                            )
+                        if (
+                            limiter is not None
+                            and owner_id_str is not None
+                            and db_owner_lifetime is not None
+                        ):
+                            limiter.account_owner_provider_usage(
+                                owner_id_str,
+                                db_owner_lifetime,
+                                call_tokens,
                             )
                         with contextlib.suppress(Exception):
                             schedule_usage_persistence(

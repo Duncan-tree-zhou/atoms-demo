@@ -20,7 +20,8 @@ from tests.test_deletion import (
 
 PREVIOUS_HEAD_REVISION = "a3c9e5f7b2d4"
 NEW_HEAD_REVISION = "c8e2a4f1b6d9"
-LATEST_HEAD_REVISION = "e4a7c9d2f1b8"
+RBAC_HEAD_REVISION = "e4a7c9d2f1b8"
+LATEST_HEAD_REVISION = "f9c3b1e5a8d2"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -77,7 +78,8 @@ def test_media_migration_single_head_directly_after_a3c9() -> None:
     history = _run_alembic("atoms_unused_heads_181", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
-    assert f"{NEW_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
+    assert f"{NEW_HEAD_REVISION} -> {RBAC_HEAD_REVISION}" in history.stdout
+    assert f"{RBAC_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_media_migration_upgrade_downgrade_and_constraints() -> None:

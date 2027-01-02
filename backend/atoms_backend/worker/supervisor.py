@@ -15,7 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from atoms_backend.constants import SESSION_TOKEN_LIMIT_MESSAGE
+from atoms_backend.constants import (
+    SESSION_TOKEN_LIMIT_MESSAGE,
+    USER_TOKEN_LIMIT_MESSAGE,
+)
 from atoms_backend.errors import ErrorCode
 from atoms_backend.services.activity_sanitize import (
     encode_json_escape_safe,
@@ -36,7 +39,9 @@ from atoms_backend.services.path_sanitizer import (
 from atoms_backend.services.plan import PLANNING_GUARD_UNAVAILABLE_MESSAGE
 from atoms_backend.services.session_limit import (
     SESSION_TOKEN_LIMIT_CODE,
+    USER_TOKEN_LIMIT_CODE,
     is_session_token_limit_error,
+    is_user_token_limit_error,
 )
 from atoms_backend.services.workspace import (
     InvalidSessionIdError,
@@ -1040,6 +1045,9 @@ class TurnSupervisor:
             if is_session_token_limit_error(code=code, message=message):
                 code = SESSION_TOKEN_LIMIT_CODE
                 message = SESSION_TOKEN_LIMIT_MESSAGE
+            elif is_user_token_limit_error(code=code, message=message):
+                code = USER_TOKEN_LIMIT_CODE
+                message = USER_TOKEN_LIMIT_MESSAGE
             elif is_model_request_too_large(code=code, message=message):
                 # Defense in depth: a child result with raw gateway 413 text
                 # is still mapped to the friendly user-facing error (#93).

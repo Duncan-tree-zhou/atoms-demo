@@ -18,14 +18,25 @@ from typing import Any
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 from redis.asyncio import ConnectionPool
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from atoms_backend.constants import (
+    DEFAULT_INVITE_EXPIRES_IN_HOURS,
+    DEFAULT_INVITE_MAX_RETAINED_SESSIONS,
+    DEFAULT_INVITE_MAX_TOTAL_TOKENS,
+    DEFAULT_INVITE_MAX_USES,
     DEFAULT_MAX_RETAINED_SESSIONS,
     GLOBAL_MAX_RETAINED_SESSIONS,
+    MAX_INVITE_EXPIRES_IN_HOURS,
+    MAX_INVITE_MAX_USES,
+    MAX_INVITE_NOTE_LENGTH,
+    MAX_TOTAL_TOKENS_LIMIT,
     MAX_USER_MAX_RETAINED_SESSIONS,
+    MIN_INVITE_EXPIRES_IN_HOURS,
+    MIN_INVITE_MAX_USES,
     MIN_USER_MAX_RETAINED_SESSIONS,
     SESSION_TOKEN_LIMIT_TOKENS,
 )
@@ -56,6 +67,11 @@ from atoms_backend.services.auth import (
     validate_web_password,
 )
 from atoms_backend.services.deletion import DeletionCoordinator
+from atoms_backend.services.invite import (
+    create_admin_invite,
+    list_admin_invites,
+    revoke_admin_invite,
+)
 from atoms_backend.services.media_storage import (
     BlobStoreUnavailableError,
     check_filesystem_free_space,
@@ -152,6 +168,18 @@ def _parse_user_id_or_404(raw_user_id: str) -> uuid.UUID:
         ) from exc
 
 
+def _parse_invite_id_or_404(raw_invite_id: str) -> uuid.UUID:
+    try:
+        return parse_session_id(raw_invite_id)
+    except InvalidSessionIdError as exc:
+        raise ApiError(
+            404,
+            ErrorCode.INVITE_NOT_FOUND,
+            "Invite code not found.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+
+
 def _get_workspace_service(request: Request) -> WorkspaceService:
     service: WorkspaceService = request.app.state.workspace_service
     return service
@@ -214,9 +242,43 @@ def _parse_max_retained_sessions(raw_limit: object) -> int:
     return raw_limit
 
 
+class _PatchUserPayload(BaseModel):
+    """Pydantic wrapper tracking explicit key presence via ``model_fields_set``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    is_active: Any = None
+    role: Any = None
+    max_retained_sessions: Any = None
+    max_total_tokens: Any = None
+
+
+def _parse_nullable_max_total_tokens(
+    raw_value: object,
+    *,
+    field_name: str = "max_total_tokens",
+) -> int | None:
+    if raw_value is None:
+        return None
+    if (
+        isinstance(raw_value, bool)
+        or not isinstance(raw_value, int)
+        or raw_value < 1
+        or raw_value > MAX_TOTAL_TOKENS_LIMIT
+    ):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"{field_name} must be an integer between 1 and "
+            f"{MAX_TOTAL_TOKENS_LIMIT}, or null.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    return raw_value
+
+
 async def _parse_create_user_body(
     request: Request,
-) -> tuple[str, str, UserRole, int, bool]:
+) -> tuple[str, str, UserRole, int, int | None, bool]:
     """Parse strict JSON body for ``POST /api/admin/users``."""
     payload = await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
     username = normalize_admin_username(payload.get("username"))
@@ -242,6 +304,11 @@ async def _parse_create_user_body(
         if "max_retained_sessions" in payload
         else DEFAULT_MAX_RETAINED_SESSIONS
     )
+    max_total_tokens = (
+        _parse_nullable_max_total_tokens(payload["max_total_tokens"])
+        if "max_total_tokens" in payload
+        else None
+    )
     is_active = True
     if "is_active" in payload:
         raw_active = payload["is_active"]
@@ -253,30 +320,38 @@ async def _parse_create_user_body(
                 headers=dict(_ADMIN_HEADERS),
             )
         is_active = raw_active
-    return username, password, role, max_retained_sessions, is_active
+    return username, password, role, max_retained_sessions, max_total_tokens, is_active
 
 
 async def _parse_patch_user_body(
     request: Request,
-) -> tuple[bool | None, UserRole | None, int | None]:
+) -> tuple[bool | None, UserRole | None, int | None, bool, int | None]:
     """Parse strict JSON body for ``PATCH /api/admin/users/{user_id}``."""
     payload = await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
+    parsed = _PatchUserPayload.model_validate(payload)
+    fields = parsed.model_fields_set
 
-    has_is_active = "is_active" in payload
-    has_role = "role" in payload
-    has_max_sessions = "max_retained_sessions" in payload
-    if not has_is_active and not has_role and not has_max_sessions:
+    has_is_active = "is_active" in fields
+    has_role = "role" in fields
+    has_max_sessions = "max_retained_sessions" in fields
+    has_max_tokens = "max_total_tokens" in fields
+    if (
+        not has_is_active
+        and not has_role
+        and not has_max_sessions
+        and not has_max_tokens
+    ):
         raise ApiError(
             400,
             ErrorCode.INVALID_REQUEST,
-            "At least one of is_active, role, or max_retained_sessions must be "
-            "provided.",
+            "At least one of is_active, role, max_retained_sessions, or "
+            "max_total_tokens must be provided.",
             headers=dict(_ADMIN_HEADERS),
         )
 
     is_active: bool | None = None
     if has_is_active:
-        raw_active = payload["is_active"]
+        raw_active = parsed.is_active
         if not isinstance(raw_active, bool):
             raise ApiError(
                 400,
@@ -288,15 +363,127 @@ async def _parse_patch_user_body(
 
     role: UserRole | None = None
     if has_role:
-        role = _parse_user_role(payload["role"])
+        role = _parse_user_role(parsed.role)
 
     max_retained_sessions: int | None = None
     if has_max_sessions:
         max_retained_sessions = _parse_max_retained_sessions(
-            payload["max_retained_sessions"],
+            parsed.max_retained_sessions,
         )
 
-    return is_active, role, max_retained_sessions
+    max_total_tokens: int | None = None
+    if has_max_tokens:
+        max_total_tokens = _parse_nullable_max_total_tokens(parsed.max_total_tokens)
+
+    return is_active, role, max_retained_sessions, has_max_tokens, max_total_tokens
+
+
+async def _parse_create_invite_body(  # noqa: C901
+    request: Request,
+) -> tuple[str, int, int | None, int, int | None]:
+    """Parse optional strict JSON object body for ``POST /api/admin/invites``."""
+    raw_body = await request.body()
+    payload: dict[str, Any] = (
+        {}
+        if not raw_body
+        else await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
+    )
+
+    note = ""
+    if "note" in payload:
+        raw_note = payload["note"]
+        if not isinstance(raw_note, str) or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_note
+        ):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "note must be a string without control characters.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        trimmed_note = raw_note.strip()
+        if len(trimmed_note) > MAX_INVITE_NOTE_LENGTH:
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                f"note must be at most {MAX_INVITE_NOTE_LENGTH} characters.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        note = trimmed_note
+
+    max_uses = DEFAULT_INVITE_MAX_USES
+    if "max_uses" in payload:
+        raw_max_uses = payload["max_uses"]
+        if (
+            isinstance(raw_max_uses, bool)
+            or not isinstance(raw_max_uses, int)
+            or raw_max_uses < MIN_INVITE_MAX_USES
+            or raw_max_uses > MAX_INVITE_MAX_USES
+        ):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                f"max_uses must be an integer between {MIN_INVITE_MAX_USES} "
+                f"and {MAX_INVITE_MAX_USES}.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        max_uses = raw_max_uses
+
+    expires_in_hours: int | None = DEFAULT_INVITE_EXPIRES_IN_HOURS
+    if "expires_in_hours" in payload:
+        raw_expires = payload["expires_in_hours"]
+        if raw_expires is None:
+            expires_in_hours = None
+        elif (
+            isinstance(raw_expires, bool)
+            or not isinstance(raw_expires, int)
+            or raw_expires < MIN_INVITE_EXPIRES_IN_HOURS
+            or raw_expires > MAX_INVITE_EXPIRES_IN_HOURS
+        ):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                f"expires_in_hours must be an integer between "
+                f"{MIN_INVITE_EXPIRES_IN_HOURS} and "
+                f"{MAX_INVITE_EXPIRES_IN_HOURS}, or null.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        else:
+            expires_in_hours = raw_expires
+
+    default_max_retained_sessions = DEFAULT_INVITE_MAX_RETAINED_SESSIONS
+    if "default_max_retained_sessions" in payload:
+        raw_default_sessions = payload["default_max_retained_sessions"]
+        if (
+            isinstance(raw_default_sessions, bool)
+            or not isinstance(raw_default_sessions, int)
+            or raw_default_sessions < MIN_USER_MAX_RETAINED_SESSIONS
+            or raw_default_sessions > MAX_USER_MAX_RETAINED_SESSIONS
+        ):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                f"default_max_retained_sessions must be an integer between "
+                f"{MIN_USER_MAX_RETAINED_SESSIONS} and "
+                f"{MAX_USER_MAX_RETAINED_SESSIONS}.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        default_max_retained_sessions = raw_default_sessions
+
+    default_max_total_tokens: int | None = DEFAULT_INVITE_MAX_TOTAL_TOKENS
+    if "default_max_total_tokens" in payload:
+        default_max_total_tokens = _parse_nullable_max_total_tokens(
+            payload["default_max_total_tokens"],
+            field_name="default_max_total_tokens",
+        )
+
+    return (
+        note,
+        max_uses,
+        expires_in_hours,
+        default_max_retained_sessions,
+        default_max_total_tokens,
+    )
 
 
 async def _parse_reset_password_body(request: Request) -> str:
@@ -1088,6 +1275,7 @@ async def create_admin_user(
         password,
         role,
         max_retained_sessions,
+        max_total_tokens,
         is_active,
     ) = await _parse_create_user_body(request)
     if getattr(request.app.state, "db_session_factory", None) is not None:
@@ -1098,6 +1286,7 @@ async def create_admin_user(
         password=password,
         role=role,
         max_retained_sessions=max_retained_sessions,
+        max_total_tokens=max_total_tokens,
         is_active=is_active,
         db_factory=db_factory,
         redis_pool=redis_pool,
@@ -1128,7 +1317,13 @@ async def patch_admin_user(
             "User not found.",
             headers=dict(_ADMIN_HEADERS),
         )
-    is_active, role, max_retained_sessions = await _parse_patch_user_body(request)
+    (
+        is_active,
+        role,
+        max_retained_sessions,
+        update_max_total_tokens,
+        max_total_tokens,
+    ) = await _parse_patch_user_body(request)
     # Release read snapshot before FOR UPDATE transaction when using a separate
     # DB session factory; never roll back a borrowed savepoint session in tests.
     if getattr(request.app.state, "db_session_factory", None) is not None:
@@ -1141,6 +1336,8 @@ async def patch_admin_user(
         is_active=is_active,
         role=role,
         max_retained_sessions=max_retained_sessions,
+        update_max_total_tokens=update_max_total_tokens,
+        max_total_tokens=max_total_tokens,
         db_factory=db_factory,
         workspace_service=_get_workspace_service(request),
         redis_pool=redis_pool,
@@ -1251,3 +1448,111 @@ async def delete_admin_user(
         fail_on_redis_error=True,
     )
     return Response(status_code=204, headers=dict(_ADMIN_HEADERS))
+
+
+@router.get("/invites")
+async def get_admin_invites(
+    _admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """List all admin-issued invite codes ordered newest-first."""
+    try:
+        invites = await list_admin_invites(db_session)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Failed to list admin invite codes")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content={"invites": invites, "total": len(invites)},
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.post("/invites", status_code=201)
+async def post_admin_invite(
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Generate a new CSPRNG invite code and return raw code/path ONCE."""
+    (
+        note,
+        max_uses,
+        expires_in_hours,
+        default_max_retained_sessions,
+        default_max_total_tokens,
+    ) = await _parse_create_invite_body(request)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    try:
+        invite_summary, raw_code, invite_path = await create_admin_invite(
+            note=note,
+            max_uses=max_uses,
+            expires_in_hours=expires_in_hours,
+            default_max_retained_sessions=default_max_retained_sessions,
+            default_max_total_tokens=default_max_total_tokens,
+            created_by=admin.id,
+            created_by_username=admin.username,
+            db_factory=db_factory,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to create admin invite code")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=201,
+        content={
+            "invite": invite_summary,
+            "code": raw_code,
+            "invite_path": invite_path,
+        },
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.post("/invites/{invite_id}/revoke")
+async def post_revoke_admin_invite(
+    invite_id: str,
+    request: Request,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Idempotently revoke an invite code (ignores request body)."""
+    parsed_invite_id = _parse_invite_id_or_404(invite_id)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    try:
+        invite_summary = await revoke_admin_invite(
+            invite_id=parsed_invite_id,
+            db_factory=db_factory,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to revoke admin invite code")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content={"invite": invite_summary},
+        headers=dict(_ADMIN_HEADERS),
+    )

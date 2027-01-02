@@ -64,7 +64,7 @@ async def prepare_test_database_async() -> None:
             await conn.execute(
                 text(
                     "TRUNCATE TABLE messages, media_blobs, media_assets, "
-                    "sessions, users RESTART IDENTITY CASCADE",
+                    "sessions, users, invite_codes RESTART IDENTITY CASCADE",
                 ),
             )
         await ensure_default_users_in_engine(engine)

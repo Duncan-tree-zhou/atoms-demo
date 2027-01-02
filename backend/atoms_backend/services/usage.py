@@ -267,6 +267,49 @@ async def is_session_token_limit_reached(
     return total >= SESSION_TOKEN_LIMIT_TOKENS
 
 
+async def get_user_token_budget(
+    db_session: AsyncSession,
+    user_id: uuid.UUID,
+) -> tuple[int, int | None] | None:
+    """Return ``(lifetime_tokens_used, max_total_tokens)`` for one user, or None."""
+    row = (
+        await db_session.execute(
+            sa.select(User.lifetime_tokens_used, User.max_total_tokens).where(
+                User.id == user_id,
+            ),
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    lifetime_used = int(row[0] or 0)
+    max_total = int(row[1]) if row[1] is not None else None
+    return lifetime_used, max_total
+
+
+async def get_session_owner_token_budget(
+    db_session: AsyncSession,
+    session_id: uuid.UUID,
+) -> tuple[uuid.UUID, int, int | None] | None:
+    """Return ``(owner_id, lifetime_tokens_used, max_total_tokens)`` for a session."""
+    row = (
+        await db_session.execute(
+            sa.select(
+                User.id,
+                User.lifetime_tokens_used,
+                User.max_total_tokens,
+            )
+            .join(Session, Session.owner_id == User.id)
+            .where(Session.id == session_id),
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    owner_id: uuid.UUID = row[0]
+    lifetime_used = int(row[1] or 0)
+    max_total = int(row[2]) if row[2] is not None else None
+    return owner_id, lifetime_used, max_total
+
+
 async def record_usage(
     db_session: AsyncSession,
     *,
@@ -274,7 +317,7 @@ async def record_usage(
     provider: str,
     usage: TokenUsage,
 ) -> None:
-    """Atomically increment one ``(session_id, provider)`` usage row."""
+    """Atomically increment ``(session_id, provider)`` usage and user lifetime total."""
     insert_stmt = postgresql.insert(SessionUsage).values(
         session_id=session_id,
         provider=provider,
@@ -306,6 +349,18 @@ async def record_usage(
         },
     )
     await db_session.execute(statement)
+    delta = usage.input_tokens + usage.output_tokens
+    if delta > 0:
+        owner_subquery = (
+            sa.select(Session.owner_id)
+            .where(Session.id == session_id)
+            .scalar_subquery()
+        )
+        await db_session.execute(
+            sa.update(User)
+            .where(User.id == owner_subquery)
+            .values(lifetime_tokens_used=User.lifetime_tokens_used + delta),
+        )
     await db_session.commit()
 
 

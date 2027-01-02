@@ -40,6 +40,15 @@ AUTH_RATE_LIMIT_KEY_TTL_SECONDS = 2 * AUTH_RATE_LIMIT_WINDOW_SECONDS
 AUTH_CHANGE_PASSWORD_RATE_LIMIT_KEY_PREFIX = "ratelimit:auth:change_password:"  # noqa: S105
 AUTH_CHANGE_PASSWORD_RATE_LIMIT_MAX_ATTEMPTS = 10
 
+AUTH_REGISTER_RATE_LIMIT_MIN_KEY_PREFIX = "ratelimit:auth:register:min:"
+AUTH_REGISTER_RATE_LIMIT_MIN_WINDOW_SECONDS = 60
+AUTH_REGISTER_RATE_LIMIT_MIN_MAX_ATTEMPTS = 5
+AUTH_REGISTER_RATE_LIMIT_MIN_KEY_TTL_SECONDS = 120
+AUTH_REGISTER_RATE_LIMIT_HR_KEY_PREFIX = "ratelimit:auth:register:hr:"
+AUTH_REGISTER_RATE_LIMIT_HR_WINDOW_SECONDS = 3600
+AUTH_REGISTER_RATE_LIMIT_HR_MAX_ATTEMPTS = 10
+AUTH_REGISTER_RATE_LIMIT_HR_KEY_TTL_SECONDS = 7200
+
 PBKDF2_SCHEME = "pbkdf2_sha256"
 DEFAULT_PBKDF2_ITERATIONS = 600_000
 MIN_PBKDF2_ITERATIONS = 600_000
@@ -62,6 +71,18 @@ if count == 1 or redis.call('TTL', KEYS[1]) < 0 then
   redis.call('EXPIRE', KEYS[1], ARGV[1])
 end
 return count
+"""
+
+_AUTH_DUAL_RATE_LIMIT_LUA = """
+local c1 = redis.call('INCR', KEYS[1])
+if c1 == 1 or redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+local c2 = redis.call('INCR', KEYS[2])
+if c2 == 1 or redis.call('TTL', KEYS[2]) < 0 then
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+end
+return {c1, c2}
 """
 
 
@@ -132,12 +153,33 @@ _DEFAULT_DUMMY_HASH = ParsedPasswordHash(
 )
 
 
-def serialize_auth_user(user: User | AuthenticatedUser) -> dict[str, str]:
+def serialize_auth_user(
+    user: User | AuthenticatedUser,
+    *,
+    lifetime_tokens_used: int | None = None,
+    max_total_tokens: int | None = None,
+) -> dict[str, Any]:
     """Serialize an AuthUser dict matching docs/API_CONTRACT.md."""
+    if isinstance(user, User):
+        resolved_lifetime = (
+            int(user.lifetime_tokens_used or 0)
+            if lifetime_tokens_used is None
+            else int(lifetime_tokens_used)
+        )
+        resolved_max = (
+            (int(user.max_total_tokens) if user.max_total_tokens is not None else None)
+            if max_total_tokens is None
+            else int(max_total_tokens)
+        )
+    else:
+        resolved_lifetime = int(lifetime_tokens_used or 0)
+        resolved_max = int(max_total_tokens) if max_total_tokens is not None else None
     return {
         "id": str(user.id),
         "username": user.username,
         "role": user.role.value,
+        "lifetime_tokens_used": resolved_lifetime,
+        "max_total_tokens": resolved_max,
     }
 
 
@@ -802,3 +844,83 @@ async def check_auth_change_password_rate_limit(
         retry_after=retry_after,
         label="Change-password",
     )
+
+
+def compute_register_rate_windows(
+    now: float | None = None,
+) -> tuple[int, int, int, int]:
+    """Return ``(min_window, min_retry_after, hr_window, hr_retry_after)``."""
+    current = _now() if now is None else now
+    min_window = int(current // AUTH_REGISTER_RATE_LIMIT_MIN_WINDOW_SECONDS)
+    min_reset = (min_window + 1) * AUTH_REGISTER_RATE_LIMIT_MIN_WINDOW_SECONDS
+    min_retry = max(1, math.ceil(min_reset - current))
+    hr_window = int(current // AUTH_REGISTER_RATE_LIMIT_HR_WINDOW_SECONDS)
+    hr_reset = (hr_window + 1) * AUTH_REGISTER_RATE_LIMIT_HR_WINDOW_SECONDS
+    hr_retry = max(1, math.ceil(hr_reset - current))
+    return min_window, min_retry, hr_window, hr_retry
+
+
+def auth_register_rate_limit_keys(
+    client_ip: str,
+    min_window: int,
+    hr_window: int,
+) -> tuple[str, str]:
+    """Return the per-IP dual-window registration rate-limit Redis keys."""
+    ip = client_ip or "unknown"
+    return (
+        f"{AUTH_REGISTER_RATE_LIMIT_MIN_KEY_PREFIX}{ip}:{min_window}",
+        f"{AUTH_REGISTER_RATE_LIMIT_HR_KEY_PREFIX}{ip}:{hr_window}",
+    )
+
+
+async def check_auth_register_rate_limit(
+    pool: ConnectionPool,
+    *,
+    client_ip: str,
+) -> LoginRateLimitDecision:
+    """Atomically increment both 1-min (5) and 1-hour (10) registration counters."""
+    min_window, min_retry, hr_window, hr_retry = compute_register_rate_windows()
+    min_key, hr_key = auth_register_rate_limit_keys(
+        client_ip,
+        min_window,
+        hr_window,
+    )
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                evaluation = redis.eval(
+                    _AUTH_DUAL_RATE_LIMIT_LUA,
+                    2,
+                    min_key,
+                    hr_key,
+                    str(AUTH_REGISTER_RATE_LIMIT_MIN_KEY_TTL_SECONDS),
+                    str(AUTH_REGISTER_RATE_LIMIT_HR_KEY_TTL_SECONDS),
+                )
+                result: Any = await cast("Awaitable[Any]", evaluation)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError(
+            "Registration rate limiter unavailable.",
+        ) from exc
+    if not isinstance(result, (list, tuple)) or len(result) != 2:
+        raise AuthStoreUnavailableError(
+            "Registration rate limiter returned invalid data.",
+        )
+    try:
+        min_count = int(result[0])
+        hr_count = int(result[1])
+    except (TypeError, ValueError) as exc:
+        raise AuthStoreUnavailableError(
+            "Registration rate limiter returned invalid data.",
+        ) from exc
+    min_exceeded = min_count > AUTH_REGISTER_RATE_LIMIT_MIN_MAX_ATTEMPTS
+    hr_exceeded = hr_count > AUTH_REGISTER_RATE_LIMIT_HR_MAX_ATTEMPTS
+    if not min_exceeded and not hr_exceeded:
+        return LoginRateLimitDecision(allowed=True, retry_after=0)
+    retry_after = max(
+        retry
+        for exceeded, retry in ((min_exceeded, min_retry), (hr_exceeded, hr_retry))
+        if exceeded
+    )
+    return LoginRateLimitDecision(allowed=False, retry_after=retry_after)
