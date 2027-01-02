@@ -1,4 +1,4 @@
-"""SQLAlchemy models for multi-account RBAC users and invite codes (#199, #225)."""
+"""SQLAlchemy models for RBAC users, invites, and invite requests (#199, #225, #232)."""
 
 import enum
 import uuid
@@ -14,6 +14,11 @@ from atoms_backend.constants import (
     DEFAULT_MAX_RETAINED_SESSIONS,
     MAX_INVITE_MAX_USES,
     MAX_INVITE_NOTE_LENGTH,
+    MAX_INVITE_REQUEST_ADMIN_NOTE_LENGTH,
+    MAX_INVITE_REQUEST_EMAIL_ERROR_LENGTH,
+    MAX_INVITE_REQUEST_EMAIL_LENGTH,
+    MAX_INVITE_REQUEST_NAME_LENGTH,
+    MAX_INVITE_REQUEST_REASON_LENGTH,
     MAX_USER_MAX_RETAINED_SESSIONS,
     MIN_INVITE_MAX_USES,
     MIN_USER_MAX_RETAINED_SESSIONS,
@@ -221,6 +226,148 @@ class User(Base):
         server_default=sa.func.now(),
     )
     last_login_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=sa.func.now(),
+    )
+
+
+class InviteRequestStatus(enum.StrEnum):
+    """Lifecycle status of a public invite-code request."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class EmailDeliveryStatus(enum.StrEnum):
+    """Official SMTP email delivery status for an invite request."""
+
+    NOT_SENT = "not_sent"
+    SENDING = "sending"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+class InviteRequest(Base):
+    """A public invite-code request awaiting or completed through admin review."""
+
+    __tablename__ = "invite_requests"
+    __table_args__ = (
+        sa.CheckConstraint(
+            f"char_length(btrim(applicant_name)) >= 1 "
+            f"AND char_length(applicant_name) <= {MAX_INVITE_REQUEST_NAME_LENGTH}",
+            name="ck_invite_requests_applicant_name_nonempty",
+        ),
+        sa.CheckConstraint(
+            f"char_length(btrim(email)) >= 3 "
+            f"AND char_length(email) <= {MAX_INVITE_REQUEST_EMAIL_LENGTH} "
+            "AND email = lower(email)",
+            name="ck_invite_requests_email_lower",
+        ),
+        sa.CheckConstraint(
+            f"char_length(btrim(reason)) >= 1 "
+            f"AND char_length(reason) <= {MAX_INVITE_REQUEST_REASON_LENGTH}",
+            name="ck_invite_requests_reason_nonempty",
+        ),
+        sa.CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_invite_requests_status_valid",
+        ),
+        sa.CheckConstraint(
+            "email_delivery_status IN ('not_sent', 'sending', 'sent', 'failed')",
+            name="ck_invite_requests_email_delivery_status_valid",
+        ),
+        sa.Index(
+            "ix_invite_requests_status_created_at",
+            "status",
+            sa.text("created_at DESC"),
+            sa.text("id DESC"),
+        ),
+        sa.Index(
+            "ix_invite_requests_email_lower",
+            sa.text("lower(email)"),
+        ),
+        sa.Index(
+            "uq_invite_requests_pending_email",
+            sa.text("lower(email)"),
+            unique=True,
+            postgresql_where=sa.text("status = 'pending'"),
+        ),
+        sa.Index("ix_invite_requests_issued_invite_id", "issued_invite_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    applicant_name: Mapped[str] = mapped_column(
+        sa.String(length=MAX_INVITE_REQUEST_NAME_LENGTH),
+        nullable=False,
+    )
+    email: Mapped[str] = mapped_column(
+        sa.String(length=MAX_INVITE_REQUEST_EMAIL_LENGTH),
+        nullable=False,
+    )
+    reason: Mapped[str] = mapped_column(
+        sa.String(length=MAX_INVITE_REQUEST_REASON_LENGTH),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        sa.String(length=16),
+        nullable=False,
+        default=InviteRequestStatus.PENDING.value,
+        server_default=sa.text("'pending'"),
+    )
+    admin_note: Mapped[str | None] = mapped_column(
+        sa.String(length=MAX_INVITE_REQUEST_ADMIN_NOTE_LENGTH),
+        nullable=True,
+    )
+    issued_invite_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey(
+            "invite_codes.id",
+            name="fk_invite_requests_issued_invite_id",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    email_delivery_status: Mapped[str] = mapped_column(
+        sa.String(length=16),
+        nullable=False,
+        default=EmailDeliveryStatus.NOT_SENT.value,
+        server_default=sa.text("'not_sent'"),
+    )
+    email_sent_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=True,
+    )
+    email_error: Mapped[str | None] = mapped_column(
+        sa.String(length=MAX_INVITE_REQUEST_EMAIL_ERROR_LENGTH),
+        nullable=True,
+    )
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey(
+            "users.id",
+            name="fk_invite_requests_reviewed_by",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
         sa.DateTime(timezone=True),
         nullable=True,
     )

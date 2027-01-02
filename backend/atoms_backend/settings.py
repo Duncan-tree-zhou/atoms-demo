@@ -109,8 +109,10 @@ class Settings(BaseSettings):
     template_dir: Path = DEFAULT_TEMPLATE_DIR
 
     # Invite-code public registration & global capacity safety cap (issue #225)
+    # and pending invite-request queue cap (issue #232)
     registration_mode: str = "invite_only"
     max_total_users: int = Field(default=200, ge=1)
+    max_pending_invite_requests: int = Field(default=200, ge=1)
 
     @field_validator("registration_mode")
     @classmethod

@@ -21,7 +21,8 @@ PREVIOUS_HEAD_REVISION = "d7f1a3c5e9b2"
 NEXT_HEAD_REVISION = "a3c9e5f7b2d4"
 MEDIA_HEAD_REVISION = "c8e2a4f1b6d9"
 RBAC_HEAD_REVISION = "e4a7c9d2f1b8"
-LATEST_HEAD_REVISION = "f9c3b1e5a8d2"
+INVITE_HEAD_REVISION = "f9c3b1e5a8d2"
+LATEST_HEAD_REVISION = "a7d4e8c2b9f1"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -96,7 +97,8 @@ def test_migration_heads_single_new_revision_after_d7() -> None:
     assert f"{NEW_HEAD_REVISION} -> {NEXT_HEAD_REVISION}" in history.stdout
     assert f"{NEXT_HEAD_REVISION} -> {MEDIA_HEAD_REVISION}" in history.stdout
     assert f"{MEDIA_HEAD_REVISION} -> {RBAC_HEAD_REVISION}" in history.stdout
-    assert f"{RBAC_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
+    assert f"{RBAC_HEAD_REVISION} -> {INVITE_HEAD_REVISION}" in history.stdout
+    assert f"{INVITE_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_fresh_migration_upgrade_downgrade_constraints_and_cascade() -> None:

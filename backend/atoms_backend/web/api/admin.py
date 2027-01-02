@@ -28,15 +28,19 @@ from atoms_backend.constants import (
     DEFAULT_INVITE_MAX_RETAINED_SESSIONS,
     DEFAULT_INVITE_MAX_TOTAL_TOKENS,
     DEFAULT_INVITE_MAX_USES,
+    DEFAULT_INVITE_REQUEST_EXPIRES_IN_DAYS,
     DEFAULT_MAX_RETAINED_SESSIONS,
     GLOBAL_MAX_RETAINED_SESSIONS,
     MAX_INVITE_EXPIRES_IN_HOURS,
     MAX_INVITE_MAX_USES,
     MAX_INVITE_NOTE_LENGTH,
+    MAX_INVITE_REQUEST_ADMIN_NOTE_LENGTH,
+    MAX_INVITE_REQUEST_EXPIRES_IN_DAYS,
     MAX_TOTAL_TOKENS_LIMIT,
     MAX_USER_MAX_RETAINED_SESSIONS,
     MIN_INVITE_EXPIRES_IN_HOURS,
     MIN_INVITE_MAX_USES,
+    MIN_INVITE_REQUEST_EXPIRES_IN_DAYS,
     MIN_USER_MAX_RETAINED_SESSIONS,
     SESSION_TOKEN_LIMIT_TOKENS,
 )
@@ -71,6 +75,15 @@ from atoms_backend.services.invite import (
     create_admin_invite,
     list_admin_invites,
     revoke_admin_invite,
+)
+from atoms_backend.services.invite_requests import (
+    VALID_INVITE_REQUEST_FILTERS,
+    approve_admin_invite_request,
+    delete_admin_invite_request,
+    list_admin_invite_requests,
+    reject_admin_invite_request,
+    resend_admin_invite_request,
+    validate_admin_note,
 )
 from atoms_backend.services.media_storage import (
     BlobStoreUnavailableError,
@@ -178,6 +191,126 @@ def _parse_invite_id_or_404(raw_invite_id: str) -> uuid.UUID:
             "Invite code not found.",
             headers=dict(_ADMIN_HEADERS),
         ) from exc
+
+
+def _parse_invite_request_id_or_404(raw_request_id: str) -> uuid.UUID:
+    try:
+        return parse_session_id(raw_request_id)
+    except InvalidSessionIdError as exc:
+        raise ApiError(
+            404,
+            ErrorCode.INVITE_REQUEST_NOT_FOUND,
+            "Invite request not found.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+
+
+def _parse_optional_expires_in_days(raw_value: object) -> int | None:
+    if raw_value is None:
+        return None
+    if (
+        isinstance(raw_value, bool)
+        or not isinstance(raw_value, int)
+        or raw_value < MIN_INVITE_REQUEST_EXPIRES_IN_DAYS
+        or raw_value > MAX_INVITE_REQUEST_EXPIRES_IN_DAYS
+    ):
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"expires_in_days must be an integer between "
+            f"{MIN_INVITE_REQUEST_EXPIRES_IN_DAYS} and "
+            f"{MAX_INVITE_REQUEST_EXPIRES_IN_DAYS}, or null.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    return raw_value
+
+
+def _parse_optional_admin_note(raw_value: object) -> str | None:
+    valid, note = validate_admin_note(raw_value)
+    if not valid:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"admin_note must be null or a string of at most "
+            f"{MAX_INVITE_REQUEST_ADMIN_NOTE_LENGTH} characters "
+            "without control characters.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    return note
+
+
+async def _parse_optional_json_object(request: Request) -> dict[str, Any]:
+    """Parse an optional strict JSON object body (empty body => ``{}``)."""
+    raw_body = await request.body()
+    if not raw_body:
+        return {}
+    return await parse_strict_json_object(request, headers=_ADMIN_HEADERS)
+
+
+async def _parse_approve_invite_request_body(
+    request: Request,
+) -> tuple[int, int | None, int | None, str | None, bool]:
+    """Parse optional strict JSON body for approving an invite request."""
+    payload = await _parse_optional_json_object(request)
+
+    max_retained_sessions = DEFAULT_INVITE_MAX_RETAINED_SESSIONS
+    if "max_retained_sessions" in payload:
+        max_retained_sessions = _parse_max_retained_sessions(
+            payload["max_retained_sessions"],
+        )
+
+    max_total_tokens: int | None = DEFAULT_INVITE_MAX_TOTAL_TOKENS
+    if "max_total_tokens" in payload:
+        max_total_tokens = _parse_nullable_max_total_tokens(
+            payload["max_total_tokens"],
+            field_name="max_total_tokens",
+        )
+
+    expires_in_days: int | None = DEFAULT_INVITE_REQUEST_EXPIRES_IN_DAYS
+    if "expires_in_days" in payload:
+        expires_in_days = _parse_optional_expires_in_days(payload["expires_in_days"])
+
+    admin_note: str | None = None
+    if "admin_note" in payload:
+        admin_note = _parse_optional_admin_note(payload["admin_note"])
+
+    send_email = True
+    if "send_email" in payload:
+        raw_send = payload["send_email"]
+        if not isinstance(raw_send, bool):
+            raise ApiError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "send_email must be a boolean.",
+                headers=dict(_ADMIN_HEADERS),
+            )
+        send_email = raw_send
+
+    return (
+        max_retained_sessions,
+        max_total_tokens,
+        expires_in_days,
+        admin_note,
+        send_email,
+    )
+
+
+async def _parse_resend_invite_request_body(
+    request: Request,
+) -> tuple[bool, int | None]:
+    """Parse optional strict JSON body for resending an approved invite request."""
+    payload = await _parse_optional_json_object(request)
+    if "expires_in_days" not in payload:
+        return False, None
+    return True, _parse_optional_expires_in_days(payload["expires_in_days"])
+
+
+async def _parse_reject_invite_request_body(request: Request) -> str | None:
+    """Parse optional strict JSON body for rejecting a pending invite request."""
+    payload = await _parse_optional_json_object(request)
+    if "admin_note" not in payload:
+        return None
+    return _parse_optional_admin_note(payload["admin_note"])
 
 
 def _get_workspace_service(request: Request) -> WorkspaceService:
@@ -1556,3 +1689,207 @@ async def post_revoke_admin_invite(
         content={"invite": invite_summary},
         headers=dict(_ADMIN_HEADERS),
     )
+
+
+@router.get("/invite-requests")
+async def get_admin_invite_requests(
+    status: str | None = None,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """List public invite-code requests with optional status filter."""
+    status_filter = "all" if status is None else status
+    if status_filter not in VALID_INVITE_REQUEST_FILTERS:
+        raise ApiError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "status must be one of 'pending', 'approved', 'rejected', or 'all'.",
+            headers=dict(_ADMIN_HEADERS),
+        )
+    try:
+        (
+            requests_list,
+            pending_count,
+            smtp_configured,
+        ) = await list_admin_invite_requests(
+            db_session,
+            status_filter=status_filter,
+        )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Failed to list admin invite requests")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content={
+            "requests": requests_list,
+            "total": len(requests_list),
+            "pending_count": pending_count,
+            "smtp_configured": smtp_configured,
+        },
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.post("/invite-requests/{request_id}/approve")
+async def post_approve_admin_invite_request(
+    request_id: str,
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Approve a pending request, mint a single-use code, and optionally email."""
+    parsed_request_id = _parse_invite_request_id_or_404(request_id)
+    (
+        max_retained_sessions,
+        max_total_tokens,
+        expires_in_days,
+        admin_note,
+        send_email,
+    ) = await _parse_approve_invite_request_body(request)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    email_sender = getattr(request.app.state, "invite_email_sender", None)
+    try:
+        result = await approve_admin_invite_request(
+            request_id=parsed_request_id,
+            max_retained_sessions=max_retained_sessions,
+            max_total_tokens=max_total_tokens,
+            expires_in_days=expires_in_days,
+            admin_note=admin_note,
+            send_email=send_email,
+            admin=admin,
+            db_factory=db_factory,
+            email_sender=email_sender,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to approve admin invite request")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content=result,
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.post("/invite-requests/{request_id}/resend")
+async def post_resend_admin_invite_request(
+    request_id: str,
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Reissue a fresh single-use invite code and resend the official invite email."""
+    parsed_request_id = _parse_invite_request_id_or_404(request_id)
+    expires_in_days_provided, expires_in_days = await _parse_resend_invite_request_body(
+        request
+    )
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    email_sender = getattr(request.app.state, "invite_email_sender", None)
+    try:
+        result = await resend_admin_invite_request(
+            request_id=parsed_request_id,
+            expires_in_days_provided=expires_in_days_provided,
+            expires_in_days=expires_in_days,
+            admin=admin,
+            db_factory=db_factory,
+            email_sender=email_sender,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to resend admin invite request")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content=result,
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.post("/invite-requests/{request_id}/reject")
+async def post_reject_admin_invite_request(
+    request_id: str,
+    request: Request,
+    admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """Reject a pending invite request (zero emails sent, zero codes created)."""
+    parsed_request_id = _parse_invite_request_id_or_404(request_id)
+    admin_note = await _parse_reject_invite_request_body(request)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    try:
+        summary = await reject_admin_invite_request(
+            request_id=parsed_request_id,
+            admin_note=admin_note,
+            admin=admin,
+            db_factory=db_factory,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to reject admin invite request")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return JSONResponse(
+        status_code=200,
+        content={"request": summary},
+        headers=dict(_ADMIN_HEADERS),
+    )
+
+
+@router.delete("/invite-requests/{request_id}", status_code=204)
+async def delete_admin_invite_request_route(
+    request_id: str,
+    request: Request,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> Response:
+    """Hard-delete an invite request while leaving any issued invite code intact."""
+    parsed_request_id = _parse_invite_request_id_or_404(request_id)
+    if getattr(request.app.state, "db_session_factory", None) is not None:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+    try:
+        await delete_admin_invite_request(
+            request_id=parsed_request_id,
+            db_factory=db_factory,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to delete admin invite request")
+        raise ApiError(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+            headers=dict(_ADMIN_HEADERS),
+        ) from exc
+    return Response(status_code=204, headers=dict(_ADMIN_HEADERS))

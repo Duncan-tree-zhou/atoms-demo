@@ -31,6 +31,7 @@ class ErrorCode(enum.StrEnum):
     SESSION_NOT_FOUND = "session_not_found"
     USER_NOT_FOUND = "user_not_found"
     INVITE_NOT_FOUND = "invite_not_found"
+    INVITE_REQUEST_NOT_FOUND = "invite_request_not_found"
     NOT_FOUND = "not_found"
     METHOD_NOT_ALLOWED = "method_not_allowed"
     TURN_IN_PROGRESS = "turn_in_progress"
@@ -42,6 +43,10 @@ class ErrorCode(enum.StrEnum):
     USER_TOKEN_LIMIT_REACHED = "user_token_limit_reached"  # noqa: S105
     USERNAME_ALREADY_EXISTS = "username_already_exists"
     REGISTRATION_CAPACITY_REACHED = "registration_capacity_reached"
+    REQUEST_ALREADY_REVIEWED = "request_already_reviewed"
+    REQUEST_NOT_APPROVED = "request_not_approved"
+    EMAIL_SEND_IN_PROGRESS = "email_send_in_progress"
+    INVITE_ALREADY_USED = "invite_already_used"
     CANNOT_DISABLE_SELF = "cannot_disable_self"
     CANNOT_DISABLE_LAST_ADMIN = "cannot_disable_last_admin"
     CANNOT_DEMOTE_SELF = "cannot_demote_self"
@@ -73,6 +78,7 @@ class ErrorCode(enum.StrEnum):
     MEDIA_VALIDATION_FAILED = "media_validation_failed"
     RATE_LIMITED = "rate_limited"
     INTERNAL_ERROR = "internal_error"
+    INVITE_REQUEST_QUEUE_FULL = "invite_request_queue_full"
     SERVICE_UNAVAILABLE = "service_unavailable"
     INSUFFICIENT_STORAGE = "insufficient_storage"
 

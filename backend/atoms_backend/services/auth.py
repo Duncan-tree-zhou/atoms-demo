@@ -49,6 +49,15 @@ AUTH_REGISTER_RATE_LIMIT_HR_WINDOW_SECONDS = 3600
 AUTH_REGISTER_RATE_LIMIT_HR_MAX_ATTEMPTS = 10
 AUTH_REGISTER_RATE_LIMIT_HR_KEY_TTL_SECONDS = 7200
 
+AUTH_INVITE_REQUEST_RATE_LIMIT_HR_KEY_PREFIX = "ratelimit:auth:invite_request:hr:"
+AUTH_INVITE_REQUEST_RATE_LIMIT_HR_WINDOW_SECONDS = 3600
+AUTH_INVITE_REQUEST_RATE_LIMIT_HR_MAX_ATTEMPTS = 3
+AUTH_INVITE_REQUEST_RATE_LIMIT_HR_KEY_TTL_SECONDS = 7200
+AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_KEY_PREFIX = "ratelimit:auth:invite_request:day:"
+AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_WINDOW_SECONDS = 86400
+AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_MAX_ATTEMPTS = 5
+AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_KEY_TTL_SECONDS = 172800
+
 PBKDF2_SCHEME = "pbkdf2_sha256"
 DEFAULT_PBKDF2_ITERATIONS = 600_000
 MIN_PBKDF2_ITERATIONS = 600_000
@@ -921,6 +930,86 @@ async def check_auth_register_rate_limit(
     retry_after = max(
         retry
         for exceeded, retry in ((min_exceeded, min_retry), (hr_exceeded, hr_retry))
+        if exceeded
+    )
+    return LoginRateLimitDecision(allowed=False, retry_after=retry_after)
+
+
+def compute_invite_request_rate_windows(
+    now: float | None = None,
+) -> tuple[int, int, int, int]:
+    """Return ``(hr_window, hr_retry_after, day_window, day_retry_after)``."""
+    current = _now() if now is None else now
+    hr_window = int(current // AUTH_INVITE_REQUEST_RATE_LIMIT_HR_WINDOW_SECONDS)
+    hr_reset = (hr_window + 1) * AUTH_INVITE_REQUEST_RATE_LIMIT_HR_WINDOW_SECONDS
+    hr_retry = max(1, math.ceil(hr_reset - current))
+    day_window = int(current // AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_WINDOW_SECONDS)
+    day_reset = (day_window + 1) * AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_WINDOW_SECONDS
+    day_retry = max(1, math.ceil(day_reset - current))
+    return hr_window, hr_retry, day_window, day_retry
+
+
+def auth_invite_request_rate_limit_keys(
+    client_ip: str,
+    hr_window: int,
+    day_window: int,
+) -> tuple[str, str]:
+    """Return the per-IP dual-window invite-request rate-limit Redis keys."""
+    ip = client_ip or "unknown"
+    return (
+        f"{AUTH_INVITE_REQUEST_RATE_LIMIT_HR_KEY_PREFIX}{ip}:{hr_window}",
+        f"{AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_KEY_PREFIX}{ip}:{day_window}",
+    )
+
+
+async def check_auth_invite_request_rate_limit(
+    pool: ConnectionPool,
+    *,
+    client_ip: str,
+) -> LoginRateLimitDecision:
+    """Atomically increment both 1-hour (3) and 24-hour (5) invite-request counters."""
+    hr_window, hr_retry, day_window, day_retry = compute_invite_request_rate_windows()
+    hr_key, day_key = auth_invite_request_rate_limit_keys(
+        client_ip,
+        hr_window,
+        day_window,
+    )
+    try:
+        async with asyncio.timeout(AUTH_REDIS_TIMEOUT_SECONDS):
+            async with Redis(connection_pool=pool) as redis:
+                evaluation = redis.eval(
+                    _AUTH_DUAL_RATE_LIMIT_LUA,
+                    2,
+                    hr_key,
+                    day_key,
+                    str(AUTH_INVITE_REQUEST_RATE_LIMIT_HR_KEY_TTL_SECONDS),
+                    str(AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_KEY_TTL_SECONDS),
+                )
+                result: Any = await cast("Awaitable[Any]", evaluation)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthStoreUnavailableError(
+            "Invite request rate limiter unavailable.",
+        ) from exc
+    if not isinstance(result, (list, tuple)) or len(result) != 2:
+        raise AuthStoreUnavailableError(
+            "Invite request rate limiter returned invalid data.",
+        )
+    try:
+        hr_count = int(result[0])
+        day_count = int(result[1])
+    except (TypeError, ValueError) as exc:
+        raise AuthStoreUnavailableError(
+            "Invite request rate limiter returned invalid data.",
+        ) from exc
+    hr_exceeded = hr_count > AUTH_INVITE_REQUEST_RATE_LIMIT_HR_MAX_ATTEMPTS
+    day_exceeded = day_count > AUTH_INVITE_REQUEST_RATE_LIMIT_DAY_MAX_ATTEMPTS
+    if not hr_exceeded and not day_exceeded:
+        return LoginRateLimitDecision(allowed=True, retry_after=0)
+    retry_after = max(
+        retry
+        for exceeded, retry in ((hr_exceeded, hr_retry), (day_exceeded, day_retry))
         if exceeded
     )
     return LoginRateLimitDecision(allowed=False, retry_after=retry_after)
