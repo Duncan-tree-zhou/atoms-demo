@@ -4,6 +4,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from atoms_backend.services.invite_requests import (
+    reconcile_stale_invite_emails_on_startup,
+)
 from atoms_backend.services.notification_delivery import (
     drain_notification_tasks,
 )
@@ -50,6 +53,7 @@ async def lifespan_setup(
     reconciled = await app.state.turn_coordinator.reconcile_on_startup()
     app.state.publish_coordinator.reconcile_on_startup(reconciled)
     await app.state.publish_coordinator.reconcile_media_on_startup(reconciled)
+    await reconcile_stale_invite_emails_on_startup(app.state.db_session_factory)
     init_redis(app)
     app.middleware_stack = app.build_middleware_stack()
 

@@ -78,14 +78,22 @@ async def test_registration_config_endpoint_modes_and_headers(
     async with _anon_client(fastapi_app) as anon:
         res = await anon.get("/api/auth/registration-config")
         assert res.status_code == 200
-        assert res.json() == {"mode": "invite_only", "invite_required": True}
+        assert res.json() == {
+            "mode": "invite_only",
+            "invite_required": True,
+            "invite_requests_enabled": True,
+        }
         assert res.headers["cache-control"] == "no-store"
         assert res.headers["x-content-type-options"] == "nosniff"
 
         monkeypatch.setattr(settings, "registration_mode", "disabled")
         res2 = await anon.get("/api/auth/registration-config")
         assert res2.status_code == 200
-        assert res2.json() == {"mode": "disabled", "invite_required": False}
+        assert res2.json() == {
+            "mode": "disabled",
+            "invite_required": False,
+            "invite_requests_enabled": False,
+        }
         assert res2.headers["cache-control"] == "no-store"
         assert res2.headers["x-content-type-options"] == "nosniff"
 

@@ -48,7 +48,8 @@ from tests.ws_helpers import prepare_test_database
 
 PREVIOUS_HEAD_REVISION = "c8e2a4f1b6d9"
 RBAC_HEAD_REVISION = "e4a7c9d2f1b8"
-LATEST_HEAD_REVISION = "f9c3b1e5a8d2"
+INVITE_HEAD_REVISION = "f9c3b1e5a8d2"
+LATEST_HEAD_REVISION = "a7d4e8c2b9f1"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -97,7 +98,8 @@ def test_rbac_migration_single_head_chained_after_c8e2() -> None:
     history = _run_alembic("atoms_unused_heads_199", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {RBAC_HEAD_REVISION}" in history.stdout
-    assert f"{RBAC_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
+    assert f"{RBAC_HEAD_REVISION} -> {INVITE_HEAD_REVISION}" in history.stdout
+    assert f"{INVITE_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_rbac_migration_empty_db_enforces_not_null_with_zero_seeded_users() -> None:

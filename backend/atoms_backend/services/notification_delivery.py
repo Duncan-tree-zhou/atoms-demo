@@ -16,12 +16,12 @@ import inspect
 import ipaddress
 import logging
 import re
-import smtplib
+import smtplib  # noqa: F401 — re-exported for test monkeypatching of smtplib.SMTP
 import socket
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
 from urllib.parse import urlsplit
@@ -33,6 +33,13 @@ from atoms_backend.db.models.session_model import (
     SessionStatus,
 )
 from atoms_backend.services.data_validation import compact_json
+from atoms_backend.services.email import (
+    EmailSmtpConfig,
+    SmtpDeliveryRefusedError,
+    email_config_from_settings,
+    smtp_send_blocking,
+    strip_header_controls,
+)
 from atoms_backend.services.notification_settings import (
     NormalizedNotificationSettings,
     NotificationSettingsValidationError,
@@ -40,7 +47,6 @@ from atoms_backend.services.notification_settings import (
     load_notification_settings,
     normalize_webhook_url,
 )
-from atoms_backend.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -92,18 +98,6 @@ class WebhookHttpRequest:
     timeout: float
 
 
-@dataclass(frozen=True, slots=True)
-class EmailSmtpConfig:
-    """SMTP transport configuration read from platform settings."""
-
-    host: str
-    port: int
-    username: str
-    password: str = field(repr=False)
-    from_addr: str
-    starttls: bool
-
-
 class WebhookSecurityError(Exception):
     """A safe SSRF/URL validation failure (never includes the URL or IP)."""
 
@@ -116,17 +110,7 @@ class WebhookProtocolError(Exception):
     """A safe malformed HTTP response error."""
 
 
-class SmtpDeliveryRefusedError(Exception):
-    """The SMTP server refused the recipient/message."""
-
-
-def _strip_header_controls(value: str) -> str:
-    """Strip CR/LF and other control characters from header values."""
-    return "".join(
-        char
-        for char in value
-        if char not in "\r\n" and ord(char) >= 0x20 and ord(char) != 0x7F
-    )
+_strip_header_controls = strip_header_controls
 
 
 def truncate_text(value: str, max_length: int) -> str:
@@ -280,40 +264,7 @@ async def _read_http_status(reader: asyncio.StreamReader) -> int:
     raise WebhookProtocolError("invalid_response")
 
 
-def smtp_send_blocking(
-    message: EmailMessage,
-    config: EmailSmtpConfig,
-    timeout: float,
-) -> None:
-    """Send one email synchronously via platform SMTP (called in a thread)."""
-    smtp = smtplib.SMTP(config.host, config.port, timeout=timeout)
-    try:
-        smtp.ehlo_or_helo_if_needed()
-        if config.starttls:
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.ehlo_or_helo_if_needed()
-        if config.username:
-            smtp.login(config.username, config.password)
-        refused = smtp.send_message(message)
-        if refused:
-            raise SmtpDeliveryRefusedError
-    finally:
-        with contextlib.suppress(Exception):
-            smtp.quit()
-        with contextlib.suppress(Exception):
-            smtp.close()
-
-
-def _email_config_from_settings() -> EmailSmtpConfig:
-    """Build the current platform SMTP config (never logged)."""
-    return EmailSmtpConfig(
-        host=settings.smtp_host.strip(),
-        port=settings.smtp_port,
-        username=settings.smtp_username,
-        password=settings.smtp_password,
-        from_addr=settings.smtp_from.strip(),
-        starttls=settings.smtp_starttls,
-    )
+_email_config_from_settings = email_config_from_settings
 
 
 def build_delivery_units(
@@ -786,8 +737,10 @@ __all__ = [
     "MAX_DELIVERY_ATTEMPTS",
     "RETRY_BACKOFF_SECONDS",
     "WEBHOOK_TIMEOUT_SECONDS",
+    "EmailSmtpConfig",
     "NotificationDeliveryEngine",
     "NotificationEvent",
+    "SmtpDeliveryRefusedError",
     "build_delivery_units",
     "build_email_message",
     "build_email_subject",
@@ -796,5 +749,6 @@ __all__ = [
     "drain_notification_tasks",
     "is_public_ip",
     "schedule_submission_notification",
+    "smtp_send_blocking",
     "truncate_text",
 ]

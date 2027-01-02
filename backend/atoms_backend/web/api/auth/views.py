@@ -17,9 +17,19 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from atoms_backend.constants import USER_REGISTRATION_ADVISORY_LOCK_KEY
+from atoms_backend.constants import (
+    INVITE_REQUEST_ADVISORY_LOCK_KEY,
+    USER_REGISTRATION_ADVISORY_LOCK_KEY,
+)
 from atoms_backend.db.dependencies import get_db_session
-from atoms_backend.db.models.user_model import InviteCode, User, UserRole
+from atoms_backend.db.models.user_model import (
+    EmailDeliveryStatus,
+    InviteCode,
+    InviteRequest,
+    InviteRequestStatus,
+    User,
+    UserRole,
+)
 from atoms_backend.errors import ApiError, ErrorCode, error_payload
 from atoms_backend.services.auth import (
     MAX_PASSWORD_LENGTH,
@@ -27,6 +37,7 @@ from atoms_backend.services.auth import (
     AuthenticatedUser,
     AuthStoreUnavailableError,
     check_auth_change_password_rate_limit,
+    check_auth_invite_request_rate_limit,
     check_auth_login_rate_limit,
     check_auth_register_rate_limit,
     clear_session_cookie_header,
@@ -45,6 +56,11 @@ from atoms_backend.services.auth import (
     write_user_state_cache_if_fresh,
 )
 from atoms_backend.services.invite import canonicalize_invite_code, hash_invite_code
+from atoms_backend.services.invite_requests import (
+    validate_applicant_email,
+    validate_applicant_name,
+    validate_applicant_reason,
+)
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.trusted_proxy import resolve_client_ip
@@ -67,6 +83,12 @@ _NOT_AUTHENTICATED_MESSAGE = "Authentication required."
 _RATE_LIMITED_MESSAGE = "Too many login attempts. Please try again later."
 _REGISTER_RATE_LIMITED_MESSAGE = (
     "Too many registration attempts. Please try again later."
+)
+_INVITE_REQUEST_RATE_LIMITED_MESSAGE = (
+    "Too many invite requests. Please try again later."
+)
+_INVITE_REQUEST_QUEUE_FULL_MESSAGE = (
+    "Invite request queue is temporarily full. Please try again later."
 )
 _REGISTRATION_DISABLED_MESSAGE = "Registration is currently disabled."
 _INVALID_INVITE_CODE_MESSAGE = "Invalid or expired invite code."
@@ -415,12 +437,225 @@ async def me(
 async def get_registration_config() -> JSONResponse:
     """Return public invite-registration mode without exposing internal counts."""
     mode = settings.registration_mode
+    enabled = mode == "invite_only"
     return JSONResponse(
         status_code=200,
         content={
             "mode": mode,
-            "invite_required": mode == "invite_only",
+            "invite_required": enabled,
+            "invite_requests_enabled": enabled,
         },
+        headers=dict(_AUTH_HEADERS),
+    )
+
+
+async def _parse_invite_request_body(
+    request: Request,
+) -> tuple[str, str, str, bool]:
+    """Validate strict JSON body for ``POST /api/auth/invite-requests``."""
+    payload = await parse_strict_json_object(request, headers=_AUTH_HEADERS)
+    applicant_name = validate_applicant_name(payload.get("applicant_name"))
+    if applicant_name is None:
+        _raise_auth_error(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Applicant name must be 1-80 characters without control characters.",
+        )
+    email = validate_applicant_email(payload.get("email"))
+    if email is None:
+        _raise_auth_error(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "A valid email address is required.",
+        )
+    reason = validate_applicant_reason(payload.get("reason"))
+    if reason is None:
+        _raise_auth_error(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Reason must be 1-500 characters without disallowed control characters.",
+        )
+    honeypot_triggered = False
+    if "website" in payload and payload["website"] is not None:
+        raw_website = payload["website"]
+        if not isinstance(raw_website, str):
+            _raise_auth_error(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                _INVALID_REQUEST_MESSAGE,
+            )
+        honeypot_triggered = bool(raw_website.strip())
+    return applicant_name, email, reason, honeypot_triggered
+
+
+@router.post("/invite-requests", status_code=201)
+async def submit_invite_request(  # noqa: C901, PLR0912, PLR0915
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Public invite-code request submission (zero outbound emails, anti-spam)."""
+    # Step 1: Kill-switch FIRST (before Redis or DB).
+    if settings.registration_mode != "invite_only":
+        _raise_auth_error(
+            403,
+            ErrorCode.REGISTRATION_DISABLED,
+            _REGISTRATION_DISABLED_MESSAGE,
+        )
+
+    # Step 2: Dual-window Redis Lua per-IP rate limit BEFORE body parsing or DB.
+    try:
+        decision = await check_auth_invite_request_rate_limit(
+            redis_pool,
+            client_ip=_client_ip(request),
+        )
+    except AuthStoreUnavailableError as exc:
+        logger.error("Invite request rate limiter unavailable")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+    if not decision.allowed:
+        return JSONResponse(
+            status_code=429,
+            content=error_payload(
+                ErrorCode.RATE_LIMITED,
+                _INVITE_REQUEST_RATE_LIMITED_MESSAGE,
+            ),
+            headers={
+                "Retry-After": str(decision.retry_after),
+                **_AUTH_HEADERS,
+            },
+        )
+
+    # Step 3: Strict JSON & field validation + silent honeypot drop.
+    (
+        applicant_name,
+        email,
+        reason,
+        honeypot_triggered,
+    ) = await _parse_invite_request_body(request)
+    if honeypot_triggered:
+        return JSONResponse(
+            status_code=201,
+            content={"status": "submitted"},
+            headers=dict(_AUTH_HEADERS),
+        )
+
+    has_db_factory = getattr(request.app.state, "db_session_factory", None) is not None
+    if has_db_factory:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+
+    # Steps 4-6: Global pending cap BEFORE per-email dedup, then race-safe insert.
+    try:
+        async with db_factory() as db:
+            tx_ctx = contextlib.nullcontext() if has_db_factory else db.begin_nested()
+            inserted = False
+            try:
+                async with tx_ctx:
+                    await db.execute(
+                        sa.text("SELECT pg_advisory_xact_lock(:key)"),
+                        {"key": INVITE_REQUEST_ADVISORY_LOCK_KEY},
+                    )
+                    pending_count = int(
+                        await db.scalar(
+                            select(func.count(InviteRequest.id)).where(
+                                InviteRequest.status
+                                == InviteRequestStatus.PENDING.value,
+                            ),
+                        )
+                        or 0,
+                    )
+                    if pending_count >= settings.max_pending_invite_requests:
+                        if has_db_factory:
+                            with contextlib.suppress(Exception):
+                                await db.rollback()
+                        _raise_auth_error(
+                            503,
+                            ErrorCode.INVITE_REQUEST_QUEUE_FULL,
+                            _INVITE_REQUEST_QUEUE_FULL_MESSAGE,
+                        )
+                    existing_pending = await db.scalar(
+                        select(InviteRequest.id)
+                        .where(
+                            func.lower(InviteRequest.email) == email,
+                            InviteRequest.status == InviteRequestStatus.PENDING.value,
+                        )
+                        .limit(1),
+                    )
+                    if existing_pending is not None:
+                        if has_db_factory:
+                            with contextlib.suppress(Exception):
+                                await db.rollback()
+                        return JSONResponse(
+                            status_code=201,
+                            content={"status": "submitted"},
+                            headers=dict(_AUTH_HEADERS),
+                        )
+                    now = utc_now()
+                    db.add(
+                        InviteRequest(
+                            id=uuid.uuid4(),
+                            applicant_name=applicant_name,
+                            email=email,
+                            reason=reason,
+                            status=InviteRequestStatus.PENDING.value,
+                            admin_note=None,
+                            issued_invite_id=None,
+                            email_delivery_status=EmailDeliveryStatus.NOT_SENT.value,
+                            email_sent_at=None,
+                            email_error=None,
+                            reviewed_by=None,
+                            reviewed_at=None,
+                            created_at=now,
+                            updated_at=now,
+                        ),
+                    )
+                    if has_db_factory:
+                        await db.commit()
+                    else:
+                        await db.flush()
+                    inserted = True
+            except IntegrityError as exc:
+                # Concurrent duplicate pending email hitting partial unique index.
+                if has_db_factory:
+                    with contextlib.suppress(Exception):
+                        await db.rollback()
+                orig = getattr(exc, "orig", None)
+                sqlstate = getattr(orig, "sqlstate", None) or getattr(
+                    orig, "pgcode", None
+                )
+                constraint = getattr(orig, "constraint_name", None)
+                if (
+                    sqlstate == "23505"
+                    or constraint == "uq_invite_requests_pending_email"
+                    or "uq_invite_requests_pending_email" in str(exc)
+                ):
+                    return JSONResponse(
+                        status_code=201,
+                        content={"status": "submitted"},
+                        headers=dict(_AUTH_HEADERS),
+                    )
+                raise
+            if inserted and not has_db_factory:
+                await db.commit()
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Database unavailable submitting invite request")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+
+    return JSONResponse(
+        status_code=201,
+        content={"status": "submitted"},
         headers=dict(_AUTH_HEADERS),
     )
 

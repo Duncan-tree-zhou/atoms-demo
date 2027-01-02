@@ -21,6 +21,7 @@ from tests.test_deletion import (
 
 PREVIOUS_HEAD_REVISION = "e4a7c9d2f1b8"
 INVITE_HEAD_REVISION = "f9c3b1e5a8d2"
+LATEST_HEAD_REVISION = "a7d4e8c2b9f1"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -64,11 +65,12 @@ def test_invite_migration_single_head_chained_after_e4a7() -> None:
     assert heads.returncode == 0, heads.stderr
     lines = [line for line in heads.stdout.splitlines() if line.strip()]
     assert len(lines) == 1
-    assert INVITE_HEAD_REVISION in lines[0]
+    assert LATEST_HEAD_REVISION in lines[0]
 
     history = _run_alembic("atoms_unused_heads_225", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {INVITE_HEAD_REVISION}" in history.stdout
+    assert f"{INVITE_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_invite_migration_empty_db_constraints_and_roundtrip() -> None:
@@ -77,11 +79,9 @@ def test_invite_migration_empty_db_constraints_and_roundtrip() -> None:
     _create_scratch_database(db_name)
     url = _scratch_db_url(db_name)
     try:
-        up = _run_alembic(db_name, "upgrade", "head")
+        up = _run_alembic(db_name, "upgrade", INVITE_HEAD_REVISION)
         assert up.returncode == 0, up.stderr
-        assert (
-            f"{INVITE_HEAD_REVISION} (head)" in _run_alembic(db_name, "current").stdout
-        )
+        assert INVITE_HEAD_REVISION in _run_alembic(db_name, "current").stdout
 
         # Table and index exist.
         assert asyncio.run(
@@ -238,12 +238,10 @@ def test_invite_migration_empty_db_constraints_and_roundtrip() -> None:
             is False
         )
 
-        # Clean re-upgrade to head.
-        reup = _run_alembic(db_name, "upgrade", "head")
+        # Clean re-upgrade to invite revision.
+        reup = _run_alembic(db_name, "upgrade", INVITE_HEAD_REVISION)
         assert reup.returncode == 0, reup.stderr
-        assert (
-            f"{INVITE_HEAD_REVISION} (head)" in _run_alembic(db_name, "current").stdout
-        )
+        assert INVITE_HEAD_REVISION in _run_alembic(db_name, "current").stdout
     finally:
         _drop_scratch_database(db_name)
 
