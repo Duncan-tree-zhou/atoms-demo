@@ -7,6 +7,7 @@ import {
   useState,
 } from 'react';
 import type { AuthRole } from '@/features/auth/auth-api';
+import { PasswordInput } from '@/features/auth/components/PasswordInput';
 import {
   generateStrongPassword,
   normalizeAdminUsername,
@@ -401,18 +402,9 @@ export function AdminCreateUserDialog({
                   )}
                   {copied ? 'Copied' : 'Copy'}
                 </Button>
-                <Button
-                  disabled={submitting}
-                  onClick={() => setShowPassword((current) => !current)}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                >
-                  {showPassword ? 'Hide' : 'Show'}
-                </Button>
               </div>
             </div>
-            <input
+            <PasswordInput
               aria-describedby={
                 passwordError !== null ? passwordErrorId : undefined
               }
@@ -423,6 +415,7 @@ export function AdminCreateUserDialog({
               id={passwordId}
               maxLength={PASSWORD_MAX_LENGTH}
               minLength={PASSWORD_MIN_LENGTH}
+              name="password"
               onChange={(event) => {
                 setPassword(event.target.value);
                 setPasswordError(null);
@@ -430,9 +423,10 @@ export function AdminCreateUserDialog({
                 setCopied(false);
                 setCopyFeedback(null);
               }}
+              onVisibleChange={setShowPassword}
               required
-              type={showPassword ? 'text' : 'password'}
               value={password}
+              visible={showPassword}
             />
             <p className="text-xs text-muted-foreground">
               {`Must be ${PASSWORD_MIN_LENGTH}–${PASSWORD_MAX_LENGTH} characters (non-blank).`}

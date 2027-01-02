@@ -7,6 +7,9 @@ import {
 } from '@/features/auth/auth-session';
 import {
   type AdminInviteCreateResponse,
+  type AdminInviteRequestActionResponse,
+  type AdminInviteRequestSummary,
+  type AdminInviteRequestsResponse,
   type AdminInviteSummary,
   type AdminOverviewResponse,
   type AdminSessionSummary,
@@ -14,6 +17,9 @@ import {
   type AdminUserSummary,
   type ProviderUsage,
   parseAdminInviteCreateResponse,
+  parseAdminInviteRequestActionResponse,
+  parseAdminInviteRequestRejectResponse,
+  parseAdminInviteRequestsResponse,
   parseAdminInviteRevokeResponse,
   parseAdminInvitesResponse,
   parseAdminOverviewResponse,
@@ -808,5 +814,169 @@ describe('Admin contract response parsers', () => {
       `/api/admin/invites/${invite.id}/revoke`,
     );
     expect(revokeClient.calls[0]?.init?.method).toBe('POST');
+  });
+
+  test('Should list, approve, resend, reject, and delete admin invite requests per contract', async () => {
+    const invite: AdminInviteSummary = {
+      id: '7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b',
+      code_prefix: 'AETH-9K2MP',
+      note: 'Approved for beta testing',
+      status: 'active',
+      max_uses: 1,
+      used_count: 0,
+      default_max_retained_sessions: 3,
+      default_max_total_tokens: 5_000_000,
+      expires_at: '2027-01-09T12:00:00Z',
+      revoked_at: null,
+      created_by_username: 'duncan',
+      created_at: '2027-01-02T12:04:58Z',
+    };
+    const pendingReq: AdminInviteRequestSummary = {
+      id: '9a1c3e5b-2d4f-4a6c-8e0b-1d3f5a7c9e2b',
+      applicant_name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      reason: 'Evaluating Aether for building our studio portfolio site.',
+      status: 'pending',
+      admin_note: null,
+      issued_invite_id: null,
+      issued_invite: null,
+      email_delivery_status: 'not_sent',
+      email_sent_at: null,
+      email_error: null,
+      reviewed_by_username: null,
+      reviewed_at: null,
+      created_at: '2027-01-02T11:30:00Z',
+      updated_at: '2027-01-02T11:30:00Z',
+    };
+    const approvedReq: AdminInviteRequestSummary = {
+      ...pendingReq,
+      status: 'approved',
+      admin_note: 'Approved for beta testing',
+      issued_invite_id: invite.id,
+      issued_invite: {
+        id: invite.id,
+        code_prefix: invite.code_prefix,
+        status: 'active',
+        used_count: 0,
+        max_uses: 1,
+        default_max_retained_sessions: 3,
+        default_max_total_tokens: 5_000_000,
+        expires_at: invite.expires_at,
+        revoked_at: null,
+      },
+      email_delivery_status: 'sent',
+      email_sent_at: '2027-01-02T12:05:00Z',
+      reviewed_by_username: 'duncan',
+      reviewed_at: '2027-01-02T12:04:58Z',
+      updated_at: '2027-01-02T12:05:00Z',
+    };
+    const rejectedReq: AdminInviteRequestSummary = {
+      ...pendingReq,
+      status: 'rejected',
+      admin_note: 'Outside current beta scope',
+      reviewed_by_username: 'duncan',
+      reviewed_at: '2027-01-02T12:10:00Z',
+      updated_at: '2027-01-02T12:10:00Z',
+    };
+    const listResponse: AdminInviteRequestsResponse = {
+      requests: [pendingReq],
+      total: 1,
+      pending_count: 1,
+      smtp_configured: true,
+    };
+    const actionResponse: AdminInviteRequestActionResponse = {
+      request: approvedReq,
+      invite,
+      code: 'AETH-9K2MP-4P7QR-8R3XT-6V5NW',
+      invite_url:
+        'https://aether.treezh.com/register?invite=AETH-9K2MP-4P7QR-8R3XT-6V5NW',
+      email_sent: true,
+      email_error: null,
+    };
+
+    expect(parseAdminInviteRequestsResponse(listResponse)).toEqual(
+      listResponse,
+    );
+    expect(
+      parseAdminInviteRequestsResponse({
+        ...listResponse,
+        smtp_configured: 'yes',
+      }),
+    ).toBeNull();
+    expect(parseAdminInviteRequestActionResponse(actionResponse)).toEqual(
+      actionResponse,
+    );
+    expect(
+      parseAdminInviteRequestActionResponse({
+        ...actionResponse,
+        code: '',
+      }),
+    ).toBeNull();
+    expect(
+      parseAdminInviteRequestRejectResponse({ request: rejectedReq }),
+    ).toEqual({ request: rejectedReq });
+
+    const listClient = setupFetch(() => jsonResponse(listResponse));
+    await expect(
+      listClient.api.listAdminInviteRequests({ status: 'pending' }),
+    ).resolves.toEqual(listResponse);
+    expect(listClient.calls[0]?.url).toBe(
+      '/api/admin/invite-requests?status=pending',
+    );
+
+    const listAllClient = setupFetch(() => jsonResponse(listResponse));
+    await expect(
+      listAllClient.api.listAdminInviteRequests({ status: 'all' }),
+    ).resolves.toEqual(listResponse);
+    expect(listAllClient.calls[0]?.url).toBe('/api/admin/invite-requests');
+
+    const approveClient = setupFetch(() => jsonResponse(actionResponse));
+    await expect(
+      approveClient.api.approveAdminInviteRequest(pendingReq.id, {
+        max_retained_sessions: 3,
+        max_total_tokens: 5_000_000,
+        expires_in_days: 7,
+        admin_note: 'Approved for beta testing',
+        send_email: true,
+      }),
+    ).resolves.toEqual(actionResponse);
+    expect(approveClient.calls[0]?.url).toBe(
+      `/api/admin/invite-requests/${pendingReq.id}/approve`,
+    );
+    expect(approveClient.calls[0]?.init?.method).toBe('POST');
+
+    const resendClient = setupFetch(() => jsonResponse(actionResponse));
+    await expect(
+      resendClient.api.resendAdminInviteRequest(pendingReq.id, {
+        expires_in_days: 14,
+      }),
+    ).resolves.toEqual(actionResponse);
+    expect(resendClient.calls[0]?.url).toBe(
+      `/api/admin/invite-requests/${pendingReq.id}/resend`,
+    );
+    expect(resendClient.calls[0]?.init?.body).toBe(
+      JSON.stringify({ expires_in_days: 14 }),
+    );
+
+    const rejectClient = setupFetch(() =>
+      jsonResponse({ request: rejectedReq }),
+    );
+    await expect(
+      rejectClient.api.rejectAdminInviteRequest(pendingReq.id, {
+        admin_note: 'Outside current beta scope',
+      }),
+    ).resolves.toEqual(rejectedReq);
+    expect(rejectClient.calls[0]?.url).toBe(
+      `/api/admin/invite-requests/${pendingReq.id}/reject`,
+    );
+
+    const deleteClient = setupFetch(() => new Response(null, { status: 204 }));
+    await expect(
+      deleteClient.api.deleteAdminInviteRequest(pendingReq.id),
+    ).resolves.toBeUndefined();
+    expect(deleteClient.calls[0]?.url).toBe(
+      `/api/admin/invite-requests/${pendingReq.id}`,
+    );
+    expect(deleteClient.calls[0]?.init?.method).toBe('DELETE');
   });
 });

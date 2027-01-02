@@ -12,18 +12,23 @@ import { isSessionStatus } from '@/features/console/types';
 import { env } from '@/shared/config/env';
 import {
   deleteMockAccountRecord,
+  deleteMockInviteRequestRecord,
   generateMockInviteCode,
   getMockAccountById,
   getMockAccounts,
   getMockAuthUser,
   getMockInviteById,
+  getMockInviteRequestById,
+  getMockInviteRequests,
   getMockInvites,
   requireMockAdmin,
   seedMockAccount,
   seedMockInvite,
+  toAdminInviteRequestSummary,
   toAdminInviteSummary,
   updateMockAccountRecord,
   updateMockInviteRecord,
+  updateMockInviteRequestRecord,
 } from './auth';
 import {
   buildMockSessionCsvResponse,
@@ -72,10 +77,16 @@ export interface MockAdminRuntimeState {
   usersWithProtectedAssets?: string[];
   /** Auto-transition admin staged delete to `delete_ready` on next GET poll. */
   autoReadyAdminDelete?: boolean;
+  /** Whether mock official SMTP email is configured (default `true`). */
+  smtpConfigured?: boolean;
+  /** Optional redacted SMTP failure message when approving/resending with send_email. */
+  inviteEmailFailure?: string | null;
 }
 
 let runtimeState: MockAdminRuntimeState = {
   autoReadyAdminDelete: false,
+  smtpConfigured: true,
+  inviteEmailFailure: null,
 };
 
 export function configureMockAdminRuntime(config: MockAdminRuntimeState = {}) {
@@ -83,7 +94,11 @@ export function configureMockAdminRuntime(config: MockAdminRuntimeState = {}) {
 }
 
 export function resetMockAdminRuntime() {
-  runtimeState = { autoReadyAdminDelete: false };
+  runtimeState = {
+    autoReadyAdminDelete: false,
+    smtpConfigured: true,
+    inviteEmailFailure: null,
+  };
 }
 
 function adminError(status: number, code: string, message: string) {
@@ -202,6 +217,7 @@ export const adminUsageSessionsUrl = `${env.API_URL}/admin/usage/sessions`;
 export const adminSessionsUrl = `${env.API_URL}/admin/sessions`;
 export const adminUsersUrl = `${env.API_URL}/admin/users`;
 export const adminInvitesUrl = `${env.API_URL}/admin/invites`;
+export const adminInviteRequestsUrl = `${env.API_URL}/admin/invite-requests`;
 
 export const adminHandlers = [
   http.get(`${env.API_URL}/usage/sessions`, ({ request }) =>
@@ -1051,5 +1067,566 @@ export const adminHandlers = [
       { invite: toAdminInviteSummary(updated) },
       { headers: adminHeaders },
     );
+  }),
+
+  http.get(adminInviteRequestsUrl, ({ request }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const url = new URL(request.url);
+    const statusParam = url.searchParams.get('status') ?? 'all';
+    if (
+      statusParam !== 'all' &&
+      statusParam !== 'pending' &&
+      statusParam !== 'approved' &&
+      statusParam !== 'rejected'
+    ) {
+      return adminError(400, 'invalid_request', 'Invalid status filter.');
+    }
+    const all = getMockInviteRequests();
+    const pendingCount = all.filter((item) => item.status === 'pending').length;
+    const statusRank = (status: 'pending' | 'approved' | 'rejected') =>
+      status === 'pending' ? 0 : status === 'approved' ? 1 : 2;
+    const filtered = (
+      statusParam === 'all'
+        ? all
+        : all.filter((item) => item.status === statusParam)
+    )
+      .sort((a, b) => {
+        if (statusParam === 'all') {
+          const rankCmp = statusRank(a.status) - statusRank(b.status);
+          if (rankCmp !== 0) return rankCmp;
+        }
+        const createdCmp = b.created_at.localeCompare(a.created_at);
+        return createdCmp !== 0 ? createdCmp : b.id.localeCompare(a.id);
+      })
+      .map(toAdminInviteRequestSummary);
+
+    return HttpResponse.json(
+      {
+        requests: filtered,
+        total: filtered.length,
+        pending_count: pendingCount,
+        smtp_configured: runtimeState.smtpConfigured ?? true,
+      },
+      { headers: adminHeaders },
+    );
+  }),
+
+  http.post(
+    `${adminInviteRequestsUrl}/:requestId/approve`,
+    async ({ params, request }) => {
+      const denied = requireMockAdmin();
+      if (denied) return denied;
+      const requestId = String(params.requestId);
+      if (!UUID_PATTERN.test(requestId)) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      const text = await request.text();
+      let record: Record<string, unknown> = {};
+      if (text.trim() !== '') {
+        let body: unknown;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return adminError(400, 'invalid_request', 'Malformed JSON body.');
+        }
+        if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+          return adminError(
+            400,
+            'invalid_request',
+            'Body must be a JSON object.',
+          );
+        }
+        record = body as Record<string, unknown>;
+      }
+
+      let maxRetainedSessions = 3;
+      if (Object.hasOwn(record, 'max_retained_sessions')) {
+        const s = record.max_retained_sessions;
+        if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 100) {
+          return adminError(
+            400,
+            'invalid_request',
+            'max_retained_sessions must be an integer between 1 and 100.',
+          );
+        }
+        maxRetainedSessions = s;
+      }
+
+      let maxTotalTokens: number | null = 5_000_000;
+      if (Object.hasOwn(record, 'max_total_tokens')) {
+        const t = record.max_total_tokens;
+        if (
+          t !== null &&
+          (typeof t !== 'number' || !Number.isSafeInteger(t) || t < 1)
+        ) {
+          return adminError(
+            400,
+            'invalid_request',
+            'max_total_tokens must be a positive integer or null.',
+          );
+        }
+        maxTotalTokens = t;
+      }
+
+      let expiresInDays: number | null = 7;
+      if (Object.hasOwn(record, 'expires_in_days')) {
+        const d = record.expires_in_days;
+        if (
+          d !== null &&
+          (typeof d !== 'number' || !Number.isInteger(d) || d < 1 || d > 365)
+        ) {
+          return adminError(
+            400,
+            'invalid_request',
+            'expires_in_days must be an integer between 1 and 365 or null.',
+          );
+        }
+        expiresInDays = d;
+      }
+
+      let adminNote: string | null = null;
+      if (Object.hasOwn(record, 'admin_note')) {
+        const n = record.admin_note;
+        if (n !== null) {
+          if (typeof n !== 'string') {
+            return adminError(
+              400,
+              'invalid_request',
+              'admin_note must be a string or null.',
+            );
+          }
+          const trimmed = n.trim();
+          if ([...trimmed].length > 300 || hasControlChars(trimmed)) {
+            return adminError(400, 'invalid_request', 'Invalid admin_note.');
+          }
+          adminNote = trimmed === '' ? null : trimmed;
+        }
+      }
+
+      let sendEmail = true;
+      if (Object.hasOwn(record, 'send_email')) {
+        if (typeof record.send_email !== 'boolean') {
+          return adminError(
+            400,
+            'invalid_request',
+            'send_email must be a boolean.',
+          );
+        }
+        sendEmail = record.send_email;
+      }
+
+      const existing = getMockInviteRequestById(requestId);
+      if (!existing) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      if (existing.status !== 'pending') {
+        return adminError(
+          409,
+          'request_already_reviewed',
+          'This invite request has already been reviewed.',
+        );
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAt =
+        expiresInDays === null
+          ? null
+          : new Date(nowMs + expiresInDays * 86_400_000).toISOString();
+      const currentUser = getMockAuthUser();
+      const code = generateMockInviteCode();
+      const inviteNoteRaw =
+        adminNote ?? `Invite request: ${existing.applicant_name}`;
+      const inviteNote = [...inviteNoteRaw].slice(0, 200).join('');
+      const createdInvite = seedMockInvite({
+        id: crypto.randomUUID(),
+        code,
+        code_prefix: code.slice(0, 10),
+        note: inviteNote,
+        max_uses: 1,
+        used_count: 0,
+        default_max_retained_sessions: maxRetainedSessions,
+        default_max_total_tokens: maxTotalTokens,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_by_username: currentUser?.username ?? null,
+        created_at: nowIso,
+      });
+
+      const smtpConfigured = runtimeState.smtpConfigured ?? true;
+      let emailSent = false;
+      let emailDeliveryStatus: 'not_sent' | 'sent' | 'failed' = 'not_sent';
+      let emailSentAt: string | null = null;
+      let emailError: string | null = null;
+
+      if (sendEmail) {
+        if (!smtpConfigured) {
+          emailDeliveryStatus = 'failed';
+          emailError =
+            'Official email (SMTP) is not configured on this deployment.';
+        } else if (runtimeState.inviteEmailFailure) {
+          emailDeliveryStatus = 'failed';
+          emailError = runtimeState.inviteEmailFailure;
+        } else {
+          emailSent = true;
+          emailDeliveryStatus = 'sent';
+          emailSentAt = nowIso;
+          emailError = null;
+        }
+      }
+
+      const updatedRequest = updateMockInviteRequestRecord(
+        requestId,
+        (current) => ({
+          ...current,
+          status: 'approved',
+          admin_note: adminNote,
+          issued_invite_id: createdInvite.id,
+          email_delivery_status: emailDeliveryStatus,
+          email_sent_at: emailSentAt,
+          email_error: emailError,
+          reviewed_by_username: currentUser?.username ?? null,
+          reviewed_at: nowIso,
+          updated_at: nowIso,
+        }),
+      );
+      if (!updatedRequest) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+
+      const origin =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : 'https://aether.treezh.com';
+      return HttpResponse.json(
+        {
+          request: toAdminInviteRequestSummary(updatedRequest),
+          invite: toAdminInviteSummary(createdInvite),
+          code: createdInvite.code,
+          invite_url: `${origin}/register?invite=${createdInvite.code}`,
+          email_sent: emailSent,
+          email_error: emailError,
+        },
+        { headers: adminHeaders },
+      );
+    },
+  ),
+
+  http.post(
+    `${adminInviteRequestsUrl}/:requestId/resend`,
+    async ({ params, request }) => {
+      const denied = requireMockAdmin();
+      if (denied) return denied;
+      const requestId = String(params.requestId);
+      if (!UUID_PATTERN.test(requestId)) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      const text = await request.text();
+      let record: Record<string, unknown> = {};
+      if (text.trim() !== '') {
+        let body: unknown;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return adminError(400, 'invalid_request', 'Malformed JSON body.');
+        }
+        if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+          return adminError(
+            400,
+            'invalid_request',
+            'Body must be a JSON object.',
+          );
+        }
+        record = body as Record<string, unknown>;
+      }
+
+      const hasExpiresInDays = Object.hasOwn(record, 'expires_in_days');
+      let expiresInDays: number | null | undefined;
+      if (hasExpiresInDays) {
+        const d = record.expires_in_days;
+        if (
+          d !== null &&
+          (typeof d !== 'number' || !Number.isInteger(d) || d < 1 || d > 365)
+        ) {
+          return adminError(
+            400,
+            'invalid_request',
+            'expires_in_days must be an integer between 1 and 365 or null.',
+          );
+        }
+        expiresInDays = d;
+      }
+
+      const existing = getMockInviteRequestById(requestId);
+      if (!existing) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      if (existing.status !== 'approved') {
+        return adminError(
+          409,
+          'request_not_approved',
+          'Only approved invite requests can be resent.',
+        );
+      }
+      if (existing.email_delivery_status === 'sending') {
+        return adminError(
+          409,
+          'email_send_in_progress',
+          'An email delivery is already in progress for this request.',
+        );
+      }
+
+      const oldInvite =
+        existing.issued_invite_id !== null
+          ? getMockInviteById(existing.issued_invite_id)
+          : undefined;
+      if (oldInvite && oldInvite.used_count > 0) {
+        return adminError(
+          409,
+          'invite_already_used',
+          'The issued invite code has already been used to register an account.',
+        );
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      if (oldInvite && oldInvite.revoked_at === null) {
+        updateMockInviteRecord(oldInvite.id, (current) => ({
+          ...current,
+          revoked_at: nowIso,
+        }));
+      }
+
+      const effectiveDays = hasExpiresInDays
+        ? (expiresInDays ?? null)
+        : oldInvite?.expires_at === null
+          ? null
+          : 7;
+      const expiresAt =
+        effectiveDays === null
+          ? null
+          : new Date(nowMs + effectiveDays * 86_400_000).toISOString();
+      const currentUser = getMockAuthUser();
+      const code = generateMockInviteCode();
+      const fallbackNote = [
+        ...(existing.admin_note ??
+          `Invite request: ${existing.applicant_name}`),
+      ]
+        .slice(0, 200)
+        .join('');
+      const createdInvite = seedMockInvite({
+        id: crypto.randomUUID(),
+        code,
+        code_prefix: code.slice(0, 10),
+        note: oldInvite?.note ?? fallbackNote,
+        max_uses: 1,
+        used_count: 0,
+        default_max_retained_sessions:
+          oldInvite?.default_max_retained_sessions ?? 3,
+        default_max_total_tokens:
+          oldInvite !== undefined
+            ? oldInvite.default_max_total_tokens
+            : 5_000_000,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_by_username: currentUser?.username ?? null,
+        created_at: nowIso,
+      });
+
+      const smtpConfigured = runtimeState.smtpConfigured ?? true;
+      let emailSent = false;
+      let emailDeliveryStatus: 'sent' | 'failed' = 'sent';
+      let emailSentAt: string | null = nowIso;
+      let emailError: string | null = null;
+      if (!smtpConfigured) {
+        emailDeliveryStatus = 'failed';
+        emailSentAt = null;
+        emailError =
+          'Official email (SMTP) is not configured on this deployment.';
+      } else if (runtimeState.inviteEmailFailure) {
+        emailDeliveryStatus = 'failed';
+        emailSentAt = null;
+        emailError = runtimeState.inviteEmailFailure;
+      } else {
+        emailSent = true;
+      }
+
+      const updatedRequest = updateMockInviteRequestRecord(
+        requestId,
+        (current) => ({
+          ...current,
+          issued_invite_id: createdInvite.id,
+          email_delivery_status: emailDeliveryStatus,
+          email_sent_at: emailSentAt,
+          email_error: emailError,
+          updated_at: nowIso,
+        }),
+      );
+      if (!updatedRequest) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+
+      const origin =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : 'https://aether.treezh.com';
+      return HttpResponse.json(
+        {
+          request: toAdminInviteRequestSummary(updatedRequest),
+          invite: toAdminInviteSummary(createdInvite),
+          code: createdInvite.code,
+          invite_url: `${origin}/register?invite=${createdInvite.code}`,
+          email_sent: emailSent,
+          email_error: emailError,
+        },
+        { headers: adminHeaders },
+      );
+    },
+  ),
+
+  http.post(
+    `${adminInviteRequestsUrl}/:requestId/reject`,
+    async ({ params, request }) => {
+      const denied = requireMockAdmin();
+      if (denied) return denied;
+      const requestId = String(params.requestId);
+      if (!UUID_PATTERN.test(requestId)) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      const text = await request.text();
+      let record: Record<string, unknown> = {};
+      if (text.trim() !== '') {
+        let body: unknown;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return adminError(400, 'invalid_request', 'Malformed JSON body.');
+        }
+        if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+          return adminError(
+            400,
+            'invalid_request',
+            'Body must be a JSON object.',
+          );
+        }
+        record = body as Record<string, unknown>;
+      }
+
+      let adminNote: string | null = null;
+      if (Object.hasOwn(record, 'admin_note')) {
+        const n = record.admin_note;
+        if (n !== null) {
+          if (typeof n !== 'string') {
+            return adminError(
+              400,
+              'invalid_request',
+              'admin_note must be a string or null.',
+            );
+          }
+          const trimmed = n.trim();
+          if ([...trimmed].length > 300 || hasControlChars(trimmed)) {
+            return adminError(400, 'invalid_request', 'Invalid admin_note.');
+          }
+          adminNote = trimmed === '' ? null : trimmed;
+        }
+      }
+
+      const existing = getMockInviteRequestById(requestId);
+      if (!existing) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      if (existing.status !== 'pending') {
+        return adminError(
+          409,
+          'request_already_reviewed',
+          'This invite request has already been reviewed.',
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const currentUser = getMockAuthUser();
+      const updated = updateMockInviteRequestRecord(requestId, (current) => ({
+        ...current,
+        status: 'rejected',
+        admin_note: adminNote,
+        reviewed_by_username: currentUser?.username ?? null,
+        reviewed_at: nowIso,
+        updated_at: nowIso,
+      }));
+      if (!updated) {
+        return adminError(
+          404,
+          'invite_request_not_found',
+          'Invite request not found.',
+        );
+      }
+      return HttpResponse.json(
+        { request: toAdminInviteRequestSummary(updated) },
+        { headers: adminHeaders },
+      );
+    },
+  ),
+
+  http.delete(`${adminInviteRequestsUrl}/:requestId`, ({ params }) => {
+    const denied = requireMockAdmin();
+    if (denied) return denied;
+    const requestId = String(params.requestId);
+    if (!UUID_PATTERN.test(requestId)) {
+      return adminError(
+        404,
+        'invite_request_not_found',
+        'Invite request not found.',
+      );
+    }
+    const existing = getMockInviteRequestById(requestId);
+    if (!existing) {
+      return adminError(
+        404,
+        'invite_request_not_found',
+        'Invite request not found.',
+      );
+    }
+    if (existing.email_delivery_status === 'sending') {
+      return adminError(
+        409,
+        'email_send_in_progress',
+        'An email delivery is already in progress for this request.',
+      );
+    }
+    deleteMockInviteRequestRecord(requestId);
+    return new HttpResponse(null, { status: 204, headers: adminHeaders });
   }),
 ];

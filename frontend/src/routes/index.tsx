@@ -3,6 +3,7 @@ import AdminPage from '@/features/admin/components/AdminPage';
 import { RequireAdmin, RequireAuth } from '@/features/auth/components/AuthGate';
 import { LoginPage } from '@/features/auth/components/LoginPage';
 import { RegisterPage } from '@/features/auth/components/RegisterPage';
+import { RequestInvitePage } from '@/features/auth/components/RequestInvitePage';
 import ConsolePage from '@/features/console/components/ConsolePage';
 import { ErrorFallback } from '@/UI/Elements/ErrorFallback';
 import NotFoundPage from './NotFound/NotFoundPage';
@@ -22,6 +23,11 @@ export function createRoutes(): RouteObject[] {
     {
       path: '/register',
       Component: RegisterPage,
+      ErrorBoundary: ErrorFallback,
+    },
+    {
+      path: '/request-invite',
+      Component: RequestInvitePage,
       ErrorBoundary: ErrorFallback,
     },
     {

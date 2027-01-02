@@ -24,6 +24,7 @@ import { isAbortError } from '@/features/console/errors';
 import { useDialogA11y } from '@/shared/hooks/useDialogA11y';
 import { Button } from '@/UI/Base/button';
 import { Label } from '@/UI/Base/label';
+import { PasswordInput } from './PasswordInput';
 
 export const PASSWORD_UPDATED_STATUS_MESSAGE =
   'Password updated. Other sessions have been signed out.';
@@ -59,6 +60,9 @@ export function ChangePasswordDialog({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [currentError, setCurrentError] = useState<string | null>(null);
   const [newError, setNewError] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
@@ -69,6 +73,9 @@ export function ChangePasswordDialog({
     setCurrentPassword('');
     setNewPassword('');
     setConfirmPassword('');
+    setShowCurrentPassword(false);
+    setShowNewPassword(false);
+    setShowConfirmPassword(false);
     setCurrentError(null);
     setNewError(null);
     setConfirmError(null);
@@ -239,7 +246,7 @@ export function ChangePasswordDialog({
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={currentId}>Current password</Label>
-            <input
+            <PasswordInput
               aria-describedby={
                 currentError !== null ? currentErrorId : undefined
               }
@@ -248,15 +255,17 @@ export function ChangePasswordDialog({
               className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-60"
               disabled={submitting}
               id={currentId}
+              name="current_password"
               onChange={(event) => {
                 setCurrentPassword(event.target.value);
                 setCurrentError(null);
                 setSubmitError(null);
               }}
+              onVisibleChange={setShowCurrentPassword}
               ref={currentInputRef}
               required
-              type="password"
               value={currentPassword}
+              visible={showCurrentPassword}
             />
             {currentError !== null && (
               <p
@@ -271,7 +280,7 @@ export function ChangePasswordDialog({
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={newId}>New password</Label>
-            <input
+            <PasswordInput
               aria-describedby={newError !== null ? newErrorId : undefined}
               aria-invalid={newError !== null}
               autoComplete="new-password"
@@ -280,14 +289,16 @@ export function ChangePasswordDialog({
               id={newId}
               maxLength={PASSWORD_MAX_LENGTH}
               minLength={PASSWORD_MIN_LENGTH}
+              name="new_password"
               onChange={(event) => {
                 setNewPassword(event.target.value);
                 setNewError(null);
                 setSubmitError(null);
               }}
+              onVisibleChange={setShowNewPassword}
               required
-              type="password"
               value={newPassword}
+              visible={showNewPassword}
             />
             <p className="text-xs text-muted-foreground">
               {`Use ${PASSWORD_MIN_LENGTH}–${PASSWORD_MAX_LENGTH} characters, different from your current password.`}
@@ -305,7 +316,7 @@ export function ChangePasswordDialog({
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={confirmId}>Confirm new password</Label>
-            <input
+            <PasswordInput
               aria-describedby={
                 confirmError !== null ? confirmErrorId : undefined
               }
@@ -314,14 +325,16 @@ export function ChangePasswordDialog({
               className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-60"
               disabled={submitting}
               id={confirmId}
+              name="confirm_password"
               onChange={(event) => {
                 setConfirmPassword(event.target.value);
                 setConfirmError(null);
                 setSubmitError(null);
               }}
+              onVisibleChange={setShowConfirmPassword}
               required
-              type="password"
               value={confirmPassword}
+              visible={showConfirmPassword}
             />
             {confirmError !== null && (
               <p

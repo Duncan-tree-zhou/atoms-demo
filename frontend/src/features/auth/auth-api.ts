@@ -21,6 +21,7 @@ export type RegistrationMode = 'invite_only' | 'disabled';
 export interface RegistrationConfig {
   mode: RegistrationMode;
   invite_required: boolean;
+  invite_requests_enabled?: boolean;
 }
 
 export interface RegisterPayload {
@@ -29,13 +30,25 @@ export interface RegisterPayload {
   invite_code: string;
 }
 
+export interface InviteRequestPayload {
+  applicant_name: string;
+  email: string;
+  reason: string;
+  website?: string;
+}
+
+export interface InviteRequestResponse {
+  status: 'submitted';
+}
+
 export type AuthOperation =
   | 'me'
   | 'login'
   | 'logout'
   | 'change_password'
   | 'registration_config'
-  | 'register';
+  | 'register'
+  | 'invite_request';
 
 export const INVALID_CREDENTIALS_MESSAGE = 'Invalid username or password.';
 export const LOGIN_UNAVAILABLE_MESSAGE =
@@ -61,6 +74,14 @@ export const REGISTER_UNAVAILABLE_MESSAGE =
   'Registration is temporarily unavailable. Please try again.';
 export const REGISTER_CONFIG_ERROR_MESSAGE =
   'Could not load registration settings.';
+export const INVITE_REQUEST_INVALID_REQUEST_MESSAGE =
+  'Check your name, email address, and reason and try again.';
+export const INVITE_REQUEST_RATE_LIMIT_MESSAGE =
+  'Too many invite requests. Please try again later.';
+export const INVITE_REQUEST_QUEUE_FULL_MESSAGE =
+  'Invite request queue is temporarily full. Please try again later.';
+export const INVITE_REQUEST_UNAVAILABLE_MESSAGE =
+  'Invite requests are temporarily unavailable. Please try again.';
 export const AUTH_CHECK_UNAVAILABLE_MESSAGE =
   'The Aether service is temporarily unavailable. Please try again.';
 export const AUTH_CHECK_ERROR_MESSAGE =
@@ -203,10 +224,30 @@ export function parseRegistrationConfig(
   payload: unknown,
 ): RegistrationConfig | null {
   if (!isRecord(payload)) return null;
-  const { mode, invite_required } = payload;
+  const { mode, invite_required, invite_requests_enabled } = payload;
   if (mode !== 'invite_only' && mode !== 'disabled') return null;
   if (typeof invite_required !== 'boolean') return null;
-  return { mode, invite_required };
+  if (
+    invite_requests_enabled !== undefined &&
+    typeof invite_requests_enabled !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    mode,
+    invite_required,
+    ...(invite_requests_enabled !== undefined
+      ? { invite_requests_enabled }
+      : {}),
+  };
+}
+
+export function parseInviteRequestResponse(
+  payload: unknown,
+): InviteRequestResponse | null {
+  if (!isRecord(payload)) return null;
+  if (payload.status !== 'submitted') return null;
+  return { status: 'submitted' };
 }
 
 export function retryAfterSeconds(
@@ -238,6 +279,14 @@ export function registerRateLimitMessageFor(seconds: number | null): string {
   if (seconds === null) return REGISTER_RATE_LIMIT_MESSAGE;
   const unit = seconds === 1 ? 'second' : 'seconds';
   return `Too many registration attempts. Please wait ${seconds} ${unit} and try again.`;
+}
+
+export function inviteRequestRateLimitMessageFor(
+  seconds: number | null,
+): string {
+  if (seconds === null) return INVITE_REQUEST_RATE_LIMIT_MESSAGE;
+  const unit = seconds === 1 ? 'second' : 'seconds';
+  return `Too many invite requests. Please wait ${seconds} ${unit} and try again.`;
 }
 
 export function authErrorMessageFor(
@@ -387,6 +436,45 @@ export function authErrorMessageFor(
       message: REGISTER_UNAVAILABLE_MESSAGE,
     };
   }
+  if (operation === 'invite_request') {
+    if (status === 400) {
+      return {
+        code: envelope.code ?? 'invalid_request',
+        message:
+          envelope.message?.trim() || INVITE_REQUEST_INVALID_REQUEST_MESSAGE,
+      };
+    }
+    if (status === 403) {
+      return {
+        code: envelope.code ?? 'registration_disabled',
+        message: envelope.message?.trim() || REGISTRATION_DISABLED_MESSAGE,
+      };
+    }
+    if (status === 429) {
+      return {
+        code: envelope.code ?? 'rate_limited',
+        message: inviteRequestRateLimitMessageFor(
+          retryAfterSeconds(retryAfter),
+        ),
+      };
+    }
+    if (status === 503 && envelope.code === 'invite_request_queue_full') {
+      return {
+        code: 'invite_request_queue_full',
+        message: envelope.message?.trim() || INVITE_REQUEST_QUEUE_FULL_MESSAGE,
+      };
+    }
+    if (status >= 500) {
+      return {
+        code: envelope.code ?? 'service_unavailable',
+        message: INVITE_REQUEST_UNAVAILABLE_MESSAGE,
+      };
+    }
+    return {
+      code: envelope.code ?? 'invite_request_failed',
+      message: INVITE_REQUEST_UNAVAILABLE_MESSAGE,
+    };
+  }
   if (operation === 'registration_config') {
     return {
       code: envelope.code ?? 'registration_config_failed',
@@ -437,6 +525,10 @@ export interface AuthApi {
   logout: () => Promise<void>;
   getRegistrationConfig: (signal?: AbortSignal) => Promise<RegistrationConfig>;
   register: (body: RegisterPayload, signal?: AbortSignal) => Promise<AuthUser>;
+  submitInviteRequest: (
+    body: InviteRequestPayload,
+    signal?: AbortSignal,
+  ) => Promise<InviteRequestResponse>;
   changePassword: (
     body: ChangePasswordPayload,
     signal?: AbortSignal,
@@ -508,7 +600,8 @@ export function createAuthApi(
         response.status,
         (operation === 'login' ||
           operation === 'change_password' ||
-          operation === 'register') &&
+          operation === 'register' ||
+          operation === 'invite_request') &&
           response.status === 429
           ? retryAfterSeconds(retryAfter)
           : null,
@@ -585,6 +678,36 @@ export function createAuthApi(
         );
       }
       return user;
+    },
+
+    async submitInviteRequest(
+      { applicant_name, email, reason, website },
+      signal,
+    ) {
+      const { payload } = await send(
+        'invite_request',
+        '/auth/invite-requests',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            applicant_name,
+            email,
+            reason,
+            website: website ?? '',
+          }),
+          signal,
+          cache: 'no-store',
+        },
+      );
+      const parsed = parseInviteRequestResponse(payload);
+      if (!parsed) {
+        throw new AuthApiError(
+          'invite_request_failed',
+          INVITE_REQUEST_UNAVAILABLE_MESSAGE,
+          201,
+        );
+      }
+      return parsed;
     },
 
     async changePassword({ current_password, new_password }, signal) {

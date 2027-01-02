@@ -6,6 +6,7 @@ import { Label } from '@/UI/Base/label';
 import { useAuth } from '../AuthProvider';
 import { type AuthUser, authApi, type RegistrationMode } from '../auth-api';
 import {
+  LOGIN_COPY,
   type LoginLocale,
   REGISTER_COPY,
   type RegisterError,
@@ -29,6 +30,7 @@ import {
   useAuthDocumentMetadata,
 } from './AuthPageLayout';
 import { AuthSpinner } from './AuthSpinner';
+import { PasswordInput } from './PasswordInput';
 
 type FieldValidationKey =
   | 'invite_required'
@@ -159,10 +161,13 @@ function RegisterForm({
   const [registrationMode, setRegistrationMode] = useState<
     RegistrationMode | 'checking'
   >('checking');
+  const [inviteRequestsEnabled, setInviteRequestsEnabled] = useState(true);
   const [inviteCode, setInviteCode] = useState(initialInviteCode);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [fieldErrors, setFieldErrors] =
     useState<RegisterFieldErrors>(EMPTY_FIELD_ERRORS);
   const [pending, setPending] = useState(false);
@@ -173,6 +178,7 @@ function RegisterForm({
   const submitAbortRef = useRef<AbortController | null>(null);
 
   const copy = REGISTER_COPY[locale];
+  const loginCopy = LOGIN_COPY[locale];
   const errorMessage = registerErrorMessage(error, locale);
 
   useAuthDocumentMetadata(copy.htmlLang, copy.title);
@@ -192,12 +198,16 @@ function RegisterForm({
       (config) => {
         if (!mountedRef.current || controller.signal.aborted) return;
         setRegistrationMode(config.mode);
+        setInviteRequestsEnabled(
+          config.invite_requests_enabled ?? config.mode === 'invite_only',
+        );
       },
       () => {
         if (!mountedRef.current || controller.signal.aborted) return;
         // If config discovery transiently fails, keep the form accessible;
         // POST /api/auth/register remains authoritative server-side.
         setRegistrationMode('invite_only');
+        setInviteRequestsEnabled(true);
       },
     );
     return () => {
@@ -254,6 +264,8 @@ function RegisterForm({
       if (submitAbortRef.current === controller) submitAbortRef.current = null;
       setPassword('');
       setConfirmPassword('');
+      setShowPassword(false);
+      setShowConfirmPassword(false);
       onRegistered(user);
     } catch (caught) {
       if (!mountedRef.current || controller.signal.aborted) return;
@@ -474,7 +486,7 @@ function RegisterForm({
 
                 <div className="flex min-w-0 flex-col gap-1.5">
                   <Label htmlFor={passwordId}>{copy.passwordLabel}</Label>
-                  <input
+                  <PasswordInput
                     aria-describedby={
                       passwordErr !== null ? passwordErrorId : undefined
                     }
@@ -482,6 +494,7 @@ function RegisterForm({
                     autoComplete="new-password"
                     className={authInputClassName}
                     disabled={pending}
+                    hideLabel={loginCopy.hidePasswordLabel}
                     id={passwordId}
                     maxLength={PASSWORD_MAX_LENGTH}
                     minLength={PASSWORD_MIN_LENGTH}
@@ -493,9 +506,11 @@ function RegisterForm({
                       }
                       clearServerError();
                     }}
+                    onVisibleChange={setShowPassword}
                     required
-                    type="password"
+                    showLabel={loginCopy.showPasswordLabel}
                     value={password}
+                    visible={showPassword}
                   />
                   <p className="text-xs text-muted-foreground">
                     {copy.passwordHint}
@@ -513,7 +528,7 @@ function RegisterForm({
 
                 <div className="flex min-w-0 flex-col gap-1.5">
                   <Label htmlFor={confirmId}>{copy.confirmPasswordLabel}</Label>
-                  <input
+                  <PasswordInput
                     aria-describedby={
                       confirmErr !== null ? confirmErrorId : undefined
                     }
@@ -521,6 +536,7 @@ function RegisterForm({
                     autoComplete="new-password"
                     className={authInputClassName}
                     disabled={pending}
+                    hideLabel={loginCopy.hidePasswordLabel}
                     id={confirmId}
                     maxLength={PASSWORD_MAX_LENGTH}
                     name="confirm_password"
@@ -534,9 +550,11 @@ function RegisterForm({
                       }
                       clearServerError();
                     }}
+                    onVisibleChange={setShowConfirmPassword}
                     required
-                    type="password"
+                    showLabel={loginCopy.showPasswordLabel}
                     value={confirmPassword}
+                    visible={showConfirmPassword}
                   />
                   {confirmErr !== null && (
                     <p
@@ -576,15 +594,29 @@ function RegisterForm({
                 </Button>
               </form>
 
-              <p className="border-t border-border/70 pt-4 text-center text-sm text-muted-foreground">
-                {`${copy.signInPrompt} `}
-                <Link
-                  className="font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:rounded-xs focus-visible:ring-2 focus-visible:ring-ring"
-                  to="/login"
-                >
-                  {copy.signInLinkText}
-                </Link>
-              </p>
+              <div className="flex flex-col gap-2 border-t border-border/70 pt-4 text-center text-sm text-muted-foreground">
+                <p>
+                  {`${copy.signInPrompt} `}
+                  <Link
+                    className="font-medium text-primary underline-offset-4 outline-none hover:underline focus-visible:rounded-xs focus-visible:ring-2 focus-visible:ring-ring"
+                    to="/login"
+                  >
+                    {copy.signInLinkText}
+                  </Link>
+                </p>
+                {registrationMode === 'invite_only' &&
+                  inviteRequestsEnabled && (
+                    <p className="text-xs text-muted-foreground">
+                      {`${copy.requestInvitePrompt} `}
+                      <Link
+                        className="font-medium text-foreground/80 underline-offset-4 outline-none hover:text-foreground hover:underline focus-visible:rounded-xs focus-visible:ring-2 focus-visible:ring-ring"
+                        to="/request-invite"
+                      >
+                        {copy.requestInviteLinkText}
+                      </Link>
+                    </p>
+                  )}
+              </div>
             </>
           )}
         </Card>

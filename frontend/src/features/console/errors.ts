@@ -17,6 +17,15 @@ const errorMessages: Record<string, string> = {
   forbidden: 'Admin access required.',
   user_not_found: 'This user account could not be found.',
   invite_not_found: 'Invite code not found.',
+  invite_request_not_found: 'Invite request not found.',
+  request_already_reviewed: 'This invite request has already been reviewed.',
+  request_not_approved: 'Only approved invite requests can be resent.',
+  email_send_in_progress:
+    'An email delivery is already in progress for this request.',
+  invite_already_used:
+    'The issued invite code has already been used to register an account.',
+  invite_request_queue_full:
+    'Invite request queue is temporarily full. Please try again later.',
   user_token_limit_reached: USER_TOKEN_LIMIT_REACHED_MESSAGE,
   invalid_current_password: 'Current password is incorrect.',
   password_unchanged:

@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { PasswordInput } from '@/features/auth/components/PasswordInput';
 import {
   generateStrongPassword,
   PASSWORD_MAX_LENGTH,
@@ -275,18 +276,9 @@ export function AdminResetPasswordDialog({
                   )}
                   {copied ? 'Copied' : 'Copy'}
                 </Button>
-                <Button
-                  disabled={submitting}
-                  onClick={() => setShowPassword((current) => !current)}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                >
-                  {showPassword ? 'Hide' : 'Show'}
-                </Button>
               </div>
             </div>
-            <input
+            <PasswordInput
               aria-describedby={
                 passwordError !== null ? passwordErrorId : undefined
               }
@@ -297,6 +289,7 @@ export function AdminResetPasswordDialog({
               id={passwordId}
               maxLength={PASSWORD_MAX_LENGTH}
               minLength={PASSWORD_MIN_LENGTH}
+              name="new_password"
               onChange={(event) => {
                 setNewPassword(event.target.value);
                 setPasswordError(null);
@@ -304,10 +297,11 @@ export function AdminResetPasswordDialog({
                 setCopied(false);
                 setCopyFeedback(null);
               }}
+              onVisibleChange={setShowPassword}
               ref={passwordInputRef}
               required
-              type={showPassword ? 'text' : 'password'}
               value={newPassword}
+              visible={showPassword}
             />
             <p className="text-xs text-muted-foreground">
               {`Must be ${PASSWORD_MIN_LENGTH}–${PASSWORD_MAX_LENGTH} characters. Copy before submitting; it will not be shown again.`}
