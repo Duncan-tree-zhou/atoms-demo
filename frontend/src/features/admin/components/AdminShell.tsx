@@ -20,7 +20,7 @@ import { AtomsWordmark } from '@/features/console/components/AtomsLogo';
 import { CloseIcon } from '@/features/console/components/Icons';
 import { Button } from '@/UI/Base/button';
 
-export type AdminSectionTab = 'overview' | 'sessions' | 'users';
+export type AdminSectionTab = 'overview' | 'sessions' | 'users' | 'invites';
 
 const ADMIN_TABS: readonly {
   id: AdminSectionTab;
@@ -45,6 +45,12 @@ const ADMIN_TABS: readonly {
     label: 'Users',
     to: '/admin/users',
     panelId: 'admin-panel-users',
+  },
+  {
+    id: 'invites',
+    label: 'Invites',
+    to: '/admin/invites',
+    panelId: 'admin-panel-invites',
   },
 ];
 
@@ -80,6 +86,7 @@ export function AdminShell({
     overview: null,
     sessions: null,
     users: null,
+    invites: null,
   });
 
   useEffect(() => {

@@ -110,6 +110,7 @@ type ChatViewProps = {
   onSessionDeleted?: (sessionId: string) => void;
   onDeleteSession: (session: Session) => void;
   onNewSession?: () => void;
+  onTurnFinished?: (sessionId: string) => void;
   initialPrompt?: string | null;
   onInitialPromptConsumed?: (sessionId: string) => void;
   activeTab: ConsoleTab;
@@ -298,6 +299,7 @@ export function ChatView({
   onSessionDeleted,
   onDeleteSession,
   onNewSession,
+  onTurnFinished,
   initialPrompt = null,
   onInitialPromptConsumed,
   activeTab,
@@ -343,6 +345,7 @@ export function ChatView({
     }, []),
     onStateChange,
     onStatus,
+    onTurnFinished,
     sessionId,
   });
 

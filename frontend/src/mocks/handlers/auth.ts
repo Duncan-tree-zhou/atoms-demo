@@ -1,5 +1,14 @@
 import { HttpResponse, http } from 'msw';
-import type { AuthRole, AuthUser } from '@/features/auth/auth-api';
+import type {
+  AuthRole,
+  AuthUser,
+  RegistrationMode,
+} from '@/features/auth/auth-api';
+import { ADMIN_USERNAME_PATTERN } from '@/features/auth/password-utils';
+import type {
+  AdminInviteStatus,
+  AdminInviteSummary,
+} from '@/features/console/admin-types';
 import { env } from '@/shared/config/env';
 import { buildApiUrl } from '@/shared/helpers/api-url';
 
@@ -7,6 +16,8 @@ export interface MockAuthUser {
   id?: string;
   username: string;
   role?: AuthRole;
+  lifetime_tokens_used?: number;
+  max_total_tokens?: number | null;
 }
 
 export interface MockAccountRecord {
@@ -16,9 +27,27 @@ export interface MockAccountRecord {
   role: AuthRole;
   is_active: boolean;
   max_retained_sessions: number;
+  lifetime_tokens_used: number;
+  max_total_tokens: number | null;
+  invited_by_code_prefix: string | null;
   last_login_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface MockInviteRecord {
+  id: string;
+  code: string;
+  code_prefix: string;
+  note: string;
+  max_uses: number;
+  used_count: number;
+  default_max_retained_sessions: number;
+  default_max_total_tokens: number | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_by_username: string | null;
+  created_at: string;
 }
 
 export type MockAuthMeFailure =
@@ -39,6 +68,14 @@ export type MockAuthChangePasswordFailure =
   | 'none'
   | 'unauthorized'
   | 'rate_limited'
+  | 'unavailable'
+  | 'internal'
+  | 'network';
+
+export type MockAuthRegisterFailure =
+  | 'none'
+  | 'rate_limited'
+  | 'capacity_reached'
   | 'unavailable'
   | 'internal'
   | 'network';
@@ -68,6 +105,9 @@ export interface MockAuthConfig {
   loginFailure?: MockAuthLoginFailure;
   logoutFailure?: MockAuthLogoutFailure;
   changePasswordFailure?: MockAuthChangePasswordFailure;
+  registerFailure?: MockAuthRegisterFailure;
+  registrationMode?: RegistrationMode;
+  maxTotalUsers?: number;
   retryAfterSeconds?: number;
 }
 
@@ -85,6 +125,9 @@ function defaultAccounts(): Map<string, MockAccountRecord> {
     role: 'admin',
     is_active: true,
     max_retained_sessions: 20,
+    lifetime_tokens_used: 0,
+    max_total_tokens: null,
+    invited_by_code_prefix: null,
     last_login_at: '2026-12-31T10:30:00Z',
     created_at: '2026-12-31T08:00:00Z',
     updated_at: '2026-12-31T10:30:00Z',
@@ -96,6 +139,9 @@ function defaultAccounts(): Map<string, MockAccountRecord> {
     role: 'user',
     is_active: true,
     max_retained_sessions: 10,
+    lifetime_tokens_used: 0,
+    max_total_tokens: null,
+    invited_by_code_prefix: null,
     last_login_at: '2026-12-31T10:15:00Z',
     created_at: '2026-12-31T08:00:00Z',
     updated_at: '2026-12-31T10:15:00Z',
@@ -104,11 +150,15 @@ function defaultAccounts(): Map<string, MockAccountRecord> {
 }
 
 let accounts = defaultAccounts();
+let invites = new Map<string, MockInviteRecord>();
 let sessionUser: AuthUser | null = { ...MOCK_FIXTURE_USER };
 let meFailure: MockAuthMeFailure = 'none';
 let loginFailure: MockAuthLoginFailure = 'none';
 let logoutFailure: MockAuthLogoutFailure = 'none';
 let changePasswordFailure: MockAuthChangePasswordFailure = 'none';
+let registerFailure: MockAuthRegisterFailure = 'none';
+let registrationMode: RegistrationMode = 'invite_only';
+let maxTotalUsers = 200;
 let retryAfterSeconds = 60;
 
 export const authMeUrl = buildApiUrl(env.API_URL, '/auth/me');
@@ -118,6 +168,153 @@ export const authChangePasswordUrl = buildApiUrl(
   env.API_URL,
   '/auth/change-password',
 );
+export const authRegistrationConfigUrl = buildApiUrl(
+  env.API_URL,
+  '/auth/registration-config',
+);
+export const authRegisterUrl = buildApiUrl(env.API_URL, '/auth/register');
+
+const INVITE_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
+let mockInviteCounter = 0;
+
+export function generateMockInviteCode(): string {
+  mockInviteCounter += 1;
+  const groups: string[] = [];
+  let seed = mockInviteCounter * 7919 + 104_729;
+  for (let g = 0; g < 4; g += 1) {
+    let chunk = '';
+    for (let i = 0; i < 5; i += 1) {
+      seed = (seed * 1_103_515_245 + 12_345) % 0x7f_ff_ff_ff;
+      chunk += INVITE_CODE_ALPHABET[seed % INVITE_CODE_ALPHABET.length] ?? 'A';
+    }
+    groups.push(chunk);
+  }
+  return `AETH-${groups.join('-')}`;
+}
+
+export function computeMockInviteStatus(
+  invite: MockInviteRecord,
+  nowMs = Date.now(),
+): AdminInviteStatus {
+  if (invite.revoked_at !== null) return 'revoked';
+  if (invite.used_count >= invite.max_uses) return 'exhausted';
+  if (invite.expires_at !== null) {
+    const expiresMs = Date.parse(invite.expires_at);
+    if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) return 'expired';
+  }
+  return 'active';
+}
+
+export function toAdminInviteSummary(
+  invite: MockInviteRecord,
+): AdminInviteSummary {
+  return {
+    id: invite.id,
+    code_prefix: invite.code_prefix,
+    note: invite.note,
+    status: computeMockInviteStatus(invite),
+    max_uses: invite.max_uses,
+    used_count: invite.used_count,
+    default_max_retained_sessions: invite.default_max_retained_sessions,
+    default_max_total_tokens: invite.default_max_total_tokens,
+    expires_at: invite.expires_at,
+    revoked_at: invite.revoked_at,
+    created_by_username: invite.created_by_username,
+    created_at: invite.created_at,
+  };
+}
+
+export function seedMockInvite(
+  seed: Partial<MockInviteRecord> & { id?: string; code?: string } = {},
+): MockInviteRecord {
+  const code = (seed.code ?? generateMockInviteCode()).trim().toUpperCase();
+  const id = seed.id ?? crypto.randomUUID();
+  const existing = invites.get(id);
+  const record: MockInviteRecord = {
+    id,
+    code,
+    code_prefix: seed.code_prefix ?? code.slice(0, 10),
+    note: seed.note ?? existing?.note ?? '',
+    max_uses: seed.max_uses ?? existing?.max_uses ?? 1,
+    used_count: seed.used_count ?? existing?.used_count ?? 0,
+    default_max_retained_sessions:
+      seed.default_max_retained_sessions ??
+      existing?.default_max_retained_sessions ??
+      3,
+    default_max_total_tokens:
+      seed.default_max_total_tokens !== undefined
+        ? seed.default_max_total_tokens
+        : (existing?.default_max_total_tokens ?? 5_000_000),
+    expires_at:
+      seed.expires_at !== undefined
+        ? seed.expires_at
+        : (existing?.expires_at ?? '2027-01-09T12:00:00Z'),
+    revoked_at:
+      seed.revoked_at !== undefined
+        ? seed.revoked_at
+        : (existing?.revoked_at ?? null),
+    created_by_username:
+      seed.created_by_username !== undefined
+        ? seed.created_by_username
+        : (existing?.created_by_username ?? 'mock-admin'),
+    created_at:
+      seed.created_at ?? existing?.created_at ?? '2027-01-02T12:00:00Z',
+  };
+  invites.set(record.id, record);
+  return { ...record };
+}
+
+export function getMockInvites(): MockInviteRecord[] {
+  return [...invites.values()]
+    .sort((a, b) => {
+      const createdCmp = b.created_at.localeCompare(a.created_at);
+      return createdCmp !== 0 ? createdCmp : b.id.localeCompare(a.id);
+    })
+    .map((item) => ({ ...item }));
+}
+
+export function getMockInviteById(id: string): MockInviteRecord | undefined {
+  const found = invites.get(id);
+  return found ? { ...found } : undefined;
+}
+
+export function updateMockInviteRecord(
+  id: string,
+  updater: (current: MockInviteRecord) => MockInviteRecord,
+): MockInviteRecord | undefined {
+  const current = invites.get(id);
+  if (!current) return undefined;
+  const next = updater({ ...current });
+  invites.set(id, next);
+  return { ...next };
+}
+
+function findActiveInviteByCode(code: string): MockInviteRecord | undefined {
+  const canonical = code.trim().toUpperCase();
+  for (const invite of invites.values()) {
+    if (
+      invite.code.toUpperCase() === canonical &&
+      computeMockInviteStatus(invite) === 'active'
+    ) {
+      return invite;
+    }
+  }
+  return undefined;
+}
+
+function toAuthUser(account: MockAccountRecord): AuthUser {
+  return {
+    id: account.id,
+    username: account.username,
+    role: account.role,
+    ...(account.lifetime_tokens_used > 0 || account.max_total_tokens !== null
+      ? {
+          lifetime_tokens_used: account.lifetime_tokens_used,
+          max_total_tokens: account.max_total_tokens,
+        }
+      : {}),
+  };
+}
 
 export function seedMockAccount(
   seed: Partial<MockAccountRecord> & { id: string; username: string },
@@ -131,6 +328,16 @@ export function seedMockAccount(
     is_active: seed.is_active ?? existing?.is_active ?? true,
     max_retained_sessions:
       seed.max_retained_sessions ?? existing?.max_retained_sessions ?? 10,
+    lifetime_tokens_used:
+      seed.lifetime_tokens_used ?? existing?.lifetime_tokens_used ?? 0,
+    max_total_tokens:
+      seed.max_total_tokens !== undefined
+        ? seed.max_total_tokens
+        : (existing?.max_total_tokens ?? null),
+    invited_by_code_prefix:
+      seed.invited_by_code_prefix !== undefined
+        ? seed.invited_by_code_prefix
+        : (existing?.invited_by_code_prefix ?? null),
     last_login_at:
       seed.last_login_at !== undefined
         ? seed.last_login_at
@@ -165,11 +372,7 @@ export function updateMockAccountRecord(
     if (!next.is_active) {
       sessionUser = null;
     } else {
-      sessionUser = {
-        id: next.id,
-        username: next.username,
-        role: next.role,
-      };
+      sessionUser = toAuthUser(next);
     }
   }
   return { ...next };
@@ -208,13 +411,15 @@ export function configureMockAuth(config: MockAuthConfig = {}) {
         id,
         username: config.user.username,
         role,
+        ...(config.user.lifetime_tokens_used !== undefined
+          ? { lifetime_tokens_used: config.user.lifetime_tokens_used }
+          : {}),
+        ...(config.user.max_total_tokens !== undefined
+          ? { max_total_tokens: config.user.max_total_tokens }
+          : {}),
         ...(config.password !== undefined ? { password: config.password } : {}),
       });
-      sessionUser = {
-        id: updated.id,
-        username: updated.username,
-        role: updated.role,
-      };
+      sessionUser = toAuthUser(updated);
     }
   } else if (config.password !== undefined) {
     const targetId = sessionUser?.id ?? MOCK_USER_ID;
@@ -235,6 +440,15 @@ export function configureMockAuth(config: MockAuthConfig = {}) {
   if (config.changePasswordFailure !== undefined) {
     changePasswordFailure = config.changePasswordFailure;
   }
+  if (config.registerFailure !== undefined) {
+    registerFailure = config.registerFailure;
+  }
+  if (config.registrationMode !== undefined) {
+    registrationMode = config.registrationMode;
+  }
+  if (config.maxTotalUsers !== undefined) {
+    maxTotalUsers = config.maxTotalUsers;
+  }
   if (config.retryAfterSeconds !== undefined) {
     retryAfterSeconds = config.retryAfterSeconds;
   }
@@ -248,20 +462,21 @@ export function getMockAuthUser(): AuthUser | null {
   if (sessionUser === null) return null;
   const account = accounts.get(sessionUser.id);
   if (!account?.is_active) return null;
-  return {
-    id: account.id,
-    username: account.username,
-    role: account.role,
-  };
+  return toAuthUser(account);
 }
 
 export function resetMockAuth() {
   accounts = defaultAccounts();
+  invites = new Map();
+  mockInviteCounter = 0;
   sessionUser = { ...MOCK_FIXTURE_USER };
   meFailure = 'none';
   loginFailure = 'none';
   logoutFailure = 'none';
   changePasswordFailure = 'none';
+  registerFailure = 'none';
+  registrationMode = 'invite_only';
+  maxTotalUsers = 200;
   retryAfterSeconds = 60;
 }
 
@@ -373,14 +588,142 @@ export const authHandlers = [
     const now = new Date().toISOString();
     account.last_login_at = now;
     account.updated_at = now;
-    sessionUser = {
-      id: account.id,
-      username: account.username,
-      role: account.role,
-    };
+    sessionUser = toAuthUser(account);
     return HttpResponse.json(
       { user: { ...sessionUser } },
       { headers: noStoreHeaders },
+    );
+  }),
+
+  http.get(authRegistrationConfigUrl, () => {
+    return HttpResponse.json(
+      {
+        mode: registrationMode,
+        invite_required: registrationMode === 'invite_only',
+      },
+      { headers: noStoreHeaders },
+    );
+  }),
+
+  http.post(authRegisterUrl, async ({ request }) => {
+    if (registrationMode === 'disabled') {
+      return errorEnvelope(
+        403,
+        'registration_disabled',
+        'Registration is currently disabled.',
+      );
+    }
+    if (registerFailure === 'network') return HttpResponse.error();
+    if (registerFailure === 'rate_limited') {
+      return errorEnvelope(
+        429,
+        'rate_limited',
+        'Too many registration attempts. Please try again later.',
+        { 'Retry-After': String(retryAfterSeconds) },
+      );
+    }
+    if (registerFailure === 'unavailable') {
+      return errorEnvelope(503, 'service_unavailable', 'Service unavailable.');
+    }
+    if (registerFailure === 'internal') {
+      return errorEnvelope(500, 'internal_error', 'Internal server error.');
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    const { username, password, invite_code } = body as {
+      username?: unknown;
+      password?: unknown;
+      invite_code?: unknown;
+    };
+    if (
+      typeof username !== 'string' ||
+      typeof password !== 'string' ||
+      typeof invite_code !== 'string'
+    ) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid request body.');
+    }
+    const normalizedUsername = username.trim().toLowerCase();
+    if (!ADMIN_USERNAME_PATTERN.test(normalizedUsername)) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid username.');
+    }
+    const passwordLen = [...password].length;
+    if (passwordLen < 8 || passwordLen > 128 || password.trim() === '') {
+      return errorEnvelope(400, 'invalid_request', 'Invalid password.');
+    }
+    const canonicalCode = invite_code.trim().toUpperCase();
+    const hasControl = [...canonicalCode].some((ch) => {
+      const cp = ch.codePointAt(0);
+      return cp !== undefined && (cp < 0x20 || cp === 0x7f);
+    });
+    if (canonicalCode.length === 0 || canonicalCode.length > 64 || hasControl) {
+      return errorEnvelope(400, 'invalid_request', 'Invalid invite code.');
+    }
+
+    const invite = findActiveInviteByCode(canonicalCode);
+    if (!invite) {
+      return errorEnvelope(
+        400,
+        'invalid_invite_code',
+        'Invalid or expired invite code.',
+      );
+    }
+
+    if (
+      registerFailure === 'capacity_reached' ||
+      accounts.size >= maxTotalUsers
+    ) {
+      return errorEnvelope(
+        409,
+        'registration_capacity_reached',
+        'Registration is currently at capacity. Please contact an administrator.',
+      );
+    }
+
+    const duplicate = [...accounts.values()].some(
+      (item) => item.username.toLowerCase() === normalizedUsername,
+    );
+    if (duplicate) {
+      return errorEnvelope(
+        409,
+        'username_already_exists',
+        'A user with this username already exists.',
+      );
+    }
+
+    invite.used_count += 1;
+    const now = new Date().toISOString();
+    const created = seedMockAccount({
+      id: crypto.randomUUID(),
+      username: normalizedUsername,
+      password,
+      role: 'user',
+      is_active: true,
+      max_retained_sessions: invite.default_max_retained_sessions,
+      lifetime_tokens_used: 0,
+      max_total_tokens: invite.default_max_total_tokens,
+      invited_by_code_prefix: invite.code_prefix,
+      last_login_at: now,
+      created_at: now,
+      updated_at: now,
+    });
+    sessionUser = {
+      id: created.id,
+      username: created.username,
+      role: created.role,
+      lifetime_tokens_used: created.lifetime_tokens_used,
+      max_total_tokens: created.max_total_tokens,
+    };
+    return HttpResponse.json(
+      { user: { ...sessionUser } },
+      { status: 201, headers: noStoreHeaders },
     );
   }),
 

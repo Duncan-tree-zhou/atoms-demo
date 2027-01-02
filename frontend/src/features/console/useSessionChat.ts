@@ -19,6 +19,8 @@ import {
   isAbortError,
   isSessionNotFoundError,
   isUnauthorizedError,
+  isUserTokenLimitReachedError,
+  USER_TOKEN_LIMIT_REACHED_CODE,
 } from './errors';
 import { parseServerFrame } from './frames';
 import { reconnectDelay } from './timing';
@@ -49,6 +51,7 @@ export interface SessionChatCallbacks {
   onAssetUpdated?: (sessionId: string, asset: MediaAsset) => void;
   onAssetDeleted?: (sessionId: string, assetId: string) => void;
   onSocketReady?: (sessionId: string, isReconnect: boolean) => void;
+  onTurnFinished?: (sessionId: string) => void;
   onStateChange?: (sessionId: string, state: ChatState) => void;
 }
 
@@ -87,6 +90,7 @@ export function useSessionChat({
   onAssetUpdated,
   onAssetDeleted,
   onSocketReady,
+  onTurnFinished,
   onStateChange,
   deletionResetToken = 0,
   initialState = null,
@@ -120,6 +124,7 @@ export function useSessionChat({
     onAssetUpdated,
     onAssetDeleted,
     onSocketReady,
+    onTurnFinished,
     onStateChange,
   });
 
@@ -146,6 +151,7 @@ export function useSessionChat({
       onAssetUpdated,
       onAssetDeleted,
       onSocketReady,
+      onTurnFinished,
       onStateChange,
     };
   }, [
@@ -157,6 +163,7 @@ export function useSessionChat({
     onAssetUpdated,
     onAssetDeleted,
     onSocketReady,
+    onTurnFinished,
     onStateChange,
   ]);
 
@@ -556,6 +563,14 @@ export function useSessionChat({
             callbacksRef.current.onDeleteProgress?.(sessionId, snapshot);
             break;
           }
+          case 'turn_finished':
+            callbacksRef.current.onTurnFinished?.(sessionId);
+            break;
+          case 'error':
+            if (frame.code === USER_TOKEN_LIMIT_REACHED_CODE) {
+              callbacksRef.current.onTurnFinished?.(sessionId);
+            }
+            break;
           default:
             break;
         }
@@ -711,6 +726,9 @@ export function useSessionChat({
           return;
         }
         const message = describeConsoleError(error);
+        if (isUserTokenLimitReachedError(error)) {
+          callbacksRef.current.onTurnFinished?.(session.id);
+        }
         // Keep the approve buttons pending/disabled while the post-error
         // refresh is in flight so stale actions cannot be clicked.
         dispatch({ type: 'approve_failed', message, keepPending: true });

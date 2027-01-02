@@ -25,6 +25,7 @@ import {
   writeStoredUsageColumns,
 } from '../usage-columns';
 import { useAdminUsage } from '../useAdminUsage';
+import { AdminInvitesTab } from './AdminInvitesTab';
 import { AdminOverviewCards } from './AdminOverviewCards';
 import { AdminSessionInspector } from './AdminSessionInspector';
 import { AdminSessionsTab } from './AdminSessionsTab';
@@ -272,6 +273,7 @@ function AdminOverviewAndUsage({ api }: { api: ConsoleApi }) {
 
 function resolveAdminTab(pathname: string): AdminSectionTab {
   const normalized = pathname.replace(/\/+$/, '').toLowerCase();
+  if (normalized === '/admin/invites') return 'invites';
   if (normalized === '/admin/users') return 'users';
   if (
     normalized === '/admin/sessions' ||
@@ -308,6 +310,7 @@ function AdminPage({ api = consoleApi }: AdminPageProps = {}) {
             <AdminSessionsTab api={api} />
           ))}
         {activeTab === 'users' && <AdminUsersTab api={api} />}
+        {activeTab === 'invites' && <AdminInvitesTab api={api} />}
       </div>
     </AdminShell>
   );

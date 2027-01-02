@@ -36,6 +36,15 @@ import { Label } from '@/UI/Base/label';
 const MIN_QUOTA = 1;
 const MAX_QUOTA = 100;
 const DEFAULT_QUOTA = 10;
+const DEFAULT_TOKEN_CAP = 5_000_000;
+
+function parsePositiveSafeInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return null;
+  return parsed;
+}
 
 export interface AdminCreateUserDialogProps {
   open: boolean;
@@ -56,10 +65,13 @@ export function AdminCreateUserDialog({
   const passwordId = useId();
   const roleId = useId();
   const quotaId = useId();
+  const tokenCapId = useId();
+  const tokenUnlimitedId = useId();
   const activeId = useId();
   const usernameErrorId = useId();
   const passwordErrorId = useId();
   const quotaErrorId = useId();
+  const tokenCapErrorId = useId();
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
@@ -73,11 +85,14 @@ export function AdminCreateUserDialog({
   const [showPassword, setShowPassword] = useState(false);
   const [role, setRole] = useState<AuthRole>('user');
   const [quotaDraft, setQuotaDraft] = useState(String(DEFAULT_QUOTA));
+  const [tokenCapUnlimited, setTokenCapUnlimited] = useState(true);
+  const [tokenCapDraft, setTokenCapDraft] = useState(String(DEFAULT_TOKEN_CAP));
   const [isActive, setIsActive] = useState(true);
 
   const [usernameError, setUsernameError] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [quotaError, setQuotaError] = useState<string | null>(null);
+  const [tokenCapError, setTokenCapError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -97,10 +112,13 @@ export function AdminCreateUserDialog({
     setShowPassword(false);
     setRole('user');
     setQuotaDraft(String(DEFAULT_QUOTA));
+    setTokenCapUnlimited(true);
+    setTokenCapDraft(String(DEFAULT_TOKEN_CAP));
     setIsActive(true);
     setUsernameError(null);
     setPasswordError(null);
     setQuotaError(null);
+    setTokenCapError(null);
     setSubmitError(null);
     setCopyFeedback(null);
     setCopied(false);
@@ -197,15 +215,29 @@ export function AdminCreateUserDialog({
       }
     }
 
+    let nextTokenCapError: string | null = null;
+    let parsedTokenCap: number | null = null;
+    if (!tokenCapUnlimited) {
+      const candidate = parsePositiveSafeInt(tokenCapDraft);
+      if (candidate === null) {
+        nextTokenCapError =
+          'Enter a positive whole number of tokens (or select Unlimited).';
+      } else {
+        parsedTokenCap = candidate;
+      }
+    }
+
     setUsernameError(nextUsernameError);
     setPasswordError(nextPasswordError);
     setQuotaError(nextQuotaError);
+    setTokenCapError(nextTokenCapError);
     setSubmitError(null);
 
     if (
       nextUsernameError !== null ||
       nextPasswordError !== null ||
-      nextQuotaError !== null
+      nextQuotaError !== null ||
+      nextTokenCapError !== null
     ) {
       return;
     }
@@ -223,6 +255,7 @@ export function AdminCreateUserDialog({
           password,
           role,
           max_retained_sessions: parsedQuota,
+          max_total_tokens: parsedTokenCap,
           is_active: isActive,
         },
         controller.signal,
@@ -474,6 +507,63 @@ export function AdminCreateUserDialog({
                 </p>
               )}
             </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor={tokenCapId}>Lifetime token cap</Label>
+              <label
+                className="flex cursor-pointer items-center gap-1.5 text-xs text-foreground"
+                htmlFor={tokenUnlimitedId}
+              >
+                <input
+                  checked={tokenCapUnlimited}
+                  className="size-3.5 rounded border-input accent-primary"
+                  disabled={submitting}
+                  id={tokenUnlimitedId}
+                  onChange={(event) => {
+                    setTokenCapUnlimited(event.target.checked);
+                    setTokenCapError(null);
+                    setSubmitError(null);
+                  }}
+                  type="checkbox"
+                />
+                <span>Unlimited</span>
+              </label>
+            </div>
+            {!tokenCapUnlimited && (
+              <input
+                aria-describedby={
+                  tokenCapError !== null ? tokenCapErrorId : undefined
+                }
+                aria-invalid={tokenCapError !== null}
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground tabular-nums shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-60"
+                disabled={submitting}
+                id={tokenCapId}
+                min={1}
+                onChange={(event) => {
+                  setTokenCapDraft(event.target.value);
+                  setTokenCapError(null);
+                  setSubmitError(null);
+                }}
+                type="number"
+                value={tokenCapDraft}
+              />
+            )}
+            <p className="text-xs text-muted-foreground">
+              {tokenCapUnlimited
+                ? 'No per-user lifetime token cap (the 100M per-session cap still applies).'
+                : 'Cumulative lifetime cap across all sessions ever owned by this user.'}
+            </p>
+            {tokenCapError !== null && (
+              <p
+                className="text-xs text-destructive"
+                id={tokenCapErrorId}
+                role="alert"
+              >
+                {tokenCapError}
+              </p>
+            )}
           </div>
 
           <label

@@ -92,6 +92,9 @@ describe('Auth next sanitization', () => {
       '/admin/login',
       '/admin/login/',
       '/ADMIN/LOGIN?next=%2Fadmin',
+      '/register',
+      '/register/',
+      '/REGISTER?invite=AETH-12345',
     ]) {
       expect(sanitizeNext(self), self).toBe(DEFAULT_NEXT_PATH);
     }

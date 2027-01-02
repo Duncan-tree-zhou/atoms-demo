@@ -127,6 +127,9 @@ export interface AdminUserSummary {
   max_retained_sessions: number;
   session_count: number;
   total_tokens: number;
+  lifetime_tokens_used: number;
+  max_total_tokens: number | null;
+  invited_by_code_prefix: string | null;
   last_login_at: string | null;
   created_at: string;
   updated_at: string;
@@ -142,6 +145,7 @@ export interface AdminUserCreateBody {
   password: string;
   role?: AuthRole;
   max_retained_sessions?: number;
+  max_total_tokens?: number | null;
   is_active?: boolean;
 }
 
@@ -149,6 +153,7 @@ export interface AdminUserPatchBody {
   is_active?: boolean;
   role?: AuthRole;
   max_retained_sessions?: number;
+  max_total_tokens?: number | null;
 }
 
 export interface AdminResetPasswordBody {
@@ -169,6 +174,46 @@ export interface AdminUserPatchResponse {
   offline_enforcement: AdminUserOfflineEnforcement;
 }
 
+export type AdminInviteStatus = 'active' | 'exhausted' | 'expired' | 'revoked';
+
+export interface AdminInviteSummary {
+  id: string;
+  code_prefix: string;
+  note: string;
+  status: AdminInviteStatus;
+  max_uses: number;
+  used_count: number;
+  default_max_retained_sessions: number;
+  default_max_total_tokens: number | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_by_username: string | null;
+  created_at: string;
+}
+
+export interface AdminInvitesResponse {
+  invites: AdminInviteSummary[];
+  total: number;
+}
+
+export interface AdminInviteCreateBody {
+  note?: string;
+  max_uses?: number;
+  expires_in_hours?: number | null;
+  default_max_retained_sessions?: number;
+  default_max_total_tokens?: number | null;
+}
+
+export interface AdminInviteCreateResponse {
+  invite: AdminInviteSummary;
+  code: string;
+  invite_path: string;
+}
+
+export interface AdminInviteRevokeResponse {
+  invite: AdminInviteSummary;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -182,7 +227,28 @@ function isNonNegativeInteger(value: unknown): value is number {
 }
 
 function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNullablePositiveSafeInteger(value: unknown): value is number | null {
+  return value === null || isPositiveInteger(value);
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+function isInviteStatus(value: unknown): value is AdminInviteStatus {
+  return (
+    value === 'active' ||
+    value === 'exhausted' ||
+    value === 'expired' ||
+    value === 'revoked'
+  );
 }
 
 function isFiniteNonNegativeNumber(value: unknown): value is number {
@@ -534,6 +600,22 @@ export function parseAdminUserSummary(
   ) {
     return null;
   }
+  const lifetimeTokensUsed =
+    payload.lifetime_tokens_used === undefined
+      ? payload.total_tokens
+      : payload.lifetime_tokens_used;
+  if (!isNonNegativeSafeInteger(lifetimeTokensUsed)) return null;
+
+  const maxTotalTokens =
+    payload.max_total_tokens === undefined ? null : payload.max_total_tokens;
+  if (!isNullablePositiveSafeInteger(maxTotalTokens)) return null;
+
+  const invitedByCodePrefix =
+    payload.invited_by_code_prefix === undefined
+      ? null
+      : payload.invited_by_code_prefix;
+  if (!isNullableString(invitedByCodePrefix)) return null;
+
   return {
     id: payload.id,
     username: payload.username,
@@ -542,6 +624,9 @@ export function parseAdminUserSummary(
     max_retained_sessions: payload.max_retained_sessions,
     session_count: payload.session_count,
     total_tokens: payload.total_tokens,
+    lifetime_tokens_used: lifetimeTokensUsed,
+    max_total_tokens: maxTotalTokens,
+    invited_by_code_prefix: invitedByCodePrefix,
     last_login_at: payload.last_login_at,
     created_at: payload.created_at,
     updated_at: payload.updated_at,
@@ -595,4 +680,85 @@ export function parseAdminUserPatchResponse(
       failed_session_ids: [...enforcement.failed_session_ids],
     },
   };
+}
+
+export function parseAdminInviteSummary(
+  payload: unknown,
+): AdminInviteSummary | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !isNonEmptyString(payload.id) ||
+    !isNonEmptyString(payload.code_prefix) ||
+    typeof payload.note !== 'string' ||
+    !isInviteStatus(payload.status) ||
+    !isPositiveInteger(payload.max_uses) ||
+    !isNonNegativeSafeInteger(payload.used_count) ||
+    !isPositiveInteger(payload.default_max_retained_sessions) ||
+    !isNullablePositiveSafeInteger(payload.default_max_total_tokens) ||
+    !isNullableTimestamp(payload.expires_at) ||
+    !isNullableTimestamp(payload.revoked_at) ||
+    (payload.created_by_username !== null &&
+      !isNonEmptyString(payload.created_by_username)) ||
+    !isNonEmptyString(payload.created_at)
+  ) {
+    return null;
+  }
+  return {
+    id: payload.id,
+    code_prefix: payload.code_prefix,
+    note: payload.note,
+    status: payload.status,
+    max_uses: payload.max_uses,
+    used_count: payload.used_count,
+    default_max_retained_sessions: payload.default_max_retained_sessions,
+    default_max_total_tokens: payload.default_max_total_tokens,
+    expires_at: payload.expires_at,
+    revoked_at: payload.revoked_at,
+    created_by_username: payload.created_by_username,
+    created_at: payload.created_at,
+  };
+}
+
+export function parseAdminInvitesResponse(
+  payload: unknown,
+): AdminInvitesResponse | null {
+  if (!isRecord(payload)) return null;
+  if (!Array.isArray(payload.invites) || !isNonNegativeInteger(payload.total)) {
+    return null;
+  }
+  const invites: AdminInviteSummary[] = [];
+  for (const item of payload.invites) {
+    const parsed = parseAdminInviteSummary(item);
+    if (!parsed) return null;
+    invites.push(parsed);
+  }
+  return { invites, total: payload.total };
+}
+
+export function parseAdminInviteCreateResponse(
+  payload: unknown,
+): AdminInviteCreateResponse | null {
+  if (!isRecord(payload)) return null;
+  const invite = parseAdminInviteSummary(payload.invite);
+  if (
+    !invite ||
+    !isNonEmptyString(payload.code) ||
+    !isNonEmptyString(payload.invite_path)
+  ) {
+    return null;
+  }
+  return {
+    invite,
+    code: payload.code,
+    invite_path: payload.invite_path,
+  };
+}
+
+export function parseAdminInviteRevokeResponse(
+  payload: unknown,
+): AdminInviteRevokeResponse | null {
+  if (!isRecord(payload)) return null;
+  const invite = parseAdminInviteSummary(payload.invite);
+  if (!invite) return null;
+  return { invite };
 }

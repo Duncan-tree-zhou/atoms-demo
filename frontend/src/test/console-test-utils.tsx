@@ -2,6 +2,7 @@ import { act } from '@testing-library/react';
 import type { Session } from '@/features/console/types';
 import { worker } from '@/mocks/browser';
 import {
+  adminInvitesUrl,
   adminOverviewUrl,
   adminSessionsUrl,
   adminUsageSessionsUrl,
@@ -10,6 +11,8 @@ import {
   authLoginUrl,
   authLogoutUrl,
   authMeUrl,
+  authRegisterUrl,
+  authRegistrationConfigUrl,
   configureMockAdminRuntime,
   configureMockAuth,
   MOCK_ADMIN_ID,
@@ -17,6 +20,7 @@ import {
   MOCK_FIXTURE_USER,
   MOCK_USER_ID,
   seedMockAccount,
+  seedMockInvite,
   setMockAuthUser,
 } from '@/mocks/handlers';
 import { env } from '@/shared/config/env';
@@ -71,6 +75,7 @@ import { MockWebSocket } from './mock-websocket';
 
 export {
   ASSET_ID,
+  adminInvitesUrl,
   adminOverviewUrl,
   adminSessionsUrl,
   adminUsageSessionsUrl,
@@ -79,6 +84,8 @@ export {
   authLoginUrl,
   authLogoutUrl,
   authMeUrl,
+  authRegisterUrl,
+  authRegistrationConfigUrl,
   configureMockAdminRuntime,
   configureMockAuth,
   MOCK_ADMIN_ID,
@@ -129,6 +136,7 @@ export {
   SAMPLE_SHA256,
   SESSION_ID,
   seedMockAccount,
+  seedMockInvite,
   setMockAuthUser,
   VIDEO_ASSET_ID,
   worker,

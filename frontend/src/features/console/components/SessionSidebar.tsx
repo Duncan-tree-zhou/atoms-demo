@@ -45,6 +45,8 @@ type SessionSidebarProps = {
   onClose?: () => void;
   showAdminLink?: boolean;
   username?: string;
+  lifetimeTokensUsed?: number;
+  maxTotalTokens?: number | null;
   signOutPending?: boolean;
   signOutError?: string | null;
   onSignOut?: () => void;
@@ -152,6 +154,8 @@ export function SessionSidebar({
   onClose,
   showAdminLink = false,
   username,
+  lifetimeTokensUsed,
+  maxTotalTokens,
   signOutPending = false,
   signOutError = null,
   onSignOut,
@@ -301,6 +305,8 @@ export function SessionSidebar({
       {username !== undefined && onSignOut !== undefined && (
         <AccountControls
           error={signOutError}
+          lifetimeTokensUsed={lifetimeTokensUsed}
+          maxTotalTokens={maxTotalTokens}
           onChangePassword={onChangePassword}
           onSignOut={onSignOut}
           pending={signOutPending}
