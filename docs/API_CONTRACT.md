@@ -1,6 +1,6 @@
 # API Contract
 
-Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced by the PO and both Dev souls. Updated 2026-12-18 (issue #13) for the core Atoms website flow; extended 2026-12-30 (issue #179) for custom session image and MP4 media assets; extended 2026-12-31 (issue #190) for pre-upload image crop & 2560 px web-resolution resize (Option 1A shared WebP blob); extended 2026-12-31 (issue #197) for multi-account RBAC (PostgreSQL users), owner-scoped session APIs, Admin Console & disabled-account offline enforcement, and P0 route/OpenAPI hardening; extended 2027-01-01 (issue #206) for Phase 2 Admin User Lifecycle (create, role change, password reset, force sign-out, safe delete) and Self-Service Password Management (`POST /api/auth/change-password`) with zero DB migrations and zero Ops config changes.
+Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced by the PO and both Dev souls. Updated 2026-12-18 (issue #13) for the core Atoms website flow; extended 2026-12-30 (issue #179) for custom session image and MP4 media assets; extended 2026-12-31 (issue #190) for pre-upload image crop & 2560 px web-resolution resize (Option 1A shared WebP blob); extended 2026-12-31 (issue #197) for multi-account RBAC (PostgreSQL users), owner-scoped session APIs, Admin Console & disabled-account offline enforcement, and P0 route/OpenAPI hardening; extended 2027-01-01 (issue #206) for Phase 2 Admin User Lifecycle (create, role change, password reset, force sign-out, safe delete) and Self-Service Password Management (`POST /api/auth/change-password`) with zero DB migrations and zero Ops config changes; extended 2027-01-02 (issue #223) for Invite-Code User Registration (`/register`, `GET /api/auth/registration-config`, `POST /api/auth/register`, Admin Invite Management `/api/admin/invites*`) and Per-User Lifetime Token Budget Guardrail (`users.lifetime_tokens_used`, `users.max_total_tokens`, `user_token_limit_reached`) with one reversible Alembic migration chained after `e4a7c9d2f1b8` and zero Ops/Caddyfile changes.
 
 ## Rules
 
@@ -25,22 +25,27 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | HTTP | `code` | Meaning |
   |---|---|---|
   | 400 | `invalid_request` | malformed/non-object JSON body or invalid field |
+  | 400 | `invalid_invite_code` | `POST /api/auth/register` invite code is unknown, expired, revoked, or exhausted (single generic response preventing invite status enumeration) |
   | 400 | `password_unchanged` | `POST /api/auth/change-password` rejected because `new_password` equals `current_password` |
   | 401 | `not_authenticated` | missing, invalid, expired, revoked, or legacy plain-string login session on a protected endpoint |
   | 401 | `invalid_credentials` | login username/password mismatch or disabled account (identical response and constant-time PBKDF2 for unknown user, wrong password, and `is_active: false`) |
   | 401 | `invalid_current_password` | `POST /api/auth/change-password` current password verification failed (distinct from `not_authenticated`; frontend MUST keep the modal open and MUST NOT clear auth state or redirect to `/login`) |
   | 403 | `forbidden` | authenticated caller lacks the required role (e.g. `role: "user"` accessing `/api/admin/*` or `/api/usage/sessions`) |
+  | 403 | `registration_disabled` | `POST /api/auth/register` rejected because `ATOMS_BACKEND_REGISTRATION_MODE` is `"disabled"` |
   | 404 | `session_not_found` | no session with that id, or the session is not owned by the authenticated caller on owner-scoped `/api/sessions/{id}/*` or `WS /api/sessions/{id}/ws` (strict anti-enumeration; never `403` on session UUIDs), or public data submit targeting a deleted/disabled-owner session |
   | 404 | `user_not_found` | no user with that id (admin user management endpoints) |
+  | 404 | `invite_not_found` | no invite code with that id (`POST /api/admin/invites/{invite_id}/revoke`) |
   | 404 | `not_found` | unknown route under `/api` (including removed scaffold routes `/api/redis/`, `/api/dummy/`, `/api/echo/`) |
   | 405 | `method_not_allowed` | unsupported method for a known route |
   | 409 | `turn_in_progress` | session has a `queued` or `generating` turn |
   | 409 | `user_turn_limit_reached` | caller already has the maximum allowed in-flight (`queued` + `generating`) turns across their sessions (2 for `role: "user"`, within the global 3-turn cap) |
   | 409 | `publish_in_progress` | this session is already `publishing` |
   | 409 | `publish_busy` | another session's publish build is running (global limit 1) |
-  | 409 | `session_limit_reached` | creating a session would exceed the caller's per-user `max_retained_sessions` limit (default 10) or the global platform retained-session safety cap (100); delete a session first |
-  | 409 | `session_token_limit_reached` | this session's recorded cumulative token usage reached the fixed 100,000,000 cap; start a new session to continue (turn admission/plan approval only; nothing persisted/started) |
-  | 409 | `username_already_exists` | `POST /api/admin/users` attempted to create an account whose normalized username already exists |
+  | 409 | `session_limit_reached` | creating a session would exceed the caller's per-user `max_retained_sessions` limit (default 10; invite-created default 3) or the global platform retained-session safety cap (100); delete a session first |
+  | 409 | `session_token_limit_reached` | this session's recorded cumulative token usage reached the fixed 100,000,000 cap; start a new session to continue (turn admission/plan approval/turn-start/gateway gate; nothing persisted/started on admission) |
+  | 409 | `user_token_limit_reached` | the caller's cumulative `users.lifetime_tokens_used` reached their configured `users.max_total_tokens` hard cap (turn admission/plan approval/turn-start/gateway gate; nothing persisted/started on admission; never reset by deleting sessions) |
+  | 409 | `username_already_exists` | `POST /api/admin/users` or `POST /api/auth/register` attempted to create an account whose normalized lowercase username already exists |
+  | 409 | `registration_capacity_reached` | `POST /api/auth/register` rejected because total platform users reached `ATOMS_BACKEND_MAX_TOTAL_USERS` (default 200) |
   | 409 | `cannot_disable_self` | an admin attempted to set `is_active: false` on their own account via `PATCH /api/admin/users/{user_id}` |
   | 409 | `cannot_disable_last_admin` | disabling this account would leave zero active `admin` accounts |
   | 409 | `cannot_demote_self` | an admin attempted to change their own `role` to `"user"` via `PATCH /api/admin/users/{user_id}` |
@@ -70,7 +75,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | 415 | `unsupported_media_type` | declared or inspected media MIME type, container, or codec is disallowed (including SVG in MVP, non-H.264/AAC MP4, or magic-byte mismatch) |
   | 416 | `range_not_satisfiable` | requested HTTP `Range` header cannot be satisfied for the media variant |
   | 422 | `media_validation_failed` | media file failed decode or safety validation (corrupt file, >40 MP image decompression guard, or MP4 duration >5 minutes) |
-  | 429 | `rate_limited` | request rate limit exceeded (public data submission, login, self-service password change, or per-session/per-user media asset upload/preview; retry later) |
+  | 429 | `rate_limited` | request rate limit exceeded (public data submission, login, registration, self-service password change, or per-session/per-user media asset upload/preview; retry later) |
   | 500 | `internal_error` | unexpected server error |
   | 503 | `service_unavailable` | backend dependency unavailable (not used for `GET /api/health`, which uses `{"status":"error"}`) |
   | 507 | `insufficient_storage` | host media/data disk free space is below the 20% safety watermark; new uploads are rejected |
@@ -94,14 +99,30 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 {
   "id": "2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f",
   "username": "tester",
-  "role": "user"
+  "role": "user",
+  "lifetime_tokens_used": 125000,
+  "max_total_tokens": 5000000
 }
 ```
 
 - `id`: server-generated UUIDv4 (`users.id`).
 - `username`: unique non-empty username string (1–128 chars).
 - `role` (one of): `"user"` | `"admin"`.
-- Returned inside `{"user": AuthUser}` by `POST /api/auth/login`, `GET /api/auth/me`, and `POST /api/auth/change-password`. Never exposes `password_hash`, `auth_version`, or internal fields.
+- `lifetime_tokens_used` (additive non-negative integer, `>= 0`): cumulative provider-reported tokens (`input_tokens + output_tokens`) ever consumed across all sessions owned by this user, including deleted sessions (`users.lifetime_tokens_used`; monotonically incremented and never decremented on session deletion).
+- `max_total_tokens` (additive positive integer `1 .. 9007199254740991` or `null`): per-user lifetime token hard cap (`null` = unlimited; finite positive integer e.g. `5000000` for capped/invite-registered accounts).
+- Returned inside `{"user": AuthUser}` by `POST /api/auth/login`, `POST /api/auth/register`, `GET /api/auth/me`, and `POST /api/auth/change-password`. Backwards-compatible additive extension: existing consumers that only read `id`, `username`, and `role` remain unaffected. Never exposes `password_hash`, `auth_version`, `invited_by_code_id`, or internal fields.
+
+### RegistrationConfig
+
+```json
+{
+  "mode": "invite_only",
+  "invite_required": true
+}
+```
+
+- `mode` (one of): `"invite_only"` | `"disabled"` (driven by `ATOMS_BACKEND_REGISTRATION_MODE`, default `"invite_only"`).
+- `invite_required`: boolean — `true` when `mode == "invite_only"`, `false` when `mode == "disabled"` (open uninvited registration is never permitted).
 
 ### AdminUserSummary
 
@@ -114,6 +135,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   "max_retained_sessions": 10,
   "session_count": 6,
   "total_tokens": 125000,
+  "lifetime_tokens_used": 185000,
+  "max_total_tokens": 5000000,
+  "invited_by_code_prefix": "AETH-9K2MP",
   "last_login_at": "2026-12-31T10:15:00Z",
   "created_at": "2026-12-31T08:00:00Z",
   "updated_at": "2026-12-31T10:15:00Z"
@@ -124,11 +148,50 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - `username`: unique username string.
 - `role`: `"user"` | `"admin"`.
 - `is_active`: boolean (`true` = active account; `false` = disabled account whose login, active sessions/WebSockets, published sites/media, and public form submissions are revoked).
-- `max_retained_sessions`: integer (`1 .. 100`, default `10`), per-user retained-session quota enforced on `POST /api/sessions`.
+- `max_retained_sessions`: integer (`1 .. 100`, default `10` for admin-created/CLI users; default `3` for invite-registered users), per-user retained-session quota enforced on `POST /api/sessions`.
 - `session_count`: non-negative integer count of currently retained sessions owned by this user (all statuses until final `DELETE`).
-- `total_tokens`: non-negative integer sum of recorded `total_tokens` across all currently retained sessions owned by this user (`0` when none).
+- `total_tokens`: non-negative integer sum of recorded `total_tokens` across all currently retained sessions owned by this user (`0` when none; preserved for backwards compatibility).
+- `lifetime_tokens_used`: non-negative integer (`users.lifetime_tokens_used`) monotonically tracking all provider-reported tokens ever consumed by this user across all sessions, including deleted sessions (`0` when none; never decremented on session deletion).
+- `max_total_tokens`: positive integer (`1 .. 9007199254740991`, `Number.MAX_SAFE_INTEGER`) or `null` (unlimited), per-user lifetime token hard cap enforced against `lifetime_tokens_used`.
+- `invited_by_code_prefix`: short display prefix string (e.g. `"AETH-9K2MP"`) of the `invite_codes` row used to register this user, or `null` if admin-created, CLI-bootstrapped, or the invite row was deleted. Never exposes the raw plaintext invite code or `code_hash`.
 - `last_login_at`: ISO 8601 UTC timestamp of the user's most recent successful login, or `null` if never logged in.
 - `created_at`, `updated_at`: ISO 8601 UTC timestamps (`Z` suffix). Never exposes `password_hash`.
+
+### AdminInviteSummary
+
+```json
+{
+  "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+  "code_prefix": "AETH-9K2MP",
+  "note": "Beta cohort wave 1",
+  "status": "active",
+  "max_uses": 5,
+  "used_count": 2,
+  "default_max_retained_sessions": 3,
+  "default_max_total_tokens": 5000000,
+  "expires_at": "2027-01-09T12:00:00Z",
+  "revoked_at": null,
+  "created_by_username": "duncan",
+  "created_at": "2027-01-02T12:00:00Z"
+}
+```
+
+- `id`: server-generated UUIDv4 (`invite_codes.id`).
+- `code_prefix`: short non-secret display prefix (`VARCHAR(16)`, first 10 characters of the canonical uppercase code, e.g. `"AETH-9K2MP"`). The raw plaintext invite code and `code_hash` are NEVER returned by `GET /api/admin/invites` or `POST /api/admin/invites/{invite_id}/revoke`.
+- `note`: trimmed plain-text label (`0 .. 200` Unicode code points, no ASCII control characters; default `""`).
+- `status` (computed server-side against current UTC time `now` in exact precedence order):
+  1. `"revoked"` when `revoked_at IS NOT NULL`
+  2. `"exhausted"` when `used_count >= max_uses`
+  3. `"expired"` when `expires_at IS NOT NULL AND expires_at <= now`
+  4. `"active"` otherwise
+- `max_uses`: integer (`1 .. 1000`, default `1`).
+- `used_count`: non-negative integer (`0 .. max_uses`), atomically incremented when a registration commits.
+- `default_max_retained_sessions`: integer (`1 .. 100`, default `3`), applied to `users.max_retained_sessions` on registration.
+- `default_max_total_tokens`: positive integer (`1 .. 9007199254740991`, default `5000000`) or `null` (unlimited), applied to `users.max_total_tokens` on registration.
+- `expires_at`: ISO 8601 UTC timestamp (`Z` suffix) after which redemption is rejected, or `null` (never expires).
+- `revoked_at`: ISO 8601 UTC timestamp (`Z` suffix) when revoked, or `null`.
+- `created_by_username`: username of the admin who created this invite code (left-joined via `invite_codes.created_by`), or `null` if the creator was later deleted (`ON DELETE SET NULL`).
+- `created_at`: ISO 8601 UTC timestamp (`Z` suffix).
 
 ### AdminSessionSummary
 
@@ -275,7 +338,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - `collection` matches `^[a-z0-9][a-z0-9_-]{0,31}$` (e.g. `submissions`, `contact`); one file per collection.
 - Each line has exactly the envelope `{id, collection, submitted_at, data}`: `id` server-generated UUIDv4, `collection` the slug, `submitted_at` server ISO 8601 UTC time, and `data` the client-submitted JSON object as a parsed JSON value re-serialized compactly (no fields added/renamed; whitespace normalized; key order preserved). Lines are written as valid UTF-8 compact JSON with `ensure_ascii=false` and a trailing newline.
 - Storage is platform-owned and backend-only: in production the backend API (root) creates `data/session-storage/` and each session folder as real directories mode `0700` owned `root:root`, and `.jsonl` files mode `0600` owned `root:root`; it is the only reader/writer. The backend uses path-safe I/O: validate the slug, resolve/create via directory file descriptors (`openat`/`O_NOFOLLOW`), verify the storage directory and file are real directories/regular files with expected owner/mode (reject symlinks, hard-link tricks or wrong-owner entries), and append with `O_APPEND` single write under a per-session lock (no interleaving; an incomplete/torn trailing line from a crash is ignored as malformed on read; malformed lines are never rewritten). In local/dev/test runs without root capabilities, the same folder uses the backend process uid/gid with mode `0700`/`0600` and the same symlink/ownership checks relative to that uid. Ops may set ownership/mode explicitly; no new mount/compose change is needed (backend already mounts the data dir; worker has no access to `session-storage/`). Storage is never copied into `published/<id>/` or served by `/p/<id>/`; publishing/rebuilding leaves storage unchanged.
-- Privacy/capability model (explicit): console session APIs (including `GET /api/sessions`, messages, turns, and `GET /api/sessions/{id}/data*`) require a logged-in account and are **strictly owner-scoped** (`session.owner_id == current_user.id`; non-owners receive `404 session_not_found`, never `403`, to prevent session UUID enumeration). Accounts with `role: "admin"` have dedicated **read-only cross-user inspection** endpoints under `/api/admin/sessions/{id}/data*` (for moderation/support; `403 forbidden` for non-admin). The public site path `/p/<id>/` (and custom `/p/<route-name>/` alias) and `POST /api/public/sessions/{id}/data/{collection}` remain unauthenticated while the session is active and its owning user has `is_active == true`; disabling the owning user immediately takes all of their published sites/media offline and causes `POST /api/public/sessions/{id}/data/{collection}` to return `404 session_not_found`. The public site helper only calls the write endpoint and never embeds/displays a read URL; read API responses and public write responses carry `Cache-Control: no-store`; submitted data values are never logged (no request bodies/PII in logs/errors), never written into messages/WS frames/turns, and never placed in URLs. Public self-registration is permanently disabled (no `/api/auth/register`; accounts are strictly admin-created via `POST /api/admin/users` or provisioned via the server-side bootstrap CLI).
+- Privacy/capability model (explicit): console session APIs (including `GET /api/sessions`, messages, turns, and `GET /api/sessions/{id}/data*`) require a logged-in account and are **strictly owner-scoped** (`session.owner_id == current_user.id`; non-owners receive `404 session_not_found`, never `403`, to prevent session UUID enumeration). Accounts with `role: "admin"` have dedicated **read-only cross-user inspection** endpoints under `/api/admin/sessions/{id}/data*` (for moderation/support; `403 forbidden` for non-admin). The public site path `/p/<id>/` (and custom `/p/<route-name>/` alias) and `POST /api/public/sessions/{id}/data/{collection}` remain unauthenticated while the session is active and its owning user has `is_active == true`; disabling the owning user immediately takes all of their published sites/media offline and causes `POST /api/public/sessions/{id}/data/{collection}` to return `404 session_not_found`. The public site helper only calls the write endpoint and never embeds/displays a read URL; read API responses and public write responses carry `Cache-Control: no-store`; submitted data values are never logged (no request bodies/PII in logs/errors), never written into messages/WS frames/turns, and never placed in URLs. Public self-registration is gated by admin-issued invite codes (`POST /api/auth/register` when `ATOMS_BACKEND_REGISTRATION_MODE=invite_only`, or disabled entirely when set to `disabled`); open uninvited registration is never permitted. Accounts may also be admin-created via `POST /api/admin/users` or provisioned via the server-side bootstrap CLI.
 - Deletion: `clean_files` removes `data/session-storage/<id>/` along with the workspace/staging/backups; final `DELETE` removes session DB rows (messages/turns/plans); after cleanup, public POST for deletion statuses returns `404 session_not_found` and `GET /api/sessions/{id}/data` returns `200` empty while the session row still exists (`deleting`/`delete_ready`/`delete_failed`) and `404` after final delete; if `delete_failed` leaves storage, GET returns whatever remains and retry cleanup removes it.
 - Limits (enforced server-side; exact): HTTP request body ≤16 KiB (bytes of raw body; global request-size middleware may reject larger bodies earlier with `413 payload_too_large`); `Content-Type` must be `application/json` (charset param allowed; otherwise `400 invalid_request`); body must be one strict JSON object (not array/null/primitive; reject duplicate top-level/nested keys, `NaN`/`Infinity`, and unpaired UTF-16 surrogates with `400 invalid_request`); `data` has ≤50 top-level keys and nesting depth ≤4 (top-level object = depth 1; each nested object/array increments); serialized `data` (compact UTF-8 JSON without envelope) ≤8 KiB measured in bytes; max 1000 valid records per collection file and max 5 MiB total bytes of all `.jsonl` files per session (checked atomically with the append under per-session lock; over → `413 storage_quota_exceeded`); no cap on number of collections other than total storage and slug rules. Rate limit 60 public submissions per minute per (client IP, session) using a Redis fixed-window counter (`ratelimit:data:<session>:<ip>:<window>` TTL ≈ 2 windows) so it survives API restarts; if the limiter store is unavailable, fail closed with `503 service_unavailable`. Stored data values are plain JSON; the console renders them as safe plain text (no HTML injection).
 
@@ -329,6 +392,37 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - **Honest overshoot:** token usage is provider-reported after an upstream call completes. An upstream model call already in flight when the cap is reached may finish and push the accounted/recorded total slightly above 100,000,000 (at most that in-flight call). Once the next call's pre-check sees the accounted total >= 100,000,000 (persisted rows or in-process floor), no new upstream model call is forwarded. Usage is never derived from message text or client input.
 - **Operations still allowed at the cap:** reading sessions/messages/turns, reading usage monitoring, website data reads, config changes, share/QR, notification settings, publish (manual build does not call models), and staged/final deletion remain allowed at/above the cap. Only new model-calling generation is blocked. Existing published sites remain served.
 - **Read-only exposure:** `GET /api/usage/sessions` (and alias `GET /api/admin/usage/sessions`, both `admin`-only) includes the top-level fixed integer `"session_token_limit": 100000000` in every response (empty, single-provider, or multi-provider sessions), always present and read-only; each session entry includes `session_title`, `owner_id`, and `owner_username` alongside its usage totals and `by_provider` array. No endpoint accepts changing the limit.
+
+### Per-user lifetime token budget guardrail (`user_token_limit_reached`)
+
+- **Configurable per-user hard cap (`users.max_total_tokens`):** every account has an optional per-user lifetime token budget `users.max_total_tokens` (`BIGINT NULL`, `CHECK (max_total_tokens IS NULL OR max_total_tokens > 0)`, Web API integer range `1 .. 9007199254740991` = `Number.MAX_SAFE_INTEGER`):
+  - `null` means **unlimited** (default for existing accounts such as `duncan` and `tester`, CLI-bootstrapped users, and admin-created users unless specified). The fixed 100M per-session cap still applies independently.
+  - A finite positive integer (e.g. default **`5000000`** for invite-registered accounts via `invite_codes.default_max_total_tokens`, editable per user via `PATCH /api/admin/users/{user_id}` and settable on `POST /api/admin/users`) caps total lifetime token consumption across all sessions ever owned by that user.
+- **Anti-loophole monotonic accounting (`users.lifetime_tokens_used`):**
+  - `users.lifetime_tokens_used` (`BIGINT NOT NULL DEFAULT 0`, `CHECK (lifetime_tokens_used >= 0)`) tracks cumulative provider-reported tokens (`input_tokens + output_tokens`; cached input tokens are a subset of `input_tokens` and are never double counted) across all providers and all sessions ever owned by the user.
+  - **Atomic same-transaction increment:** inside `services/usage.py` `record_usage`, in the **exact same PostgreSQL transaction** that upserts `session_usage`, atomically increment `users.lifetime_tokens_used = users.lifetime_tokens_used + (usage.input_tokens + usage.output_tokens)` for `sessions.owner_id` (skipped only when delta is `0`) before committing once.
+  - **Never decremented on session deletion:** final `DELETE /api/sessions/{id}` and `DELETE /api/admin/sessions/{id}` cascade-delete `session_usage` rows as before, while `users.lifetime_tokens_used` is **NEVER decremented**, permanently closing the delete-session-to-reset-quota loophole.
+  - **Migration backfill:** the Alembic migration chained after `e4a7c9d2f1b8` backfills `users.lifetime_tokens_used` from `SUM(session_usage.input_tokens + session_usage.output_tokens)` grouped by `sessions.owner_id` (`0` when none) while leaving existing users' `max_total_tokens = NULL` (unlimited).
+- **Exact cap predicate & canonical error payload:**
+  - Reached when `user.max_total_tokens IS NOT NULL` AND `effective_lifetime_tokens >= user.max_total_tokens` (blocked); any total strictly below `max_total_tokens` (or `max_total_tokens IS NULL`) allows turns and upstream model calls.
+  - Exact error code: **`user_token_limit_reached`**.
+  - Exact canonical error message: **`"Your account has reached its token limit. Please contact an administrator to increase your quota."`**
+- **Exact enforcement points & precedence (mirroring `session_token_limit_reached`):**
+  1. **Turn admission — WS `user_message` (`TurnCoordinator._accept_message_impl`) and `POST /api/sessions/{id}/plans/{plan_id}/approve` (`TurnCoordinator._approve_plan_locked`):**
+     - Evaluated immediately **after** auth/owner-active re-check, session existence/ownership (`session_not_found`), status/plan-state checks (`session_deleting`, `publish_in_progress`, `turn_in_progress`, `plan_not_found`, `plan_not_pending`), and the fixed 100M per-session cap (`session_token_limit_reached`), and **before** the per-user 2-in-flight-turn cap (`user_turn_limit_reached`) and before any persistence or side effect.
+     - Computes `effective_lifetime_tokens = max(user.lifetime_tokens_used, in_process_owner_floor)`.
+     - WS `user_message` at/above cap: send `{"type":"error","code":"user_token_limit_reached","message":"Your account has reached its token limit. Please contact an administrator to increase your quota."}`; keep the connection open; persist/start nothing (no user message/turn rows, no pending-plan supersede, no status/title/`last_error`/`updated_at` change; `awaiting_plan` keeps its pending plan).
+     - Plan approval at/above cap: HTTP **`409`** with `{"error":{"code":"user_token_limit_reached","message":"Your account has reached its token limit. Please contact an administrator to increase your quota."}}` and `Cache-Control: no-store`; plan stays `pending`, session stays `awaiting_plan`, nothing persisted.
+  2. **Queued / generating turn-start gate (`TurnCoordinator._run_turn`):**
+     - Immediately after the existing `owner_active` and `session_token_limit_reached` checks (before any workspace/model/tool execution), re-check the owner's `effective_lifetime_tokens >= max_total_tokens`.
+     - If DB verification fails, fail closed with `internal_error` (`"The account token limit could not be verified."`).
+     - If at/above cap, fail deterministically without invoking the engine: supersede any pending plan (planning turn) → final `progress` (`status: "error"`) → `turn_finished` (`finish_reason: "error"`, `error: {"code":"user_token_limit_reached","message":"Your account has reached its token limit. Please contact an administrator to increase your quota."}`) → `session`/`status` `failed` with matching `last_error`, no assistant row.
+  3. **Mid-turn internal model gateway gate (`web/api/internal/llm.py`) & full worker-to-coordinator propagation chain:**
+     - Before forwarding each session-attributed upstream model call (`POST /internal/llm/sessions/{session_id}/v1/messages` or `/v1/chat/completions`), resolve `sessions.owner_id`, read the owner's `(lifetime_tokens_used, max_total_tokens)` alongside the session's cumulative usage, and combine with a process-local per-owner conservative floor (`SessionGatewayLimiter`: on each completed upstream call with `tokens > 0`, raise `owner_floor = max(prior_owner_floor, pre_call_db_owner_lifetime) + tokens` so concurrent turns across two sessions of the same user never undercount delayed best-effort writes without serializing streams across sessions). When the `sessions.owner_id` lookup returns `None` (no matching `sessions` row, preserving existing isolated gateway unit tests), skip the per-user cap check (while database connection/query errors still fail closed with `503 service_unavailable`).
+     - Check fixed 100M session cap first (`409 session_token_limit_reached`), then check `max_total_tokens is not None and effective_owner_total >= max_total_tokens` → refuse without forwarding upstream with `409 user_token_limit_reached` and the exact canonical message above.
+     - **Full worker-to-coordinator propagation chain (mandatory):** define `is_user_token_limit_error(...)` in `services/session_limit.py` (mirroring `is_session_token_limit_error`, matching exact error code `user_token_limit_reached` or the exact canonical message above, and taking precedence over generic `error_status` / `"quota"` → `"model_error"` classification) and enforce it across the entire chain: `worker/harness_child.py` (`_classify_failure`, `result_from_run`, `_classify_exception`), `worker/supervisor.py`, `services/engine.py` (`ALLOWED_ENGINE_ERROR_CODES` includes `"user_token_limit_reached"`), and `services/turn_coordinator.py` (`_normalize_outcome`, `_persist_error`). `TurnCoordinator` applies the exact same deterministic turn failure semantics as `session_token_limit_reached` (final `progress` `error`, `turn_finished` error `user_token_limit_reached`, session `failed` with matching `last_error`, no assistant row, planning pending plan superseded, earlier execution tool work retained — never downgraded to `model_error` or `internal_error`).
+- **Honest overshoot & allowed operations:** an upstream model call already in flight when the user cap is reached may complete and push `lifetime_tokens_used` slightly above `max_total_tokens` (at most the active in-flight call(s)); once `effective_lifetime_tokens >= max_total_tokens`, no new turn, plan approval, or upstream model call is forwarded. Reading sessions/messages/turns/data/assets, config/share/QR/notifications, publishing (`POST /api/sessions/{id}/publish`), staged/final deletion, password change, and sign out remain allowed at the cap, and existing published sites stay online. Raising or clearing (`null`) `max_total_tokens` via `PATCH /api/admin/users/{user_id}` immediately unblocks new turns without re-login.
+- **API visibility:** surfaced on `AuthUser` (`GET /api/auth/me`, `POST /api/auth/login`, `POST /api/auth/register`, `POST /api/auth/change-password`) as additive fields `lifetime_tokens_used` and `max_total_tokens`, and on `AdminUserSummary` (`GET`/`POST`/`PATCH` `/api/admin/users*`) alongside `invited_by_code_prefix`.
 
 ### Session route configuration
 
@@ -627,11 +721,15 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ## Authentication
 
-- **No public self-registration:** account creation is strictly Admin-only (via `POST /api/admin/users` or the out-of-band server-side `bootstrap-user` CLI). There is **no** `/api/auth/register` endpoint; requests to `/api/auth/register` return `401 not_authenticated` when unauthenticated and `404 not_found` when authenticated.
-- **Account store (PostgreSQL `users` table + Admin API + server-side bootstrap CLI):** the console and every non-public `/api/*` endpoint require a logged-in account stored in PostgreSQL `users` (replacing the retired single-file `backend/auth_users.json` / `ATOMS_BACKEND_AUTH_USERS_FILE` store):
-  - Columns: `id` (UUID PK), `username` (unique non-empty string, 1–128 chars, exact case-sensitive match on login), `password_hash` (TEXT, NOT NULL), `role` (`"user"` | `"admin"`), `is_active` (boolean, default `true`), `max_retained_sessions` (integer `1 .. 100`, default `10`), `auth_version` (integer `>= 1`, default `1`), `password_updated_at` (TIMESTAMPTZ), `last_login_at` (nullable TIMESTAMPTZ), `created_at` (TIMESTAMPTZ), `updated_at` (TIMESTAMPTZ).
+- **Invite-code self-registration & kill-switch (no open uninvited sign-up):**
+  - Controlled by `ATOMS_BACKEND_REGISTRATION_MODE` (`"invite_only"` default | `"disabled"`; any other value fails startup validation cleanly) and global safety cap `ATOMS_BACKEND_MAX_TOTAL_USERS` (integer `>= 1`, default **`200`**, bounding public self-registration only so admin creation/recovery via `POST /api/admin/users` and `bootstrap-user` CLI are never blocked).
+  - When `mode == "invite_only"`, visitors with a valid, unexpired, unrevoked, non-exhausted admin-issued invite code may self-register a `"user"` account via `POST /api/auth/register` (and inspect active mode via `GET /api/auth/registration-config`). Open registration without an invite code is never permitted.
+  - When `mode == "disabled"`, `POST /api/auth/register` immediately returns `403 registration_disabled` before Redis/DB/PBKDF2 work, and `GET /api/auth/registration-config` returns `{"mode": "disabled", "invite_required": false}` so the frontend hides registration links and disables `/register`.
+  - Admins can always create accounts directly via `POST /api/admin/users` or provision/recover accounts via the out-of-band server-side `bootstrap-user` CLI.
+- **Account store (PostgreSQL `users` table + `invite_codes` table + Admin API + server-side bootstrap CLI):** the console and every non-public `/api/*` endpoint require a logged-in account stored in PostgreSQL `users` (replacing the retired single-file `backend/auth_users.json` / `ATOMS_BACKEND_AUTH_USERS_FILE` store):
+  - `users` columns: `id` (UUID PK), `username` (unique non-empty string, 1–128 chars, exact `uq_users_username` + DB-level case-insensitive unique index `uq_users_username_lower` on `lower(username)`, exact case-sensitive match on login for legacy compatibility), `password_hash` (TEXT, NOT NULL), `role` (`"user"` | `"admin"`), `is_active` (boolean, default `true`), `max_retained_sessions` (integer `1 .. 100`, default `10`; invite-registered users inherit `invite_codes.default_max_retained_sessions`, default `3`), `max_total_tokens` (nullable `BIGINT`, `CHECK (max_total_tokens IS NULL OR max_total_tokens > 0)`, default `NULL` = unlimited; invite-registered users inherit `invite_codes.default_max_total_tokens`, default `5000000`), `lifetime_tokens_used` (`BIGINT NOT NULL DEFAULT 0`, `CHECK (lifetime_tokens_used >= 0)`, monotonically incremented in the same transaction as `session_usage` and never decremented on session deletion), `invited_by_code_id` (nullable UUID FK → `invite_codes.id` `ON DELETE SET NULL`), `auth_version` (integer `>= 1`, default `1`), `password_updated_at` (TIMESTAMPTZ), `last_login_at` (nullable TIMESTAMPTZ), `created_at` (TIMESTAMPTZ), `updated_at` (TIMESTAMPTZ).
   - Hash format (exact): `pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>` — PBKDF2-HMAC-SHA256 with stored decimal iteration count (`600000 .. 5000000`), random salt ≥16 bytes, derived key ≥32 bytes, standard base64 (`+`, `/`, `=`); verified with constant-time `hmac.compare_digest`. Unknown/locked sentinel hashes (such as an unbootstrapped placeholder) or disabled accounts (`is_active == false`) still execute constant-time dummy PBKDF2 and fail with `401 invalid_credentials` (never `503` and never timing-leaking account existence or active status). All web API PBKDF2 hashing and verification MUST run off the asyncio event loop via `asyncio.to_thread(...)` so the single-worker API loop never stalls.
-  - **Password bounds (Web API vs CLI/Login compatibility):** web password-setting endpoints (`POST /api/admin/users`, `POST /api/admin/users/{user_id}/reset-password`, and `new_password` on `POST /api/auth/change-password`) enforce **`8 .. 128` Unicode code points**, valid UTF-8, non-blank (`password.strip() != ""`; hashed verbatim without stripping leading/trailing spaces). `POST /api/auth/login`, `current_password` on `POST /api/auth/change-password`, and the server-side `bootstrap-user` CLI retain the Phase 1 `1 .. 256` bound so pre-existing demo/CLI-bootstrapped accounts (e.g. `tester`) continue signing in and upgrading their own passwords seamlessly.
+  - **Password bounds (Web API vs CLI/Login compatibility):** web password-setting endpoints (`POST /api/auth/register`, `POST /api/admin/users`, `POST /api/admin/users/{user_id}/reset-password`, and `new_password` on `POST /api/auth/change-password`) enforce **`8 .. 128` Unicode code points**, valid UTF-8, non-blank (`password.strip() != ""`; hashed verbatim without stripping leading/trailing spaces). `POST /api/auth/login`, `current_password` on `POST /api/auth/change-password`, and the server-side `bootstrap-user` CLI retain the Phase 1 `1 .. 256` bound so pre-existing demo/CLI-bootstrapped accounts (e.g. `tester`) continue signing in and upgrading their own passwords seamlessly.
   - **Zero secrets in Git:** plaintext passwords and real password hashes (admin or user) MUST NEVER appear in the repo, migrations, `docs/API_CONTRACT.md`, logs, error messages, issues, PRs, or HTTP responses. Initial admin bootstrap and disaster recovery use the server-side CLI (`bootstrap-user`, `backfill-sessions`); ongoing account lifecycle runs through `/api/admin/users*` and `POST /api/auth/change-password` (see Multi-Account RBAC: Database Schema, Migration & Deployment Portability).
 - **Session cookie, Redis JSON session, and live user-state cache:**
   - On successful login, create a random opaque session token (≥256 bits, e.g. `secrets.token_urlsafe(32)`), store the session in Redis at `auth:session:<sha256_hex(token)>` with fixed TTL **604800 s (7 days)** (`SET ... EX 604800`) and value a compact UTF-8 JSON object:
@@ -647,23 +745,28 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - **Legacy plain-string fail-closed rule:** any pre-RBAC Redis value under `auth:session:*` that is a plain username string (not valid JSON containing UUID `user_id`, string `username`, valid `role` in `{"user","admin"}`, and positive int `auth_version`) MUST fail closed as **`401 not_authenticated`**, forcing clean re-login on upgrade.
   - **Authoritative live user state (`auth:user_state:<user_id>`):** Redis caches each active user's authoritative state as JSON `{"is_active": true, "role": "user", "auth_version": 1, "username": "tester"}` with a short bounded TTL (**60 s**). Every user-state transition in PostgreSQL (`is_active` disable or re-enable, `role` promotion or demotion, password change/reset, or session revocation) increments `auth_version` strictly monotonically (at most once per mutation, and only when state actually changes), and **every** Redis user-state or tombstone write — cache-miss fills, `POST /api/auth/login`, `POST /api/auth/change-password`, `POST`/`PATCH`/`DELETE /api/admin/users*`, `reset-password`, `revoke-sessions`, and out-of-process `bootstrap-user` CLI — MUST use atomic monotonic Lua (**`write_user_state_cache_if_fresh`**, NEVER unconditional `redis.set`), which refuses to overwrite a higher `auth_version` or flip `is_active: false` back to `true` at equal `auth_version`. On `DELETE /api/admin/users/{user_id}`, the backend writes a 60 s tombstoned inactive state (`is_active: false`, `auth_version: old_av + 1`) via `write_user_state_cache_if_fresh` so in-flight pre-DELETE DB snapshots cannot resurrect the deleted account in Redis before the TTL expires and subsequent DB misses return `None`. Across all revocation endpoints, the monotonic Redis state/tombstone write MUST execute **before** unconditional `SessionHub.disconnect_by_user(user_id, code=1008)` (wrapped in `try/finally` so local WS teardown still executes if Redis is unavailable), eliminating the WS reconnect-bypass race window. On every authenticated HTTP request, `GET /api/auth/me`, WebSocket upgrade, and inbound WS client frame (`user_message` and `cancel`), the server verifies that `user_state` exists, `user_state.is_active == true`, `user_state.auth_version == session.auth_version`, and `user_state.role == session.role`. Any mismatch or disabled/deleted user fails closed with **`401 not_authenticated`** (HTTP) or **`Close 1008`** (active WebSocket). If Redis (or PostgreSQL on `user_state` cache miss) is unavailable, fail closed with **`503 service_unavailable`**.
   - Logout deletes `auth:session:<sha256_hex(token)>`, immediately disconnects all active `SessionHub` WebSocket connections bound to that `token_hash` with **`Close 1008`**, and clears the cookie (`Max-Age=0`).
-- **Public allowlist (no login):** exactly these routes stay unauthenticated:
+- **Public allowlist (no login — exact `_HTTP_ALLOWLIST` + public data regex):** exactly these routes stay unauthenticated:
   - `GET /api/health`
   - `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` (`/me` itself validates the cookie and returns `401 not_authenticated` when absent/invalid/revoked; note that `POST /api/auth/change-password` is **NOT** on the public allowlist and is gated by `AuthMiddleware`)
+  - `GET /api/auth/registration-config`, `POST /api/auth/register` (exact additions to `_HTTP_ALLOWLIST` in `auth_middleware.py`; both live in `/api/auth/*` so `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` apply automatically to every success and error response)
   - `POST /api/public/sessions/{id}/data/{collection}` (public published-site data submit; canonical path pattern `^/api/public/sessions/[^/]+/data/[^/]+$`, POST only; returns `404 session_not_found` when the session owner has `is_active == false`)
-  - Non-API routes: console static shell/assets (`/`, `/login`, `/admin/login`, `/admin`, `/admin/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, published immutable media snapshots under `/m/<public_token>/<variant>.<ext>` (LocalFS/Caddy mode; or the configured public CDN origin — draft media under `/api/sessions/{id}/assets*` always requires `atoms_session` auth), and `/internal/*` (private, 404 at the public proxy).
+  - Non-API routes: console static shell/assets (`/`, `/login`, `/register`, `/admin/login`, `/admin`, `/admin/*`, `/assets/*`), published static sites under `/p/<id>/` and custom published-site route aliases under `/p/<route-name>/`, published immutable media snapshots under `/m/<public_token>/<variant>.<ext>` (LocalFS/Caddy mode; or the configured public CDN origin — draft media under `/api/sessions/{id}/assets*` always requires `atoms_session` auth), and `/internal/*` (private, 404 at the public proxy).
 - **Protected scope & RBAC enforcement (fail-closed):** every other `/api/*` HTTP request (any method) and every `/api/*` WebSocket upgrade requires a valid, active `atoms_session` cookie. `AuthMiddleware` validates the cookie, Redis JSON session, and live `auth:user_state:<user_id>` before route matching or any handler/DB/worker side effect, attaching the validated `AuthUser` (`id`, `username`, `role`), `token_hash`, and `auth_version` to the request/WebSocket state (`request.state.auth_user`). Unauthenticated/invalid/revoked HTTP requests return `401` with `{"error":{"code":"not_authenticated","message":"Authentication required."}}` and `Cache-Control: no-store` (never `404`/`405`/route data). Unauthenticated WebSocket upgrades are denied with HTTP `401` and the same JSON envelope before upgrade (`Close 1008` fallback). Admin-only routes (`/api/admin/*` and `/api/usage/sessions`) enforce `current_user.role == "admin"` after authentication and before any resource lookup, returning `403` with `{"error":{"code":"forbidden","message":"Admin access required."}}` and `Cache-Control: no-store` for `role: "user"`. Allowlist matching uses the canonical request path so non-canonical/encoded path tricks can never bypass authentication. Auth and admin responses carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Login & password-change rate limits:**
+- **Login, registration & password-change rate limits:**
   - `POST /api/auth/login` applies a Redis fixed-window per-client-IP limit (same trusted client-IP rule as public data: Caddy-overwritten `X-Real-IP` only from the trusted proxy, else direct peer), max **20 login attempts per IP per 60 s** (every body-valid attempt counts, successful or failed; key `ratelimit:auth:login:<ip>:<window>` with TTL ≈2 windows). Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no password check; Redis unavailable → `503 service_unavailable` (fail closed).
+  - `POST /api/auth/register` applies a dual-window Redis Lua fixed-window per-client-IP limit (exact same trusted-proxy `X-Real-IP` rule, evaluated **after** the `disabled` mode check and **before** body parsing, DB lookup, or PBKDF2 hashing): max **5 attempts per IP per 60 s** (`ratelimit:auth:register:min:<ip>:<window_60s>`, TTL `120 s`) **AND** max **10 attempts per IP per 3600 s** (`ratelimit:auth:register:hr:<ip>:<window_3600s>`, TTL `7200 s`). Every attempt reaching this step counts; if either window exceeds budget → `429 rate_limited` with `Retry-After: <max seconds until window reset of exceeded window(s)>` and no DB/PBKDF2 work; Redis unavailable → `503 service_unavailable` (fail closed).
   - `POST /api/auth/change-password` applies a Redis fixed-window limit per **`(client_ip, user_id)`**, max **10 attempts per 60 s** (every body-valid attempt counts, successful or failed; key `ratelimit:auth:change_password:<user_id>:<ip>:<window>` with TTL ≈2 windows), preventing online password guessing with a stolen session cookie. Over budget → `429 rate_limited` with `Retry-After: <seconds until window reset>` and no PBKDF2 check; Redis unavailable → `503 service_unavailable` (fail closed).
-  - Auth endpoints (`login`, `logout`, `me`, `change-password`) never log passwords, password hashes, cookies, or session tokens.
+  - Auth endpoints (`login`, `logout`, `me`, `registration-config`, `register`, `change-password`) never log passwords, password hashes, raw invite codes, cookies, or session tokens.
 - **Console UX rules (frontend — User UI vs Admin Console routing):**
   - Public login route `/login` plus optional `/admin/login` alias rendering the same login page: centered login card with the Atoms branding, labeled username field (`autocomplete="username"`), labeled password field (`type="password"`, `autocomplete="current-password"`), and a **Sign in** button; Enter submits; button/inputs disabled or busy state while submitting; responsive (mobile + desktop, no horizontal overflow), accessible labels/focus/visible focus. Server/auth errors render inline in a `role="alert"` region: invalid credentials (including disabled accounts) show the generic message `Invalid username or password.` (no account/status enumeration); network/server/rate-limit errors show a clear retryable message. Never echo the password or store credentials/tokens in localStorage/sessionStorage.
-  - **Login bilingual (Chinese/English) behavior (frontend, issue #169):** the `/login` (and `/admin/login`) page supports a persistent Chinese/English toggle. Default language is Chinese (`zh`); English is `en`. The choice is persisted in `localStorage` and restored on later visits. The page keeps `<html lang>` and the localized document `<title>` in sync with the selected language. All login-page copy (headings, labels, buttons, hints, validation/help text) and known auth error messages shown on the login page are localized to the selected language (backend API error codes/envelopes are unchanged; the auth endpoints still return the canonical English error messages documented above, and the login page maps/translates known errors for display). The English layout must be verified on desktop and mobile (no horizontal overflow, readable labels). Only the login page is localized; the console and `/admin` pages are not localized by this toggle.
-  - **Role-aware post-login redirect & `next` sanitization:** validate `next` as a same-origin relative path starting with a single `/` and not `//`, containing no `\` or control chars, no scheme, and not targeting `/login` or `/admin/login`:
+  - **Login & Registration bilingual (Chinese/English) behavior (frontend, issues #169 & #223):** the `/login`, `/admin/login`, and `/register` pages share a persistent Chinese/English toggle. Default language is Chinese (`zh`); English is `en`. The choice is persisted in `localStorage` and restored on later visits. Each page keeps `<html lang>` and the localized document `<title>` in sync with the selected language. All login/registration-page copy (headings, labels, buttons, hints, validation/help text) and known auth/registration error messages shown on those pages are localized to the selected language (backend API error codes/envelopes are unchanged; the auth endpoints still return the canonical English error messages documented below, and the auth pages map/translate known errors for display). The English and Chinese layouts must be verified on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow. Only `/login`, `/admin/login`, and `/register` are localized by this toggle; the console and `/admin` pages are not localized by this toggle.
+  - **Public `/register` route & dynamic link from `/login`:**
+    - `/login` (and `/admin/login`) calls `GET /api/auth/registration-config` non-blockingly and renders a clean link to `/register` **only when** `mode === "invite_only"` (hidden when `mode === "disabled"` or if the config check fails/is loading, never blocking sign-in).
+    - `/register` supports optional `?invite=<CODE>` URL prefill (trimmed, rendered as safe plain text in the Invite Code input; never stored in `localStorage`/`sessionStorage`), fetches `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), validates username (`^[a-z0-9][a-z0-9._-]{1,63}$`), password (`8..128` non-blank chars), confirm password match, and non-empty invite code client-side, submits `POST /api/auth/register`, renders localized `role="alert"` errors (`invalid_invite_code`, `username_already_exists`, `registration_disabled`, `registration_capacity_reached`, `rate_limited` with `Retry-After`, `invalid_request`, `503`/network), and on `201 Created` updates `AuthProvider` (`signInSucceeded(user)`) and navigates immediately to `/` (auto-signed in via `Set-Cookie`).
+  - **Role-aware post-login redirect & `next` sanitization:** validate `next` as a same-origin relative path starting with a single `/` and not `//`, containing no `\` or control chars, no scheme, and not targeting `/login`, `/admin/login`, or `/register`:
     - When `user.role === "admin"`: navigate to safe `next` if supplied; otherwise default to **`/admin`**.
     - When `user.role === "user"`: if a safe `next` is supplied AND does **not** target `/admin` or `/admin/*`, navigate to `next`; otherwise (including when `next` targets `/admin*` or when logging in via `/admin/login`) downgrade safely to **`/`**.
-    - An already-authenticated user opening `/login` or `/admin/login` is redirected immediately using the exact same role-aware rule.
+    - An already-authenticated user opening `/login`, `/admin/login`, or `/register` is redirected immediately using the exact same role-aware rule.
   - **Auth & Role gates (`RequireAuth` + `RequireAdmin`):**
     - On app boot (before rendering the console or calling any `/api/sessions` or `/api/admin` API) call `GET /api/auth/me` (same-origin cookies). Show a lightweight loading/auth-checking state with zero console/admin content flash. `401` → redirect to `/login?next=<urlencoded current path+search>` (history replace).
     - **Builder User UI (`/`):** guarded by `RequireAuth`. Shows signed-in username + keyboard-accessible **Sign out** control. When `user.role !== "admin"`, **zero Admin Console links/buttons** are rendered. When `user.role === "admin"`, show a keyboard-accessible **"Admin console"** link/toggle to `/admin`.
@@ -688,7 +791,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Behavior/order: (1) validate body (`400 invalid_request`); (2) per-IP rate limit (`429 rate_limited` with `Retry-After`, or `503 service_unavailable` if Redis unavailable); (3) query PostgreSQL `users` by exact `username` (`503 service_unavailable` if DB unavailable); (4) constant-time PBKDF2 password verification — ALWAYS execute PBKDF2 (dummy parameters when user is unknown or hash is an unbootstrapped sentinel; full PBKDF2 even when `is_active == false` so timing never leaks account existence or disabled state); unknown user, wrong password, or `is_active == false` → identical `401 invalid_credentials` with message `Invalid username or password.` and no cookie; (5) on match with `is_active == true`, update `users.last_login_at = now` (in DB), prime/refresh Redis `auth:user_state:<user_id>`, generate session token, store Redis JSON `{user_id, username, role, auth_version}` at `auth:session:<sha256_hex(token)>` (7-day TTL), set `Set-Cookie: atoms_session=<token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` (`Secure` in production), and return `200`. Response `Cache-Control: no-store`.
 - Success response:
   - Status: `200`
-  - Body: `{"user": <AuthUser>}` (i.e. `{"user": {"id": "<uuid>", "username": "tester", "role": "user"}}`; never includes `password_hash`)
+  - Body: `{"user": <AuthUser>}` (i.e. `{"user": {"id": "<uuid>", "username": "tester", "role": "user", "lifetime_tokens_used": 125000, "max_total_tokens": null}}`; never includes `password_hash`)
   - Header: `Set-Cookie` as above, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`.
 - Error responses:
   - `400 invalid_request`
@@ -697,8 +800,112 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `503 service_unavailable` — Redis session/rate-limit store or PostgreSQL unavailable
   - `500 internal_error`
 - Acceptance examples:
-  - Active `user` login → `200 {"user":{"id":"<uuid>","username":"tester","role":"user"}}` + `Set-Cookie: atoms_session=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`.
+  - Active `user` login → `200 {"user":{"id":"<uuid>","username":"tester","role":"user","lifetime_tokens_used":125000,"max_total_tokens":null}}` + `Set-Cookie: atoms_session=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`.
   - Wrong password, unknown username, OR disabled account (`is_active: false`) → identical `401 invalid_credentials` envelope, constant-time PBKDF2, and no usable cookie. 21st attempt from one IP within 60 s → `429 rate_limited` + `Retry-After`.
+
+### GET /api/auth/registration-config
+
+- Purpose: public discovery of whether invite-code self-registration is enabled so `/login` and `/register` dynamically show or hide registration without hardcoding or leaking internal counts.
+- Auth: none (public allowlist: `("GET", "/api/auth/registration-config")` in `_HTTP_ALLOWLIST`).
+- Request: none.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body (`RegistrationConfig`):
+    ```json
+    {
+      "mode": "invite_only",
+      "invite_required": true
+    }
+    ```
+    When `ATOMS_BACKEND_REGISTRATION_MODE=disabled`, returns `{"mode": "disabled", "invite_required": false}`.
+  - Never exposes `max_total_users`, user counts, invite counts, or secrets.
+- Error responses: `500 internal_error`.
+- Acceptance examples:
+  - Default `ATOMS_BACKEND_REGISTRATION_MODE=invite_only` → `200 {"mode":"invite_only","invite_required":true}` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+  - With `ATOMS_BACKEND_REGISTRATION_MODE=disabled` → `200 {"mode":"disabled","invite_required":false}`.
+
+### POST /api/auth/register
+
+- Purpose: invite-code public user self-registration creating a `role: "user"` account in PostgreSQL `users` with the invite code's default quotas (`default_max_retained_sessions`, `default_max_total_tokens`), automatically signing the new user in via `Set-Cookie: atoms_session=...`.
+- Auth: none (public allowlist: `("POST", "/api/auth/register")` in `_HTTP_ALLOWLIST`).
+- Request:
+  - Header: `Content-Type: application/json` (`charset` parameter allowed).
+  - Body: strict JSON object (duplicate keys, `NaN`/`Infinity`, unpaired UTF-16 surrogates rejected with `400 invalid_request`; unknown extra fields ignored):
+    ```json
+    {
+      "username": "alice",
+      "password": "Example-NewUser-2027!",
+      "invite_code": "AETH-9K2MP-4P7QR-8R3XT-6V5NW"
+    }
+    ```
+  - Field rules:
+    - `username` (required): string normalized with the exact `normalize_admin_username` rule — trimmed and ASCII-lowercased (`raw.strip().lower()`), MUST match **`^[a-z0-9][a-z0-9._-]{1,63}$`** (2–64 lowercase ASCII letters, digits, `.`, `_`, or `-`, starting with an ASCII letter or digit).
+    - `password` (required): string validated with the exact `validate_web_password` rule — valid UTF-8, **`8 .. 128`** Unicode code points, must not be all-whitespace (`password.strip() != ""`; hashed verbatim without stripping leading/trailing spaces).
+    - `invite_code` (required): valid UTF-8 string; canonicalized by trimming leading/trailing whitespace and ASCII-uppercasing (`raw.strip().upper()`). Must be `1 .. 64` characters after trim with no ASCII control characters (`< 0x20` or `0x7F`; non-string, blank, `> 64` chars, or control chars → `400 invalid_request`). Hashed with SHA-256 (`hashlib.sha256(canonical.encode("utf-8")).hexdigest()`).
+- **Exact execution, rate-limit, anti-CPU-DoS, anti-enumeration & atomic concurrency order (mandatory):**
+  1. **Mode kill-switch check (runs FIRST before Redis/DB/PBKDF2):** if `settings.registration_mode == "disabled"` → immediately return **`403 registration_disabled`** (`{"error":{"code":"registration_disabled","message":"Registration is currently disabled."}}`).
+  2. **Dual-window Redis Lua per-IP rate limit (runs BEFORE body parsing, DB lookup, and PBKDF2 hashing):**
+     - Derive client IP via the canonical trusted-proxy `X-Real-IP` rule (`resolve_client_ip`; never trusts arbitrary `X-Forwarded-For`).
+     - Atomically increment and check **BOTH** fixed-window counters via Redis Lua (`INCR` + `EXPIRE`):
+       - Burst limit: **5 attempts / 60 s** (`ratelimit:auth:register:min:<ip>:<window_60s>`, TTL `120 s`).
+       - Sustained limit: **10 attempts / 3600 s** (`ratelimit:auth:register:hr:<ip>:<window_3600s>`, TTL `7200 s`).
+     - If Redis is unavailable → fail closed **`503 service_unavailable`**.
+     - If either bucket exceeds its budget → return **`429 rate_limited`** (`{"error":{"code":"rate_limited","message":"Too many registration attempts. Please try again later."}}`) with `Retry-After: <max seconds until window reset of exceeded window(s)>` (zero DB/PBKDF2 work).
+  3. **Strict JSON & field validation:** validate `Content-Type`, parse strict JSON object, validate `username` (`normalize_admin_username`), `password` (`validate_web_password`), and canonicalize `invite_code` → any failure returns **`400 invalid_request`** (zero DB/PBKDF2 work).
+  4. **Lightweight indexed DB pre-check BEFORE off-loop PBKDF2 (anti-CPU-DoS + anti-enumeration):**
+     - Compute `code_hash = sha256_hex(canonical_invite_code)`.
+     - Query `invite_codes` by indexed unique `code_hash` verifying `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND used_count < max_uses`. If no active usable invite matches → immediately return generic **`400 invalid_invite_code`** (`{"error":{"code":"invalid_invite_code","message":"Invalid or expired invite code."}}`) without running PBKDF2 and **never revealing** whether the code does not exist, is expired, is revoked, or is exhausted.
+     - Only **after** the invite code passes validity (so uninvited callers can NEVER probe capacity or enumerate existing usernames):
+       - Check `SELECT count(*) FROM users` >= `settings.max_total_users` → **`409 registration_capacity_reached`** (`{"error":{"code":"registration_capacity_reached","message":"Registration is currently at capacity. Please contact an administrator."}}`).
+       - Check `SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = :username)` → **`409 username_already_exists`** (`{"error":{"code":"username_already_exists","message":"A user with this username already exists."}}`).
+  5. **Off-loop PBKDF2 hashing:** compute `password_hash` (`pbkdf2_sha256`, `600000` iterations, random ≥16-byte salt) via **`asyncio.to_thread(hash_password, password)`** **outside** any DB transaction or lock so DB locks are never held across PBKDF2 CPU time.
+  6. **Single atomic PostgreSQL registration transaction (race-free commit & automatic rollback):**
+     - Acquire transaction-scoped advisory lock `SELECT pg_advisory_xact_lock(:lock_key)` on dedicated fixed key **`USER_REGISTRATION_ADVISORY_LOCK_KEY = 0x61746F6D73526567`** (big-endian ASCII `"atomsReg"`, distinct from `SESSION_CREATION_ADVISORY_LOCK_KEY = 0x61746F6D73536573` so registration never contends or deadlocks with session creation or admin user edits).
+     - Re-verify capacity under the lock: `SELECT count(*) FROM users` >= `settings.max_total_users` → rollback and return **`409 registration_capacity_reached`**.
+     - Conditional atomic invite redemption:
+       ```sql
+       UPDATE invite_codes
+       SET used_count = used_count + 1
+       WHERE code_hash = :code_hash
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())
+         AND used_count < max_uses
+       RETURNING id, default_max_retained_sessions, default_max_total_tokens
+       ```
+       If `0` rows returned (concurrent last-use race, revocation, or expiry between Step 4 and Step 6) → rollback and return generic **`400 invalid_invite_code`**.
+     - Insert `User`: `id = uuid4()`, `username = normalized_username`, `password_hash = password_hash`, `role = "user"` (hardcoded; callers can never request `"admin"`), `is_active = true`, `auth_version = 1`, `max_retained_sessions = invite.default_max_retained_sessions`, `max_total_tokens = invite.default_max_total_tokens`, `lifetime_tokens_used = 0`, `invited_by_code_id = invite.id`, `password_updated_at = now`, `last_login_at = now`, `created_at = now`, `updated_at = now`.
+     - Catch `IntegrityError` (including concurrent duplicate case-insensitive username on `uq_users_username_lower` / `uq_users_username`) → **rollback the entire transaction** (automatically reverting `invite_codes.used_count = used_count + 1` so an invite use is NEVER leaked on collision!) and return **`409 username_already_exists`**.
+     - Commit the transaction.
+  7. **Post-commit Redis priming & auto-login cookie:**
+     - Prime Redis `auth:user_state:<user_id>` via monotonic **`write_user_state_cache_if_fresh`** (never unconditional `redis.set`); if `written is False` (an admin concurrently disabled or deleted the account immediately after commit), do NOT mint a session cookie and return **`401 not_authenticated`**.
+     - Mint opaque ≥256-bit token via `create_auth_session(redis_pool, user)` (`auth_version = 1`, 7-day TTL).
+     - If Redis is unavailable after DB commit (`AuthStoreUnavailableError`), return **`503 service_unavailable`** with no `Set-Cookie` (the user row is durably committed and can sign in via `POST /api/auth/login` once Redis recovers).
+  8. **Success response:** return **`201 Created`** with `Set-Cookie: atoms_session=<token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` (+ `Secure` in production), `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `{"user": AuthUser}`.
+- **Strict non-logging rule:** NEVER log `password`, `password_hash`, raw `invite_code`, cookies, or session tokens.
+- Success response:
+  - Status: `201`
+  - Headers: `Set-Cookie` as above, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`.
+  - Body:
+    ```json
+    {
+      "user": {
+        "id": "3f8a1c2d-9b4e-4d7a-8c1e-5a6b7c8d9e0f",
+        "username": "alice",
+        "role": "user",
+        "lifetime_tokens_used": 0,
+        "max_total_tokens": 5000000
+      }
+    }
+    ```
+- Error responses: `400 invalid_request`, `400 invalid_invite_code`, `401 not_authenticated`, `403 registration_disabled`, `409 username_already_exists`, `409 registration_capacity_reached`, `429 rate_limited`, `500 internal_error`, `503 service_unavailable`.
+- Acceptance examples:
+  - Valid invite (`max_uses=1`, `default_max_retained_sessions=3`, `default_max_total_tokens=5000000`) + `"  Alice_1 "` + valid 12-char password → `201` with `user.username == "alice_1"`, `user.role == "user"`, `user.lifetime_tokens_used == 0`, `user.max_total_tokens == 5000000`, `Set-Cookie: atoms_session=...`; invite `used_count` becomes `1` (`status: "exhausted"`).
+  - Two concurrent registrations racing on the last use of a `max_uses=1` invite → exactly one returns `201` and the other returns `400 invalid_invite_code` (`used_count` stays `1`).
+  - Registration with a valid invite and an already-taken username (`ALICE_1`) → `409 username_already_exists` and `invite_codes.used_count` is NOT incremented (rolled back atomically).
+  - Nonexistent, expired, revoked, or exhausted invite → identical `400 invalid_invite_code` envelope without burning PBKDF2 or revealing username existence.
+  - With `ATOMS_BACKEND_REGISTRATION_MODE=disabled` → `403 registration_disabled` before rate-limit/DB/PBKDF2.
+  - 6th attempt from one IP within 60 s (or 11th within 1 hour) → `429 rate_limited` + `Retry-After`.
 
 ### POST /api/auth/logout
 
@@ -717,19 +924,19 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ### GET /api/auth/me
 
-- Purpose: current authenticated identity and role for the console and admin auth/role gates.
+- Purpose: current authenticated identity, role, and live lifetime token usage/cap for the console and admin auth/role gates.
 - Auth: session cookie required; returns `401 not_authenticated` when absent, malformed, expired, legacy plain-string, or invalidated by `auth:user_state:<user_id>` (`is_active == false`, `auth_version` mismatch, or `role` mismatch).
 - Request: none.
-- Behavior: parse the single `atoms_session` cookie, load `auth:session:<sha256_hex(token)>` from Redis, validate JSON shape `{user_id, username, role, auth_version}` (reject legacy plain-string values fail-closed with `401 not_authenticated`), and verify against `auth:user_state:<user_id>` (loading from PostgreSQL `users` on cache miss). If Redis or DB (on cache miss) is unavailable, return `503 service_unavailable`. Return `200` with `{"user": AuthUser}` and `Cache-Control: no-store`.
+- Behavior: parse the single `atoms_session` cookie, load `auth:session:<sha256_hex(token)>` from Redis, validate JSON shape `{user_id, username, role, auth_version}` (reject legacy plain-string values fail-closed with `401 not_authenticated`), and verify against `auth:user_state:<user_id>` (loading from PostgreSQL `users` on cache miss). After session validation succeeds, read fresh `(lifetime_tokens_used, max_total_tokens)` from PostgreSQL `users` (`SELECT lifetime_tokens_used, max_total_tokens FROM users WHERE id = :user_id` — if the row was concurrently deleted return `401 not_authenticated`) so token quota display is always current without storing mutable token counters in Redis `auth:user_state` or invalidating cookies on token increments. If Redis or DB is unavailable, return `503 service_unavailable`. Return `200` with `{"user": AuthUser}` and `Cache-Control: no-store`.
 - Success response:
   - Status: `200`
-  - Body: `{"user": {"id": "<uuid>", "username": "tester", "role": "user"}}` with `Cache-Control: no-store`.
+  - Body: `{"user": {"id": "<uuid>", "username": "tester", "role": "user", "lifetime_tokens_used": 125000, "max_total_tokens": 5000000}}` (`max_total_tokens` is `null` for unlimited accounts) with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - Error responses:
   - `401 not_authenticated` — `{"error":{"code":"not_authenticated","message":"Authentication required."}}`
   - `503 service_unavailable` — Redis session store or PostgreSQL unavailable
   - `500 internal_error`
 - Acceptance examples:
-  - Valid active cookie → `200 {"user":{"id":"<uuid>","username":"tester","role":"user"}}` (or `"role":"admin"` for admin); legacy plain-string Redis session, disabled user, bumped `auth_version`, or logged-out cookie → `401 not_authenticated`.
+  - Valid active cookie → `200 {"user":{"id":"<uuid>","username":"tester","role":"user","lifetime_tokens_used":125000,"max_total_tokens":null}}` (or `"role":"admin"` for admin, or finite integer `max_total_tokens` for capped accounts); legacy plain-string Redis session, disabled user, bumped `auth_version`, or logged-out cookie → `401 not_authenticated`.
 
 ### POST /api/auth/change-password
 
@@ -776,7 +983,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
       "user": {
         "id": "2c5f9b8a-7e4d-4c1b-9a0f-3e6d8c1b2a4f",
         "username": "tester",
-        "role": "user"
+        "role": "user",
+        "lifetime_tokens_used": 125000,
+        "max_total_tokens": null
       }
     }
     ```
@@ -987,6 +1196,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - If the session `status` is `publishing`: `{"type":"error","code":"publish_in_progress","message":"..."}`; nothing persisted.
     - If the session `status` is `deleting`, `delete_ready`, or `delete_failed`: `{"type":"error","code":"session_deleting","message":"..."}`; nothing persisted.
     - If the session's recorded cumulative token usage is at/above the fixed 100,000,000 cap: `{"type":"error","code":"session_token_limit_reached","message":"This session has reached its 100M token limit. Start a new session to continue."}`; connection stays open, nothing persisted/started, session/title/`last_error`/`updated_at` and any pending plan stay unchanged (this check runs after the validation/status checks above and before any side effect; see Fixed per-session token limit).
+    - If the owning user has a finite `users.max_total_tokens` cap and their effective cumulative `users.lifetime_tokens_used` is at/above `max_total_tokens`: `{"type":"error","code":"user_token_limit_reached","message":"Your account has reached its token limit. Please contact an administrator to increase your quota."}`; connection stays open, nothing persisted/started, session/title/`last_error`/`updated_at` and any pending plan stay unchanged (this check runs immediately after `session_token_limit_reached` and before `user_turn_limit_reached`; see Per-user lifetime token budget guardrail).
     - If `current_user.role == "user"` and the user already has **2 in-flight (`queued` + `generating`) turns** across their sessions: `{"type":"error","code":"user_turn_limit_reached","message":"You already have 2 active turns in progress. Wait for one to finish before starting another."}`; connection stays open, nothing persisted/started, session and any pending plan stay unchanged.
     - Otherwise (status `idle`, `failed`, or `awaiting_plan`) the backend persists the user message, assigns a `turn_id` (UUID) for a new **planning** turn (`kind: "planning"`; read-only mode, must call `propose_plan`), accepts it (status becomes `generating`, or `queued` if 3 turns are already generating), clears `last_error`, updates `updated_at`/title per contract. If the session was `awaiting_plan` with a pending plan, that plan is marked `superseded` first. Broadcasts, in order:
       1. If a pending plan was superseded: `{"type":"plan","session_id":"<id>","turn_id":"<old turn>","plan": <Plan with status superseded>}`
@@ -1008,13 +1218,13 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   | Turn error | 0+ optional (transient) | no | `finish_reason: "error"`, `error: {"code": "...", "message": "..."}` | no | `failed` (`last_error` set) |
 
   - The accepted user message row remains in `GET /api/sessions/{id}/messages` for every outcome (completed/cancelled/failed); messages carry the turn's `turn_id`.
-  - **Fixed token-limit turn failures (override the table row for `session_token_limit_reached`):** when a turn is rejected/stopped by the fixed 100M per-session cap (the model-call gate before an upstream call, or the queued/generating turn-start gate before any model/tool execution), the outcome is deterministic: no assistant message row; final `progress` frame `status: "error"`; `turn_finished` (`finish_reason: "error"`, `turn_kind` as applicable, `error: {"code":"session_token_limit_reached","message":"This session has reached its 100M token limit. Start a new session to continue."}`); session `status: "failed"` with matching `last_error`; planning turns supersede any pending plan per abnormal planning termination; execution turns retain earlier completed tool work/activity and make no further model/tool calls after the gate rejects. After a cap-failed turn, further `user_message` chat is rejected with the cap error; a new session has its own fresh cap. See Fixed per-session token limit (100M, non-configurable).
+  - **Token-limit turn failures (override the table row for `session_token_limit_reached` and `user_token_limit_reached`):** when a turn is rejected/stopped by either the fixed 100M per-session cap (`session_token_limit_reached`) or the user's configured lifetime token cap (`user_token_limit_reached`) at the model-call gateway gate or the queued/generating turn-start gate before any model/tool execution, the outcome is deterministic: no assistant message row; final `progress` frame `status: "error"`; `turn_finished` (`finish_reason: "error"`, `turn_kind` as applicable, `error: {"code":"session_token_limit_reached","message":"This session has reached its 100M token limit. Start a new session to continue."}` OR `error: {"code":"user_token_limit_reached","message":"Your account has reached its token limit. Please contact an administrator to increase your quota."}`); session `status: "failed"` with matching `last_error`; planning turns supersede any pending plan per abnormal planning termination; execution turns retain earlier completed tool work/activity and make no further model/tool calls after the gate rejects. After a cap-failed turn, further `user_message` chat is rejected with the respective cap error; for `session_token_limit_reached` a new session has its own fresh 100M cap, whereas for `user_token_limit_reached` all sessions of that user remain blocked until an admin raises or clears `users.max_total_tokens`. See Fixed per-session token limit (100M, non-configurable) and Per-user lifetime token budget guardrail.
   - **Planning-turn rules (override the table above for `kind: "planning"`):** the worker is in read-only mode enforced **fail-closed at the trusted worker/harness tool-policy layer, independent of the optional `propose_plan`/`report_progress` plugin.** In a planning turn the tool allowlist is exactly: `read`, `glob`, `grep`, `read_image` (read-only inspection), plus control tools `propose_plan` and `report_progress`. Every other tool — including `write`, `edit`, `apply_patch`, `bash`, `pwsh`, any shell/exec/persistent-shell/background-job tool, subagents, MCP/network tools, and any tool not on the allowlist — is denied entirely without execution (no classification of shell commands as read-only; arbitrary shell is never allowed in planning turns). Denied calls are returned to the model as normal tool errors with `is_error: true` and message instructing it to call `propose_plan` and wait for approval; they are not emitted as public `tool_call`/`tool_result` frames, not persisted in `Turn.activity`/Technical details, and do not trigger derived progress stage changes (no `building`/`checking`). If the planning guard cannot be installed/verified for a planning turn, the server fails the turn **before any model or tool execution** with the deterministic order: final progress `status:"error"` → `turn_finished` (`finish_reason:"error"`, `turn_kind:"planning"`, `error: {"code":"planning_guard_unavailable","message":"Planning mode is unavailable. Please try again."}`) → `session`/`status` `failed` with matching `last_error` (for queued planning turns no model/tools run; no plan/assistant rows; no workspace mutation). The optional plugin fallback must never disable this guard: if the patch/plugin is missing/broken, the turn still runs read-only; `propose_plan` is unavailable so the turn ends `plan_missing` without mutation. Implementation must validate allowlist interception against pinned SDK 0.3.0rc2.
     - An accepted `propose_plan` stores the pending plan (only the latest accepted call per turn is stored/exposed; a newer call replaces it and broadcasts only the new pending `plan` frame) and broadcasts `plan`.
     - Planning turn finishes `completed` **with a current pending plan**: final progress `status: "done"` → `turn_finished` (`finish_reason: "completed"`, `turn_kind: "planning"`) → `session`/`status` with `status: "awaiting_plan"`, `last_error: null`. Assistant final text is persisted as usual if non-empty (with the planning turn's `turn_id`). The plan stays `pending`.
     - Planning turn finishes `completed` **without an accepted pending plan** (no `propose_plan`, or all rejected): this is a turn error: final progress `status: "error"` → `turn_finished` (`finish_reason: "error"`, `turn_kind: "planning"`, `error: {"code":"plan_missing","message":"The agent did not propose a plan. Please try again."}`) → `session`/`status` `failed` with matching `last_error`; no assistant message row.
-    - **Abnormal planning termination (queued cancel, running cancel, error, timeout, persistence failure, normal finish without plan, planning_guard_unavailable, session_token_limit_reached):** the session must never keep a pending plan. Ordering: after any assistant/activity frames, if the turn had a pending plan, broadcast `plan` with `status: "superseded"` (persist it with `decided_at` set) → final `progress` (`status: "cancelled"` or `"error"`) → `turn_finished` (`cancelled`/`error`, `turn_kind: "planning"`; without plan on completed-without-plan it is error `plan_missing`) → `session`/`status` (`idle` for cancelled; `failed` for error/timeout/missing-plan/persistence-failure/planning_guard_unavailable/session_token_limit_reached). Queued cancel before any plan has no `plan` frame. Startup reconciliation marks pending plans from interrupted turns `superseded` (persisted, no broadcast). `GET /turns` and approval reflect no pending plan on non-`awaiting_plan` sessions.
-  - **Execution-turn rules:** started only by `POST /api/sessions/{id}/plans/{plan_id}/approve`; follows the existing outcome table (completed → `idle`; cancelled → `idle`; error → `failed`) with `turn_kind: "execution"`, normal mutation tools enabled and the approved-plan task context defined below. A `session_token_limit_reached` failure follows the deterministic token-limit rules above: earlier completed tool work/activity is retained, no assistant message row is created, final progress is `error`, and no further model/tool call is made after the gate rejects. `report_progress` works as documented; progress plans remain independent (≤6 items), i.e. approval does **not** automatically seed `progress.plan` (agent may mirror plan steps via `report_progress`, capped at 6). The approval action also persists/broadcasts a user message `"Approve plan: <plan title>"` with the execution turn's `turn_id` (see the approval endpoint ordering).
+    - **Abnormal planning termination (queued cancel, running cancel, error, timeout, persistence failure, normal finish without plan, planning_guard_unavailable, session_token_limit_reached, user_token_limit_reached):** the session must never keep a pending plan. Ordering: after any assistant/activity frames, if the turn had a pending plan, broadcast `plan` with `status: "superseded"` (persist it with `decided_at` set) → final `progress` (`status: "cancelled"` or `"error"`) → `turn_finished` (`cancelled`/`error`, `turn_kind: "planning"`; without plan on completed-without-plan it is error `plan_missing`) → `session`/`status` (`idle` for cancelled; `failed` for error/timeout/missing-plan/persistence-failure/planning_guard_unavailable/session_token_limit_reached/user_token_limit_reached). Queued cancel before any plan has no `plan` frame. Startup reconciliation marks pending plans from interrupted turns `superseded` (persisted, no broadcast). `GET /turns` and approval reflect no pending plan on non-`awaiting_plan` sessions.
+  - **Execution-turn rules:** started only by `POST /api/sessions/{id}/plans/{plan_id}/approve`; follows the existing outcome table (completed → `idle`; cancelled → `idle`; error → `failed`) with `turn_kind: "execution"`, normal mutation tools enabled and the approved-plan task context defined below. A `session_token_limit_reached` or `user_token_limit_reached` failure follows the deterministic token-limit rules above: earlier completed tool work/activity is retained, no assistant message row is created, final progress is `error`, and no further model/tool call is made after the gate rejects. `report_progress` works as documented; progress plans remain independent (≤6 items), i.e. approval does **not** automatically seed `progress.plan` (agent may mirror plan steps via `report_progress`, capped at 6). The approval action also persists/broadcasts a user message `"Approve plan: <plan title>"` with the execution turn's `turn_id` (see the approval endpoint ordering).
   - **Turn task context (backend-composed; worker has no DB/chat access):** the backend passes one prompt string per turn (static worker instructions/policy separate from user data; user text clearly delimited as plain-text data, prompt-injection safe). Each planning turn stores an accumulated `requirement_history` internally (not added as new message rows) = ordered list of the initial requirement text plus every revision user message that led to its plan:
     - Initial/new-requirement planning turn (session `idle`/`failed`): `requirement_history = [accepted user message text]`; static planning instructions; the agent may inspect the existing workspace/template read-only.
     - Revision planning turn (session `awaiting_plan` with pending plan P): `requirement_history = P's planning-turn requirement_history + [new revision user message text]`; plus P's sanitized title/summary/steps; static instructions to propose a revised plan only.
@@ -1031,7 +1241,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - `{"type":"plan","session_id":"<id>","turn_id":"<uuid>","plan": <Plan>}` — proposed/updated/approved/superseded plan; see Plan-first flow. Broadcast for accepted `propose_plan`, approval, cross-turn supersede, and (current pending plan) on connect; latest plan per turn persisted in turn history.
     - `{"type":"activity_snapshot","session_id":"<id>","turn_id":"<uuid>","activity":[<persisted activity items>],"truncated":<boolean>}` — connection-only snapshot sent once after `ready` (after progress/plan frames) when the session has an active turn (`queued`/`generating`); not broadcast, not persisted itself. It is the authoritative boundary for the active turn's Technical details: replace the active turn's live activity state with this snapshot, then apply subsequent live activity frames (merge rules in Activity snapshot/reconnect merge rules).
     - `{"type":"assistant_message","turn_id":"<uuid>","message": <assistant Message>}`
-    - `{"type":"turn_finished","turn_id":"<uuid>","turn_kind":"planning" | "execution","finish_reason":"completed" | "cancelled" | "error","error"?: {"code":"agent_error" | "model_error" | "timeout" | "internal_error" | "plan_missing" | "planning_guard_unavailable" | "session_token_limit_reached","message":"<text>"}}`
+    - `{"type":"turn_finished","turn_id":"<uuid>","turn_kind":"planning" | "execution","finish_reason":"completed" | "cancelled" | "error","error"?: {"code":"agent_error" | "model_error" | "timeout" | "internal_error" | "plan_missing" | "planning_guard_unavailable" | "session_token_limit_reached" | "user_token_limit_reached","message":"<text>"}}`
     - `{"type":"status","session_id":"<id>","status":"<SessionStatus>"}` (any session status transition, including deletion statuses)
     - `{"type":"session","session": <Session>}` — also broadcast whenever any Session field changes (status, title, published fields, last_error, updated_at), so clients always have the latest snapshot.
     - `{"type":"delete_progress","session_id":"<id>","status":"deleting" | "delete_ready" | "delete_failed","steps":[{"id":"take_site_offline" | "clean_files" | "remove_config","label":"<human label>","status":"pending" | "active" | "done" | "error","error"?: "<short message>"}],"current_step":"<id>" | null,"error"?: {"step":"<id>","message":"<text>"}}` — staged deletion progress snapshot; `steps` is always the fixed ordered list below with stable server-supplied labels `"Take website offline"`, `"Clean session files"`, `"Remove publication config"`; `current_step` is the `active` step id while `deleting`, the failing step id when `delete_failed`, and `null` when `delete_ready`; the failing step carries a short `error` string and the top-level `error` is `{"step":"<failing id>","message":"<text>"}`; broadcast on cleanup start, on every step transition, and on completion/failure; retry resets all steps to `pending` then first step `active` (already-done steps from a failed attempt are re-run idempotently); transient (never persisted, never replayed on connect/reconnect).
@@ -1059,7 +1269,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - Running cancel: accepted start frames as above → final `progress` (`status: "cancelled"`) → `turn_finished` (`cancelled`) → `session`/`status` (`idle`).
     - Queued cancel: `ready` → `user_message` → `session` → `status: queued` → initial derived `progress` (queued title, seq 1) → final `progress` (`status: "cancelled"`) → `turn_finished` (`cancelled`) → `session`/`status` (`idle`).
     - Queued → generating → completed: `ready` → `user_message` → `session` → `status: queued` → initial derived `progress` (queued/waiting title, seq 1) → later `session` (`generating`) → `status: generating` → derived working `progress` (seq 2, analyzing/working title) → optional model/derived updates → `assistant_message` → final `progress` (`status: "done"`) → `turn_finished` (`completed`) → `session`/`status` (`idle`).
-    - Queued start failure: `ready` → queued frames/initial progress as above → `session`/`status: generating` → derived working `progress` (seq 2) → final `progress` (`status: "error"`) → `turn_finished` (`error`) → `session`/`status` (`failed`). A queued turn whose start gate sees recorded cumulative tokens at/above the fixed 100M cap uses this same ordering with `error.code: "session_token_limit_reached"` and the exact cap message, without invoking the engine (no model/tool execution).
+    - Queued start failure: `ready` → queued frames/initial progress as above → `session`/`status: generating` → derived working `progress` (seq 2) → final `progress` (`status: "error"`) → `turn_finished` (`error`) → `session`/`status` (`failed`). A queued turn whose start gate sees recorded cumulative tokens at/above the fixed 100M session cap or the owning user's configured `max_total_tokens` cap uses this same ordering with `error.code: "session_token_limit_reached"` or `"user_token_limit_reached"` and the exact respective cap message, without invoking the engine (no model/tool execution).
     - Error: accepted start frames as above → final `progress` (`status: "error"`) → `turn_finished` (`error`) → `session`/`status` (`failed`).
     - Reconnect while active: connect → `ready` (session `queued`/`generating`) → one `progress` snapshot frame (current seq, that connection only) → one pending `plan` frame if a current pending plan exists (including an active planning turn after `propose_plan`) → one `activity_snapshot` frame for the active turn → subsequent live `progress`/activity frames → final `progress` → `turn_finished`; historical plan/progress/activity is restored via `GET /turns`. Connect after finalize or after reload: `ready` (session `idle`/`failed`/`awaiting_plan`) → no active `progress` snapshot/`activity_snapshot`; if session `awaiting_plan` with pending plan, one `plan` frame after `ready`; history via `GET /turns`.
   - Snapshot replay: the server keeps an in-memory progress snapshot for the session's active turn (`queued` or `generating`). When a client connects (or reconnects) while a turn is active, the server sends the current snapshot as one `progress` frame after `ready`, to that new connection only (not re-broadcast to other connections).
@@ -1070,8 +1280,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - **Plan-first flow semantics and broadcasts:**
   - Every accepted `user_message` starts a **planning** turn (read-only mode, must call `propose_plan`; no workspace/state mutation allowed before approval). A planning turn that finishes `completed` with an accepted pending plan sets session status `awaiting_plan`; without an accepted plan it fails with `turn_finished` error code `plan_missing` and session `failed` (see Planning-turn rules).
   - `propose_plan` accepted: the server stores the Plan (`status:"pending"`), persists it as the turn's latest plan, and broadcasts `{"type":"plan","session_id":"<id>","turn_id":"<uuid>","plan": <Plan>}`. Within the same planning turn, only the latest accepted call is stored/exposed; a newer accepted call replaces the turn's plan and broadcasts only the new pending `plan` frame (no superseded frame/persisted record for the earlier same-turn proposal; the client replaces that turn's plan card). Across turns/revision/deletion/abnormal termination, a previously pending plan is marked `superseded` and persisted (see below). `report_progress` and `propose_plan` meta-tools never appear as public tool frames.
-  - Plan approval (`POST /api/sessions/{id}/plans/{plan_id}/approve`): after the approval precedence checks (including the fixed-cap check, which rejects with `409 session_token_limit_reached` and leaves the plan `pending` and session `awaiting_plan`), marks the pending plan `approved` (`decided_at` set), creates the approval user message and an execution turn (subject to the global max-3/FIFO queue; task context per Turn task context), then broadcasts in order: (1) `plan` frame with `status:"approved"`; (2) `{"type":"user_message","turn_id":"<exec turn>","turn_kind":"execution","message": <approval user Message>}`; (3) `session`; (4) `status: "queued" | "generating"`; (5) initial derived `progress` for the execution turn.
-  - Revision: while `awaiting_plan`, a `user_message` is accepted as a new planning turn (see user_message ordering; revision task context per Turn task context): the pending plan is marked `superseded` (decided_at set), persisted, and a `plan` superseded frame is broadcast before the new turn's frames; existing approved/superseded plans are immutable. Plan approval is only possible while session status is `awaiting_plan` and the plan is the current pending plan. If the session's recorded cumulative usage is at/above the fixed 100M cap, a revision `user_message` is rejected with the WS cap error before any supersede/message/turn persistence (pending plan and `awaiting_plan` remain unchanged).
+  - Plan approval (`POST /api/sessions/{id}/plans/{plan_id}/approve`): after the approval precedence checks (including the fixed session-cap and per-user lifetime token-cap checks, which reject with `409 session_token_limit_reached` or `409 user_token_limit_reached` and leave the plan `pending` and session `awaiting_plan`), marks the pending plan `approved` (`decided_at` set), creates the approval user message and an execution turn (subject to the global max-3/FIFO queue; task context per Turn task context), then broadcasts in order: (1) `plan` frame with `status:"approved"`; (2) `{"type":"user_message","turn_id":"<exec turn>","turn_kind":"execution","message": <approval user Message>}`; (3) `session`; (4) `status: "queued" | "generating"`; (5) initial derived `progress` for the execution turn.
+  - Revision: while `awaiting_plan`, a `user_message` is accepted as a new planning turn (see user_message ordering; revision task context per Turn task context): the pending plan is marked `superseded` (decided_at set), persisted, and a `plan` superseded frame is broadcast before the new turn's frames; existing approved/superseded plans are immutable. Plan approval is only possible while session status is `awaiting_plan` and the plan is the current pending plan. If the session's recorded cumulative usage is at/above the fixed 100M cap or the owning user's effective lifetime usage is at/above their configured `max_total_tokens` cap, a revision `user_message` is rejected with the respective WS cap error (`session_token_limit_reached` or `user_token_limit_reached`) before any supersede/message/turn persistence (pending plan and `awaiting_plan` remain unchanged).
   - Staged deletion started from `awaiting_plan`: before the deletion start frames, the pending plan is marked `superseded` (decided_at set), persisted, and broadcast as a `plan` superseded frame; then normal deletion broadcasts. During `deleting`/`delete_ready`/`delete_failed` the plan card remains historical with buttons disabled/hidden; approval returns `409 session_deleting`; final `DELETE` removes plans/turns with the session.
   - On connect: if the session has a current pending plan (session `awaiting_plan`, or an active planning turn that accepted `propose_plan`), after `ready` (and active progress snapshot) the server sends one `plan` frame with that pending plan to the new connection only; historical plans/progress/activity are loaded from `GET /turns`.
   - Console mapping: plan frames update/insert the Plan card associated with the frame's `turn_id`; approval status replaces the pending plan (`pending` → `approved`); superseding marks old card superseded and a new plan card appears on the new planning turn.
@@ -1092,7 +1302,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - Failure: `{"type":"session","session": <Session>}` (with `status: "failed"`, `last_error`), then `{"type":"status","session_id":"<id>","status":"failed"}` (previous publication fields remain if any)
 - **Concurrency rules:** at most one turn per session; at most **2 in-flight (`queued` + `generating`) turns per user** for `role == "user"` across all of that user's sessions (`user_turn_limit_reached`; `role == "admin"` is exempt from the 2-turn per-user cap); at most 3 turns `generating` globally; additional accepted turns stay `queued` and start in FIFO order as generation slots free.
 - **Disconnect:** an accepted turn or publish continues to completion and is persisted (unless the owning user is disabled via `PATCH /api/admin/users/{user_id}`, which cancels in-flight turns/publishes for that user). On reconnect the client recovers current session state via `GET /api/sessions/{id}`, messages via `GET /api/sessions/{id}/messages`, and plan/progress/activity history via `GET /api/sessions/{id}/turns`; missed live frames (`assistant_delta`, `thinking_delta`, `thinking_end`, `tool_call`, `tool_result`, `progress`) are not replayed individually; the current active-turn `progress` snapshot, current pending `plan` (if any), and active `activity_snapshot` are sent once after `ready` (in that order), and `ready` carries the current session state. An active turn keeps emitting future progress/activity frames to the new connection.
-- **Errors:** protocol/validation errors use `{"type":"error","code":"invalid_request" | "turn_in_progress" | "user_turn_limit_reached" | "publish_in_progress" | "session_deleting" | "session_token_limit_reached" | "service_unavailable" | "internal_error","message":"..."}` and keep the connection open unless the server explicitly closes it (`Close 1008` on auth revocation).
+- **Errors:** protocol/validation errors use `{"type":"error","code":"invalid_request" | "turn_in_progress" | "user_turn_limit_reached" | "publish_in_progress" | "session_deleting" | "session_token_limit_reached" | "user_token_limit_reached" | "service_unavailable" | "internal_error","message":"..."}` and keep the connection open unless the server explicitly closes it (`Close 1008` on auth revocation).
 - **Staged deletion semantics:** after the final `DELETE`, the session row and its messages no longer exist; `GET /api/sessions/{id}` and `GET /api/sessions/{id}/messages` return `404 session_not_found`, and the public `/p/<id>/` URL returns `404` (it was already taken offline in the first cleanup step). If the API restarts while a session is `deleting`, startup reconciliation marks it `delete_failed` with a short `last_error` so the user can retry cleanup; a `delete_ready` session stays `delete_ready` across restarts.
 
 - **Activity streaming semantics (server):**
@@ -1138,9 +1348,11 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - **Per-user turn limit UI behavior (console):**
   - When WS `user_message` or `POST /api/sessions/{id}/plans/{plan_id}/approve` returns `user_turn_limit_reached`, show the server message clearly inline (`role="alert"`) near the composer or plan action without dropping session state or closing the WebSocket.
 
-- **Fixed token limit UI behavior (console):**
+- **Fixed session & per-user lifetime token limit UI behavior (console):**
   - When a `user_message` WS error frame or plan-approve response returns `session_token_limit_reached` (HTTP `409` envelope or WS `{"type":"error","code":"session_token_limit_reached",...}`), show the server message `This session has reached its 100M token limit. Start a new session to continue.` clearly in the console (inline near the composer/plan action, in a `role="alert"`/polite status as appropriate) without losing the session history or closing the connection; do not show raw/unhandled errors and do not invent or alter the cap. Read/data/config/share/publish/delete and the New session control remain available; the client must not silently create a new session or modify the limit.
-  - After a cap-failed turn (`turn_finished` error code `session_token_limit_reached`, session `failed` with matching `last_error`), show the deterministic error/progress state and keep further attempts rejected with the server cap error.
+  - When a `user_message` WS error frame, `POST /api/sessions/{id}/plans/{plan_id}/approve` (`409`), or `turn_finished` (`finish_reason: "error"`, `error.code: "user_token_limit_reached"`) returns `user_token_limit_reached`, show the server message `Your account has reached its token limit. Please contact an administrator to increase your quota.` clearly in an inline `role="alert"` banner near the composer / plan action without losing session history or closing the WebSocket. Read/data/assets/config/share/publish/delete and account controls remain usable.
+  - **Compact lifetime token indicator (capped accounts only):** when `auth.user.max_total_tokens` is a finite positive integer (`!== null && !== undefined`), render a compact, accessible token-budget indicator in the Builder sidebar / account summary (e.g. `Tokens 1.2M / 5M`, exact numbers in tooltip/`aria-label`, warning styling near/at 100%, refreshed via `GET /api/auth/me` after turns settle or on window focus — post-turn / window-focus refreshes MUST update `auth.user` silently in place without transitioning `AuthProvider` back to `'checking'`, which would unmount `<RequireAuth>` children and tear down active WebSockets). When `auth.user.max_total_tokens === null` (unlimited accounts such as admins and legacy demo accounts), **omit** this indicator so the Builder UI stays uncluttered.
+  - After a cap-failed turn (`turn_finished` error code `session_token_limit_reached` or `user_token_limit_reached`, session `failed` with matching `last_error`), show the deterministic error/progress state and keep further attempts rejected with the server cap error.
 
 - **Deletion UI behavior (console):**
   - Each session exposes a delete action (e.g. sidebar/header control) that starts staged cleanup (`POST /api/sessions/{id}/delete`). Delete is allowed from `idle`, `failed`, `awaiting_plan`, and `delete_failed` (when `awaiting_plan`, starting cleanup marks the pending plan superseded and broadcasts a `plan` superseded frame before deletion frames; the plan card becomes historical with disabled/hidden approve buttons). When the session is `queued`/`generating`/`publishing`, show a clear conflict message from the `409` response instead of deleting; when `deleting`, starting again is refused but progress stays visible; when `delete_ready`/`delete_failed`, opening the deletion dialog shows the current state (final confirm enabled only for `delete_ready`; retry for `delete_failed`).
@@ -1208,7 +1420,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 - Purpose: approve the current pending plan and start the execution turn that implements it.
 - Auth: requires valid `atoms_session` cookie (see Authentication).
 - Request: no body.
-- Preconditions/error precedence (deterministic check order): (1) valid active auth (`401 not_authenticated` — including a PostgreSQL `users.is_active == true` re-check inside `TurnCoordinator` admission to close the narrow TOCTOU window if the owner is disabled concurrently); (2) session exists AND `session.owner_id == current_user.id`, else `404 session_not_found`; (3) session status in `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`; (4) session status `publishing` → `409 publish_in_progress`; (5) session status `queued`/`generating` → `409 turn_in_progress`; (6) plan exists in the session, else `404 plan_not_found`; (7) session status must be `awaiting_plan` and `plan_id` must be the current pending plan, else `409 plan_not_pending`; (8) session's recorded cumulative token usage at/above the fixed 100,000,000 cap → `409 session_token_limit_reached`; (9) if `current_user.role == "user"` and the user already has 2 in-flight (`queued` + `generating`) turns across their sessions → `409 user_turn_limit_reached` (with `Cache-Control: no-store`; plan stays `pending`, session stays `awaiting_plan`, nothing persisted); (10) unexpected → `500 internal_error`. (`turn_in_progress`/`publish_in_progress` are reachable while e.g. a planning turn remains generating after `propose_plan`, or a publish is running; UI refreshes state on conflicts.) Both the token-cap check and per-user turn-cap check run after all existing validation/status/plan-state checks and before any side effect.
+- Preconditions/error precedence (deterministic check order): (1) valid active auth (`401 not_authenticated` — including a PostgreSQL `users.is_active == true` re-check inside `TurnCoordinator` admission to close the narrow TOCTOU window if the owner is disabled concurrently); (2) session exists AND `session.owner_id == current_user.id`, else `404 session_not_found`; (3) session status in `deleting`/`delete_ready`/`delete_failed` → `409 session_deleting`; (4) session status `publishing` → `409 publish_in_progress`; (5) session status `queued`/`generating` → `409 turn_in_progress`; (6) plan exists in the session, else `404 plan_not_found`; (7) session status must be `awaiting_plan` and `plan_id` must be the current pending plan, else `409 plan_not_pending`; (8) session's recorded cumulative token usage at/above the fixed 100,000,000 cap → `409 session_token_limit_reached`; (9) owning user has a finite `users.max_total_tokens` cap and effective `users.lifetime_tokens_used >= max_total_tokens` → `409 user_token_limit_reached` (with `Cache-Control: no-store`; plan stays `pending`, session stays `awaiting_plan`, nothing persisted); (10) if `current_user.role == "user"` and the user already has 2 in-flight (`queued` + `generating`) turns across their sessions → `409 user_turn_limit_reached` (with `Cache-Control: no-store`; plan stays `pending`, session stays `awaiting_plan`, nothing persisted); (11) unexpected → `500 internal_error`. (`turn_in_progress`/`publish_in_progress` are reachable while e.g. a planning turn remains generating after `propose_plan`, or a publish is running; UI refreshes state on conflicts.) All token-cap and per-user turn-cap checks run after all existing validation/status/plan-state checks and before any side effect.
 - Request body: no body is required; unknown extra fields (including limit-like fields) are ignored.
 - Behavior: marks the plan `approved` (`decided_at` set), persists an approval user message (`role: "user"`, content `"Approve plan: <plan title>"`, `turn_id` = new execution turn id), clears `last_error`, accepts a new execution turn (`kind: "execution"`; status becomes `generating`, or `queued` if 3 turns are already generating, subject to the global max-3/FIFO rules), updates `updated_at`, and returns `202` with the updated Session. The execution turn's agent task context is the Turn task context (requirement text from the planning turn whose plan was approved + approved plan title/summary/steps); normal mutation tools and `report_progress` are enabled. Broadcasts (in order): (1) `plan` frame with `status:"approved"`; (2) `user_message` frame (`turn_kind:"execution"`, approval user message); (3) `session`; (4) `status` (`queued`|`generating`); (5) initial derived `progress` for the execution turn. Plan approval is atomic and idempotence is not assumed (a second call sees `plan_not_pending`/`turn_in_progress` per precedence).
 - Success response:
@@ -1223,6 +1435,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - `409 publish_in_progress` — session is `publishing`
   - `409 session_deleting` — session is in a deletion status
   - `409 session_token_limit_reached` — the session's recorded cumulative token usage is at/above the fixed 100,000,000 cap; body `{"error":{"code":"session_token_limit_reached","message":"This session has reached its 100M token limit. Start a new session to continue."}}` with `Cache-Control: no-store`; checked after the plan/status checks above and before any side effect, so the plan remains `pending` and the session remains `awaiting_plan`
+  - `409 user_token_limit_reached` — the owning user's cumulative `users.lifetime_tokens_used` is at/above their configured `users.max_total_tokens` cap; body `{"error":{"code":"user_token_limit_reached","message":"Your account has reached its token limit. Please contact an administrator to increase your quota."}}` with `Cache-Control: no-store`; checked immediately after `session_token_limit_reached` and before `user_turn_limit_reached` and before any side effect, so the plan remains `pending` and the session remains `awaiting_plan`
   - `409 user_turn_limit_reached` — `role == "user"` caller already has 2 in-flight (`queued` + `generating`) turns across their sessions; body `{"error":{"code":"user_turn_limit_reached","message":"You already have 2 active turns in progress. Wait for one to finish before starting another."}}` with `Cache-Control: no-store`; plan remains `pending` and session remains `awaiting_plan`
   - `500 internal_error`
 - Acceptance example:
@@ -1727,7 +1940,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   1. Valid active `atoms_session` cookie + Redis JSON session + live `auth:user_state:<user_id>` → else **`401 not_authenticated`** (`503 service_unavailable` if auth store unavailable).
   2. `current_user.role == "admin"` → else **`403 forbidden`** (`{"error":{"code":"forbidden","message":"Admin access required."}}`).
 - Every success and error response under `/api/admin/*` carries `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- Admin endpoints operate across all users' resources without owner scoping. Cross-user session inspection endpoints are **strictly read-only**; cross-user mutation is limited to staged/final session deletion (`/api/admin/sessions/{id}/delete`, `DELETE /api/admin/sessions/{id}`) and user lifecycle management (`/api/admin/users*`).
+- Admin endpoints operate across all users' resources without owner scoping. Cross-user session inspection endpoints are **strictly read-only**; cross-user mutation is limited to staged/final session deletion (`/api/admin/sessions/{id}/delete`, `DELETE /api/admin/sessions/{id}`), user lifecycle management (`/api/admin/users*`), and invite-code management (`/api/admin/invites*`).
 
 ### GET /api/admin/overview
 
@@ -1905,10 +2118,10 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ### GET /api/admin/users
 
-- Purpose: list all accounts with role, active status, session quota, retained session count, aggregate token usage, and timestamps.
+- Purpose: list all accounts with role, active status, session quota, retained session count, aggregate retained token usage, monotonic lifetime token usage & cap (`lifetime_tokens_used`, `max_total_tokens`), invite prefix (`invited_by_code_prefix`), and timestamps.
 - Auth: `admin` only (`401 not_authenticated`, `403 forbidden`).
 - Request: none.
-- Behavior: returns every row in `users` ordered deterministically with `role == "admin"` first, then `username` ascending (`id` ascending tie-break).
+- Behavior: returns every row in `users` ordered deterministically with `role == "admin"` first, then `username` ascending (`id` ascending tie-break), left-joining `invite_codes` on `users.invited_by_code_id` to resolve `invited_by_code_prefix` (`null` when absent).
 - Success response:
   - Status: `200`
   - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
@@ -1924,6 +2137,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
           "max_retained_sessions": 20,
           "session_count": 0,
           "total_tokens": 0,
+          "lifetime_tokens_used": 0,
+          "max_total_tokens": null,
+          "invited_by_code_prefix": null,
           "last_login_at": "2026-12-31T10:30:00Z",
           "created_at": "2026-12-31T08:00:00Z",
           "updated_at": "2026-12-31T10:30:00Z"
@@ -1936,6 +2152,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
           "max_retained_sessions": 10,
           "session_count": 6,
           "total_tokens": 125000,
+          "lifetime_tokens_used": 185000,
+          "max_total_tokens": null,
+          "invited_by_code_prefix": null,
           "last_login_at": "2026-12-31T10:15:00Z",
           "created_at": "2026-12-31T08:00:00Z",
           "updated_at": "2026-12-31T10:15:00Z"
@@ -1948,7 +2167,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 
 ### POST /api/admin/users
 
-- Purpose: Admin-only creation of a new user account in PostgreSQL `users` (no public `/api/auth/register` exists; zero DB migrations).
+- Purpose: Admin-only creation of a new user account in PostgreSQL `users` (bypasses `ATOMS_BACKEND_REGISTRATION_MODE` and `ATOMS_BACKEND_MAX_TOTAL_USERS` so admins can always provision or recover accounts).
 - Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE body parsing).
 - Request:
   - Header: `Content-Type: application/json` (`charset` parameter allowed).
@@ -1959,6 +2178,7 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
       "password": "Example-NewUser-2027!",
       "role": "user",
       "max_retained_sessions": 10,
+      "max_total_tokens": 5000000,
       "is_active": true
     }
     ```
@@ -1967,16 +2187,17 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     - `password` (required): string, valid UTF-8, **`8 .. 128`** Unicode code points, must not be all-whitespace (`password.strip() != ""`; hashed verbatim without stripping leading/trailing spaces). Never echoed in responses or logged.
     - `role` (optional, default `"user"`): `"user"` | `"admin"` (any other value or `null` → `400 invalid_request`).
     - `max_retained_sessions` (optional, default `10`): strict JSON integer in range **`1 .. 100`** (`null`, booleans, floats, strings, `< 1`, or `> 100` → `400 invalid_request`).
+    - `max_total_tokens` (optional, default `null` = unlimited): strict JSON positive integer in range **`1 .. 9007199254740991`** (`Number.MAX_SAFE_INTEGER`) OR `null` (unlimited). Any other value (`<= 0`, booleans, floats, strings, or `> 9007199254740991`) → `400 invalid_request`.
     - `is_active` (optional, default `true`): strict JSON boolean (`true` | `false`; `null`, ints, or strings → `400 invalid_request`).
 - Error precedence (deterministic order):
   1. Auth middleware → `401 not_authenticated` (or `503 service_unavailable`)
   2. Admin role check (`require_admin`) → `403 forbidden`
-  3. Missing/invalid `Content-Type`, malformed/strict JSON error, non-object, or missing/invalid `username`/`password`/`role`/`max_retained_sessions`/`is_active` → `400 invalid_request`
-  4. Duplicate username (case-insensitive check `lower(users.username) == normalized` OR PostgreSQL `uq_users_username` `IntegrityError` on concurrent create) → **`409 username_already_exists`** (`{"error":{"code":"username_already_exists","message":"A user with this username already exists."}}`)
+  3. Missing/invalid `Content-Type`, malformed/strict JSON error, non-object, or missing/invalid `username`/`password`/`role`/`max_retained_sessions`/`max_total_tokens`/`is_active` → `400 invalid_request`
+  4. Duplicate username (case-insensitive check `lower(users.username) == normalized` OR PostgreSQL `uq_users_username_lower` / `uq_users_username` `IntegrityError` on concurrent create) → **`409 username_already_exists`** (`{"error":{"code":"username_already_exists","message":"A user with this username already exists."}}`)
   5. Unexpected server/DB failure → `500 internal_error`
 - Behavior:
   - Offload PBKDF2-HMAC-SHA256 hashing (`600000` iterations, random ≥16-byte salt) to a worker thread via **`asyncio.to_thread(hash_password, ...)`** so the single-worker asyncio loop never stalls.
-  - Insert `User` row into the existing PostgreSQL `users` table (`id = uuid4()`, `auth_version = 1`, `password_updated_at = now`, `last_login_at = null`, `created_at = now`, `updated_at = now`).
+  - Insert `User` row into PostgreSQL `users` (`id = uuid4()`, `auth_version = 1`, `lifetime_tokens_used = 0`, `max_total_tokens = <supplied or null>`, `invited_by_code_id = null`, `password_updated_at = now`, `last_login_at = null`, `created_at = now`, `updated_at = now`).
   - Best-effort prime Redis `auth:user_state:<user_id>` via monotonic `write_user_state_cache_if_fresh` (if Redis is unavailable during initial prime, creation still succeeds since the new user has no active sessions and subsequent login/cache-miss reads PostgreSQL).
 - Success response:
   - Status: `201`
@@ -1992,6 +2213,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
         "max_retained_sessions": 10,
         "session_count": 0,
         "total_tokens": 0,
+        "lifetime_tokens_used": 0,
+        "max_total_tokens": 5000000,
+        "invited_by_code_prefix": null,
         "last_login_at": null,
         "created_at": "2027-01-01T09:00:00Z",
         "updated_at": "2027-01-01T09:00:00Z"
@@ -2000,32 +2224,38 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
     ```
 - Error responses: `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `409 username_already_exists`, `500 internal_error`, `503 service_unavailable`.
 - Acceptance examples:
-  - Admin sends `{"username": "  Alice_1 ", "password": "Example-NewUser-2027!"}` → `201` with `user.username == "alice_1"`, `user.role == "user"`, `user.is_active == true`, `user.max_retained_sessions == 10`, `user.session_count == 0`, `user.last_login_at == null`; `alice_1` can immediately sign in via `POST /api/auth/login`.
-  - Creating duplicate `"ALICE_1"` → `409 username_already_exists`; password `"short"` (`< 8` chars) → `400 invalid_request`; non-admin caller → `403 forbidden` before body parsing.
+  - Admin sends `{"username": "  Alice_1 ", "password": "Example-NewUser-2027!"}` → `201` with `user.username == "alice_1"`, `user.role == "user"`, `user.is_active == true`, `user.max_retained_sessions == 10`, `user.lifetime_tokens_used == 0`, `user.max_total_tokens == null`, `user.invited_by_code_prefix == null`, `user.session_count == 0`, `user.last_login_at == null`; `alice_1` can immediately sign in via `POST /api/auth/login`.
+  - Creating duplicate `"ALICE_1"` → `409 username_already_exists`; password `"short"` (`< 8` chars) or `max_total_tokens: 0` → `400 invalid_request`; non-admin caller → `403 forbidden` before body parsing.
 
 ### PATCH /api/admin/users/{user_id}
 
-- Purpose: backwards-compatible extension of Phase 1 to enable/disable a user account (`is_active`, with immediate auth/WebSocket revocation and published-site + published-media offline enforcement), change role (`role`: promote `"user" -> "admin"` or demote `"admin" -> "user"`), and/or adjust the user's retained-session quota (`max_retained_sessions`).
+- Purpose: backwards-compatible extension of Phase 1 & Phase 2 to enable/disable a user account (`is_active`, with immediate auth/WebSocket revocation and published-site + published-media offline enforcement), change role (`role`: promote `"user" -> "admin"` or demote `"admin" -> "user"`), adjust the user's retained-session quota (`max_retained_sessions`), and/or adjust or clear the user's lifetime token hard cap (`max_total_tokens`).
 - Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE path UUID or body parsing).
 - Request:
   - Path parameter: `user_id` (UUID).
   - Header: `Content-Type: application/json` (`charset` parameter allowed).
-  - Body: strict JSON object (duplicate keys, `NaN`/`Infinity`, unpaired surrogates rejected with `400 invalid_request`; unknown extra fields ignored) containing **at least one** of the mutable fields below (empty `{}` or no recognized mutable field → **`400 invalid_request`**, preserving Phase 1 backwards compatibility and the global validation convention):
+  - Body: strict JSON object (duplicate keys, `NaN`/`Infinity`, unpaired surrogates rejected with `400 invalid_request`; unknown extra fields ignored) containing **at least one** of the mutable fields below (empty `{}` or no recognized mutable field → **`400 invalid_request`**, preserving Phase 1/2 backwards compatibility and the global validation convention):
     ```json
     {
       "is_active": true,
       "role": "admin",
-      "max_retained_sessions": 20
+      "max_retained_sessions": 20,
+      "max_total_tokens": 10000000
     }
     ```
     - `is_active` (optional): strict JSON boolean (`true` | `false`; `null`, ints, or strings → `400 invalid_request`).
     - `role` (optional): `"user"` | `"admin"` (any other value or `null` → `400 invalid_request`).
     - `max_retained_sessions` (optional): strict JSON integer in range **`1 .. 100`** (`null`, booleans, floats, strings, `< 1`, or `> 100` → `400 invalid_request`).
+    - `max_total_tokens` (optional): strict JSON positive integer in range **`1 .. 9007199254740991`** (`Number.MAX_SAFE_INTEGER`) OR explicit **`null`** (to set Unlimited). **Mandatory omit-vs-null distinction:** the parser MUST track explicit key presence (`"max_total_tokens" in payload` / Pydantic `model_fields_set` — never conflating `None` default with explicit JSON `null`):
+      - **Omitted** (key absent from JSON object): leave `users.max_total_tokens` unchanged.
+      - **Explicit `null`** (`{"max_total_tokens": null}`): counts as a supplied mutable field and clears `users.max_total_tokens` to `NULL` (Unlimited).
+      - **Positive integer (`1 .. 9007199254740991`)**: sets `users.max_total_tokens` to that cap.
+      - **Invalid value** (`<= 0`, booleans, floats, strings, `> 9007199254740991`): `400 invalid_request`.
 - Error precedence (deterministic check order):
   1. Auth middleware → `401 not_authenticated` (or `503 service_unavailable`)
   2. Admin role check → `403 forbidden`
   3. Invalid `user_id` UUID or unknown user → `404 user_not_found`
-  4. Missing/invalid `Content-Type`, malformed/strict JSON error, non-object, no mutable field supplied, or invalid `is_active`/`role`/`max_retained_sessions` type or bounds → `400 invalid_request`
+  4. Missing/invalid `Content-Type`, malformed/strict JSON error, non-object, no mutable field supplied, or invalid `is_active`/`role`/`max_retained_sessions`/`max_total_tokens` type or bounds → `400 invalid_request`
   5. **Self-disable guardrail:** `is_active == false` and `target_user.id == current_user.id` → **`409 cannot_disable_self`** (`{"error":{"code":"cannot_disable_self","message":"You cannot disable your own account."}}`)
   6. **Self-demote guardrail:** `role == "user"` and `target_user.id == current_user.id` and `target_user.role == "admin"` → **`409 cannot_demote_self`** (`{"error":{"code":"cannot_demote_self","message":"You cannot demote your own admin account."}}`)
   7. **Last-active-admin guardrails** (serialized atomically in the DB transaction using deadlock-safe `ORDER BY User.id ASC FOR UPDATE` locks covering `target_user` + all active `admin` rows):
@@ -2045,11 +2275,14 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   2. **Re-enable (`is_active: false -> true`):** sets `users.is_active = true`, **increments `users.auth_version += 1`** (at most once per `PATCH`, only on an actual `false -> true` transition; keeping every user-state transition strictly monotonic in `auth_version`), commits, and writes Redis `auth:user_state:<user_id>` via monotonic **`write_user_state_cache_if_fresh`** (never unconditional `redis.set`, so a delayed re-enable write can never clobber a newer disable/delete/demote). Restores login access without auto-republishing previously taken-offline sites (publishing stays manual).
   3. **Role Demotion (`role: "admin" -> "user"`):** increments `users.auth_version += 1` (at most once per `PATCH` if combined with an `is_active` transition), commits, writes Redis `auth:user_state:<user_id>` **FIRST** via monotonic `write_user_state_cache_if_fresh` (`role: "user"`, bumped `auth_version`), and unconditionally calls `SessionHub.disconnect_by_user(user_id, code=1008)` **AFTER** inside `try/finally` (still disconnecting WS `1008` before returning `503` on Redis outage). Admin privileges end immediately on all existing HTTP cookies (`401 not_authenticated`) and active WebSockets (`Close 1008`); user must re-login for a `"user"` session. Does NOT take published sites offline unless `is_active: false` was also requested.
   4. **Role Promotion (`role: "user" -> "admin"`):** **race-free invariant — increments `users.auth_version += 1`** (at most once per `PATCH` if combined with an `is_active` transition), commits, writes Redis `auth:user_state:<user_id>` **FIRST** via monotonic `write_user_state_cache_if_fresh` (`role: "admin"`, bumped `auth_version`), and unconditionally calls `SessionHub.disconnect_by_user(user_id, code=1008)` **AFTER** inside `try/finally` (still disconnecting WS `1008` before returning `503` on Redis outage). Why `auth_version` MUST increment on promotion as well as demotion: (a) `resolve_authenticated_session` and `validate_active_user_state` strictly require `state.role == session.role` (so an existing cookie minted with `"role": "user"` cannot become `"admin"` without re-minting), (b) `_CONDITIONAL_SET_USER_STATE_LUA` protects monotonicity via `cur_av > new_av` (so bumping `auth_version` prevents any concurrent stale `write_user_state_cache_if_fresh` snapshot from ever overwriting `role: "admin"` back to `"user"`), and (c) this matches `cli.py bootstrap-user` (`bump_version = True` on any role change). The promoted user re-signs in cleanly to receive a fresh `"role": "admin"` session cookie. (A no-op patch where `role == target.role` and `is_active` does not transition does NOT bump `auth_version` or disconnect sessions.)
-  5. **Quota update (`max_retained_sessions`):** updates `users.max_retained_sessions` (`1 .. 100`). Does NOT delete or invalidate existing retained sessions if lowered below current `session_count` (`sessions.length > limit` transiently); enforces the new cap on subsequent `POST /api/sessions`. Does NOT bump `auth_version` or disconnect sessions on its own.
+  5. **Quota updates (`max_retained_sessions`, `max_total_tokens`):**
+     - `max_retained_sessions`: updates `users.max_retained_sessions` (`1 .. 100`). Does NOT delete or invalidate existing retained sessions if lowered below current `session_count` (`sessions.length > limit` transiently); enforces the new cap on subsequent `POST /api/sessions`.
+     - `max_total_tokens`: applied ONLY when explicitly present in the request JSON object (`"max_total_tokens" in payload` / `model_fields_set`); omitted leaves the existing value intact; explicit `null` sets `users.max_total_tokens = NULL` (Unlimited); a positive integer sets the new lifetime cap. Lowering below `lifetime_tokens_used` does NOT delete sessions or take published sites offline, and immediately blocks new turns/plan approvals with `user_token_limit_reached`; raising or setting `null` immediately unblocks turns.
+     - Quota-only patches (`max_retained_sessions` and/or `max_total_tokens`) use only the single-row `SELECT ... FROM users WHERE id = :target_user_id FOR UPDATE` lock and do **NOT** bump `auth_version` or disconnect sessions.
 - Success response:
   - Status: `200`
   - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
-  - Body (exact backwards-compatible Phase 1 `AdminUserPatchResponse`):
+  - Body (exact backwards-compatible Phase 1/2 `AdminUserPatchResponse` with additive lifetime token fields):
     ```json
     {
       "user": {
@@ -2060,6 +2293,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
         "max_retained_sessions": 10,
         "session_count": 6,
         "total_tokens": 125000,
+        "lifetime_tokens_used": 185000,
+        "max_total_tokens": 5000000,
+        "invited_by_code_prefix": null,
         "last_login_at": "2026-12-31T10:15:00Z",
         "created_at": "2026-12-31T08:00:00Z",
         "updated_at": "2026-12-31T11:00:00Z"
@@ -2164,6 +2400,122 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
   - Admin attempts to delete a user who owns 1+ sessions (or 1+ media assets) → `409 user_has_sessions`.
   - Admin attempts to delete self → `409 cannot_delete_self`; sole active admin → `409 cannot_delete_last_admin`.
 
+### GET /api/admin/invites
+
+- Purpose: list all admin-issued invite codes with display prefix, note, computed status, usage count, default quotas, expiry/revocation timestamps, and creator username.
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden`).
+- Request: none.
+- Behavior: returns all rows from `invite_codes` ordered deterministically by **`created_at DESC, id DESC`**, left-joining `users` on `invite_codes.created_by == users.id` for `created_by_username` (`null` if creator was deleted). Computes `status` server-side in exact precedence order: `"revoked"` (`revoked_at IS NOT NULL`) > `"exhausted"` (`used_count >= max_uses`) > `"expired"` (`expires_at IS NOT NULL AND expires_at <= now`) > `"active"`. Raw plaintext invite code and `code_hash` are NEVER returned.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body:
+    ```json
+    {
+      "invites": [
+        {
+          "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+          "code_prefix": "AETH-9K2MP",
+          "note": "Beta cohort wave 1",
+          "status": "active",
+          "max_uses": 5,
+          "used_count": 2,
+          "default_max_retained_sessions": 3,
+          "default_max_total_tokens": 5000000,
+          "expires_at": "2027-01-09T12:00:00Z",
+          "revoked_at": null,
+          "created_by_username": "duncan",
+          "created_at": "2027-01-02T12:00:00Z"
+        }
+      ],
+      "total": 1
+    }
+    ```
+- Error responses: `401 not_authenticated`, `403 forbidden`, `500 internal_error`.
+
+### POST /api/admin/invites
+
+- Purpose: generate a new high-entropy CSPRNG invite code, store ONLY its SHA-256 `code_hash` and short display `code_prefix` in PostgreSQL `invite_codes`, and return the raw plaintext code and shareable `/register?invite=...` path **ONCE** at creation.
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE body parsing).
+- Request:
+  - Optional JSON object body (empty body or `{}` uses defaults; when a non-empty body is supplied, `Content-Type: application/json` with optional `charset` parameter is required, strict JSON rules apply, and unknown extra fields are ignored):
+    ```json
+    {
+      "note": "Beta cohort wave 1",
+      "max_uses": 5,
+      "expires_in_hours": 168,
+      "default_max_retained_sessions": 3,
+      "default_max_total_tokens": 5000000
+    }
+    ```
+  - Field rules:
+    - `note` (optional, default `""`): string, trimmed, `0 .. 200` Unicode code points, no ASCII control characters (`< 0x20` or `0x7F`; non-string, `null`, control chars, or `> 200` → `400 invalid_request`).
+    - `max_uses` (optional, default `1`): strict JSON integer in range **`1 .. 1000`** (`null`, booleans, floats, strings, `< 1`, or `> 1000` → `400 invalid_request`).
+    - `expires_in_hours` (optional, default **`168`** = 7 days): strict JSON integer in range **`1 .. 8760`** (up to 1 year) OR explicit **`null`** (never expires). Any other type/value (`<= 0`, `> 8760`, booleans, floats, strings) → `400 invalid_request`.
+    - `default_max_retained_sessions` (optional, default **`3`**): strict JSON integer in range **`1 .. 100`** (`null`, booleans, floats, strings, `< 1`, or `> 100` → `400 invalid_request`).
+    - `default_max_total_tokens` (optional, default **`5000000`**): strict JSON positive integer in range **`1 .. 9007199254740991`** (`Number.MAX_SAFE_INTEGER`) OR explicit **`null`** (unlimited). Any other type/value (`<= 0`, booleans, floats, strings, `> 9007199254740991`) → `400 invalid_request`.
+- Error precedence (deterministic order):
+  1. Auth middleware → `401 not_authenticated` (or `503 service_unavailable`)
+  2. Admin role check (`require_admin`) → `403 forbidden`
+  3. Invalid `Content-Type` (on non-empty body), malformed/strict JSON error, non-object, or invalid field type/bounds → `400 invalid_request`
+  4. Unexpected server/DB failure → `500 internal_error`
+- Behavior (CSPRNG generation & hash-only storage):
+  - Generate 20 random characters via `secrets.choice` from the 30-character unambiguous uppercase alphabet (`23456789ABCDEFGHJKMNPQRSTVWXYZ`, ~4.91 bits/char, omitting `0`/`O`/`1`/`I`/`L`/`U`), formatted as **`AETH-XXXXX-XXXXX-XXXXX-XXXXX`** (**~98.1 bits of CSPRNG entropy**, satisfying `>= 96` bits).
+  - Derive `code_prefix = raw_code[:10]` (e.g. `"AETH-9K2MP"`, fits `VARCHAR(16)`) and `code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()` (lowercase 64-hex SHA-256).
+  - Store ONLY `code_hash` and `code_prefix` (NEVER the raw plaintext code) in `invite_codes` with `used_count = 0`, `expires_at = now + timedelta(hours=expires_in_hours)` (or `null` when `expires_in_hours is None`), `revoked_at = null`, `created_by = current_user.id`, `created_at = now`. Never log the raw code.
+- Success response:
+  - Status: `201`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body (raw `code` and `invite_path` returned **ONCE** at creation):
+    ```json
+    {
+      "invite": {
+        "id": "7b2e4c9a-1d3f-4e8a-9c5b-2a6d8e0f1c3b",
+        "code_prefix": "AETH-9K2MP",
+        "note": "Beta cohort wave 1",
+        "status": "active",
+        "max_uses": 5,
+        "used_count": 0,
+        "default_max_retained_sessions": 3,
+        "default_max_total_tokens": 5000000,
+        "expires_at": "2027-01-09T12:00:00Z",
+        "revoked_at": null,
+        "created_by_username": "duncan",
+        "created_at": "2027-01-02T12:00:00Z"
+      },
+      "code": "AETH-9K2MP-4P7QR-8R3XT-6V5NW",
+      "invite_path": "/register?invite=AETH-9K2MP-4P7QR-8R3XT-6V5NW"
+    }
+    ```
+- Error responses: `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `500 internal_error`, `503 service_unavailable`.
+- Acceptance examples:
+  - Admin sends `{}` → `201` with defaults (`max_uses: 1`, `default_max_retained_sessions: 3`, `default_max_total_tokens: 5000000`, `expires_at` ≈ 7 days out), raw `code` matching `^AETH-[2-9A-HJKMNP-TV-Z]{5}(?:-[2-9A-HJKMNP-TV-Z]{5}){3}$`, and `invite_path == "/register?invite=" + code`; `invite_codes` DB row stores only `code_hash` + `code_prefix`; subsequent `GET /api/admin/invites` never exposes `code`.
+  - Admin sends `{"expires_in_hours": null, "default_max_total_tokens": null}` → `201` with `expires_at: null` and `default_max_total_tokens: null`.
+  - Non-admin caller → `403 forbidden` before body parsing.
+
+### POST /api/admin/invites/{invite_id}/revoke
+
+- Purpose: revoke an invite code immediately so no further registrations can redeem it (idempotent; does NOT disable, sign out, or alter already-registered users).
+- Auth: `admin` only (`401 not_authenticated`, `403 forbidden` evaluated BEFORE path UUID lookup).
+- Request:
+  - Path parameter: `invite_id` (UUID); no request body required — any request body is ignored (matching `POST /api/admin/users/{user_id}/revoke-sessions` and `POST /api/auth/logout`).
+- Error precedence (deterministic order):
+  1. Auth middleware → `401 not_authenticated` (or `503 service_unavailable`)
+  2. Admin role check (`require_admin`) → `403 forbidden`
+  3. Invalid `invite_id` UUID or unknown invite → **`404 invite_not_found`** (`{"error":{"code":"invite_not_found","message":"Invite code not found."}}`)
+  4. Unexpected failure → `500 internal_error`
+- Behavior:
+  - Inside a DB transaction holding `SELECT ... FROM invite_codes WHERE id = :invite_id FOR UPDATE`: if `revoked_at IS NULL`, set `revoked_at = utc_now()` and commit; if `revoked_at IS NOT NULL`, keep the original `revoked_at` unchanged (**idempotent**).
+  - Does NOT affect any user accounts already registered with this invite code.
+- Success response:
+  - Status: `200`
+  - Headers: `Cache-Control: no-store`; `X-Content-Type-Options: nosniff`.
+  - Body: `{"invite": <AdminInviteSummary>}` (with `status: "revoked"` and non-null `revoked_at`).
+- Error responses: `401 not_authenticated`, `403 forbidden`, `404 invite_not_found`, `500 internal_error`, `503 service_unavailable`.
+- Acceptance examples:
+  - Revoking an active invite → `200 {"invite": {..., "status": "revoked", "revoked_at": "..."}}`; subsequent `POST /api/auth/register` with that code returns `400 invalid_invite_code`; calling revoke a second time returns `200` idempotently with the same `revoked_at`; already-registered users keep signing in and working normally.
+  - Unknown UUID → `404 invite_not_found`; non-admin caller → `403 forbidden` before UUID lookup.
+
 ### Auth & Admin Route Inventory / RBAC Matrix
 
 | Method & Path | Auth Tier | Role Required | Success | Key Error Codes | Required Security Headers |
@@ -2171,6 +2523,8 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 | `POST /api/auth/login` | Public allowlist | None | `200` (`{"user": AuthUser}` + `Set-Cookie`) | `400 invalid_request`, `401 invalid_credentials`, `429 rate_limited`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/auth/logout` | Public allowlist | None (idempotent) | `204` (+ clear `Set-Cookie`) | `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `GET /api/auth/me` | Public allowlist (self-validating) | Any active user | `200` (`{"user": AuthUser}`) | `401 not_authenticated`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `GET /api/auth/registration-config` | Public allowlist | None | `200` (`RegistrationConfig`) | `500 internal_error` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/auth/register` | Public allowlist | None (valid invite required) | `201` (`{"user": AuthUser}` + `Set-Cookie`) | `400 invalid_request \| invalid_invite_code`, `401 not_authenticated`, `403 registration_disabled`, `409 username_already_exists \| registration_capacity_reached`, `429 rate_limited`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/auth/change-password` | Protected (`AuthMiddleware`) | Any active user (`user` \| `admin`) | `200` (`{"user": AuthUser}` + fresh `Set-Cookie`) | `400 invalid_request`, `400 password_unchanged`, `401 not_authenticated`, `401 invalid_current_password`, `429 rate_limited`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `GET /api/admin/overview` | Protected (`AuthMiddleware`) | `admin` | `200` | `401 not_authenticated`, `403 forbidden` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `GET /api/usage/sessions`, `GET /api/admin/usage/sessions` | Protected (`AuthMiddleware`) | `admin` | `200` | `400 invalid_request`, `401 not_authenticated`, `403 forbidden` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
@@ -2182,7 +2536,9 @@ Owner: `Atoms - Product Owner`. This is the detailed interface layer referenced 
 | `POST /api/admin/users/{user_id}/reset-password` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"user": AdminUserSummary}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `404 user_not_found`, `409 cannot_reset_own_password`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `POST /api/admin/users/{user_id}/revoke-sessions` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"user": AdminUserSummary}`) | `401 not_authenticated`, `403 forbidden`, `404 user_not_found`, `409 cannot_revoke_self`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 | `DELETE /api/admin/users/{user_id}` | Protected (`AuthMiddleware`) | `admin` | `204` | `401 not_authenticated`, `403 forbidden`, `404 user_not_found`, `409 cannot_delete_self \| cannot_delete_last_admin \| user_has_sessions`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
-| `POST /api/auth/register` | **Does NOT exist** (no public registration) | N/A | N/A | `401 not_authenticated` (unauth) / `404 not_found` (auth) | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `GET /api/admin/invites` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"invites": [...], "total": N}`) | `401 not_authenticated`, `403 forbidden` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/admin/invites` | Protected (`AuthMiddleware`) | `admin` | `201` (`{"invite": AdminInviteSummary, "code": "...", "invite_path": "..."}`) | `400 invalid_request`, `401 not_authenticated`, `403 forbidden`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
+| `POST /api/admin/invites/{invite_id}/revoke` | Protected (`AuthMiddleware`) | `admin` | `200` (`{"invite": AdminInviteSummary}`) | `401 not_authenticated`, `403 forbidden`, `404 invite_not_found`, `503 service_unavailable` | `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` |
 
 _Note: every `AuthMiddleware`-protected route also returns `503 service_unavailable` (with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) if Redis or PostgreSQL auth state stores are unavailable._
 
@@ -2191,14 +2547,17 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
 - **Removed template scaffold routes:** `GET/PUT /api/redis/`, `GET/PUT /api/dummy/`, and `POST /api/echo/` are removed from `atoms_backend.web.api.router` (and their unused route modules/views deleted or unmounted). Requests to these paths return `401 not_authenticated` when unauthenticated and `404 not_found` when authenticated.
 - **Production OpenAPI disabled:** in `atoms_backend.web.application.get_app()`, when `settings.is_production` (`ATOMS_BACKEND_ENVIRONMENT == "production"`) is `True`, FastAPI MUST be initialized with `docs_url=None`, `redoc_url=None`, and `openapi_url=None` so `/api/docs`, `/api/redoc`, and `/api/openapi.json` are unreachable in production (returning `401 not_authenticated` unauthenticated / `404 not_found` authenticated). In non-production (`dev`, `test`, `pytest`), `/api/docs`, `/api/redoc`, and `/api/openapi.json` remain available.
 
-## Admin console and User UI separation behavior (Phase 1 & Phase 2)
+## Admin console and User UI separation behavior (Phase 1, Phase 2 & Invite Registration)
 
-- **Unified login (`/login` and `/admin/login` alias):**
-  - Both `/login` and `/admin/login` render the bilingual (`zh` default / `en`) login page. No public registration link or sign-up form exists anywhere.
-  - Post-login redirect is role-aware: `role === "admin"` lands on safe `next` or defaults to **`/admin`**; `role === "user"` lands on safe non-admin `next` or defaults to **`/`** (any `next` targeting `/admin` or `/admin/*` is downgraded safely to `/`). Already-authenticated visits to `/login` or `/admin/login` apply the exact same redirect.
+- **Unified login (`/login`, `/admin/login` alias) & Invite-Code Registration (`/register`):**
+  - `/login`, `/admin/login`, and `/register` render the matching Aether-branded bilingual (`zh` default / `en`) auth card sharing the persisted `localStorage` locale toggle (`login-i18n.ts`), responsive on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow.
+  - `/login` (and `/admin/login`) fetches `GET /api/auth/registration-config` non-blockingly and shows a link to `/register` **only when** `mode === "invite_only"` (hidden when `mode === "disabled"` or if config loading fails).
+  - `/register` reads optional `?invite=<CODE>` from the URL search string (trimmed, pre-filled as safe plain text; never persisted in `localStorage`/`sessionStorage`), checks `GET /api/auth/registration-config` on mount (showing a localized disabled notice + link to `/login` when `mode === "disabled"`), validates username (`^[a-z0-9][a-z0-9._-]{1,63}$`), password (`8..128` non-blank chars), confirm password match, and non-empty invite code client-side, submits `POST /api/auth/register`, maps errors cleanly into `role="alert"` (`invalid_invite_code`, `username_already_exists`, `registration_disabled`, `registration_capacity_reached`, `rate_limited` with `Retry-After`, `invalid_request`, `503`/network), and on `201 Created` calls `signInSucceeded(user)` and navigates to `/` (auto-signed in via `Set-Cookie`).
+  - Post-login redirect is role-aware: `role === "admin"` lands on safe `next` or defaults to **`/admin`**; `role === "user"` lands on safe non-admin `next` or defaults to **`/`** (any `next` targeting `/admin` or `/admin/*` is downgraded safely to `/`; `next` never targets `/login`, `/admin/login`, or `/register`). Already-authenticated visits to `/login`, `/admin/login`, or `/register` apply the exact same redirect.
 - **User UI (`/` — Builder workspace):**
   - Guarded by `RequireAuth` (`GET /api/auth/me` before calling any session API; `401` redirects to `/login?next=<encoded path+search>`).
   - Strictly personal: loads only owner-scoped `/api/sessions/*` and `WS /api/sessions/{id}/ws` (including for `admin`). Displays the user's own session count against their own `limit` (`Sessions N/<limit>`).
+  - **Lifetime token budget awareness:** displays a compact, accessible lifetime token indicator in the sidebar / account summary **only when** `auth.user.max_total_tokens` is a finite positive integer (e.g. `Tokens 1.2M / 5M`, omitted for unlimited accounts where `max_total_tokens === null`), and renders a clear inline `role="alert"` error banner whenever `user_token_limit_reached` is returned via WS `user_message`, plan approval (`409`), or `turn_finished` without closing the WebSocket or dropping session state.
   - **Zero Admin links for `user`:** when `user.role !== "admin"`, render no Admin Console link, menu item, or affordance anywhere.
   - **Seamless switch for `admin`:** when `user.role === "admin"`, show a keyboard-accessible **"Admin console"** link/toggle in the header chrome navigating to `/admin`.
   - **Account controls:** displays signed-in username, keyboard-accessible **Change password** control (opening the Change Password modal), and **Sign out** control in both the desktop sidebar and mobile header (`AccountControls`), responsive on `1280×900` and `390×844` with zero horizontal overflow.
@@ -2208,17 +2567,17 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
     - Authenticated `role !== "admin"` → renders a clean, accessible **403 Unauthorized** screen ("Admin access required") with a prominent **"Back to workspace"** button linking to `/`, **without firing any `/api/admin/*` or `/api/usage/*` requests and without flashing admin data**.
     - Runtime `403 forbidden` from an Admin API call re-checks `GET /api/auth/me` and transitions cleanly to the 403 Unauthorized screen (or `/login` on `401`).
   - Header chrome: signed-in admin username, keyboard-accessible **"Switch to Builder (`/`)"** header toggle, **Change password** control (opening the Change Password modal), and **Sign out** control (`AccountControls`), responsive on `1280×900` and `390×844` with zero horizontal overflow.
-  - **Three accessible tabs** (`role="tablist"`/`tab`/`tabpanel`, URL-synced or sub-routed under `/admin/*`, responsive on desktop & mobile with zero horizontal overflow):
-    1. **Overview & Usage:** loads `GET /api/admin/overview` and `GET /api/admin/usage/sessions` (or `GET /api/usage/sessions`), auto-refreshing every ~10 seconds while `document.visibilityState === 'visible'` plus manual **Refresh** button (pauses when hidden/unmounted; keeps last good data during refresh). Shows global capacity & health cards (users total/active/admins, sessions total/published/global cap, runtime generating/queued turns & publish busy indicator, ECS host free disk % with warning badge near the 20% watermark, media blob count + deduplicated physical vs. logical bytes) and the per-session provider-aware token usage table (displaying `session_title`, `owner_username`, provider breakdown e.g. `DeepSeek`, and read-only `100,000,000` per-session token cap display with zero edit controls, without needing to poll `GET /api/admin/sessions`).
-    2. **All Sessions:** loads `GET /api/admin/sessions` with owner filter (`owner_id` selector populated from users), status filter, search input (`q`), and sort selector. Lists every retained session across all users with title, owner (`owner_username` + `Disabled` badge when `!owner_is_active`), status, published URL + custom route aliases, tokens, media count/bytes, submission count, and updated time. Each row provides:
+  - **Four accessible tabs** (`role="tablist"`/`tab`/`tabpanel`, URL-synced or sub-routed under `/admin/*`, responsive on desktop & mobile with zero horizontal overflow):
+    1. **Overview & Usage (`/admin`):** loads `GET /api/admin/overview` and `GET /api/admin/usage/sessions` (or `GET /api/usage/sessions`), auto-refreshing every ~10 seconds while `document.visibilityState === 'visible'` plus manual **Refresh** button (pauses when hidden/unmounted; keeps last good data during refresh). Shows global capacity & health cards (users total/active/admins, sessions total/published/global cap, runtime generating/queued turns & publish busy indicator, ECS host free disk % with warning badge near the 20% watermark, media blob count + deduplicated physical vs. logical bytes) and the per-session provider-aware token usage table (displaying `session_title`, `owner_username`, provider breakdown e.g. `DeepSeek`, and read-only `100,000,000` per-session token cap display with zero edit controls, without needing to poll `GET /api/admin/sessions`).
+    2. **All Sessions (`/admin/sessions`):** loads `GET /api/admin/sessions` with owner filter (`owner_id` selector populated from users), status filter, search input (`q`), and sort selector. Lists every retained session across all users with title, owner (`owner_username` + `Disabled` badge when `!owner_is_active`), status, published URL + custom route aliases, tokens, media count/bytes, submission count, and updated time. Each row provides:
        - **Inspect (read-only drawer/panel):** loads `GET /api/admin/sessions/{id}`, `GET /api/admin/sessions/{id}/messages` (read-only chat transcript + **Download `.md`** via `GET /api/admin/sessions/{id}/transcript.md`), and `GET /api/admin/sessions/{id}/data` + `GET /api/admin/sessions/{id}/data/stats` (read-only form submissions table/summary + **Export CSV** via `GET /api/admin/sessions/{id}/data/export.csv`). Clearly badged read-only (no chat composer, no publish/edit controls); reuses existing Message and Data display components safely as plain text.
        - **Force Delete:** two-step safeguarded deletion calling `POST /api/admin/sessions/{id}/delete` (polling `GET /api/admin/sessions/{id}` until `delete_ready` or `delete_failed`), followed by explicit confirmation calling `DELETE /api/admin/sessions/{id}` (final delete button enabled only when `delete_ready`; never auto-triggered; supports Retry on `delete_failed`).
-    3. **Users (`/admin/users` — Phase 1 + Phase 2 full user lifecycle):** loads `GET /api/admin/users`, displaying username (with `"You"` badge on own row), role badge, status badge (`Active` / `Disabled`), retained session usage (`session_count / max_retained_sessions`), aggregate `total_tokens`, and `last_login_at`. Provides:
+    3. **Users (`/admin/users` — Phase 1 + Phase 2 + Lifetime Token Quota):** loads `GET /api/admin/users`, displaying desktop table (`>= 768px`, zero horizontal scroll/clipping at `1280×900`) and mobile stacked cards (`< 768px`, e.g. `390×844`) with username (with `"You"` badge on own row and subtle invite-prefix hint when `invited_by_code_prefix` is non-null), role badge, status badge (`Active` / `Disabled`), retained session usage (`session_count / max_retained_sessions`), lifetime token usage vs. cap (`lifetime_tokens_used / max_total_tokens`, e.g. `1.2M / 5M` or `185K / Unlimited`, with exact numbers accessible in tooltip/title), and `last_login_at`. Provides:
        - **`+ New User` button & accessible modal** (`POST /api/admin/users`):
-         - Inputs: `username` (trimmed/lowercased preview or inline rule hint matching `^[a-z0-9][a-z0-9._-]{1,63}$`), `password` (`8..128` chars non-blank) with a client-side **`crypto.getRandomValues` strong password generator** button + **one-click Copy** button (with polite status confirmation and never persisting passwords to storage/URL), `role` selector (`"user"` default | `"admin"`), `max_retained_sessions` integer input (`1 .. 100`, default `10`), and optional `is_active` toggle (default `true`).
+         - Inputs: `username` (trimmed/lowercased preview or inline rule hint matching `^[a-z0-9][a-z0-9._-]{1,63}$`), `password` (`8..128` chars non-blank) with a client-side **`crypto.getRandomValues` strong password generator** button + **one-click Copy** button (with polite status confirmation and never persisting passwords to storage/URL), `role` selector (`"user"` default | `"admin"`), `max_retained_sessions` integer input (`1 .. 100`, default `10`), **Token budget cap** control (`Unlimited` checkbox checked by default → sends `max_total_tokens: null` or omits; unchecked reveals positive integer input e.g. `5000000`), and optional `is_active` toggle (default `true`).
          - Inline validation + clear `role="alert"` handling for `409 username_already_exists` and `400 invalid_request`; on `201 Created`, inserts/refreshes the user list and announces creation politely.
-       - **Edit (Role & Session Quota)** (`PATCH /api/admin/users/{user_id}` with `{role?, max_retained_sessions?}`):
-         - Allows editing `role` (`"user"` | `"admin"`) and `max_retained_sessions` (`1 .. 100`) via an accessible modal (or inline quota editor + role edit modal).
+       - **Edit (Role, Session Quota & Lifetime Token Cap)** (`PATCH /api/admin/users/{user_id}` with `{role?, max_retained_sessions?, max_total_tokens?}`):
+         - Allows editing `role` (`"user"` | `"admin"`), `max_retained_sessions` (`1 .. 100`), and **`max_total_tokens`** (numeric cap input + **`Unlimited` checkbox/toggle**, sending explicit `max_total_tokens: null` when switching to Unlimited, positive integer when setting a finite cap, and omitting `max_total_tokens` when unchanged) via an accessible modal.
          - Role demotion is disabled with an explicit accessible explanation/tooltip on the signed-in admin's own row (`cannot_demote_self`) and on the sole remaining active admin (`cannot_demote_last_admin`). Shows a clear note when changing role that the user's active sessions will be signed out immediately so their new role takes effect.
        - **Reset Password modal** (`POST /api/admin/users/{user_id}/reset-password`):
          - Disabled with accessible explanation/tooltip on the signed-in admin's own row (directing them to **Change password** in account settings; matches `409 cannot_reset_own_password`).
@@ -2231,6 +2590,11 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
        - **Delete User** (`DELETE /api/admin/users/{user_id}`):
          - Enabled **only** when `user.session_count === 0` AND not self (`cannot_delete_self`) AND not the sole active admin (`cannot_delete_last_admin`). Disabled otherwise with explicit accessible tooltip/reason text (e.g. `"Delete user's sessions first"`, `"Cannot delete self"`, or `"Last active admin"`).
          - Opens an explicit destructive confirmation dialog naming the username; on `204 No Content`, removes the row and announces deletion politely; on `409 user_has_sessions` (e.g. concurrent session or media asset ownership), displays the actionable error banner instructing the admin to delete the user's sessions first.
+    4. **Invites (`/admin/invites`):** loads `GET /api/admin/invites` (with manual **Refresh** button), displaying a responsive desktop table (`>= 768px`, zero horizontal scroll at `1280×900`) and mobile stacked cards (`< 768px`, e.g. `390×844`) with: `Code Prefix` (monospace `code_prefix`), `Note` (safe plain text), `Status` pill (`Active` / `Exhausted` / `Expired` / `Revoked`), `Uses` (`used_count / max_uses`), `Defaults` (compact sessions + token cap summary e.g. `3 sessions · 5M tokens` or `3 sessions · Unlimited`), `Expires` (formatted timestamp or `"Never"`), `Created` (timestamp + `created_by_username`), and `Actions`. Provides:
+       - **`+ Create Invite` button & accessible modal** (`POST /api/admin/invites`):
+         - Inputs: `Note` (optional, 0–200 chars), `Max uses` (`1 .. 1000`, default `1`), `Expires in` (preset choices such as `24 hours`, `7 days` default, `30 days`, `Never`, or custom hours `1 .. 8760` sending `null` for Never), `Default session limit` (`1 .. 100`, default `3`), and `Default token budget` (numeric input default `5000000` + `Unlimited` checkbox sending `default_max_total_tokens: null`).
+         - **One-time post-create screen / banner:** on `201 Created`, presents the returned raw `code` and full shareable link (`${window.location.origin}${invite_path}`) with an explicit notice that the code is shown **once only**, plus one-click **`Copy Invite Link`** and **`Copy Code`** buttons (polite status confirmation), and prepends/refreshes the Invites table. Clears the raw `code` from component state on dismiss/close and never stores raw invite codes in `localStorage`/`sessionStorage`.
+       - **`Revoke` action (`POST /api/admin/invites/{invite_id}/revoke`):** enabled for `status === "active"` rows; opens an explicit confirmation dialog naming `code_prefix` (and `note` when present) explaining that future registrations with this code will be blocked immediately while already-registered users remain unaffected. On `200 OK`, updates the invite row to `Revoked` and announces politely.
 - **Account / Change Password Modal (both User UI `/` and Admin Console `/admin/*`):**
   - Accessible from the header/account controls (`AccountControls`) in both User UI (`/`, desktop sidebar + mobile header) and Admin Console (`/admin/*`, header) on desktop (`1280×900`) and mobile (`390×844`) with zero horizontal overflow.
   - Modal dialog (`role="dialog"`, `aria-modal="true"`, keyboard focus trap/restore, `Esc` closes when not submitting) containing:
@@ -2422,21 +2786,52 @@ _Note: every `AuthMiddleware`-protected route also returns `503 service_unavaila
   1. Run `alembic upgrade head` (applies the single migration after `c8e2a4f1b6d9`, backfilling all existing production sessions & media assets to `tester`).
   2. Run `bootstrap-user` out-of-band on ECS to provision the initial `admin` account (`duncan`, `role='admin'`, `is_active=true`) and activate/set the password for `tester` (`role='user'`, `is_active=true`) using owner-supplied secrets via env/stdin (never committed to Git).
   3. Optionally run `backfill-sessions --username tester` to verify 0 orphaned rows and `media_assets.owner_id == sessions.owner_id`.
-  4. Restart backend API with `ATOMS_BACKEND_ENVIRONMENT=production` (automatically disables `/api/docs`, `/api/redoc`, `/api/openapi.json`; scaffold routes `/api/redis/`, `/api/dummy/`, `/api/echo/` are removed). Existing pre-RBAC plain-string Redis sessions fail closed (`401 not_authenticated`) on upgrade, prompting clean re-login. No Caddy route changes are required (Caddy already proxies `/api/*` and serves the SPA fallback for `/login`, `/admin/login`, `/admin/*`).
+  4. Restart backend API with `ATOMS_BACKEND_ENVIRONMENT=production` (automatically disables `/api/docs`, `/api/redoc`, `/api/openapi.json`; scaffold routes `/api/redis/`, `/api/dummy/`, `/api/echo/` are removed). Existing pre-RBAC plain-string Redis sessions fail closed (`401 not_authenticated`) on upgrade, prompting clean re-login. No Caddy route changes are required (Caddy already proxies `/api/*` and serves the SPA fallback for `/login`, `/register`, `/admin/login`, `/admin/*`).
+
+### Invite-Code Registration & Per-User Lifetime Token Budget: Schema, Migration & Zero-Ops Guarantee (Issue #223)
+
+- **Single reversible serialized Alembic migration (chained directly after head `e4a7c9d2f1b8`, `down_revision = "e4a7c9d2f1b8"`):**
+  1. **Creates table `invite_codes`** (created before `users.invited_by_code_id` FK):
+     - `id`: `UUID` PK (`NOT NULL`)
+     - `code_hash`: `TEXT` `NOT NULL`, unique constraint `uq_invite_codes_code_hash` (lowercase 64-hex SHA-256 of canonical uppercase invite code — raw plaintext code NEVER stored in PostgreSQL)
+     - `code_prefix`: `VARCHAR(16)` `NOT NULL` (short display prefix, e.g. `AETH-9K2MP`)
+     - `note`: `VARCHAR(200)` `NOT NULL`, `server_default=''`
+     - `max_uses`: `INTEGER` `NOT NULL`, `CHECK (max_uses >= 1 AND max_uses <= 1000)` (`ck_invite_codes_max_uses_bounds`)
+     - `used_count`: `INTEGER` `NOT NULL`, `server_default=0`, `CHECK (used_count >= 0 AND used_count <= max_uses)` (`ck_invite_codes_used_count_bounds`)
+     - `default_max_retained_sessions`: `INTEGER` `NOT NULL`, `server_default=3`, `CHECK (default_max_retained_sessions >= 1 AND default_max_retained_sessions <= 100)` (`ck_invite_codes_default_max_sessions_bounds`)
+     - `default_max_total_tokens`: `BIGINT` `NULL`, `server_default=5000000`, `CHECK (default_max_total_tokens IS NULL OR default_max_total_tokens > 0)` (`ck_invite_codes_default_max_tokens_pos`)
+     - `expires_at`: `TIMESTAMPTZ` `NULL`
+     - `revoked_at`: `TIMESTAMPTZ` `NULL`
+     - `created_by`: `UUID` `NULL`, FK `fk_invite_codes_created_by` → `users.id` `ON DELETE SET NULL`
+     - `created_at`: `TIMESTAMPTZ` `NOT NULL`, `server_default=now()`
+     - Index `ix_invite_codes_created_at`: `(created_at DESC, id DESC)`
+  2. **Extends table `users`:**
+     - `max_total_tokens`: `BIGINT` `NULL`, `CHECK (max_total_tokens IS NULL OR max_total_tokens > 0)` (`ck_users_max_total_tokens_pos`); existing users (`duncan`, `tester`, etc.) default to `NULL` (unlimited, zero disruption to existing demo sessions).
+     - `lifetime_tokens_used`: `BIGINT` `NOT NULL`, `server_default=0`, `CHECK (lifetime_tokens_used >= 0)` (`ck_users_lifetime_tokens_used_nonneg`); monotonically incremented in the exact same DB transaction as `session_usage` writes and **NEVER decremented** on session deletion (closing the `ON DELETE CASCADE` quota-reset loophole).
+     - `invited_by_code_id`: `UUID` `NULL`, FK `fk_users_invited_by_code_id` → `invite_codes.id` `ON DELETE SET NULL`, with index `ix_users_invited_by_code_id`.
+  3. **Backfills `users.lifetime_tokens_used` during `upgrade()`:**
+     - Sets `users.lifetime_tokens_used = COALESCE((SELECT SUM(su.input_tokens + su.output_tokens) FROM sessions s JOIN session_usage su ON su.session_id = s.id WHERE s.owner_id = users.id), 0)` for all existing users (exact idempotent backfill from current `session_usage` totals).
+  4. **DB-level case-insensitive username unique index (`uq_users_username_lower`):**
+     - Verifies migration safety first (checking zero existing rows collide on `lower(username)`, raising a clear non-PII migration error if legacy mixed-case duplicates exist).
+     - Creates `CREATE UNIQUE INDEX uq_users_username_lower ON users (lower(username))` alongside existing `uq_users_username`, eliminating concurrent case-sensitivity registration races at the database layer.
+  5. **Clean reversible `downgrade()`:** drops `uq_users_username_lower`, `ix_users_invited_by_code_id`, `fk_users_invited_by_code_id`, `ck_users_lifetime_tokens_used_nonneg`, `ck_users_max_total_tokens_pos`, columns `invited_by_code_id`, `lifetime_tokens_used`, `max_total_tokens` from `users`, and index `ix_invite_codes_created_at` + table `invite_codes`.
+- **Zero `ops/proxy/Caddyfile` changes guarantee:**
+  - **`ops/proxy/Caddyfile` requires ZERO changes:** the existing SPA fallback (`handle { reverse_proxy frontend:8080 }`) already serves `/register` and `/admin/invites`, and the existing `/api/*` reverse proxy block already forwards `/api/auth/registration-config`, `/api/auth/register`, and `/api/admin/invites*` with Caddy-overwritten trusted `X-Real-IP {remote_host}` and stripped client `X-Forwarded-For`/`Forwarded` headers.
+  - Default environment settings (`ATOMS_BACKEND_REGISTRATION_MODE=invite_only`, `ATOMS_BACKEND_MAX_TOTAL_USERS=200`) work with zero mandatory `.env` changes; Ops can set `ATOMS_BACKEND_REGISTRATION_MODE=disabled` at any time as an instant registration kill-switch.
 
 ## Concurrency and limits
 
 - At most 3 concurrent generation turns across all sessions globally; at most **2 in-flight (`queued` + `generating`) turns per user** for `role == "user"` (`409 user_turn_limit_reached` / WS error frame; `role == "admin"` is exempt from the 2-turn per-user cap); one active turn per session.
-- **Retained session limits:** per-user `users.max_retained_sessions` (default **`10`**, admin-configurable `1 .. 100`) enforced under a per-owner transaction-scoped advisory lock, plus a global ECS safety cap of **`100` retained sessions** across all users combined enforced under the global advisory lock (fixed lock order per-owner → global, deadlock-free; `POST /api/sessions` returns `409 session_limit_reached`; a slot is freed only by a successful final `DELETE`).
+- **Retained session limits:** per-user `users.max_retained_sessions` (default **`10`** for admin/CLI accounts, default **`3`** for invite-registered accounts, admin-configurable `1 .. 100`) enforced under a per-owner transaction-scoped advisory lock, plus a global ECS safety cap of **`100` retained sessions** across all users combined enforced under the global advisory lock (fixed lock order per-owner → global, deadlock-free; `POST /api/sessions` returns `409 session_limit_reached`; a slot is freed only by a successful final `DELETE`).
 - At most 1 publish build at a time across all sessions (`409 publish_busy` for others). `PublishCoordinator` re-verifies `users.is_active == true` both before `replace_published_from_staging` and inside the final commit transaction (`SELECT is_active FROM users WHERE id = session.owner_id FOR SHARE`), never restoring cleared `published_url`/`published_at` when `owner.is_active == false`, and `PATCH /api/admin/users/{user_id}` Step 3 includes `status == "publishing"` sessions under `session_order_lock` after committing `is_active = false` so disabling a user mid-build has zero race window and never leaves a zombie site online.
 - Turns and publish never run together for the same session; overlapping requests get `409` as defined above. Staged deletion cleanup requires the session to be `idle`/`failed`/`awaiting_plan`/`delete_failed` (no active turn or publish) and is serialized per session; `delete_ready`/`deleting`/`delete_failed` sessions reject chat and publish with `session_deleting`; starting deletion from `awaiting_plan` supersedes the pending plan.
-- **Authentication, RBAC & Isolation:** multi-account RBAC backed by PostgreSQL `users` and Redis JSON sessions (`auth:session:<sha256(token)>`) + live `auth:user_state:<user_id>` cache is required for the console and all non-public `/api/*` HTTP/WebSocket endpoints (see Authentication). Public registration is permanently disabled (no `/api/auth/register`). All 29 HTTP routes + 1 WS under `/api/sessions` are strictly owner-scoped (`session.owner_id == current_user.id`, including for `admin`), returning **`404 session_not_found`** (never `403`) on non-owner access to prevent session UUID enumeration. Admin-only routes (`/api/admin/*`, `/api/usage/sessions`) enforce `role == "admin"` (`403 forbidden` for `user`), offering global overview/usage, cross-user read-only chat/data inspection, cross-user staged/final deletion, and full Phase 2 user lifecycle management (`GET`/`POST /api/admin/users`, `PATCH` active/role/quota, `POST .../reset-password`, `POST .../revoke-sessions`, `DELETE /api/admin/users/{user_id}`) with deadlock-safe `ORDER BY User.id ASC FOR UPDATE` locking and atomic self-action / last-active-admin / owned-resource (`409 user_has_sessions`) guardrails. Disabling a user (`PATCH /api/admin/users/{user_id}` with `is_active: false`) increments `auth_version` on actual transition, writes Redis monotonically via `write_user_state_cache_if_fresh` before unconditionally disconnecting active WS (`Close 1008` in `try/finally`), takes all of that user's published sites, custom route aliases, and published `/m/...` media offline (preserving draft workspaces/DB rows, with partial-failure reporting and idempotent retry), and causes `POST /api/public/sessions/{id}/data/{collection}` to return `404`. Re-enabling (`is_active: false -> true`), role changes, password resets, session revocations, and self-service password changes (`POST /api/auth/change-password`, rate-limited 10/60 s per `(client_ip, user_id)`, verifying `current_password` off the event loop, re-checking `is_active && auth_version` under `FOR UPDATE`, writing Redis monotonically via `write_user_state_cache_if_fresh` and aborting without minting a cookie on `written == False`, rotating `atoms_session` cookie seamlessly before unconditional `Close 1008`, and returning distinct `401 invalid_current_password` excluded from `isUnauthenticatedAuthError`/`isUnauthorizedError`) all increment `auth_version` strictly monotonically (never unconditional `redis.set`) and write Redis before unconditional WS `Close 1008` (`try/finally`). Deleting a user writes a 60 s tombstoned inactive Redis state (`is_active: false`, `auth_version + 1`) via `write_user_state_cache_if_fresh` before unconditional `Close 1008` to block pre-DELETE snapshot resurrection. Legacy plain-string Redis sessions fail closed (`401`). Template scaffold routes (`/api/redis/`, `/api/dummy/`, `/api/echo/`) are removed, and `/api/docs`, `/api/redoc`, `/api/openapi.json` are disabled in production.
+- **Authentication, RBAC, Invite Registration & Isolation:** multi-account RBAC backed by PostgreSQL `users` + `invite_codes` and Redis JSON sessions (`auth:session:<sha256(token)>`) + live `auth:user_state:<user_id>` cache is required for the console and all non-public `/api/*` HTTP/WebSocket endpoints (see Authentication). Public self-registration is strictly **invite-code gated** (`GET /api/auth/registration-config`, `POST /api/auth/register` on `_HTTP_ALLOWLIST`; kill-switch `ATOMS_BACKEND_REGISTRATION_MODE=invite_only|disabled`; safety cap `ATOMS_BACKEND_MAX_TOTAL_USERS=200`; dual-window per-IP Redis Lua rate limit 5/min AND 10/hour fail-closed `503` before DB/PBKDF2; lightweight `code_hash` pre-check before off-loop PBKDF2; single atomic transaction under `pg_advisory_xact_lock(USER_REGISTRATION_ADVISORY_LOCK_KEY)` with conditional `UPDATE invite_codes SET used_count = used_count + 1 ... RETURNING` and `uq_users_username_lower` rollback on collision; raw invite codes hashed with SHA-256 and never stored/logged). Open uninvited registration is never permitted. All 29 HTTP routes + 1 WS under `/api/sessions` are strictly owner-scoped (`session.owner_id == current_user.id`, including for `admin`), returning **`404 session_not_found`** (never `403`) on non-owner access to prevent session UUID enumeration. Admin-only routes (`/api/admin/*`, `/api/usage/sessions`) enforce `role == "admin"` (`403 forbidden` for `user`), offering global overview/usage, cross-user read-only chat/data inspection, cross-user staged/final deletion, full user lifecycle management (`GET`/`POST /api/admin/users`, `PATCH` active/role/session-quota/token-cap with explicit omit-vs-`null`, `POST .../reset-password`, `POST .../revoke-sessions`, `DELETE /api/admin/users/{user_id}`), and invite-code lifecycle management (`GET`/`POST /api/admin/invites`, idempotent `POST /api/admin/invites/{invite_id}/revoke`) with deadlock-safe `ORDER BY User.id ASC FOR UPDATE` locking and atomic self-action / last-active-admin / owned-resource (`409 user_has_sessions`) guardrails. Disabling a user (`PATCH /api/admin/users/{user_id}` with `is_active: false`) increments `auth_version` on actual transition, writes Redis monotonically via `write_user_state_cache_if_fresh` before unconditionally disconnecting active WS (`Close 1008` in `try/finally`), takes all of that user's published sites, custom route aliases, and published `/m/...` media offline (preserving draft workspaces/DB rows, with partial-failure reporting and idempotent retry), and causes `POST /api/public/sessions/{id}/data/{collection}` to return `404`. Re-enabling (`is_active: false -> true`), role changes, password resets, session revocations, and self-service password changes (`POST /api/auth/change-password`, rate-limited 10/60 s per `(client_ip, user_id)`, verifying `current_password` off the event loop, re-checking `is_active && auth_version` under `FOR UPDATE`, writing Redis monotonically via `write_user_state_cache_if_fresh` and aborting without minting a cookie on `written == False`, rotating `atoms_session` cookie seamlessly before unconditional `Close 1008`, and returning distinct `401 invalid_current_password` excluded from `isUnauthenticatedAuthError`/`isUnauthorizedError`) all increment `auth_version` strictly monotonically (never unconditional `redis.set`) and write Redis before unconditional WS `Close 1008` (`try/finally`). Deleting a user writes a 60 s tombstoned inactive Redis state (`is_active: false`, `auth_version + 1`) via `write_user_state_cache_if_fresh` before unconditional `Close 1008` to block pre-DELETE snapshot resurrection. Legacy plain-string Redis sessions fail closed (`401`). Template scaffold routes (`/api/redis/`, `/api/dummy/`, `/api/echo/`) are removed, and `/api/docs`, `/api/redoc`, `/api/openapi.json` are disabled in production.
 - Publishing is manual only; there is no auto-publish on turn end or on re-enabling a previously disabled user.
 - `POST /api/sessions/{id}/delete` (and `POST /api/admin/sessions/{id}/delete`) is allowed while another session's publish build is running (there is no global cleanup limit); conflict checks for turn/publish/delete are per-session status checks before any global `publish_busy` check. `cancel` on a `deleting`/`delete_ready`/`delete_failed` session is a no-op (no active turn). The `status` WS frame carries any Session status, including the deletion statuses.
 - `GET /api/sessions` lists only the caller's own retained sessions (including `deleting`/`delete_ready`/`delete_failed` until final `DELETE`) with their `status` and caller's own `limit`; `GET /api/sessions/{id}/messages` continues to return retained messages until final deletion (`404` afterwards); the sidebar shows these states (`Deleting`, `Ready to delete`, `Delete failed`).
 - Website data storage: public submissions are rate-limited via Redis fixed-window 60/min per trusted client IP+session (fail-closed 503 if Redis unavailable; `Retry-After` on 429; Ops/Caddy must supply canonical overwritten `X-Real-IP` header and backend trusts it only from the reverse proxy), individual body ≤16 KiB, per-collection ≤1000 records, per-session storage ≤5 MiB in `data/session-storage/<id>/`; storage writes are serialized per session and never block chat/publish/delete beyond short lock contention; public POST returns `404` when the session is missing/deleting OR its owning user is disabled (`is_active == false`); Ops deploy verification includes proxy real-IP/rate-limit, body/413, root ownership 0700/0600, cleanup removal, and helper release; no new Caddy route needed (`/api/*` already proxied).
-- Token usage monitoring: the internal model gateway records provider-reported usage per `(session_id, provider)` with each upstream model call attributed to the session whose worker issued it; recording is best-effort and never blocks or changes model responses; usage rows are deleted with the session. `GET /api/usage/sessions` (and alias `GET /api/admin/usage/sessions`) is read-only, restricted to **`role == "admin"`** (`403 forbidden` for non-admin), includes `session_title`, `owner_id`, and `owner_username` per row, and always includes the top-level fixed integer `session_token_limit: 100000000`.
-- Per-session fixed token limit: every session has a fixed non-configurable cumulative limit of **100,000,000 tokens** across all providers, computed from the same persisted provider-reported `total_tokens` rows (`sum(by_provider.total_tokens)` = sum of input+output; cached input subset not double counted); reached when recorded total >= 100,000,000. No env/API/UI/settings/file override exists and extra limit-like fields are ignored; no schema migration is needed. Enforcement: WS `user_message` and plan approval reject at/above the cap with exact code/message (`409 session_token_limit_reached` for approval, WS error frame for chat) after existing precedence checks and before any side effect; the internal model gateway checks before forwarding each session-attributed upstream model call and refuses at/above the cap without forwarding; queued/generating turns check at turn start before any model/tool execution. Turn failure is deterministic (`turn_finished` error `session_token_limit_reached`/exact message, final progress `error`, session `failed` with matching `last_error`, no assistant row, planning pending plan superseded, earlier execution tool work retained). Honest overshoot: an in-flight upstream call when the cap is reached may complete and push the recorded total slightly above 100M (at most that in-flight call); once recorded total is >= 100M no new upstream model call is forwarded. Existing sessions are subject immediately; a new session starts with its own fresh 100M cap. Read/data/config/share/notifications/usage monitoring/publish/delete remain allowed at the cap.
+- Token usage monitoring: the internal model gateway records provider-reported usage per `(session_id, provider)` with each upstream model call attributed to the session whose worker issued it, and atomically increments `users.lifetime_tokens_used` in the exact same DB transaction; recording is best-effort and never blocks or changes model responses; `session_usage` rows are deleted with the session while `users.lifetime_tokens_used` is never decremented. `GET /api/usage/sessions` (and alias `GET /api/admin/usage/sessions`) is read-only, restricted to **`role == "admin"`** (`403 forbidden` for non-admin), includes `session_title`, `owner_id`, and `owner_username` per row, and always includes the top-level fixed integer `session_token_limit: 100000000`.
+- Per-session fixed token limit & per-user lifetime token budget guardrail: every session has a fixed non-configurable cumulative limit of **100,000,000 tokens** (`session_token_limit_reached`), AND every user has an admin-configurable lifetime token hard cap `users.max_total_tokens` (`NULL` = unlimited for existing/admin accounts; default `5,000,000` for invite-registered users; enforced against monotonic `users.lifetime_tokens_used` with `user_token_limit_reached`). Both caps are enforced at WS `user_message` admission, `POST /api/sessions/{id}/plans/{plan_id}/approve` (`409`), queued/generating turn start, and the internal model gateway before forwarding each session-attributed upstream model call (with per-session and per-owner in-process conservative usage floors and honest overshoot of at most active in-flight calls). Deleting a session never resets `users.lifetime_tokens_used`. Read/data/assets/config/share/notifications/usage monitoring/publish/delete remain allowed at either cap.
 - Custom published-site route names: at most 1 custom alias per session (0 or 1; submitting more than 1 name, including repeated names, returns `400 invalid_request` with no mutation), globally unique across **all users** after trim/lowercase validation (a name used by another session returns `409 route_name_conflict` without leaking owner identity), protected by a DB unique constraint; aliases serve the same published snapshot as `/p/<session-id>/` and stop resolving when the site is offline/removed or the owning user is disabled; config changes are rejected for deletion statuses (`409 session_deleting`); aliases and usage rows are removed by final `DELETE`. No new public API route is introduced beyond `/p/<route-name>/` static serving (same Caddy published handler) and the helper meta tag.
 - Share kit: publish-time metadata normalization only rewrites the staged `index.html` and copies bounded local fallback assets (`share-card.png`, `favicon.svg`) inside the staged snapshot; it does not change build concurrency or files outside the snapshot. Share/QR endpoints are owner-scoped, authenticated, read-only/stateless (QR generation bounded to 128–1024 px), do not write storage, and reuse the custom route alias (0 or 1); no new public route is added. Existing published sites receive normalization on next publish.
 - Form data return: per-session notification settings are persisted in PostgreSQL via a new Alembic migration (single new head after `f2b8c4e6d1a9`; serialized shared migration); final `DELETE` removes them and deletion statuses reject config changes with `409 session_deleting`. Notification delivery is in-process async best-effort with bounded concurrency, 3 attempts, per-attempt timeouts, isolated channel failures, HTTPS webhooks with SSRF/private-address blocking, optional platform SMTP env configuration, and no new queue/service; it never blocks or changes the public `201`. Stats/CSV export are authenticated read-only views (owner-scoped under `/api/sessions/{id}/data*`, admin cross-user under `/api/admin/sessions/{id}/data*`) over existing storage within the 5 MiB read budget; CSV export applies UTF-8 BOM, RFC 4180 quoting, and spreadsheet formula-injection neutralization; none of these paths log PII.
