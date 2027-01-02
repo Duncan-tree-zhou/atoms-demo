@@ -174,28 +174,51 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
         return row;
       };
 
-      // 1. Verify self guardrails on admin row: Reset password, Sign out, Disable, Delete all disabled.
+      const openActionsMenu = async (username: string) => {
+        await user.click(
+          within(getRow(username)).getByRole('button', {
+            name: `More actions for ${username}`,
+          }),
+        );
+        return screen.findByRole('menu', { name: `Actions for ${username}` });
+      };
+
+      // 1. Verify self guardrails on admin row inside the Actions menu:
+      // Reset password, Sign out, Disable, Delete all disabled with reasons.
       const adminRow = getRow(MOCK_ADMIN_USER.username);
+      const adminMenu = await openActionsMenu(MOCK_ADMIN_USER.username);
       expect(
-        within(adminRow).getByRole('button', {
+        within(adminMenu).getByRole('menuitem', {
           name: `Reset password for ${MOCK_ADMIN_USER.username}`,
         }),
       ).toBeDisabled();
       expect(
-        within(adminRow).getByRole('button', {
+        within(adminMenu).getByRole('menuitem', {
           name: `Sign out ${MOCK_ADMIN_USER.username}`,
         }),
       ).toBeDisabled();
       expect(
-        within(adminRow).getByRole('button', {
+        within(adminMenu).getByRole('menuitem', {
           name: `Disable ${MOCK_ADMIN_USER.username}`,
         }),
       ).toBeDisabled();
       expect(
-        within(adminRow).getByRole('button', {
+        within(adminMenu).getByRole('menuitem', {
           name: `Delete ${MOCK_ADMIN_USER.username}`,
         }),
       ).toBeDisabled();
+      expect(
+        within(adminMenu).getByText('Cannot disable your own account'),
+      ).toBeVisible();
+      expect(
+        within(adminMenu).getByText('Use Change password for your own account'),
+      ).toBeVisible();
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('menu', {
+          name: `Actions for ${MOCK_ADMIN_USER.username}`,
+        }),
+      ).not.toBeInTheDocument();
 
       // Open Edit modal on self: Role select is disabled (cannot demote self).
       await user.click(
@@ -269,8 +292,9 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
       ).toBeVisible();
 
       // 3. Reset password for tester with strong generator + Copy button.
+      const testerResetMenu = await openActionsMenu('tester');
       await user.click(
-        within(getRow('tester')).getByRole('button', {
+        within(testerResetMenu).getByRole('menuitem', {
           name: 'Reset password for tester',
         }),
       );
@@ -298,8 +322,9 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
       ).toBeVisible();
 
       // Reopen Reset password modal for tester and confirm previous password was cleared.
+      const testerReopenMenu = await openActionsMenu('tester');
       await user.click(
-        within(getRow('tester')).getByRole('button', {
+        within(testerReopenMenu).getByRole('menuitem', {
           name: 'Reset password for tester',
         }),
       );
@@ -314,8 +339,9 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
       );
 
       // 4. Sign out (revoke sessions) for tester via confirmation dialog.
+      const testerRevokeMenu = await openActionsMenu('tester');
       await user.click(
-        within(getRow('tester')).getByRole('button', {
+        within(testerRevokeMenu).getByRole('menuitem', {
           name: 'Sign out tester',
         }),
       );
@@ -330,22 +356,30 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
       ).toBeVisible();
       expect(within(getRow('tester')).getByText('Active')).toBeVisible();
 
-      // 5. Delete button disabled on tester (session_count === 1) with clear reason.
-      const deleteTesterBtn = within(getRow('tester')).getByRole('button', {
-        name: 'Delete tester',
-      });
+      // 5. Delete button disabled on tester (session_count === 1) with clear reason inside menu.
+      const testerDeleteCheckMenu = await openActionsMenu('tester');
+      const deleteTesterBtn = within(testerDeleteCheckMenu).getByRole(
+        'menuitem',
+        {
+          name: 'Delete tester',
+        },
+      );
       expect(deleteTesterBtn).toBeDisabled();
       expect(
-        within(getRow('tester')).getByText("Delete user's sessions first"),
+        within(testerDeleteCheckMenu).getByText(
+          "Delete user's 1 session first",
+        ),
       ).toBeVisible();
+      await user.keyboard('{Escape}');
 
       // 6. Delete user with 0 sessions handles 409 user_has_sessions cleanly (e.g. media assets),
       // then succeeds (204) once cleared.
       configureMockAdminRuntime({
         usersWithProtectedAssets: [ZERO_SESSION_USER_ID],
       });
+      const cleanUserMenu1 = await openActionsMenu('clean-user');
       await user.click(
-        within(getRow('clean-user')).getByRole('button', {
+        within(cleanUserMenu1).getByRole('menuitem', {
           name: 'Delete clean-user',
         }),
       );
@@ -366,8 +400,9 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
 
       // Clear media-asset block and delete cleanly (204).
       configureMockAdminRuntime({ usersWithProtectedAssets: [] });
+      const cleanUserMenu2 = await openActionsMenu('clean-user');
       await user.click(
-        within(getRow('clean-user')).getByRole('button', {
+        within(cleanUserMenu2).getByRole('menuitem', {
           name: 'Delete clean-user',
         }),
       );
@@ -382,8 +417,13 @@ describe('Phase 2 Admin Users Lifecycle UI (/admin/users)', () => {
       expect(await screen.findByText('Deleted user clean-user.')).toBeVisible();
       expect(within(table).queryByText('clean-user')).not.toBeInTheDocument();
 
-      // 7. Mobile viewport (390x844) responsiveness: zero horizontal overflow on table and modals.
+      // 7. Mobile viewport (390x844) responsiveness: stacked cards + zero horizontal overflow.
       await page.viewport(390, 844);
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-admin-users-cards="true"]'),
+        ).not.toBeNull(),
+      );
       expectNoHorizontalOverflow();
       await user.click(screen.getByRole('button', { name: 'New User' }));
       await screen.findByRole('dialog', { name: 'Create new user' });
