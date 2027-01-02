@@ -48,6 +48,7 @@ from tests.ws_helpers import prepare_test_database
 
 PREVIOUS_HEAD_REVISION = "c8e2a4f1b6d9"
 RBAC_HEAD_REVISION = "e4a7c9d2f1b8"
+LATEST_HEAD_REVISION = "f9c3b1e5a8d2"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -91,11 +92,12 @@ def test_rbac_migration_single_head_chained_after_c8e2() -> None:
     assert heads.returncode == 0, heads.stderr
     lines = [line for line in heads.stdout.splitlines() if line.strip()]
     assert len(lines) == 1
-    assert RBAC_HEAD_REVISION in lines[0]
+    assert LATEST_HEAD_REVISION in lines[0]
 
     history = _run_alembic("atoms_unused_heads_199", "history")
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {RBAC_HEAD_REVISION}" in history.stdout
+    assert f"{RBAC_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_rbac_migration_empty_db_enforces_not_null_with_zero_seeded_users() -> None:
@@ -105,9 +107,9 @@ def test_rbac_migration_empty_db_enforces_not_null_with_zero_seeded_users() -> N
     url = _scratch_db_url(db_name)
     now = datetime.now(UTC)
     try:
-        up = _run_alembic(db_name, "upgrade", "head")
+        up = _run_alembic(db_name, "upgrade", RBAC_HEAD_REVISION)
         assert up.returncode == 0, up.stderr
-        assert f"{RBAC_HEAD_REVISION} (head)" in _run_alembic(db_name, "current").stdout
+        assert RBAC_HEAD_REVISION in _run_alembic(db_name, "current").stdout
 
         # Zero accounts seeded on an empty database.
         assert asyncio.run(_scalar(url, "SELECT count(*) FROM users", {})) == 0
@@ -169,9 +171,9 @@ def test_rbac_migration_empty_db_enforces_not_null_with_zero_seeded_users() -> N
             is False
         )
         # Re-upgrade cleanly succeeds.
-        reup = _run_alembic(db_name, "upgrade", "head")
+        reup = _run_alembic(db_name, "upgrade", RBAC_HEAD_REVISION)
         assert reup.returncode == 0, reup.stderr
-        assert f"{RBAC_HEAD_REVISION} (head)" in _run_alembic(db_name, "current").stdout
+        assert RBAC_HEAD_REVISION in _run_alembic(db_name, "current").stdout
     finally:
         _drop_scratch_database(db_name)
 
@@ -221,7 +223,7 @@ def test_rbac_migration_prepopulated_db_backfills_locked_tester_sentinel() -> No
             ),
         )
 
-        up = _run_alembic(db_name, "upgrade", "head")
+        up = _run_alembic(db_name, "upgrade", RBAC_HEAD_REVISION)
         assert up.returncode == 0, up.stderr
 
         # Locked sentinel tester row created with zero real passwords/hashes.

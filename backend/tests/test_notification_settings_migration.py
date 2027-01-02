@@ -18,7 +18,8 @@ from tests.test_deletion import (
 PREVIOUS_HEAD_REVISION = "f2b8c4e6d1a9"
 NEW_HEAD_REVISION = "a3c9e5f7b2d4"
 MEDIA_HEAD_REVISION = "c8e2a4f1b6d9"
-LATEST_HEAD_REVISION = "e4a7c9d2f1b8"
+RBAC_HEAD_REVISION = "e4a7c9d2f1b8"
+LATEST_HEAD_REVISION = "f9c3b1e5a8d2"
 
 
 async def _execute(engine_url: str, statement: str, params: dict[str, Any]) -> None:
@@ -79,7 +80,8 @@ def test_notification_settings_migration_single_head_after_f2b8() -> None:
     assert history.returncode == 0, history.stderr
     assert f"{PREVIOUS_HEAD_REVISION} -> {NEW_HEAD_REVISION}" in history.stdout
     assert f"{NEW_HEAD_REVISION} -> {MEDIA_HEAD_REVISION}" in history.stdout
-    assert f"{MEDIA_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
+    assert f"{MEDIA_HEAD_REVISION} -> {RBAC_HEAD_REVISION}" in history.stdout
+    assert f"{RBAC_HEAD_REVISION} -> {LATEST_HEAD_REVISION}" in history.stdout
 
 
 def test_fresh_upgrade_downgrade_roundtrip_and_legacy_data_preserved() -> None:

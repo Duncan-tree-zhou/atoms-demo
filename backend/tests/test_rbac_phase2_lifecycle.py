@@ -106,16 +106,16 @@ async def test_phase2_rbac_precedence_and_no_public_register() -> None:
             assert cp_anon.json()["error"]["code"] == "not_authenticated"
             _assert_security_headers(cp_anon)
 
-            # No public registration endpoint exists.
+            # Open uninvited registration is never permitted (invite_code required).
             reg_anon = await anon.post("/api/auth/register", json={})
-            assert reg_anon.status_code == 401
-            assert reg_anon.json()["error"]["code"] == "not_authenticated"
+            assert reg_anon.status_code == 400
+            assert reg_anon.json()["error"]["code"] == "invalid_request"
             _assert_security_headers(reg_anon)
 
             for caller in (client_user, client_admin):
                 reg_auth = await caller.post("/api/auth/register", json={})
-                assert reg_auth.status_code == 404
-                assert reg_auth.json()["error"]["code"] == "not_found"
+                assert reg_auth.status_code == 400
+                assert reg_auth.json()["error"]["code"] == "invalid_request"
                 _assert_security_headers(reg_auth)
 
             # Every Phase 2 admin route enforces 401 -> 403 before UUID/body parse.
@@ -943,6 +943,8 @@ async def test_change_password_happy_path_validation_rate_limit_and_headers(  # 
                     "id": str(user_a.id),
                     "username": user_a.username,
                     "role": "user",
+                    "lifetime_tokens_used": 0,
+                    "max_total_tokens": None,
                 },
             }
             new_tok = _token_from_set_cookie(ok)

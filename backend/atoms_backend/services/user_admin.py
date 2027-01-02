@@ -37,7 +37,7 @@ from atoms_backend.db.models.session_model import (
     SessionStatus,
     SessionUsage,
 )
-from atoms_backend.db.models.user_model import User, UserRole
+from atoms_backend.db.models.user_model import InviteCode, User, UserRole
 from atoms_backend.errors import ApiError, ErrorCode
 from atoms_backend.services import deletion_storage
 from atoms_backend.services.auth import (
@@ -91,6 +91,7 @@ def serialize_admin_user_summary(
     *,
     session_count: int,
     total_tokens: int,
+    invited_by_code_prefix: str | None = None,
 ) -> dict[str, Any]:
     """Serialize one ``AdminUserSummary`` object matching docs/API_CONTRACT.md."""
     return {
@@ -101,6 +102,11 @@ def serialize_admin_user_summary(
         "max_retained_sessions": int(user.max_retained_sessions),
         "session_count": int(session_count),
         "total_tokens": int(total_tokens),
+        "lifetime_tokens_used": int(user.lifetime_tokens_used or 0),
+        "max_total_tokens": (
+            int(user.max_total_tokens) if user.max_total_tokens is not None else None
+        ),
+        "invited_by_code_prefix": invited_by_code_prefix,
         "last_login_at": (
             format_iso_utc(user.last_login_at)
             if user.last_login_at is not None
@@ -118,15 +124,19 @@ async def load_admin_user_summaries(
 ) -> list[dict[str, Any]]:
     """Load ordered ``AdminUserSummary`` dicts with session & token aggregates."""
     role_rank = sa.case((User.role == UserRole.ADMIN, 0), else_=1)
-    stmt = select(User).order_by(role_rank.asc(), User.username.asc(), User.id.asc())
+    stmt = (
+        select(User, InviteCode.code_prefix)
+        .outerjoin(InviteCode, User.invited_by_code_id == InviteCode.id)
+        .order_by(role_rank.asc(), User.username.asc(), User.id.asc())
+    )
     if user_ids is not None:
         if not user_ids:
             return []
         stmt = stmt.where(User.id.in_(user_ids))
-    users = list((await db.scalars(stmt)).all())
-    if not users:
+    user_rows = (await db.execute(stmt)).all()
+    if not user_rows:
         return []
-    ids = [user.id for user in users]
+    ids = [user.id for user, _prefix in user_rows]
 
     count_rows = (
         await db.execute(
@@ -158,8 +168,9 @@ async def load_admin_user_summaries(
             user,
             session_count=counts_by_user.get(user.id, 0),
             total_tokens=tokens_by_user.get(user.id, 0),
+            invited_by_code_prefix=code_prefix,
         )
-        for user in users
+        for user, code_prefix in user_rows
     ]
 
 
@@ -446,6 +457,7 @@ async def create_user_account(
     max_retained_sessions: int,
     is_active: bool,
     db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    max_total_tokens: int | None = None,
     redis_pool: ConnectionPool | None = None,
 ) -> dict[str, Any]:
     """Create a new user account with case-insensitive uniqueness and off-loop hash."""
@@ -482,6 +494,9 @@ async def create_user_account(
             role=role,
             is_active=is_active,
             max_retained_sessions=max_retained_sessions,
+            max_total_tokens=max_total_tokens,
+            lifetime_tokens_used=0,
+            invited_by_code_id=None,
             auth_version=1,
             password_updated_at=now,
             last_login_at=None,
@@ -511,6 +526,7 @@ async def create_user_account(
             user,
             session_count=0,
             total_tokens=0,
+            invited_by_code_prefix=None,
         )
 
     if redis_pool is not None:
@@ -533,6 +549,8 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
     db_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     workspace_service: WorkspaceService,
     role: UserRole | None = None,
+    update_max_total_tokens: bool = False,
+    max_total_tokens: int | None = None,
     redis_pool: ConnectionPool | None = None,
     session_hub: SessionHub | None = None,
     turn_coordinator: TurnCoordinator | None = None,
@@ -650,6 +668,8 @@ async def patch_user_account(  # noqa: C901, PLR0912, PLR0915
             target.auth_version = int(target.auth_version) + 1
         if max_retained_sessions is not None:
             target.max_retained_sessions = max_retained_sessions
+        if update_max_total_tokens:
+            target.max_total_tokens = max_total_tokens
 
         target.updated_at = next_after(target.updated_at, utc_now())
         await db.commit()

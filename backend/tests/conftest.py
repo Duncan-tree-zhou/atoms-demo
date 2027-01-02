@@ -277,12 +277,16 @@ async def _truncate_committed_rows_on_engine(engine: AsyncEngine) -> None:
                 "OR EXISTS (SELECT 1 FROM media_assets) "
                 "OR EXISTS (SELECT 1 FROM media_blobs) "
                 "OR EXISTS (SELECT 1 FROM messages) "
+                "OR EXISTS (SELECT 1 FROM invite_codes) "
                 "OR (SELECT count(*) FROM users) <> :expected_users "
                 "OR EXISTS ("
                 "  SELECT 1 FROM users "
                 "  WHERE NOT (id = ANY(:default_ids)) "
                 "     OR is_active = false "
                 "     OR max_retained_sessions <> 10 "
+                "     OR max_total_tokens IS NOT NULL "
+                "     OR lifetime_tokens_used <> 0 "
+                "     OR invited_by_code_id IS NOT NULL "
                 "     OR auth_version <> 1 "
                 "     OR last_login_at IS NOT NULL "
                 "     OR updated_at <> created_at"
@@ -314,6 +318,7 @@ async def _truncate_committed_rows_on_engine(engine: AsyncEngine) -> None:
             "DELETE FROM media_blobs",
             "DELETE FROM sessions",
             "DELETE FROM users",
+            "DELETE FROM invite_codes",
         ):
             await conn.execute(text(stmt))
     await ensure_default_users_in_engine(engine)

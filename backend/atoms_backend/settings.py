@@ -108,6 +108,21 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/opt/atoms-demo/data")
     template_dir: Path = DEFAULT_TEMPLATE_DIR
 
+    # Invite-code public registration & global capacity safety cap (issue #225)
+    registration_mode: str = "invite_only"
+    max_total_users: int = Field(default=200, ge=1)
+
+    @field_validator("registration_mode")
+    @classmethod
+    def _validate_registration_mode(cls, value: str) -> str:
+        """Validate the configured public registration mode."""
+        normalized = value.strip().lower()
+        if normalized not in {"invite_only", "disabled"}:
+            raise ValueError(
+                "registration_mode must be 'invite_only' or 'disabled'.",
+            )
+        return normalized
+
     # DeepSeek model and trusted model gateway (backend API only)
     deepseek_api_key: str = Field(default="", repr=False)
     deepseek_model: str = "deepseek-flash"

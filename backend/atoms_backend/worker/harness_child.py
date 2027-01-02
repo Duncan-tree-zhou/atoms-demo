@@ -16,7 +16,10 @@ from typing import Any, cast
 
 from deepseek_harness import DeepSeekHarness
 
-from atoms_backend.constants import SESSION_TOKEN_LIMIT_MESSAGE
+from atoms_backend.constants import (
+    SESSION_TOKEN_LIMIT_MESSAGE,
+    USER_TOKEN_LIMIT_MESSAGE,
+)
 from atoms_backend.services.activity_sanitize import (
     ActivitySanitizer,
     build_path_rules,
@@ -45,7 +48,9 @@ from atoms_backend.services.plan import (
 )
 from atoms_backend.services.session_limit import (
     SESSION_TOKEN_LIMIT_CODE,
+    USER_TOKEN_LIMIT_CODE,
     is_session_token_limit_error,
+    is_user_token_limit_error,
 )
 from atoms_backend.settings import settings
 from atoms_backend.worker.context_guard import (
@@ -572,6 +577,8 @@ def _classify_failure(
     combined = f"{error_code or ''} {error_message or ''}".lower()
     if is_session_token_limit_error(code=error_code, message=error_message):
         return SESSION_TOKEN_LIMIT_CODE
+    if is_user_token_limit_error(code=error_code, message=error_message):
+        return USER_TOKEN_LIMIT_CODE
     if is_model_request_too_large(
         code=error_code,
         message=error_message,
@@ -646,6 +653,9 @@ def result_from_run(
     if is_session_token_limit_error(code=error_code, message=error_message):
         code = SESSION_TOKEN_LIMIT_CODE
         message = SESSION_TOKEN_LIMIT_MESSAGE
+    elif is_user_token_limit_error(code=error_code, message=error_message):
+        code = USER_TOKEN_LIMIT_CODE
+        message = USER_TOKEN_LIMIT_MESSAGE
     elif is_model_request_too_large(
         code=error_code,
         message=error_message,
@@ -682,6 +692,11 @@ def _classify_exception(  # noqa: PLR0911
         message=str(exc),
     ):
         return SESSION_TOKEN_LIMIT_CODE, SESSION_TOKEN_LIMIT_MESSAGE
+    if is_user_token_limit_error(
+        code=raw_code if isinstance(raw_code, str) else None,
+        message=str(exc),
+    ):
+        return USER_TOKEN_LIMIT_CODE, USER_TOKEN_LIMIT_MESSAGE
     runtime_messages = {
         "TransportClosedError": "The agent runtime stopped unexpectedly.",
         "SdkProtocolError": "The agent runtime returned an invalid response.",

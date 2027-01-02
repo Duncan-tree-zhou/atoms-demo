@@ -36,6 +36,8 @@ _HTTP_ALLOWLIST = frozenset(
         ("POST", "/api/auth/login"),
         ("POST", "/api/auth/logout"),
         ("GET", "/api/auth/me"),
+        ("GET", "/api/auth/registration-config"),
+        ("POST", "/api/auth/register"),
     },
 )
 

@@ -1,21 +1,25 @@
-"""Auth endpoints: login, logout, me, and self-service change-password."""
+"""Auth endpoints: login, logout, me, registration, and self-service change-password."""
 
 import asyncio
 import contextlib
 import json
 import logging
+import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, NoReturn
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from redis.asyncio import ConnectionPool
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from atoms_backend.constants import USER_REGISTRATION_ADVISORY_LOCK_KEY
 from atoms_backend.db.dependencies import get_db_session
-from atoms_backend.db.models.user_model import User
+from atoms_backend.db.models.user_model import InviteCode, User, UserRole
 from atoms_backend.errors import ApiError, ErrorCode, error_payload
 from atoms_backend.services.auth import (
     MAX_PASSWORD_LENGTH,
@@ -24,6 +28,7 @@ from atoms_backend.services.auth import (
     AuthStoreUnavailableError,
     check_auth_change_password_rate_limit,
     check_auth_login_rate_limit,
+    check_auth_register_rate_limit,
     clear_session_cookie_header,
     create_auth_session,
     delete_auth_session,
@@ -31,6 +36,7 @@ from atoms_backend.services.auth import (
     extract_session_tokens,
     hash_password,
     hash_session_token,
+    normalize_admin_username,
     resolve_authenticated_session,
     serialize_auth_user,
     session_cookie_header,
@@ -38,6 +44,7 @@ from atoms_backend.services.auth import (
     verify_user_password,
     write_user_state_cache_if_fresh,
 )
+from atoms_backend.services.invite import canonicalize_invite_code, hash_invite_code
 from atoms_backend.services.redis.dependency import get_redis_pool
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.trusted_proxy import resolve_client_ip
@@ -58,6 +65,15 @@ _PASSWORD_UNCHANGED_MESSAGE = (
 )
 _NOT_AUTHENTICATED_MESSAGE = "Authentication required."
 _RATE_LIMITED_MESSAGE = "Too many login attempts. Please try again later."
+_REGISTER_RATE_LIMITED_MESSAGE = (
+    "Too many registration attempts. Please try again later."
+)
+_REGISTRATION_DISABLED_MESSAGE = "Registration is currently disabled."
+_INVALID_INVITE_CODE_MESSAGE = "Invalid or expired invite code."
+_REGISTRATION_CAPACITY_MESSAGE = (
+    "Registration is currently at capacity. Please contact an administrator."
+)
+_USERNAME_ALREADY_EXISTS_MESSAGE = "A user with this username already exists."
 _CHANGE_PASSWORD_RATE_LIMITED_MESSAGE = (
     "Too many password change attempts. Please try again later."  # noqa: S105
 )
@@ -356,10 +372,326 @@ async def me(
             _NOT_AUTHENTICATED_MESSAGE,
         )
     auth_user, _token_hash = resolved
+    try:
+        token_row = (
+            await db_session.execute(
+                select(User.lifetime_tokens_used, User.max_total_tokens).where(
+                    User.id == auth_user.id,
+                ),
+            )
+        ).one_or_none()
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session.rollback()
+        logger.error("Authentication database unavailable loading token budget on /me")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+    if token_row is None:
+        _raise_auth_error(
+            401,
+            ErrorCode.NOT_AUTHENTICATED,
+            _NOT_AUTHENTICATED_MESSAGE,
+        )
+    lifetime_tokens_used = int(token_row[0] or 0)
+    max_total_tokens = int(token_row[1]) if token_row[1] is not None else None
     return JSONResponse(
         status_code=200,
-        content={"user": serialize_auth_user(auth_user)},
+        content={
+            "user": serialize_auth_user(
+                auth_user,
+                lifetime_tokens_used=lifetime_tokens_used,
+                max_total_tokens=max_total_tokens,
+            ),
+        },
         headers=dict(_AUTH_HEADERS),
+    )
+
+
+@router.get("/registration-config")
+async def get_registration_config() -> JSONResponse:
+    """Return public invite-registration mode without exposing internal counts."""
+    mode = settings.registration_mode
+    return JSONResponse(
+        status_code=200,
+        content={
+            "mode": mode,
+            "invite_required": mode == "invite_only",
+        },
+        headers=dict(_AUTH_HEADERS),
+    )
+
+
+async def _parse_register_body(request: Request) -> tuple[str, str, str]:
+    """Validate strict JSON body for ``POST /api/auth/register``."""
+    payload = await parse_strict_json_object(request, headers=_AUTH_HEADERS)
+    username = normalize_admin_username(payload.get("username"))
+    if username is None:
+        _raise_auth_error(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Username must be 2-64 lowercase letters, digits, '.', '_', or '-', "
+            "starting with a letter or digit.",
+        )
+    password = validate_web_password(payload.get("password"))
+    if password is None:
+        _raise_auth_error(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Password must be 8-128 non-blank characters.",
+        )
+    canonical_code = canonicalize_invite_code(payload.get("invite_code"))
+    if canonical_code is None:
+        _raise_auth_error(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "Invite code is required.",
+        )
+    return username, password, canonical_code
+
+
+@router.post("/register", status_code=201)
+async def register(  # noqa: C901, PLR0912, PLR0915
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+    redis_pool: ConnectionPool = Depends(get_redis_pool),
+) -> JSONResponse:
+    """Invite-code self-registration creating a user account and setting cookie."""
+    # Step 1: Kill-switch FIRST (before Redis, DB, or PBKDF2).
+    if settings.registration_mode == "disabled":
+        _raise_auth_error(
+            403,
+            ErrorCode.REGISTRATION_DISABLED,
+            _REGISTRATION_DISABLED_MESSAGE,
+        )
+
+    # Step 2: Dual-window Redis Lua per-IP rate limit BEFORE body/DB/PBKDF2.
+    try:
+        decision = await check_auth_register_rate_limit(
+            redis_pool,
+            client_ip=_client_ip(request),
+        )
+    except AuthStoreUnavailableError as exc:
+        logger.error("Registration rate limiter unavailable")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+    if not decision.allowed:
+        return JSONResponse(
+            status_code=429,
+            content=error_payload(
+                ErrorCode.RATE_LIMITED,
+                _REGISTER_RATE_LIMITED_MESSAGE,
+            ),
+            headers={
+                "Retry-After": str(decision.retry_after),
+                **_AUTH_HEADERS,
+            },
+        )
+
+    # Step 3: Strict JSON and field validation.
+    username, password, canonical_code = await _parse_register_body(request)
+    code_hash = hash_invite_code(canonical_code)
+
+    has_db_factory = getattr(request.app.state, "db_session_factory", None) is not None
+    if has_db_factory:
+        await db_session.rollback()
+    db_factory = _db_factory_from_request(request, db_session)
+
+    # Step 4: Lightweight indexed DB pre-check BEFORE off-loop PBKDF2.
+    try:
+        async with db_factory() as db:
+            now = utc_now()
+            invite_id = await db.scalar(
+                select(InviteCode.id)
+                .where(
+                    InviteCode.code_hash == code_hash,
+                    InviteCode.revoked_at.is_(None),
+                    sa.or_(
+                        InviteCode.expires_at.is_(None),
+                        InviteCode.expires_at > now,
+                    ),
+                    InviteCode.used_count < InviteCode.max_uses,
+                )
+                .limit(1),
+            )
+            if invite_id is None:
+                _raise_auth_error(
+                    400,
+                    ErrorCode.INVALID_INVITE_CODE,
+                    _INVALID_INVITE_CODE_MESSAGE,
+                )
+            total_users = int(await db.scalar(select(func.count(User.id))) or 0)
+            if total_users >= settings.max_total_users:
+                _raise_auth_error(
+                    409,
+                    ErrorCode.REGISTRATION_CAPACITY_REACHED,
+                    _REGISTRATION_CAPACITY_MESSAGE,
+                )
+            duplicate_id = await db.scalar(
+                select(User.id).where(func.lower(User.username) == username).limit(1),
+            )
+            if duplicate_id is not None:
+                _raise_auth_error(
+                    409,
+                    ErrorCode.USERNAME_ALREADY_EXISTS,
+                    _USERNAME_ALREADY_EXISTS_MESSAGE,
+                )
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Authentication database unavailable on registration pre-check")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+
+    # Step 5: Off-loop PBKDF2 hashing outside any DB transaction/lock.
+    password_hash = await asyncio.to_thread(hash_password, password)
+
+    # Step 6: Single atomic PostgreSQL registration transaction.
+    try:
+        async with db_factory() as db:
+            tx_ctx = contextlib.nullcontext() if has_db_factory else db.begin_nested()
+            async with tx_ctx:
+                await db.execute(
+                    sa.text("SELECT pg_advisory_xact_lock(:key)"),
+                    {"key": USER_REGISTRATION_ADVISORY_LOCK_KEY},
+                )
+                total_users = int(await db.scalar(select(func.count(User.id))) or 0)
+                if total_users >= settings.max_total_users:
+                    if has_db_factory:
+                        with contextlib.suppress(Exception):
+                            await db.rollback()
+                    _raise_auth_error(
+                        409,
+                        ErrorCode.REGISTRATION_CAPACITY_REACHED,
+                        _REGISTRATION_CAPACITY_MESSAGE,
+                    )
+                now = utc_now()
+                redeemed = (
+                    await db.execute(
+                        update(InviteCode)
+                        .where(
+                            InviteCode.code_hash == code_hash,
+                            InviteCode.revoked_at.is_(None),
+                            sa.or_(
+                                InviteCode.expires_at.is_(None),
+                                InviteCode.expires_at > now,
+                            ),
+                            InviteCode.used_count < InviteCode.max_uses,
+                        )
+                        .values(used_count=InviteCode.used_count + 1)
+                        .returning(
+                            InviteCode.id,
+                            InviteCode.default_max_retained_sessions,
+                            InviteCode.default_max_total_tokens,
+                        ),
+                    )
+                ).one_or_none()
+                if redeemed is None:
+                    if has_db_factory:
+                        with contextlib.suppress(Exception):
+                            await db.rollback()
+                    _raise_auth_error(
+                        400,
+                        ErrorCode.INVALID_INVITE_CODE,
+                        _INVALID_INVITE_CODE_MESSAGE,
+                    )
+                redeemed_id, default_max_sessions, default_max_tokens = redeemed
+                new_user = User(
+                    id=uuid.uuid4(),
+                    username=username,
+                    password_hash=password_hash,
+                    role=UserRole.USER,
+                    is_active=True,
+                    max_retained_sessions=int(default_max_sessions),
+                    max_total_tokens=(
+                        int(default_max_tokens)
+                        if default_max_tokens is not None
+                        else None
+                    ),
+                    lifetime_tokens_used=0,
+                    invited_by_code_id=redeemed_id,
+                    auth_version=1,
+                    password_updated_at=now,
+                    last_login_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(new_user)
+                try:
+                    if has_db_factory:
+                        await db.commit()
+                    else:
+                        await db.flush()
+                except IntegrityError as exc:
+                    if has_db_factory:
+                        with contextlib.suppress(Exception):
+                            await db.rollback()
+                    raise ApiError(
+                        409,
+                        ErrorCode.USERNAME_ALREADY_EXISTS,
+                        _USERNAME_ALREADY_EXISTS_MESSAGE,
+                        headers=dict(_AUTH_HEADERS),
+                    ) from exc
+                created_user = _detach_user_snapshot(new_user)
+            if not has_db_factory:
+                await db.commit()
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.error("Authentication database unavailable committing registration")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+
+    # Step 7: Post-commit monotonic Redis priming & auto-login cookie.
+    try:
+        written, _effective_state = await write_user_state_cache_if_fresh(
+            redis_pool,
+            created_user,
+        )
+        if not written:
+            _raise_auth_error(
+                401,
+                ErrorCode.NOT_AUTHENTICATED,
+                _NOT_AUTHENTICATED_MESSAGE,
+            )
+        token = await create_auth_session(redis_pool, created_user)
+    except ApiError:
+        raise
+    except AuthStoreUnavailableError as exc:
+        logger.error("Authentication session store unavailable after registration")
+        raise ApiError(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            _UNAVAILABLE_MESSAGE,
+            headers=dict(_AUTH_HEADERS),
+        ) from exc
+
+    # Step 8: 201 Created + Set-Cookie.
+    return JSONResponse(
+        status_code=201,
+        content={"user": serialize_auth_user(created_user)},
+        headers={
+            "Set-Cookie": session_cookie_header(
+                token,
+                secure=settings.is_production,
+            ),
+            **_AUTH_HEADERS,
+        },
     )
 
 
@@ -416,6 +748,10 @@ def _detach_user_snapshot(user: User) -> User:
         role=user.role,
         is_active=bool(user.is_active),
         max_retained_sessions=int(user.max_retained_sessions),
+        max_total_tokens=(
+            int(user.max_total_tokens) if user.max_total_tokens is not None else None
+        ),
+        lifetime_tokens_used=int(user.lifetime_tokens_used or 0),
         auth_version=int(user.auth_version),
     )
 

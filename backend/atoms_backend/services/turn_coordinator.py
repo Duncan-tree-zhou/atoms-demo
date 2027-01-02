@@ -24,6 +24,8 @@ from atoms_backend.constants import (
     SESSION_TOKEN_LIMIT_MESSAGE,
     SESSION_TOKEN_LIMIT_UNAVAILABLE_MESSAGE,
     USER_MAX_INFLIGHT_TURNS,
+    USER_TOKEN_LIMIT_MESSAGE,
+    USER_TOKEN_LIMIT_UNAVAILABLE_MESSAGE,
 )
 from atoms_backend.db.models.session_model import (
     Message,
@@ -100,14 +102,21 @@ from atoms_backend.services.serialization import (
 from atoms_backend.services.session_hub import SessionHub
 from atoms_backend.services.session_limit import (
     SESSION_TOKEN_LIMIT_CODE,
+    USER_TOKEN_LIMIT_CODE,
+    SessionGatewayLimiter,
     is_session_token_limit_error,
+    is_user_token_limit_error,
 )
 from atoms_backend.services.task_context import (
     build_execution_task_context,
     build_planning_task_context,
     extract_requirement_history,
 )
-from atoms_backend.services.usage import is_session_token_limit_reached
+from atoms_backend.services.usage import (
+    get_session_owner_token_budget,
+    get_user_token_budget,
+    is_session_token_limit_reached,
+)
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import settings
 from atoms_backend.time_utils import format_iso_utc, next_after, utc_now
@@ -237,12 +246,14 @@ class TurnCoordinator:
         get_engine: Callable[[], TurnEngine],
         get_session_factory: Callable[[], async_sessionmaker[AsyncSession]],
         media_service: "MediaAssetService | None" = None,
+        gateway_limiter: SessionGatewayLimiter | None = None,
     ) -> None:
         self._hub = hub
         self._workspace = workspace_service
         self._get_engine = get_engine
         self._get_session_factory = get_session_factory
         self._media_service = media_service
+        self._gateway_limiter = gateway_limiter
         self._sched_lock = asyncio.Lock()
         self._scheduler_lock = asyncio.Lock()
         self._accept_lock = asyncio.Lock()
@@ -566,6 +577,14 @@ class TurnCoordinator:
                             return (
                                 ErrorCode.SESSION_TOKEN_LIMIT_REACHED.value,
                                 SESSION_TOKEN_LIMIT_MESSAGE,
+                            )
+                        if await self._is_user_token_limit_reached_in_tx(
+                            db,
+                            session.owner_id,
+                        ):
+                            return (
+                                ErrorCode.USER_TOKEN_LIMIT_REACHED.value,
+                                USER_TOKEN_LIMIT_MESSAGE,
                             )
                         if owner_id is not None and user_role == UserRole.USER:
                             async with self._sched_lock:
@@ -1011,6 +1030,16 @@ class TurnCoordinator:
                         409,
                         ErrorCode.SESSION_TOKEN_LIMIT_REACHED,
                         SESSION_TOKEN_LIMIT_MESSAGE,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if await self._is_user_token_limit_reached_in_tx(
+                    db,
+                    session.owner_id,
+                ):
+                    raise ApiError(
+                        409,
+                        ErrorCode.USER_TOKEN_LIMIT_REACHED,
+                        USER_TOKEN_LIMIT_MESSAGE,
                         headers={"Cache-Control": "no-store"},
                     )
                 if owner_id is not None and user_role == UserRole.USER:
@@ -1555,6 +1584,25 @@ class TurnCoordinator:
             task.add_done_callback(self._tasks.discard)
         return True
 
+    async def _is_user_token_limit_reached_in_tx(
+        self,
+        db: AsyncSession,
+        owner_id: uuid.UUID,
+    ) -> bool:
+        """Check owner lifetime token usage against max_total_tokens + floor."""
+        budget = await get_user_token_budget(db, owner_id)
+        if budget is None:
+            return False
+        lifetime_used, max_total_tokens = budget
+        if max_total_tokens is None:
+            return False
+        effective = (
+            self._gateway_limiter.effective_owner_total(owner_id, lifetime_used)
+            if self._gateway_limiter is not None
+            else lifetime_used
+        )
+        return effective >= max_total_tokens
+
     async def _session_token_limit_reached(self, session_id: str) -> bool:
         """Check the recorded cumulative token usage before turn execution."""
         async with self._db() as db:
@@ -1563,7 +1611,26 @@ class TurnCoordinator:
                 uuid.UUID(session_id),
             )
 
-    async def _run_turn(self, turn: ActiveTurn) -> None:
+    async def _user_token_limit_reached(self, session_id: str) -> bool:
+        """Check the session owner's lifetime token usage before turn execution."""
+        async with self._db() as db:
+            budget = await get_session_owner_token_budget(
+                db,
+                uuid.UUID(session_id),
+            )
+            if budget is None:
+                return False
+            owner_id, lifetime_used, max_total_tokens = budget
+            if max_total_tokens is None:
+                return False
+            effective = (
+                self._gateway_limiter.effective_owner_total(owner_id, lifetime_used)
+                if self._gateway_limiter is not None
+                else lifetime_used
+            )
+            return effective >= max_total_tokens
+
+    async def _run_turn(self, turn: ActiveTurn) -> None:  # noqa: PLR0911
         """Execute one generating turn and finalize its outcome."""
         try:
             owner_active = await self._is_owner_active(turn.session_id)
@@ -1605,6 +1672,31 @@ class TurnCoordinator:
                     kind="error",
                     error_code=SESSION_TOKEN_LIMIT_CODE,
                     error_message=SESSION_TOKEN_LIMIT_MESSAGE,
+                ),
+            )
+            return
+        try:
+            user_limit_reached = await self._user_token_limit_reached(
+                turn.session_id,
+            )
+        except Exception:
+            logger.error("Failed to check user token limit before turn")
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=ErrorCode.INTERNAL_ERROR.value,
+                    error_message=USER_TOKEN_LIMIT_UNAVAILABLE_MESSAGE,
+                ),
+            )
+            return
+        if user_limit_reached:
+            await self._finish_turn(
+                turn,
+                TurnOutcome(
+                    kind="error",
+                    error_code=USER_TOKEN_LIMIT_CODE,
+                    error_message=USER_TOKEN_LIMIT_MESSAGE,
                 ),
             )
             return
@@ -2591,6 +2683,12 @@ class TurnCoordinator:
             ):
                 code = SESSION_TOKEN_LIMIT_CODE
                 message = SESSION_TOKEN_LIMIT_MESSAGE
+            elif is_user_token_limit_error(
+                code=raw.error.code,
+                message=raw.error.message,
+            ):
+                code = USER_TOKEN_LIMIT_CODE
+                message = USER_TOKEN_LIMIT_MESSAGE
             elif is_model_request_too_large(
                 code=raw.error.code,
                 message=raw.error.message,
@@ -2939,6 +3037,12 @@ class TurnCoordinator:
         ):
             code = SESSION_TOKEN_LIMIT_CODE
             message = SESSION_TOKEN_LIMIT_MESSAGE
+        elif is_user_token_limit_error(
+            code=code,
+            message=outcome.error_message,
+        ):
+            code = USER_TOKEN_LIMIT_CODE
+            message = USER_TOKEN_LIMIT_MESSAGE
         elif code == "planning_guard_unavailable":
             message = PLANNING_GUARD_UNAVAILABLE_MESSAGE
         elif code == "plan_missing":

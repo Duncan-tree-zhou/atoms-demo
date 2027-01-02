@@ -12,6 +12,7 @@ from atoms_backend.services.notification_delivery import (
 from atoms_backend.services.publish import PublishCoordinator, WorkerPublishClient
 from atoms_backend.services.session_data_storage import SessionDataStore
 from atoms_backend.services.session_hub import SessionHub
+from atoms_backend.services.session_limit import SessionGatewayLimiter
 from atoms_backend.services.turn_coordinator import TurnCoordinator
 from atoms_backend.services.workspace import WorkspaceService
 from atoms_backend.settings import settings
@@ -69,6 +70,7 @@ def get_app() -> FastAPI:
     app.state.notification_delivery = NotificationDeliveryEngine(
         get_session_factory=lambda: app.state.db_session_factory,
     )
+    app.state.session_gateway_limiter = SessionGatewayLimiter()
     app.state.turn_engine = WorkerTurnEngine()
     app.state.turn_coordinator = TurnCoordinator(
         hub=app.state.session_hub,
@@ -76,6 +78,7 @@ def get_app() -> FastAPI:
         get_engine=lambda: app.state.turn_engine,
         get_session_factory=lambda: app.state.db_session_factory,
         media_service=app.state.media_service,
+        gateway_limiter=app.state.session_gateway_limiter,
     )
     app.state.publish_client = WorkerPublishClient()
     app.state.publish_coordinator = PublishCoordinator(

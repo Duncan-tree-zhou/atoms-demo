@@ -21,13 +21,16 @@ class ErrorCode(enum.StrEnum):
     """Stable API error codes from docs/API_CONTRACT.md."""
 
     INVALID_REQUEST = "invalid_request"
+    INVALID_INVITE_CODE = "invalid_invite_code"
     PASSWORD_UNCHANGED = "password_unchanged"  # noqa: S105
     NOT_AUTHENTICATED = "not_authenticated"
     INVALID_CREDENTIALS = "invalid_credentials"
     INVALID_CURRENT_PASSWORD = "invalid_current_password"  # noqa: S105
     FORBIDDEN = "forbidden"
+    REGISTRATION_DISABLED = "registration_disabled"
     SESSION_NOT_FOUND = "session_not_found"
     USER_NOT_FOUND = "user_not_found"
+    INVITE_NOT_FOUND = "invite_not_found"
     NOT_FOUND = "not_found"
     METHOD_NOT_ALLOWED = "method_not_allowed"
     TURN_IN_PROGRESS = "turn_in_progress"
@@ -36,7 +39,9 @@ class ErrorCode(enum.StrEnum):
     PUBLISH_BUSY = "publish_busy"
     SESSION_LIMIT_REACHED = "session_limit_reached"
     SESSION_TOKEN_LIMIT_REACHED = "session_token_limit_reached"  # noqa: S105
+    USER_TOKEN_LIMIT_REACHED = "user_token_limit_reached"  # noqa: S105
     USERNAME_ALREADY_EXISTS = "username_already_exists"
+    REGISTRATION_CAPACITY_REACHED = "registration_capacity_reached"
     CANNOT_DISABLE_SELF = "cannot_disable_self"
     CANNOT_DISABLE_LAST_ADMIN = "cannot_disable_last_admin"
     CANNOT_DEMOTE_SELF = "cannot_demote_self"

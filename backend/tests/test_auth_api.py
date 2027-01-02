@@ -121,11 +121,18 @@ def _token_from_set_cookie(header: str) -> str:
     return token
 
 
-def _expected_auth_user(account: TestAuthAccount) -> dict[str, str]:
+def _expected_auth_user(
+    account: TestAuthAccount,
+    *,
+    lifetime_tokens_used: int = 0,
+    max_total_tokens: int | None = None,
+) -> dict[str, Any]:
     return {
         "id": str(account.id),
         "username": account.username,
         "role": account.role.value,
+        "lifetime_tokens_used": lifetime_tokens_used,
+        "max_total_tokens": max_total_tokens,
     }
 
 
@@ -512,6 +519,8 @@ async def test_login_postgresql_users_active_disabled_and_db_errors(
                 "id": str(second_user.id),
                 "username": second_user.username,
                 "role": "user",
+                "lifetime_tokens_used": 0,
+                "max_total_tokens": None,
             },
         }
         _clear_login_rate_keys()

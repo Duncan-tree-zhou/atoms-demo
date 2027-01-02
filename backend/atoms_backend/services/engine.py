@@ -23,6 +23,7 @@ ALLOWED_ENGINE_ERROR_CODES = frozenset(
         "plan_missing",
         "planning_guard_unavailable",
         "session_token_limit_reached",
+        "user_token_limit_reached",
     },
 )
 
